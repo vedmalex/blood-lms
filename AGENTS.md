@@ -24,9 +24,9 @@ Workflow: https://github.com/vedmalex/workflow | version: 1.2.1
 
 ## Quality Gates
 
-1. Обязателен [wave-coding](workflows/wave-coding.md). Сверить RISK_REGISTER.md, сохранить docs/WAVE<N>_PLAN.md и получить явное одобрение пользователя на PLAN_GATE до любых изменений рабочего кода.
+1. Обязателен [wave-coding](workflows/wave-coding.md). Сверить RISK_REGISTER.md, сохранить docs/WAVE<N>_PLAN.md и получить независимый PASS DA/LV на PLAN_GATE до любых изменений рабочего кода.
 2. Для Blood применять [официальный навык](skills/blood/SKILL.md). Изолировать сборки и временные файлы треков. Реализация RED → GREEN.
-3. Из корня пакета выполнить `blood test`, `blood check`, `blood lint` и для бинарных целей `blood build`. Требуется код 0. Для логики Rule 8 обязателен [нативный DST](skills/dst-sim/SKILL.md) с несколькими seed, проверкой повторяемости и доказательством RED → GREEN. Неприменимость обосновывает DA/LV.
+3. Из корня пакета выполнить `blood test`, `blood check`, `blood lint` и для бинарных целей `blood build`. Требуется код 0. Для логики Rule 8 обязателен [нативный DST](skills/dst-sim/SKILL.md) с несколькими seed, проверкой повторяемости и доказательством RED → GREEN. DST обязателен для каждой волны реализации, включая UI. Пропуски и N/A запрещены. После полной регрессии и независимого PASS автоматически продолжать по [плану](docs/CORE_PLAN.md). При обновлении workflow сохранять локальную политику wave-coding и guard waveChecksFailed.
 4. Независимый DA/LV, DA_GATE по процессу, повторный полный прогон при интеграции, проверка ссылок и `git diff --check`. Обновлять план, DEVLOG.md и единый RISK_REGISTER.md, включая отложенные задачи и замечания вне объёма волны.
 
 ## Обязательная совместимость с БД Moodle

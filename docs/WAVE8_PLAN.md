@@ -1,17 +1,17 @@
 ---
 workflow: wave-coding
 version: "1.0.0"
-state: IMPLEMENT
-gate_verdict: { verdict: PASS, by: "Gemini Helium (High)", gate: PLAN_GATE, revision: "W8" }
-revise_count: 1
-updated_at: "2026-12-31T00:50:00+03:00"
+state: ARCHIVED
+gate_verdict: { verdict: PASS, by: "Gemini Helium (High)", gate: DA_GATE, revision: "W8" }
+revise_count: 2
+updated_at: "2026-12-31T01:22:00+03:00"
 ---
 
 # W8. Способы записи (`enrol`), синхронизация, сроки, роли, платежи (`payment`/`paygw`) и Enrolment/Payment/UI DST
 
 ## Header
 
-- **Status** — `IMPLEMENT` (`PLAN_GATE PASS` от `Gemini Helium (High)`, `revise_count: 1`, 0 открытых замечаний). Базовая ревизия: `6d945a1` (Blood `0.0.28`, W1–W7 завершены и заархивированы, `153/153` тестов GREEN, 8 эталонов DST в `scripts/check`).
+- **Status** — `ARCHIVED` (`PLAN_GATE PASS`, `DA_GATE PASS` от `Gemini Helium (High)`, `final_items: []` — 0 CRITICAL/HIGH/MEDIUM/LOW). Базовая ревизия: `6d945a1` (пре-трековый коммит `a8bbede`, Blood `0.0.28`, W1–W7 завершены и заархивированы, `153/153` тестов GREEN, 8 эталонов DST в `scripts/check`).
 - **Scope** — волна W8 (in-memory/contract слой + декларативный UI-воркфлоу + нативный `pkg/ui` + Enrolment/Payment/UI DST) на **Blood `0.0.28`** по [CORE_PLAN.md](CORE_PLAN.md), [SPEC.md](SPEC.md), [MOODLE_RESEARCH.md](MOODLE_RESEARCH.md), [FEATURES.md](migration/FEATURES.md), [DST_PROTOCOL.md](DST_PROTOCOL.md), [blood-ui](../skills/blood-ui/SKILL.md), [blood-ui-testing](../skills/blood-ui-testing/SKILL.md) и [ui-workflow-qa](../skills/ui-workflow-qa/SKILL.md):
   - **Доменный слой (`src/enrol/`, namespace `lms.enrol`):** *(существующий `src/enrollment/enrollment.blood` из W1 остаётся нетронутым для полной сохранности регрессий W1 и W2.1–W2.3)*
     - **Детерминированные швы и фикстуры `SITEID`:** все мутации и проверки активности принимают явные виртуальные часы (`now: i64`) и детерминированные монотонные ID, без wall-clock и недетерминированного `.Random`. Поскольку `CourseStore.new(start_id: i64 = 1i64)` выдаёт первому созданному курсу `id = 1i64`, во всех тестах/UI/DST W8 курс `id = 1i64` явно резервируется под сайт (`SITEID = 1i64`), а обычные учебные курсы создаются с `id >= 2i64` (либо `CourseStore.new(2i64)`).
@@ -127,3 +127,33 @@ updated_at: "2026-12-31T00:50:00+03:00"
 2. **Доменные и headless UI тесты (`tests/enrol/**`, `tests/ui/enrol_ui_tests.blood`):** RED → GREEN для всех требований W8-A и W8-B (разделение активности/существования, `SITEID`, `enrol_get_enrolment_end` кэш при 2+ записях и границах `timestart`/`deletioninprogress`, все 13 способов `enrol_*`, `enrol_database` `db_get_query()` + отказ `dbsybasequoting`, идемпотентность платежей и `PaymentConflict`, частичная/финальная очистка при `unenrol_user`, `ui.Scene.open` + полная матрица `UI_ACTIONS` + `d2 == d1`).
 3. **Нативный DST W8 (`tests/dst/enrol_sim_tests.blood`):** 100 seeds (`1..100`) × 2 прогона с побайтным совпадением JSONL и ≥90 уникальными дайджестами, достижение всех 7 fault-маркеров и 7 инвариантов, реальные вызовы `lms.enrol.*` / `lms.ui.enrol.*`, явный `RED → GREEN` и воспроизведение `bt1_...` через `blood test --replay <TOKEN>`.
 4. **Независимый `DA_GATE` (`Gemini Helium (High)`):** проверка реализации, тестов, `git diff`, локальных ссылок, DST и `RED → GREEN`; все замечания (включая `LOW`, Rule 2) исправляются до `PASS` либо фиксируются как follow-up.
+
+## План исправлений (`FIX_PLAN`, `revise_count: 2`)
+
+Устраняем все 3 `MEDIUM` и все 8 `LOW` (включая `ADVISORY`) замечаний из отчёта `DA_GATE` (`Gemini Helium (High)`):
+
+1. **MEDIUM-1 (`src/enrol/core_enrol.blood:628-631,658-660,681-699`, `src/enrol/methods.blood:252-269`):**
+   - В `upsert_enrolment_internal` выполнять предварительную валидацию контекста и роли (`validate_role_assignment_for_enrol`) **до** мутации `user_enrolments` и `pair_index` (обе ветки: insert и update).
+   - В `unenrol_user_internal` выполнять удаление групповых связей/членства (или проверку валидности удаления) **до** удаления из `pair_index` и `user_enrolments` (либо откатывать при ошибке).
+   - В `self_enrol_user` проверять существование и принадлежность `matched_group` к `inst.course_id` **до** вызова `upsert_enrolment_internal`.
+   - Добавить тесты на отсутствие «сиротских» записей при ошибке контекста/группы в `tests/enrol/enrol_tests.blood`.
+2. **MEDIUM-2 (`src/enrol/methods.blood:696-729`):**
+   - В `process_flatfile_batch` при ошибке `?` на любой строке очереди гарантированно сохранять в `store.flatfile_queue` как необработанные элементы текущего и других курсов, так и текущую проблемную строку (без потери данных). Добавить тест в `tests/enrol/enrol_tests.blood`.
+3. **MEDIUM-3 (`src/ui/enrol_view.blood:767-778,1098-1102,1124-1138`):**
+   - В `EnrolUiState.set_actor` (и при смене курса/синхронизации) сбрасывать `subject_user_id = actor_id` и `target_payment_user_id = actor_id` для всех ролей, не имеющих `can_manage_current_course()` (включая не-владельца `Teacher`), а в `draw()` вычислять `subj = if eff_perms.can_manage_course && s.subject_user_id > 0i64 { s.subject_user_id } else { s.actor_id }`. Добавить регрессионный тест в `tests/ui/enrol_ui_tests.blood`.
+4. **LOW-1 (`src/enrol/queries.blood:86-93,135-136`):**
+   - Отслеживать `has_valid_until: bool` в `compute_enrolment_end_with_validity` и `EnrolEndCacheEntry` (и обрабатывать `now < 0` с `timestart == 0` без потери границы `0`).
+5. **LOW-2 (`src/enrol/methods.blood:499-515`):**
+   - В `sync_meta_enrolments` вызывать `require_non_site_mutable_course(courses, inst.linked_course_id)?` (запрет синхронизации из курса с `deletioninprogress == true`).
+6. **LOW-3 (`src/enrol/payments.blood:321-348`, `src/enrol/queries.blood:396-425`):**
+   - В `confirm_payment` при коллизии второго `Pending` платежа `p2` с уже `Completed` `other` переводить `p2.status` в `PaymentStatus.Failed` до возврата `IdempotentDuplicate`, чтобы `p2` не заслонял `Suspended`/`Expired` в `get_enrol_lifecycle_state`.
+7. **LOW-4 (`src/enrol/payments.blood:353-360,433-444,579-626`):**
+   - На уже `Completed` платежах при совпадении `(gateway, idempotency_key)` проверять конфликт непустого `external_tx_id` (`PaymentConflict`); в `refund_payment` обновлять `EnrolPaypalTx.payment_status = "Refunded"`.
+8. **LOW-5 (`src/enrol/methods.blood:268-270,885`):**
+   - В `register_lti_tool` требовать зарегистрированный `course_context_ids.lookup(inst.course_id)` вместо фоллбэка `0i64`; в `self_enrol_user` проверять `grp.course_id == inst.course_id`.
+9. **LOW-6 (`src/auth/rbac.blood`, `src/enrol/core_enrol.blood:512-540`):**
+   - Координатор добавляет `RbacStore.has_role_assignment(rbac, userid, role_id, context_id) -> bool`; `assign_role_for_enrol` помечает `preserved_external` если роль уже была назначена вне `EnrolRoleLink`, чтобы `remove_role_links_for_pair` не снимал чужую ручную роль, пока остаются другие записи на курсе.
+10. **LOW-7 (`tests/dst/enrol_sim_tests.blood:300-350`):**
+    - Заменить 4 проверки с простым флипом флагов `EnrolStepCheckFlags` на реальную порчу состояния/кэша/запроса/дубликата пары и проверку реального оракула.
+11. **LOW-8 (`src/dst/enrol_sim.blood:2614,2465-2485`):**
+    - В `op == 1u64` реально вызывать `process_expirations` (и проверять инварианты), а в Step 12 дополнительно проверять `s.ui.rbac.user_role_ids(s.oracle.student3_id).is_empty()`.

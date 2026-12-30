@@ -2,20 +2,20 @@
 workflow_state:
   workflow: wave-coding
   version: "1.0.0"
-  state: IMPLEMENT
-  gate_verdict: { verdict: PASS, by: "DA/LV Luna", gate: PLAN_GATE, revision: "596fd4a50a721936541f46a41945ae265a51cd73" }
+  state: ARCHIVED
+  gate_verdict: { verdict: PASS, by: "auto", gate: INTEGRATE_GATE, revision: "36eb6b4" }
   revise_count: 1
-  updated_at: "2026-12-30T05:02:34+00:00"
+  updated_at: "2026-12-30T08:50:58+00:00"
 ---
 
 # W1. Запись на курс
 
 ## Header
 
-- **Status** — План принят после исправлений, PLAN_GATE PASS. Этап IMPLEMENT. Результаты реализации подлежат отдельной проверке.
+- **Status** — ARCHIVED. PLAN_GATE PASS после исправлений на 596fd4a50a721936541f46a41945ae265a51cd73. IMPLEMENT_GATE, независимый DA_GATE и INTEGRATE_GATE пройдены. [Отчёт](WAVE1_REPORT.md).
 - **Scope** — локальное ядро LMS на Blood 0.0.27, синтетические данные в памяти и нативный DST. Интерфейс, сеть, постоянное хранение, аутентификация и оценки остаются за пределами W1.
-- **Model override** — только для реализации W1, scope `wave`, модель `gpt-6.2-sol`. При интеграции сбросить переопределение.
-- Исходное состояние описано в [DEVLOG](../DEVLOG.md). Применимы риски R1, R2, R7 и R8 из [реестра](../RISK_REGISTER.md). Пакет приложения предстоит создать в W1.
+- **Model override** — только для реализации W1, scope `wave`, модель `gpt-6.2-sol`. При интеграции переопределение сброшено.
+- Исходное состояние описано в [DEVLOG](../DEVLOG.md). Применимы риски R1, R2, R7 и R8 из [реестра](../RISK_REGISTER.md). Пакет создан. Для запуска из бинарной цели симулятор расположен в src/dst, тесты находятся в tests/dst.
 
 ## Goal & Contracts
 

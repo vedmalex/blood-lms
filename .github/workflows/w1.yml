@@ -18,6 +18,8 @@ jobs:
           tar xzf "$archive" -C blood-cli
           echo "$RUNNER_TEMP/blood-cli" >> "$GITHUB_PATH"
       - run: ./scripts/check
+      - name: Compare W1 traces with the reviewed baseline
+        run: cmp docs/evidence/w1-replay.tsv build/replay.tsv
       - uses: actions/upload-artifact@v4
         if: always()
         with:

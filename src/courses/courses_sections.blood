@@ -1,0 +1,1166 @@
+namespace lms.courses
+
+priv fn compare_sections_order(a: CourseSection, b: CourseSection) -> Ordering {
+    if a.section < b.section {
+        Ordering.Less
+    } else if a.section > b.section {
+        Ordering.Greater
+    } else if a.id < b.id {
+        Ordering.Less
+    } else if a.id > b.id {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn compare_format_options_order(a: CourseFormatOption, b: CourseFormatOption) -> Ordering {
+    if a.section_id < b.section_id {
+        Ordering.Less
+    } else if a.section_id > b.section_id {
+        Ordering.Greater
+    } else if a.name < b.name {
+        Ordering.Less
+    } else if a.name > b.name {
+        Ordering.Greater
+    } else if a.id < b.id {
+        Ordering.Less
+    } else if a.id > b.id {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn course_shortname_exists(store: CourseStore, shortname_lower: str, exclude_id: i64) -> bool {
+    let keys = store.courses.keys_view().to_vec()
+    for cid in keys {
+        if cid != exclude_id {
+            if store.courses.lookup(cid) is .Some(c) {
+                if std.text.ascii_lower_str(c.shortname) == shortname_lower {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn course_idnumber_exists(store: CourseStore, idnumber: str, exclude_id: i64) -> bool {
+    if idnumber.is_empty() {
+        return false
+    }
+    let keys = store.courses.keys_view().to_vec()
+    for cid in keys {
+        if cid != exclude_id {
+            if store.courses.lookup(cid) is .Some(c) {
+                if c.idnumber == idnumber {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn validate_date_range(startdate: i64, enddate: i64) fails { CourseError } {
+    if startdate < 0i64 || enddate < 0i64 {
+        fail CourseError.InvalidDateRange
+    }
+    if startdate > 0i64 && enddate > 0i64 && enddate < startdate {
+        fail CourseError.InvalidDateRange
+    }
+}
+
+priv fn validate_course_defaultgrouping(
+    store: CourseStore,
+    course_id: i64,
+    defaultgroupingid: i64,
+) fails { CourseError } {
+    if defaultgroupingid == 0i64 {
+        return
+    }
+    if defaultgroupingid < 0i64 {
+        fail CourseError.CrossCourseMismatch
+    }
+    let .Some(gr) = store.groupings.lookup(defaultgroupingid) else {
+        fail CourseError.CrossCourseMismatch
+    }
+    if gr.course_id != course_id {
+        fail CourseError.CrossCourseMismatch
+    }
+}
+
+priv fn require_mutable_course(
+    store: CourseStore,
+    course_id: i64,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+) -> Course fails { CourseError } {
+    let .Some(course) = store.courses.lookup(course_id) else {
+        fail CourseError.NotFound
+    }
+    if course.deletioninprogress {
+        fail CourseError.DeletionInProgress
+    }
+    if !can_manage_course(actor_id, actor_role, course.owner_id) {
+        fail CourseError.AccessDenied
+    }
+    course
+}
+
+pub fn CourseStore.is_course_visible_to(
+    store: CourseStore,
+    course_id: i64,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+) -> bool {
+    let .Some(course) = store.courses.lookup(course_id) else {
+        return false
+    }
+    if course.deletioninprogress {
+        return false
+    }
+    match actor_role {
+        lms.ui_model.Role.Admin => true,
+        lms.ui_model.Role.Teacher => {
+            if actor_id > 0i64 && course.owner_id > 0i64 && actor_id == course.owner_id {
+                true
+            } else {
+                course.visible && store.is_category_effectively_visible(course.category_id)
+            }
+        }
+        lms.ui_model.Role.Student | lms.ui_model.Role.Guest => {
+            course.visible && store.is_category_effectively_visible(course.category_id)
+        }
+    }
+}
+
+pub fn CourseStore.create_course(
+    mut store: CourseStore,
+    input: NewCourse,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> Course fails { CourseError } {
+    require_admin(actor_role)?
+    if store.categories.lookup(input.category_id) is .None {
+        fail CourseError.NotFound
+    }
+    if input.owner_id < 0i64 || input.newsitems < 0i64 || input.originalcourseid < 0i64 {
+        fail CourseError.InvalidInput
+    }
+    if input.num_sections > MAX_INITIAL_SECTIONS {
+        fail CourseError.InvalidInput
+    }
+    let fullname = validate_nonempty_line(input.fullname)?
+    let shortname = validate_nonempty_line(input.shortname)?
+    let idnumber = validate_optional_line(input.idnumber)?
+    let lang = validate_optional_line(input.lang)?
+    let theme = validate_optional_line(input.theme)?
+
+    let short_lower = std.text.ascii_lower_str(shortname)
+    if course_shortname_exists(store, short_lower, 0i64) {
+        fail CourseError.DuplicateShortname
+    }
+    if course_idnumber_exists(store, idnumber, 0i64) {
+        fail CourseError.DuplicateIdnumber
+    }
+    validate_date_range(input.startdate, input.enddate)?
+    if input.defaultgroupingid != 0i64 {
+        fail CourseError.CrossCourseMismatch
+    }
+
+    let summary_sanitized = lms.content.sanitize_markup(input.summary)
+    let cat_visible = store.is_category_effectively_visible(input.category_id)
+    let eff_visible = if cat_visible { input.visible } else { false }
+    let eff_visibleold = input.visible
+
+    let id = store.next_course_id
+    store.next_course_id = saturating_add_i64(store.next_course_id, 1i64)
+
+    let course = Course {
+        id,
+        category_id: input.category_id,
+        owner_id: input.owner_id,
+        sortorder: std.i64.MAX,
+        fullname,
+        shortname,
+        idnumber,
+        summary_sanitized,
+        format: input.format,
+        showgrades: input.showgrades,
+        newsitems: input.newsitems,
+        startdate: input.startdate,
+        enddate: input.enddate,
+        marker: 0i64,
+        visible: eff_visible,
+        visibleold: eff_visibleold,
+        downloadcontent: input.downloadcontent,
+        groupmode: input.groupmode,
+        groupmodeforce: input.groupmodeforce,
+        defaultgroupingid: 0i64,
+        lang,
+        theme,
+        timecreated: now,
+        timemodified: now,
+        enablecompletion: input.enablecompletion,
+        cacherev: 1u64,
+        originalcourseid: input.originalcourseid,
+        deletioninprogress: false,
+    }
+    store.courses.insert(id, move course)
+
+    // Section 0 ("General") + additional sections 1..=num_sections
+    let sec0_id = store.next_section_id
+    store.next_section_id = saturating_add_i64(store.next_section_id, 1i64)
+    store.sections.insert(
+        sec0_id,
+        CourseSection {
+            id: sec0_id,
+            course_id: id,
+            section: 0i64,
+            name: "General",
+            summary_sanitized: "",
+            visible: true,
+            timemodified: now,
+        },
+    )
+    for idx in 1u64..=input.num_sections {
+        let sid = store.next_section_id
+        store.next_section_id = saturating_add_i64(store.next_section_id, 1i64)
+        let sec_num = idx.to_i64()
+        store.sections.insert(
+            sid,
+            CourseSection {
+                id: sid,
+                course_id: id,
+                section: sec_num,
+                name: "Section $sec_num",
+                summary_sanitized: "",
+                visible: true,
+                timemodified: now,
+            },
+        )
+    }
+
+    recompute_category_tree(mut store)
+    let .Some(saved) = store.courses.lookup(id) else {
+        fail CourseError.NotFound
+    }
+    saved
+}
+
+pub fn CourseStore.update_course(
+    mut store: CourseStore,
+    course_id: i64,
+    input: UpdateCourse,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> Course fails { CourseError } {
+    let existing = require_mutable_course(store, course_id, actor_id, actor_role)?
+    if input.newsitems < 0i64 {
+        fail CourseError.InvalidInput
+    }
+    let fullname = validate_nonempty_line(input.fullname)?
+    let shortname = validate_nonempty_line(input.shortname)?
+    let idnumber = validate_optional_line(input.idnumber)?
+    let lang = validate_optional_line(input.lang)?
+    let theme = validate_optional_line(input.theme)?
+
+    let short_lower = std.text.ascii_lower_str(shortname)
+    if course_shortname_exists(store, short_lower, course_id) {
+        fail CourseError.DuplicateShortname
+    }
+    if course_idnumber_exists(store, idnumber, course_id) {
+        fail CourseError.DuplicateIdnumber
+    }
+    validate_date_range(input.startdate, input.enddate)?
+    validate_course_defaultgrouping(store, course_id, input.defaultgroupingid)?
+
+    let summary_sanitized = lms.content.sanitize_markup(input.summary)
+    let updated = Course {
+        id: existing.id,
+        category_id: existing.category_id,
+        owner_id: existing.owner_id,
+        sortorder: existing.sortorder,
+        fullname,
+        shortname,
+        idnumber,
+        summary_sanitized,
+        format: input.format,
+        showgrades: input.showgrades,
+        newsitems: input.newsitems,
+        startdate: input.startdate,
+        enddate: input.enddate,
+        marker: existing.marker,
+        visible: existing.visible,
+        visibleold: existing.visibleold,
+        downloadcontent: input.downloadcontent,
+        groupmode: input.groupmode,
+        groupmodeforce: input.groupmodeforce,
+        defaultgroupingid: input.defaultgroupingid,
+        lang,
+        theme,
+        timecreated: existing.timecreated,
+        timemodified: now,
+        enablecompletion: input.enablecompletion,
+        cacherev: existing.cacherev + 1u64,
+        originalcourseid: existing.originalcourseid,
+        deletioninprogress: existing.deletioninprogress,
+    }
+    store.courses.insert(course_id, updated.clone())
+    updated
+}
+
+pub fn CourseStore.move_course_to_category(
+    mut store: CourseStore,
+    course_id: i64,
+    target_category_id: i64,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> Course fails { CourseError } {
+    require_admin(actor_role)?
+    let .Some(existing) = store.courses.lookup(course_id) else {
+        fail CourseError.NotFound
+    }
+    if existing.deletioninprogress {
+        fail CourseError.DeletionInProgress
+    }
+    if store.categories.lookup(target_category_id) is .None {
+        fail CourseError.NotFound
+    }
+
+    let target_visible = store.is_category_effectively_visible(target_category_id)
+    let new_vis = if target_visible { existing.visible } else { false }
+    let new_visold = if !target_visible && existing.visible { true } else { existing.visibleold }
+    let new_sort = if existing.category_id == target_category_id {
+        existing.sortorder
+    } else {
+        std.i64.MAX
+    }
+
+    let updated = Course {
+        id: existing.id,
+        category_id: target_category_id,
+        owner_id: existing.owner_id,
+        sortorder: new_sort,
+        fullname: existing.fullname,
+        shortname: existing.shortname,
+        idnumber: existing.idnumber,
+        summary_sanitized: existing.summary_sanitized,
+        format: existing.format,
+        showgrades: existing.showgrades,
+        newsitems: existing.newsitems,
+        startdate: existing.startdate,
+        enddate: existing.enddate,
+        marker: existing.marker,
+        visible: new_vis,
+        visibleold: new_visold,
+        downloadcontent: existing.downloadcontent,
+        groupmode: existing.groupmode,
+        groupmodeforce: existing.groupmodeforce,
+        defaultgroupingid: existing.defaultgroupingid,
+        lang: existing.lang,
+        theme: existing.theme,
+        timecreated: existing.timecreated,
+        timemodified: now,
+        enablecompletion: existing.enablecompletion,
+        cacherev: existing.cacherev + 1u64,
+        originalcourseid: existing.originalcourseid,
+        deletioninprogress: existing.deletioninprogress,
+    }
+    store.courses.insert(course_id, move updated)
+    recompute_category_tree(mut store)
+    let .Some(saved) = store.courses.lookup(course_id) else {
+        fail CourseError.NotFound
+    }
+    saved
+}
+
+pub fn CourseStore.set_course_visibility(
+    mut store: CourseStore,
+    course_id: i64,
+    visible: bool,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> Course fails { CourseError } {
+    let existing = require_mutable_course(store, course_id, actor_id, actor_role)?
+    let new_vis = if !visible {
+        false
+    } else if store.is_category_effectively_visible(existing.category_id) {
+        true
+    } else {
+        false
+    }
+    let new_visold = visible
+    let updated = Course {
+        id: existing.id,
+        category_id: existing.category_id,
+        owner_id: existing.owner_id,
+        sortorder: existing.sortorder,
+        fullname: existing.fullname,
+        shortname: existing.shortname,
+        idnumber: existing.idnumber,
+        summary_sanitized: existing.summary_sanitized,
+        format: existing.format,
+        showgrades: existing.showgrades,
+        newsitems: existing.newsitems,
+        startdate: existing.startdate,
+        enddate: existing.enddate,
+        marker: existing.marker,
+        visible: new_vis,
+        visibleold: new_visold,
+        downloadcontent: existing.downloadcontent,
+        groupmode: existing.groupmode,
+        groupmodeforce: existing.groupmodeforce,
+        defaultgroupingid: existing.defaultgroupingid,
+        lang: existing.lang,
+        theme: existing.theme,
+        timecreated: existing.timecreated,
+        timemodified: now,
+        enablecompletion: existing.enablecompletion,
+        cacherev: existing.cacherev + 1u64,
+        originalcourseid: existing.originalcourseid,
+        deletioninprogress: existing.deletioninprogress,
+    }
+    store.courses.insert(course_id, updated.clone())
+    updated
+}
+
+pub fn CourseStore.begin_delete_course(
+    mut store: CourseStore,
+    course_id: i64,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> Course fails { CourseError } {
+    require_admin(actor_role)?
+    let .Some(existing) = store.courses.lookup(course_id) else {
+        fail CourseError.NotFound
+    }
+    if existing.deletioninprogress {
+        fail CourseError.DeletionInProgress
+    }
+    let updated = Course {
+        id: existing.id,
+        category_id: existing.category_id,
+        owner_id: existing.owner_id,
+        sortorder: existing.sortorder,
+        fullname: existing.fullname,
+        shortname: existing.shortname,
+        idnumber: existing.idnumber,
+        summary_sanitized: existing.summary_sanitized,
+        format: existing.format,
+        showgrades: existing.showgrades,
+        newsitems: existing.newsitems,
+        startdate: existing.startdate,
+        enddate: existing.enddate,
+        marker: existing.marker,
+        visible: existing.visible,
+        visibleold: existing.visibleold,
+        downloadcontent: existing.downloadcontent,
+        groupmode: existing.groupmode,
+        groupmodeforce: existing.groupmodeforce,
+        defaultgroupingid: existing.defaultgroupingid,
+        lang: existing.lang,
+        theme: existing.theme,
+        timecreated: existing.timecreated,
+        timemodified: now,
+        enablecompletion: existing.enablecompletion,
+        cacherev: existing.cacherev + 1u64,
+        originalcourseid: existing.originalcourseid,
+        deletioninprogress: true,
+    }
+    store.courses.insert(course_id, updated.clone())
+    updated
+}
+
+pub fn CourseStore.complete_delete_course(
+    mut store: CourseStore,
+    course_id: i64,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) fails { CourseError } {
+    require_admin(actor_role)?
+    let .Some(course) = store.courses.lookup(course_id) else {
+        fail CourseError.NotFound
+    }
+    if !course.deletioninprogress {
+        fail CourseError.InvalidInput
+    }
+
+    // 1. Remove sections
+    let sec_ids: Vec<i64> = []
+    let all_sec_keys = store.sections.keys_view().to_vec()
+    for sid in all_sec_keys {
+        if store.sections.lookup(sid) is .Some(sec) {
+            if sec.course_id == course_id {
+                sec_ids.push(sid)
+            }
+        }
+    }
+    for sid in sec_ids {
+        let _ = store.sections.remove(sid)
+    }
+
+    // 2. Remove format options
+    let opt_ids: Vec<i64> = []
+    let all_opt_keys = store.format_options.keys_view().to_vec()
+    for oid in all_opt_keys {
+        if store.format_options.lookup(oid) is .Some(opt) {
+            if opt.course_id == course_id {
+                opt_ids.push(oid)
+            }
+        }
+    }
+    for oid in opt_ids {
+        let _ = store.format_options.remove(oid)
+    }
+
+    // 3. Remove custom field data scoped to course area for this course instance
+    let cfd_ids: Vec<i64> = []
+    let all_cfd_keys = store.cf_data.keys_view().to_vec()
+    for did in all_cfd_keys {
+        if store.cf_data.lookup(did) is .Some(d) {
+            if d.instance_id == course_id {
+                if store.cf_fields.lookup(d.field_id) is .Some(field) {
+                    if is_cf_category_for_course(store, field.category_id, course_id) {
+                        cfd_ids.push(did)
+                    }
+                }
+            }
+        }
+    }
+    for did in cfd_ids {
+        let _ = store.cf_data.remove(did)
+    }
+
+    // 4. Remove groups & group members
+    let group_id_set: Set<i64> = Set.new()
+    let grp_ids: Vec<i64> = []
+    let all_grp_keys = store.groups.keys_view().to_vec()
+    for gid in all_grp_keys {
+        if store.groups.lookup(gid) is .Some(g) {
+            if g.course_id == course_id {
+                let _ = group_id_set.insert(gid)
+                grp_ids.push(gid)
+            }
+        }
+    }
+    for gid in grp_ids {
+        let _ = store.groups.remove(gid)
+    }
+
+    let gm_ids: Vec<i64> = []
+    let all_gm_keys = store.group_members.keys_view().to_vec()
+    for gmid in all_gm_keys {
+        if store.group_members.lookup(gmid) is .Some(gm) {
+            if group_id_set.contains(gm.group_id) {
+                gm_ids.push(gmid)
+            }
+        }
+    }
+    for gmid in gm_ids {
+        let _ = store.group_members.remove(gmid)
+    }
+
+    // 5. Remove groupings & grouping-group links
+    let grouping_id_set: Set<i64> = Set.new()
+    let grping_ids: Vec<i64> = []
+    let all_grping_keys = store.groupings.keys_view().to_vec()
+    for grid in all_grping_keys {
+        if store.groupings.lookup(grid) is .Some(gr) {
+            if gr.course_id == course_id {
+                let _ = grouping_id_set.insert(grid)
+                grping_ids.push(grid)
+            }
+        }
+    }
+    for grid in grping_ids {
+        let _ = store.groupings.remove(grid)
+    }
+
+    let gg_ids: Vec<i64> = []
+    let all_gg_keys = store.grouping_groups.keys_view().to_vec()
+    for ggid in all_gg_keys {
+        if store.grouping_groups.lookup(ggid) is .Some(gg) {
+            if group_id_set.contains(gg.group_id) || grouping_id_set.contains(gg.grouping_id) {
+                gg_ids.push(ggid)
+            }
+        }
+    }
+    for ggid in gg_ids {
+        let _ = store.grouping_groups.remove(ggid)
+    }
+
+    // 6. Remove tag instances for this course
+    let ti_ids: Vec<i64> = []
+    let all_ti_keys = store.tag_instances.keys_view().to_vec()
+    for tiid in all_ti_keys {
+        if store.tag_instances.lookup(tiid) is .Some(ti) {
+            if ti.component == COURSE_TAG_COMPONENT && ti.itemtype == COURSE_TAG_ITEMTYPE && ti.item_id == course_id {
+                ti_ids.push(tiid)
+            }
+        }
+    }
+    for tiid in ti_ids {
+        let _ = store.tag_instances.remove(tiid)
+    }
+
+    // 7. Remove favourites for this course and compact user favourite orderings
+    let fav_ids: Vec<i64> = []
+    let affected_users: Set<i64> = Set.new()
+    let all_fav_keys = store.favourites.keys_view().to_vec()
+    for fid in all_fav_keys {
+        if store.favourites.lookup(fid) is .Some(fav) {
+            if fav.component == COURSE_FAV_COMPONENT && fav.itemtype == COURSE_FAV_ITEMTYPE && fav.item_id == course_id {
+                fav_ids.push(fid)
+                let _ = affected_users.insert(fav.user_id)
+            }
+        }
+    }
+    for fid in fav_ids {
+        let _ = store.favourites.remove(fid)
+    }
+    let affected_list = affected_users.items_view().to_vec()
+    affected_list.sort()
+    for uid in affected_list {
+        renumber_user_favourites(mut store, uid, now)
+    }
+
+    // 8. Remove course & update category coursecount/sortorder
+    let cat_id = course.category_id
+    let _ = store.courses.remove(course_id)
+    if store.categories.lookup(cat_id) is .Some(cat) {
+        let updated_cat = CourseCategory {
+            id: cat.id,
+            name: cat.name,
+            idnumber: cat.idnumber,
+            description_sanitized: cat.description_sanitized,
+            parent_id: cat.parent_id,
+            sortorder: cat.sortorder,
+            coursecount: cat.coursecount,
+            visible: cat.visible,
+            visibleold: cat.visibleold,
+            depth: cat.depth,
+            path: cat.path,
+            theme: cat.theme,
+            timemodified: now,
+        }
+        store.categories.insert(cat_id, move updated_cat)
+    }
+    recompute_category_tree(mut store)
+}
+
+pub fn CourseStore.get_course(store: CourseStore, course_id: i64) -> Option<Course> {
+    store.courses.lookup(course_id)
+}
+
+pub fn CourseStore.list_all_courses(store: CourseStore) -> Vec<Course> {
+    let out: Vec<Course> = []
+    let keys = store.courses.keys_view().to_vec()
+    for cid in keys {
+        if store.courses.lookup(cid) is .Some(c) {
+            out.push(move c)
+        }
+    }
+    out.sort_by(compare_courses_order)
+    out
+}
+
+pub fn CourseStore.list_visible_courses(
+    store: CourseStore,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+) -> Vec<Course> {
+    let all = store.list_all_courses()
+    let out: Vec<Course> = []
+    for c in all {
+        if store.is_course_visible_to(c.id, actor_id, actor_role) {
+            out.push(c.clone())
+        }
+    }
+    out
+}
+
+pub fn CourseStore.get_section(store: CourseStore, section_id: i64) -> Option<CourseSection> {
+    store.sections.lookup(section_id)
+}
+
+pub fn CourseStore.list_sections(store: CourseStore, course_id: i64) -> Vec<CourseSection> {
+    let out: Vec<CourseSection> = []
+    let keys = store.sections.keys_view().to_vec()
+    for sid in keys {
+        if store.sections.lookup(sid) is .Some(sec) {
+            if sec.course_id == course_id {
+                out.push(move sec)
+            }
+        }
+    }
+    out.sort_by(compare_sections_order)
+    out
+}
+
+priv fn bump_course_rev(mut store: CourseStore, move course: Course, marker: i64, now: i64) {
+    let updated = Course {
+        id: course.id,
+        category_id: course.category_id,
+        owner_id: course.owner_id,
+        sortorder: course.sortorder,
+        fullname: course.fullname,
+        shortname: course.shortname,
+        idnumber: course.idnumber,
+        summary_sanitized: course.summary_sanitized,
+        format: course.format,
+        showgrades: course.showgrades,
+        newsitems: course.newsitems,
+        startdate: course.startdate,
+        enddate: course.enddate,
+        marker,
+        visible: course.visible,
+        visibleold: course.visibleold,
+        downloadcontent: course.downloadcontent,
+        groupmode: course.groupmode,
+        groupmodeforce: course.groupmodeforce,
+        defaultgroupingid: course.defaultgroupingid,
+        lang: course.lang,
+        theme: course.theme,
+        timecreated: course.timecreated,
+        timemodified: now,
+        enablecompletion: course.enablecompletion,
+        cacherev: course.cacherev + 1u64,
+        originalcourseid: course.originalcourseid,
+        deletioninprogress: course.deletioninprogress,
+    }
+    store.courses.insert(course.id, move updated)
+}
+
+pub fn CourseStore.add_section(
+    mut store: CourseStore,
+    course_id: i64,
+    name: str,
+    summary: str,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> CourseSection fails { CourseError } {
+    let course = require_mutable_course(store, course_id, actor_id, actor_role)?
+    let clean_name = validate_optional_line(name)?
+    let existing_secs = store.list_sections(course_id)
+    let next_num = existing_secs.len().to_i64()
+    let final_name = if clean_name.is_empty() { "Section $next_num" } else { clean_name }
+    let summary_sanitized = lms.content.sanitize_markup(summary)
+
+    let id = store.next_section_id
+    store.next_section_id = saturating_add_i64(store.next_section_id, 1i64)
+    let sec = CourseSection {
+        id,
+        course_id,
+        section: next_num,
+        name: final_name,
+        summary_sanitized,
+        visible: true,
+        timemodified: now,
+    }
+    store.sections.insert(id, sec.clone())
+    let marker = course.marker
+    bump_course_rev(mut store, move course, marker, now)
+    sec
+}
+
+pub fn CourseStore.set_course_marker(
+    mut store: CourseStore,
+    course_id: i64,
+    section_num: i64,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> Course fails { CourseError } {
+    let course = require_mutable_course(store, course_id, actor_id, actor_role)?
+    if section_num < 0i64 {
+        fail CourseError.InvalidInput
+    }
+    if section_num > 0i64 {
+        let secs = store.list_sections(course_id)
+        let found = false
+        for s in secs {
+            if s.section == section_num {
+                found = true
+            }
+        }
+        if !found {
+            fail CourseError.NotFound
+        }
+    }
+    bump_course_rev(mut store, move course, section_num, now)
+    let .Some(saved) = store.courses.lookup(course_id) else {
+        fail CourseError.NotFound
+    }
+    saved
+}
+
+pub fn CourseStore.set_section_visibility(
+    mut store: CourseStore,
+    course_id: i64,
+    section_id: i64,
+    visible: bool,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> CourseSection fails { CourseError } {
+    let course = require_mutable_course(store, course_id, actor_id, actor_role)?
+    let .Some(sec) = store.sections.lookup(section_id) else {
+        fail CourseError.NotFound
+    }
+    if sec.course_id != course_id {
+        fail CourseError.CrossCourseMismatch
+    }
+    let updated = CourseSection {
+        id: sec.id,
+        course_id: sec.course_id,
+        section: sec.section,
+        name: sec.name,
+        summary_sanitized: sec.summary_sanitized,
+        visible,
+        timemodified: now,
+    }
+    store.sections.insert(section_id, updated.clone())
+    let marker = course.marker
+    bump_course_rev(mut store, move course, marker, now)
+    updated
+}
+
+pub fn CourseStore.move_section(
+    mut store: CourseStore,
+    course_id: i64,
+    section_id: i64,
+    target_pos: i64,
+    expected_rev: u64,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> Vec<CourseSection> fails { CourseError } {
+    let course = require_mutable_course(store, course_id, actor_id, actor_role)?
+    if expected_rev != course.cacherev {
+        fail CourseError.StaleRevision
+    }
+    let .Some(sec) = store.sections.lookup(section_id) else {
+        fail CourseError.NotFound
+    }
+    if sec.course_id != course_id {
+        fail CourseError.CrossCourseMismatch
+    }
+    if sec.section == 0i64 || target_pos == 0i64 {
+        fail CourseError.SectionZeroImmutable
+    }
+    let secs = store.list_sections(course_id)
+    let count = secs.len().to_i64()
+    if target_pos < 1i64 || target_pos >= count {
+        fail CourseError.InvalidInput
+    }
+
+    let marked_sec_id: Option<i64> = .None
+    if course.marker > 0i64 {
+        for s in secs {
+            if s.section == course.marker {
+                marked_sec_id = .Some(s.id)
+            }
+        }
+    }
+
+    let without: Vec<CourseSection> = []
+    let moving: Option<CourseSection> = .None
+    for s in secs {
+        if s.id == section_id {
+            moving = .Some(s.clone())
+        } else {
+            without.push(s.clone())
+        }
+    }
+    let .Some(moved_sec) = moving else {
+        fail CourseError.NotFound
+    }
+
+    let reordered: Vec<CourseSection> = []
+    let target_idx = target_pos.to_u64()
+    for i in 0u64..without.len() {
+        if i == target_idx {
+            reordered.push(moved_sec.clone())
+        }
+        if without.get_cloned(i) is .Some(item) {
+            reordered.push(move item)
+        }
+    }
+    if target_idx >= without.len() {
+        reordered.push(moved_sec.clone())
+    }
+
+    let new_marker = 0i64
+    let final_secs: Vec<CourseSection> = []
+    for idx in 0u64..reordered.len() {
+        if reordered.get_cloned(idx) is .Some(item) {
+            let new_num = idx.to_i64()
+            if marked_sec_id == .Some(item.id) {
+                new_marker = new_num
+            }
+            let updated_sec = CourseSection {
+                id: item.id,
+                course_id: item.course_id,
+                section: new_num,
+                name: item.name,
+                summary_sanitized: item.summary_sanitized,
+                visible: item.visible,
+                timemodified: now,
+            }
+            store.sections.insert(item.id, updated_sec.clone())
+            final_secs.push(move updated_sec)
+        }
+    }
+
+    bump_course_rev(mut store, move course, new_marker, now)
+    final_secs
+}
+
+pub fn CourseStore.delete_section(
+    mut store: CourseStore,
+    course_id: i64,
+    section_id: i64,
+    expected_rev: u64,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> Vec<CourseSection> fails { CourseError } {
+    let course = require_mutable_course(store, course_id, actor_id, actor_role)?
+    if expected_rev != course.cacherev {
+        fail CourseError.StaleRevision
+    }
+    let .Some(sec) = store.sections.lookup(section_id) else {
+        fail CourseError.NotFound
+    }
+    if sec.course_id != course_id {
+        fail CourseError.CrossCourseMismatch
+    }
+    if sec.section == 0i64 {
+        fail CourseError.SectionZeroImmutable
+    }
+
+    let secs = store.list_sections(course_id)
+    let marked_sec_id: Option<i64> = .None
+    if course.marker > 0i64 {
+        for s in secs {
+            if s.section == course.marker {
+                marked_sec_id = .Some(s.id)
+            }
+        }
+    }
+
+    // Remove the section and its section-level format options
+    let _ = store.sections.remove(section_id)
+    let opt_ids: Vec<i64> = []
+    let all_opt_keys = store.format_options.keys_view().to_vec()
+    for oid in all_opt_keys {
+        if store.format_options.lookup(oid) is .Some(opt) {
+            if opt.course_id == course_id && opt.section_id == section_id {
+                opt_ids.push(oid)
+            }
+        }
+    }
+    for oid in opt_ids {
+        let _ = store.format_options.remove(oid)
+    }
+
+    // Renumber remaining sections 0..N-2 and update marker
+    let remaining: Vec<CourseSection> = []
+    for s in secs {
+        if s.id != section_id {
+            remaining.push(s.clone())
+        }
+    }
+
+    let new_marker = 0i64
+    let final_secs: Vec<CourseSection> = []
+    for idx in 0u64..remaining.len() {
+        if remaining.get_cloned(idx) is .Some(item) {
+            let new_num = idx.to_i64()
+            if marked_sec_id == .Some(item.id) {
+                new_marker = new_num
+            }
+            let updated_sec = CourseSection {
+                id: item.id,
+                course_id: item.course_id,
+                section: new_num,
+                name: item.name,
+                summary_sanitized: item.summary_sanitized,
+                visible: item.visible,
+                timemodified: now,
+            }
+            store.sections.insert(item.id, updated_sec.clone())
+            final_secs.push(move updated_sec)
+        }
+    }
+
+    bump_course_rev(mut store, move course, new_marker, now)
+    final_secs
+}
+
+priv fn is_valid_activitytype(val: str) -> bool {
+    let n = val.len()
+    if n == 0u64 || n > 64u64 {
+        return false
+    }
+    let first = val.byte(0u64)
+    if first < 97u8 || first > 122u8 {
+        return false
+    }
+    for i in 0u64..n {
+        let b = val.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_format_option(format: CourseFormat, name: str, value: str) fails { CourseError } {
+    match format {
+        CourseFormat.Topics => {
+            if name == "hiddensections" || name == "coursedisplay" {
+                if value != "0" && value != "1" {
+                    fail CourseError.InvalidFormatOption
+                }
+            } else {
+                fail CourseError.InvalidFormatOption
+            }
+        }
+        CourseFormat.Weeks => {
+            if name == "hiddensections" || name == "coursedisplay" || name == "automaticenddate" {
+                if value != "0" && value != "1" {
+                    fail CourseError.InvalidFormatOption
+                }
+            } else {
+                fail CourseError.InvalidFormatOption
+            }
+        }
+        CourseFormat.Social => {
+            if name == "numdiscussions" {
+                let parsed = std.num.parse_i64(value) catch { _ => fail CourseError.InvalidFormatOption }
+                if parsed < 1i64 || parsed > 100i64 {
+                    fail CourseError.InvalidFormatOption
+                }
+            } else {
+                fail CourseError.InvalidFormatOption
+            }
+        }
+        CourseFormat.SingleActivity => {
+            if name == "activitytype" {
+                if !is_valid_activitytype(value) {
+                    fail CourseError.InvalidFormatOption
+                }
+            } else {
+                fail CourseError.InvalidFormatOption
+            }
+        }
+    }
+}
+
+pub fn CourseStore.set_format_option(
+    mut store: CourseStore,
+    course_id: i64,
+    format: CourseFormat,
+    section_id: i64,
+    name: str,
+    value: str,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> CourseFormatOption fails { CourseError } {
+    let course = require_mutable_course(store, course_id, actor_id, actor_role)?
+    if format != course.format {
+        fail CourseError.InvalidFormatOption
+    }
+    if section_id < 0i64 {
+        fail CourseError.InvalidFormatOption
+    }
+    if section_id > 0i64 {
+        let .Some(sec) = store.sections.lookup(section_id) else {
+            fail CourseError.NotFound
+        }
+        if sec.course_id != course_id {
+            fail CourseError.CrossCourseMismatch
+        }
+    }
+
+    if has_control_char(name) || has_control_char(value) {
+        fail CourseError.InvalidFormatOption
+    }
+    let clean_name = name.trim()
+    let clean_val = value.trim()
+    validate_format_option(format, clean_name, clean_val)?
+
+    // Upsert by unique (course_id, format, section_id, name)
+    let existing_id: Option<i64> = .None
+    let keys = store.format_options.keys_view().to_vec()
+    for oid in keys {
+        if store.format_options.lookup(oid) is .Some(opt) {
+            if opt.course_id == course_id && opt.format == format && opt.section_id == section_id && opt.name == clean_name {
+                existing_id = .Some(oid)
+            }
+        }
+    }
+
+    let id = match existing_id {
+        .Some(eid) => eid,
+        .None => {
+            let nid = store.next_format_option_id
+            store.next_format_option_id = saturating_add_i64(store.next_format_option_id, 1i64)
+            nid
+        }
+    }
+    let opt = CourseFormatOption {
+        id,
+        course_id,
+        format,
+        section_id,
+        name: clean_name,
+        value: clean_val,
+    }
+    store.format_options.insert(id, opt.clone())
+    let marker = course.marker
+    bump_course_rev(mut store, move course, marker, now)
+    opt
+}
+
+pub fn CourseStore.get_format_option(
+    store: CourseStore,
+    course_id: i64,
+    format: CourseFormat,
+    section_id: i64,
+    name: str,
+) -> Option<CourseFormatOption> {
+    let clean_name = name.trim()
+    let keys = store.format_options.keys_view().to_vec()
+    for oid in keys {
+        if store.format_options.lookup(oid) is .Some(opt) {
+            if opt.course_id == course_id && opt.format == format && opt.section_id == section_id && opt.name == clean_name {
+                return .Some(opt)
+            }
+        }
+    }
+    .None
+}
+
+pub fn CourseStore.list_format_options(store: CourseStore, course_id: i64) -> Vec<CourseFormatOption> {
+    let out: Vec<CourseFormatOption> = []
+    let keys = store.format_options.keys_view().to_vec()
+    for oid in keys {
+        if store.format_options.lookup(oid) is .Some(opt) {
+            if opt.course_id == course_id {
+                out.push(move opt)
+            }
+        }
+    }
+    out.sort_by(compare_format_options_order)
+    out
+}

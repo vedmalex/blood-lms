@@ -1,0 +1,463 @@
+namespace lms
+
+priv fn courses_test_assert_keys_in_order(json_line: str, keys: [str]) fails { std.NotFound } {
+    let prev: u64 = 0u64
+    for i in 0u64..keys.len() {
+        let pos = json_line.find(keys[i])?
+        if i > 0u64 {
+            assert pos > prev
+        }
+        prev = pos
+    }
+}
+
+priv fn courses_test_assert_valid_jsonl(trace: str, seed: i64) fails { std.json.Bad, std.NotFound } {
+    let lines = trace.trim().split("\n")
+    assert lines.len() >= 18u64
+
+    // Validate header fields and strict alphabetical key ordering.
+    let header = lines[0]
+    let hc = std.json.Cursor.new(std.bytes.of_str(header).view_of())
+    assert hc.field("record")?.as_str()? == "header"
+    assert hc.field("format_version")?.as_str()? == "w7-jsonl-1"
+    assert hc.field("blood_version")?.as_str()? == "0.0.28"
+    assert hc.field("moodle_version")?.as_str()? == "2026100502.02"
+    assert hc.field("profile")?.as_str()? == "courses-ui"
+    assert hc.field("scenario")?.as_str()? == "w7-courses-ui-dst"
+    assert hc.field("seed")?.as_i64()? == seed
+    assert hc.field("actor_budget")?.as_u64()? == DST_W7_ACTOR_BUDGET
+    assert hc.field("step_budget")?.as_u64()? == DST_W7_STEP_BUDGET
+    assert hc.field("fonts")?.as_str()? == DST_W7_FONTS
+    let sc_val = hc.field("scale")?.as_f64()?
+    assert sc_val == 1.0 || sc_val == 2.0
+    assert hc.field("viewport_w")?.as_u64()? >= 800u64
+    assert hc.field("viewport_h")?.as_u64()? >= 600u64
+    assert header.contains("\"fixture_hash\":\"blake3:")
+
+    let header_keys = [
+        "\"actor_budget\":",
+        "\"blood_version\":",
+        "\"fixture_hash\":",
+        "\"fonts\":",
+        "\"format_version\":",
+        "\"locale\":",
+        "\"moodle_version\":",
+        "\"motion\":",
+        "\"profile\":",
+        "\"record\":",
+        "\"revision\":",
+        "\"scale\":",
+        "\"scenario\":",
+        "\"seed\":",
+        "\"step_budget\":",
+        "\"theme\":",
+        "\"viewport_h\":",
+        "\"viewport_w\":",
+    ]
+    courses_test_assert_keys_in_order(header, header_keys)?
+
+    // Validate every JSONL line parses cleanly and contains no memory addresses or wall-clock timestamps.
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        assert !line.is_empty()
+        assert !line.contains("0x")
+        assert !line.contains("T00:")
+        assert !line.contains("Z\"")
+        let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+        let rec = cur.field("record")?.as_str()?
+        assert rec == "header" || rec == "step" || rec == "summary"
+    }
+
+    // Validate step key ordering (top-level + nested input/invariants/state) and all 7 invariants on every step.
+    let step_keys = [
+        "\"a11y_name\":",
+        "\"a11y_role\":",
+        "\"action\":",
+        "\"action_enabled\":",
+        "\"action_visible\":",
+        "\"actor\":",
+        "\"delivery_order\":",
+        "\"fault\":",
+        "\"focus_after\":",
+        "\"focus_before\":",
+        "\"input\":",
+        "\"input_kind\":",
+        "\"invariants\":",
+        "\"key_path\":",
+        "\"observed\":",
+        "\"record\":",
+        "\"state\":",
+        "\"step\":",
+        "\"vtime\":",
+    ]
+    let input_keys = ["\"key\":", "\"msg\":", "\"role\":"]
+    let inv_keys = [
+        "\"deletion_in_progress_blocks_writes\":",
+        "\"group_and_cohort_membership_unique\":",
+        "\"no_category_cycles\":",
+        "\"no_orphan_children_after_delete\":",
+        "\"role_and_ui_actions_enforced\":",
+        "\"sections_contiguous_no_loss\":",
+        "\"visibility_and_favourites_isolated\":",
+    ]
+    let state_keys = [
+        "\"cacherev\":",
+        "\"categories\":",
+        "\"cohorts\":",
+        "\"courses\":",
+        "\"groups\":",
+        "\"sections\":",
+        "\"status\":",
+    ]
+    for si in 1u64..(lines.len() - 1u64) {
+        let sline = lines[si]
+        courses_test_assert_keys_in_order(sline, step_keys)?
+        courses_test_assert_keys_in_order(sline, input_keys)?
+        courses_test_assert_keys_in_order(sline, inv_keys)?
+        courses_test_assert_keys_in_order(sline, state_keys)?
+        assert sline.contains("\"deletion_in_progress_blocks_writes\":true")
+        assert sline.contains("\"group_and_cohort_membership_unique\":true")
+        assert sline.contains("\"no_category_cycles\":true")
+        assert sline.contains("\"no_orphan_children_after_delete\":true")
+        assert sline.contains("\"role_and_ui_actions_enforced\":true")
+        assert sline.contains("\"sections_contiguous_no_loss\":true")
+        assert sline.contains("\"visibility_and_favourites_isolated\":true")
+        let st_cur = std.json.Cursor.new(std.bytes.of_str(sline).view_of())
+        let st_actor = st_cur.field("actor")?.as_u64()?
+        let st_role = st_cur.field("input")?.field("role")?.as_str()?
+        if st_role == "admin" {
+            assert st_actor == 0u64
+        } else if st_role == "teacher" {
+            assert st_actor == 1u64
+        } else if st_role == "student" {
+            assert st_actor == 2u64
+        } else if st_role == "guest" {
+            assert st_actor == 3u64
+        } else {
+            assert false
+        }
+    }
+
+    // Validate summary fields, sorted keys, replay_cmd, and all 7 mandatory fault markers.
+    let summary = lines[lines.len() - 1u64]
+    let sc = std.json.Cursor.new(std.bytes.of_str(summary).view_of())
+    assert sc.field("record")?.as_str()? == "summary"
+    assert sc.field("status")?.as_str()? == "PASS"
+    assert sc.field("first_divergence")?.as_str()? == ""
+    assert sc.field("expected")?.as_str()? == ""
+    assert sc.field("observed")?.as_str()? == "ok"
+    assert sc.field("seed")?.as_i64()? == seed
+    assert sc.field("steps")?.as_u64()? == lines.len() - 2u64
+    assert sc.field("vtime")?.as_i64()? > 0i64
+    assert sc.field("replay_cmd")?.as_str()? == "DST_MODE=w7 DST_SEED=$seed ./scripts/dst"
+    assert summary.contains("\"state_digest\":\"blake3:")
+
+    let summary_keys = [
+        "\"expected\":",
+        "\"faults_hit\":",
+        "\"first_divergence\":",
+        "\"observed\":",
+        "\"record\":",
+        "\"replay_cmd\":",
+        "\"seed\":",
+        "\"state_digest\":",
+        "\"status\":",
+        "\"steps\":",
+        "\"vtime\":",
+    ]
+    courses_test_assert_keys_in_order(summary, summary_keys)?
+
+    let required_faults = [
+        "category_cycle_rejected",
+        "concurrent_delete_blocked_write",
+        "cross_course_grouping_rejected",
+        "locked_customfield_rejected",
+        "section_zero_delete_blocked",
+        "stale_section_move_rejected",
+        "unauthorized_role_or_hidden_denied",
+    ]
+    // Verify sorted order inside faults_hit and presence on trace steps
+    courses_test_assert_keys_in_order(summary, [
+        "\"category_cycle_rejected\"",
+        "\"concurrent_delete_blocked_write\"",
+        "\"cross_course_grouping_rejected\"",
+        "\"locked_customfield_rejected\"",
+        "\"section_zero_delete_blocked\"",
+        "\"stale_section_move_rejected\"",
+        "\"unauthorized_role_or_hidden_denied\"",
+    ])?
+    for i in 0u64..required_faults.len() {
+        let marker = required_faults[i]
+        assert summary.contains("\"$marker\"")
+        assert trace.contains("\"fault\":\"$marker\"")
+    }
+}
+
+test "w7 courses dst determinism, all 7 fault markers, all 7 invariants, sorted jsonl and protocol" {
+    let first = simulate_courses_jsonl(42i64)
+    let second = simulate_courses_jsonl(42i64)
+    assert first == second
+    assert first != simulate_courses_jsonl(43i64)
+
+    courses_test_assert_valid_jsonl(first, 42i64)?
+
+    // Verify core W7 courses/UI DST actions are present.
+    assert first.contains("\"action\":\"category_cycle_and_visibleold\"")
+    assert first.contains("\"action\":\"cohort_invalid_context_and_category_delete\"")
+    assert first.contains("\"action\":\"create_courses_four_formats\"")
+    assert first.contains("\"action\":\"customfields_six_types_and_locked\"")
+    assert first.contains("\"action\":\"section_zero_move_and_stale_move_rejected\"")
+    assert first.contains("\"action\":\"section_zero_delete_blocked_and_marked_deleted\"")
+    assert first.contains("\"action\":\"groups_visibility_and_cross_course_rejected\"")
+    assert first.contains("\"action\":\"tags_favourites_and_unauthorized_hidden_denied\"")
+    assert first.contains("\"action\":\"begin_delete_blocks_writes_and_ui\"")
+    assert first.contains("\"action\":\"complete_delete_course_zero_orphans\"")
+    assert first.contains("\"action\":\"keyboard_focus_save_and_redraw\"")
+
+    // Public dispatcher w7 mode matches simulate_courses_jsonl byte-for-byte; unknown mode fails closed.
+    assert dst_run_courses_mode("w7", 42i64) == first
+    assert dst_run_courses_mode("unknown-mode", 42i64).starts_with("FAIL ")
+}
+
+test "w7 courses dst seeded property holds deterministically across seeds" (seed: u64) {
+    let sim_seed = (seed % 1000u64).to_i64() + 1i64
+    let first = simulate_courses_jsonl(sim_seed)
+    let second = simulate_courses_jsonl(sim_seed)
+    assert first == second
+    courses_test_assert_valid_jsonl(first, sim_seed)?
+}
+
+test "w7 courses dst 100-seed sweep is deterministic with at least 90 unique digests" {
+    let sum = sweep_courses_dst(1i64, 100u64)
+    assert sum.deterministic
+    assert sum.failed == 0u64
+    assert sum.passed == 100u64
+    assert sum.digests.len() == 100u64
+    assert sum.unique_digests >= 90u64
+    assert sum.unique_digests == 100u64
+    assert sum.digests[0] != sum.digests[1]
+
+    // Verify public w7-sweep dispatcher TSV output format and PASS trailer.
+    let tsv = dst_run_courses_mode("w7-sweep", 1i64)
+    let tsv_lines = tsv.trim().split("\n")
+    assert tsv_lines.len() == 102u64
+    assert tsv_lines[0] == "seed\tdigest"
+    assert tsv.contains("1\tblake3:")
+    assert tsv.contains("100\tblake3:")
+    assert tsv_lines[101] == "PASS profile=courses-ui passed=100 unique=100 deterministic=true"
+    assert !tsv.contains("FAIL ")
+}
+
+test "w7 courses dst invariant checker detects corrupted cacherev, orphans, deletion mutation, cycles, membership, visibility and role desync" {
+    let (s, _) = courses_dst_init_state(42i64, DST_W7_REVISION)
+    let ok_flags = courses_checks_all_true()
+
+    // Baseline empty state passes all 7 invariants.
+    let (inv0, _, div0, _, _) = courses_dst_check_invariants(s, lms.ui.courses.KEY_ROOT, ok_flags)
+    assert inv0.deletion_in_progress_blocks_writes &&
+        inv0.group_and_cohort_membership_unique &&
+        inv0.no_category_cycles &&
+        inv0.no_orphan_children_after_delete &&
+        inv0.role_and_ui_actions_enforced &&
+        inv0.sections_contiguous_no_loss &&
+        inv0.visibility_and_favourites_isolated
+    assert div0 == ""
+
+    // Populate a category, course, group, cohort, and favourite.
+    let cat = s.ui.store.create_category(lms.courses.NewCategory.basic("CheckCat", 0i64), .Admin, s.vtime)?
+    s.oracle.expected_category_count = 1u64
+    let crs = s.ui.store.create_course(
+        lms.courses.NewCourse.basic(cat.id, s.oracle.owner_id, "Check Course", "CHK-1"),
+        .Admin,
+        s.vtime,
+    )?
+    s.oracle.expected_course_count = 1u64
+    s.oracle.expected_section_counts.insert(crs.id, 4u64)
+    s.oracle.expected_cacherevs.insert(crs.id, 1u64)
+
+    let grp = s.ui.store.create_group(
+        lms.courses.NewGroup {
+            course_id: crs.id,
+            name: "GCheck",
+            idnumber: "",
+            description: "",
+            visibility: .All,
+            participation: true,
+        },
+        s.oracle.admin_id,
+        .Admin,
+        s.vtime,
+    )?
+    let _ = s.ui.store.add_group_member(grp.id, s.oracle.student1_id, s.oracle.admin_id, .Admin, s.vtime)?
+    courses_dst_oracle_add_group_member(mut s.oracle, grp.id, s.oracle.student1_id)
+
+    let coh = s.ui.store.create_cohort(
+        lms.courses.NewCohort {
+            context_level: lms.auth.ContextLevel.Category,
+            context_id: cat.id,
+            name: "CCheck",
+            idnumber: "COH-CHK",
+            description: "",
+            visible: true,
+        },
+        .Admin,
+        s.vtime,
+    )?
+    let _ = s.ui.store.add_cohort_member(coh.id, s.oracle.student2_id, .Admin, s.vtime)?
+    courses_dst_oracle_add_cohort_member(mut s.oracle, coh.id, s.oracle.student2_id)
+
+    let _ = s.ui.store.set_course_favourite(crs.id, s.oracle.student1_id, true, s.oracle.student1_id, .Student, s.vtime)?
+    courses_dst_oracle_set_fav(mut s.oracle, s.oracle.student1_id, crs.id, true)
+
+    s.ui.select_course(.Some(crs.id))
+    courses_dst_sync_and_step(mut s)
+
+    let (inv_ok, _, div_ok, _, _) = courses_dst_check_invariants(s, lms.ui.courses.KEY_ROOT, ok_flags)
+    assert inv_ok.deletion_in_progress_blocks_writes &&
+        inv_ok.group_and_cohort_membership_unique &&
+        inv_ok.no_category_cycles &&
+        inv_ok.no_orphan_children_after_delete &&
+        inv_ok.role_and_ui_actions_enforced &&
+        inv_ok.sections_contiguous_no_loss &&
+        inv_ok.visibility_and_favourites_isolated
+    assert div_ok == ""
+
+    // 1. Corrupt expected_cacherevs -> sections_contiguous_no_loss must fail.
+    s.oracle.expected_cacherevs.insert(crs.id, 99u64)
+    let (inv_rev, _, div_rev, _, _) = courses_dst_check_invariants(s, lms.ui.courses.KEY_ROOT, ok_flags)
+    assert !inv_rev.sections_contiguous_no_loss
+    assert div_rev == "invariant:sections_contiguous_no_loss"
+    s.oracle.expected_cacherevs.insert(crs.id, 1u64)
+
+    // 2. Corrupt expected_section_counts -> sections_contiguous_no_loss must fail.
+    s.oracle.expected_section_counts.insert(crs.id, 7u64)
+    let (inv_sec, _, div_sec, _, _) = courses_dst_check_invariants(s, lms.ui.courses.KEY_ROOT, ok_flags)
+    assert !inv_sec.sections_contiguous_no_loss
+    assert div_sec == "invariant:sections_contiguous_no_loss"
+    s.oracle.expected_section_counts.insert(crs.id, 4u64)
+
+    // 3. Inject live course into deleted_course_ids -> no_orphan_children_after_delete must fail.
+    s.oracle.deleted_course_ids.push(crs.id)
+    let (inv_orp, _, div_orp, _, _) = courses_dst_check_invariants(s, lms.ui.courses.KEY_ROOT, ok_flags)
+    assert !inv_orp.no_orphan_children_after_delete
+    assert div_orp == "invariant:no_orphan_children_after_delete"
+    s.oracle.deleted_course_ids = []
+
+    // 4. Corrupt expected_category_count -> no_category_cycles must fail.
+    s.oracle.expected_category_count = 3u64
+    let (inv_cyc, _, div_cyc, _, _) = courses_dst_check_invariants(s, lms.ui.courses.KEY_ROOT, ok_flags)
+    assert !inv_cyc.no_category_cycles
+    assert div_cyc == "invariant:no_category_cycles"
+    s.oracle.expected_category_count = 1u64
+
+    // 5. Corrupt expected_group_members -> group_and_cohort_membership_unique must fail.
+    s.oracle.expected_group_members.insert(grp.id, [s.oracle.student1_id, s.oracle.student2_id])
+    let (inv_mem, _, div_mem, _, _) = courses_dst_check_invariants(s, lms.ui.courses.KEY_ROOT, ok_flags)
+    assert !inv_mem.group_and_cohort_membership_unique
+    assert div_mem == "invariant:group_and_cohort_membership_unique"
+    s.oracle.expected_group_members.insert(grp.id, [s.oracle.student1_id])
+
+    // 6. Corrupt expected_fav_users (simulate favourite leak) -> visibility_and_favourites_isolated must fail.
+    s.oracle.expected_fav_users.insert(s.oracle.student2_id, [crs.id])
+    let (inv_fav, _, div_fav, _, _) = courses_dst_check_invariants(s, lms.ui.courses.KEY_ROOT, ok_flags)
+    assert !inv_fav.visibility_and_favourites_isolated
+    assert div_fav == "invariant:visibility_and_favourites_isolated"
+    s.oracle.expected_fav_users.insert(s.oracle.student2_id, [])
+
+    // 7. Inject forged deletion_pending_snapshots on Active course -> deletion_in_progress_blocks_writes must fail.
+    s.oracle.deletion_pending_snapshots.insert(
+        crs.id,
+        courses_dst_capture_pending_snapshot(s.ui.store, s.oracle, crs),
+    )
+    let (inv_del, _, div_del, _, _) = courses_dst_check_invariants(s, lms.ui.courses.KEY_ROOT, ok_flags)
+    assert !inv_del.deletion_in_progress_blocks_writes
+    assert div_del == "invariant:deletion_in_progress_blocks_writes"
+    let _ = s.oracle.deletion_pending_snapshots.remove(crs.id)
+
+    // 8. Desync UI role without re-rendering scene -> role_and_ui_actions_enforced must fail.
+    s.ui.role = .Guest
+    let (inv_role, _, div_role, _, _) = courses_dst_check_invariants(s, lms.ui.courses.KEY_ROOT, ok_flags)
+    assert !inv_role.role_and_ui_actions_enforced
+    assert div_role == "invariant:role_and_ui_actions_enforced"
+    s.ui.role = .Admin
+    courses_dst_sync_and_step(mut s)
+
+    // 9. Mutate visible / timemodified / visibleold / category_id snapshot on a real DeletionPending course
+    //    -> deletion_in_progress_blocks_writes must fail.
+    let pending_crs = s.ui.store.begin_delete_course(crs.id, .Admin, s.vtime + 10i64)?
+    s.oracle.expected_cacherevs.insert(crs.id, pending_crs.cacherev)
+    let p_snap = courses_dst_capture_pending_snapshot(s.ui.store, s.oracle, pending_crs)
+    s.oracle.deletion_pending_snapshots.insert(crs.id, p_snap.clone())
+    s.ui.select_course(.Some(crs.id))
+    courses_dst_sync_and_step(mut s)
+
+    let (inv_p_ok, _, div_p_ok, _, _) = courses_dst_check_invariants(s, lms.ui.courses.KEY_ROOT, ok_flags)
+    assert inv_p_ok.deletion_in_progress_blocks_writes
+    assert div_p_ok == ""
+
+    // Simulated visible mutation on DeletionPending course
+    let bad_vis = DeletionPendingSnapshot {
+        course_id: p_snap.course_id,
+        cacherev: p_snap.cacherev,
+        fullname: p_snap.fullname.clone(),
+        timemodified: p_snap.timemodified,
+        visible: !p_snap.visible,
+        visibleold: p_snap.visibleold,
+        category_id: p_snap.category_id,
+        section_count: p_snap.section_count,
+        format_opt_count: p_snap.format_opt_count,
+        cf_data_count: p_snap.cf_data_count,
+        group_count: p_snap.group_count,
+        grouping_count: p_snap.grouping_count,
+        tag_inst_count: p_snap.tag_inst_count,
+        fav_count: p_snap.fav_count,
+    }
+    s.oracle.deletion_pending_snapshots.insert(crs.id, move bad_vis)
+    let (inv_p_vis, _, div_p_vis, _, _) = courses_dst_check_invariants(s, lms.ui.courses.KEY_ROOT, ok_flags)
+    assert !inv_p_vis.deletion_in_progress_blocks_writes
+    assert div_p_vis == "invariant:deletion_in_progress_blocks_writes"
+
+    // Simulated timemodified mutation on DeletionPending course
+    let bad_tm = DeletionPendingSnapshot {
+        course_id: p_snap.course_id,
+        cacherev: p_snap.cacherev,
+        fullname: p_snap.fullname.clone(),
+        timemodified: p_snap.timemodified - 1i64,
+        visible: p_snap.visible,
+        visibleold: p_snap.visibleold,
+        category_id: p_snap.category_id,
+        section_count: p_snap.section_count,
+        format_opt_count: p_snap.format_opt_count,
+        cf_data_count: p_snap.cf_data_count,
+        group_count: p_snap.group_count,
+        grouping_count: p_snap.grouping_count,
+        tag_inst_count: p_snap.tag_inst_count,
+        fav_count: p_snap.fav_count,
+    }
+    s.oracle.deletion_pending_snapshots.insert(crs.id, move bad_tm)
+    let (inv_p_tm, _, div_p_tm, _, _) = courses_dst_check_invariants(s, lms.ui.courses.KEY_ROOT, ok_flags)
+    assert !inv_p_tm.deletion_in_progress_blocks_writes
+    assert div_p_tm == "invariant:deletion_in_progress_blocks_writes"
+
+    // Simulated category_id mutation on DeletionPending course
+    let bad_cat = DeletionPendingSnapshot {
+        course_id: p_snap.course_id,
+        cacherev: p_snap.cacherev,
+        fullname: p_snap.fullname.clone(),
+        timemodified: p_snap.timemodified,
+        visible: p_snap.visible,
+        visibleold: p_snap.visibleold,
+        category_id: p_snap.category_id + 1i64,
+        section_count: p_snap.section_count,
+        format_opt_count: p_snap.format_opt_count,
+        cf_data_count: p_snap.cf_data_count,
+        group_count: p_snap.group_count,
+        grouping_count: p_snap.grouping_count,
+        tag_inst_count: p_snap.tag_inst_count,
+        fav_count: p_snap.fav_count,
+    }
+    s.oracle.deletion_pending_snapshots.insert(crs.id, move bad_cat)
+    let (inv_p_cat, _, div_p_cat, _, _) = courses_dst_check_invariants(s, lms.ui.courses.KEY_ROOT, ok_flags)
+    assert !inv_p_cat.deletion_in_progress_blocks_writes
+    assert div_p_cat == "invariant:deletion_in_progress_blocks_writes"
+}

@@ -1,0 +1,457 @@
+namespace lms.courses
+
+priv fn compare_cf_data_order(a: CustomFieldData, b: CustomFieldData) -> Ordering {
+    if a.field_id < b.field_id {
+        Ordering.Less
+    } else if a.field_id > b.field_id {
+        Ordering.Greater
+    } else if a.id < b.id {
+        Ordering.Less
+    } else if a.id > b.id {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn compare_cf_shared_order(a: CustomFieldShared, b: CustomFieldShared) -> Ordering {
+    if a.category_id < b.category_id {
+        Ordering.Less
+    } else if a.category_id > b.category_id {
+        Ordering.Greater
+    } else if a.id < b.id {
+        Ordering.Less
+    } else if a.id > b.id {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn cf_shortname_exists_in_area(
+    store: CourseStore,
+    component: str,
+    area: str,
+    short_lower: str,
+) -> bool {
+    let keys = store.cf_fields.keys_view().to_vec()
+    for fid in keys {
+        if store.cf_fields.lookup(fid) is .Some(f) {
+            if store.cf_categories.lookup(f.category_id) is .Some(cat) {
+                if cat.component == component && cat.area == area && std.text.ascii_lower_str(f.shortname) == short_lower {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn CourseStore.create_cf_category(
+    mut store: CourseStore,
+    input: NewCustomFieldCategory,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> CustomFieldCategory fails { CourseError } {
+    require_admin(actor_role)?
+    let name = validate_nonempty_line(input.name)?
+    let component = validate_nonempty_line(input.component)?
+    let area = validate_nonempty_line(input.area)?
+    if input.item_id < 0i64 || input.context_id <= 0i64 {
+        fail CourseError.InvalidInput
+    }
+    let description_sanitized = lms.content.sanitize_markup(input.description)
+
+    let max_sort: i64 = 0i64
+    let keys = store.cf_categories.keys_view().to_vec()
+    for cid in keys {
+        if store.cf_categories.lookup(cid) is .Some(c) {
+            if c.component == component && c.area == area && c.sortorder > max_sort {
+                max_sort = c.sortorder
+            }
+        }
+    }
+
+    let id = store.next_cf_category_id
+    store.next_cf_category_id = saturating_add_i64(store.next_cf_category_id, 1i64)
+    let cat = CustomFieldCategory {
+        id,
+        name,
+        description_sanitized,
+        sortorder: max_sort + 1i64,
+        component,
+        area,
+        item_id: input.item_id,
+        context_id: input.context_id,
+        shared: input.shared,
+        timecreated: now,
+        timemodified: now,
+    }
+    store.cf_categories.insert(id, cat.clone())
+    cat
+}
+
+pub fn CourseStore.create_cf_field(
+    mut store: CourseStore,
+    input: NewCustomFieldDef,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> CustomFieldDef fails { CourseError } {
+    require_admin(actor_role)?
+    let .Some(cat) = store.cf_categories.lookup(input.category_id) else {
+        fail CourseError.NotFound
+    }
+    let shortname = validate_nonempty_line(input.shortname)?
+    let name = validate_nonempty_line(input.name)?
+    let short_lower = std.text.ascii_lower_str(shortname)
+    if cf_shortname_exists_in_area(store, cat.component, cat.area, short_lower) {
+        fail CourseError.DuplicateShortname
+    }
+
+    if input.field_type == CustomFieldType.Number {
+        if input.min_num is .Some(lo) {
+            if input.max_num is .Some(hi) {
+                if lo > hi {
+                    fail CourseError.InvalidInput
+                }
+            }
+        }
+    }
+
+    let clean_options: Vec<str> = []
+    if input.field_type == CustomFieldType.Select {
+        if input.options.is_empty() {
+            fail CourseError.InvalidInput
+        }
+        let seen: Set<str> = Set.new()
+        for raw_opt in input.options {
+            let opt = validate_nonempty_line(raw_opt)?
+            if !seen.insert(opt.clone()) {
+                fail CourseError.InvalidInput
+            }
+            clean_options.push(move opt)
+        }
+    }
+
+    let max_sort: i64 = 0i64
+    let keys = store.cf_fields.keys_view().to_vec()
+    for fid in keys {
+        if store.cf_fields.lookup(fid) is .Some(f) {
+            if f.category_id == input.category_id && f.sortorder > max_sort {
+                max_sort = f.sortorder
+            }
+        }
+    }
+
+    let description_sanitized = lms.content.sanitize_markup(input.description)
+    let id = store.next_cf_field_id
+    store.next_cf_field_id = saturating_add_i64(store.next_cf_field_id, 1i64)
+    let field = CustomFieldDef {
+        id,
+        category_id: input.category_id,
+        shortname,
+        name,
+        field_type: input.field_type,
+        description_sanitized,
+        sortorder: max_sort + 1i64,
+        required: input.required,
+        unique_value: input.unique_value,
+        locked: input.locked,
+        min_num: input.min_num,
+        max_num: input.max_num,
+        options: clean_options,
+        timecreated: now,
+        timemodified: now,
+    }
+    store.cf_fields.insert(id, field.clone())
+    field
+}
+
+pub fn CourseStore.share_cf_category(
+    mut store: CourseStore,
+    cf_cat_id: i64,
+    component: str,
+    area: str,
+    item_id: i64,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> CustomFieldShared fails { CourseError } {
+    require_admin(actor_role)?
+    let .Some(cat) = store.cf_categories.lookup(cf_cat_id) else {
+        fail CourseError.NotFound
+    }
+    if !cat.shared {
+        fail CourseError.InvalidInput
+    }
+    let clean_comp = validate_nonempty_line(component)?
+    let clean_area = validate_nonempty_line(area)?
+    if item_id < 0i64 {
+        fail CourseError.InvalidInput
+    }
+
+    // Deduplicate unique (category_id, component, area, item_id)
+    let keys = store.cf_shared.keys_view().to_vec()
+    for sid in keys {
+        if store.cf_shared.lookup(sid) is .Some(sh) {
+            if sh.category_id == cf_cat_id && sh.component == clean_comp && sh.area == clean_area && sh.item_id == item_id {
+                return sh
+            }
+        }
+    }
+
+    let id = store.next_cf_shared_id
+    store.next_cf_shared_id = saturating_add_i64(store.next_cf_shared_id, 1i64)
+    let shared = CustomFieldShared {
+        id,
+        category_id: cf_cat_id,
+        component: clean_comp,
+        area: clean_area,
+        item_id,
+        timecreated: now,
+        timemodified: now,
+    }
+    store.cf_shared.insert(id, shared.clone())
+    shared
+}
+
+pub fn CourseStore.list_cf_shared(store: CourseStore, cf_cat_id: i64) -> Vec<CustomFieldShared> {
+    let out: Vec<CustomFieldShared> = []
+    let keys = store.cf_shared.keys_view().to_vec()
+    for sid in keys {
+        if store.cf_shared.lookup(sid) is .Some(sh) {
+            if sh.category_id == cf_cat_id {
+                out.push(move sh)
+            }
+        }
+    }
+    out.sort_by(compare_cf_shared_order)
+    out
+}
+
+priv fn validate_cf_value(field: CustomFieldDef, raw_value: str) -> (str, Option<i64>) fails { CourseError } {
+    match field.field_type {
+        CustomFieldType.Checkbox => {
+            if raw_value != "0" && raw_value != "1" {
+                fail CourseError.InvalidCustomFieldValue
+            }
+            if field.required && raw_value != "1" {
+                fail CourseError.InvalidCustomFieldValue
+            }
+            let iv = if raw_value == "1" { 1i64 } else { 0i64 }
+            (raw_value.clone(), .Some(iv))
+        }
+        CustomFieldType.Date => {
+            if has_control_char(raw_value) {
+                fail CourseError.InvalidCustomFieldValue
+            }
+            let trimmed = raw_value.trim()
+            if trimmed.is_empty() {
+                if field.required {
+                    fail CourseError.InvalidCustomFieldValue
+                }
+                ("", .None)
+            } else {
+                let epoch = std.num.parse_i64(trimmed) catch { _ => fail CourseError.InvalidCustomFieldValue }
+                if epoch < 0i64 {
+                    fail CourseError.InvalidCustomFieldValue
+                }
+                ("$epoch", .Some(epoch))
+            }
+        }
+        CustomFieldType.Number => {
+            if has_control_char(raw_value) {
+                fail CourseError.InvalidCustomFieldValue
+            }
+            let trimmed = raw_value.trim()
+            if trimmed.is_empty() {
+                if field.required {
+                    fail CourseError.InvalidCustomFieldValue
+                }
+                ("", .None)
+            } else {
+                let num = std.num.parse_i64(trimmed) catch { _ => fail CourseError.InvalidCustomFieldValue }
+                if field.min_num is .Some(lo) {
+                    if num < lo {
+                        fail CourseError.InvalidCustomFieldValue
+                    }
+                }
+                if field.max_num is .Some(hi) {
+                    if num > hi {
+                        fail CourseError.InvalidCustomFieldValue
+                    }
+                }
+                ("$num", .Some(num))
+            }
+        }
+        CustomFieldType.Select => {
+            if raw_value.is_empty() {
+                if field.required {
+                    fail CourseError.InvalidCustomFieldValue
+                }
+                ("", .None)
+            } else {
+                for idx in 0u64..field.options.len() {
+                    if field.options.get_view(idx) is .Some(opt) {
+                        if opt == raw_value {
+                            return (raw_value.clone(), .Some((idx + 1u64).to_i64()))
+                        }
+                    }
+                }
+                fail CourseError.InvalidCustomFieldValue
+            }
+        }
+        CustomFieldType.Text => {
+            if has_control_char(raw_value) {
+                fail CourseError.InvalidCustomFieldValue
+            }
+            let trimmed = raw_value.trim()
+            if trimmed.len() > MAX_CF_TEXT_LEN {
+                fail CourseError.InvalidCustomFieldValue
+            }
+            let sanitized = lms.content.sanitize_markup(trimmed)
+            if field.required && sanitized.trim().is_empty() {
+                fail CourseError.InvalidCustomFieldValue
+            }
+            (sanitized, .None)
+        }
+        CustomFieldType.Textarea => {
+            if has_disallowed_multiline_control(raw_value) {
+                fail CourseError.InvalidCustomFieldValue
+            }
+            let sanitized = lms.content.sanitize_markup(raw_value)
+            if field.required && sanitized.trim().is_empty() {
+                fail CourseError.InvalidCustomFieldValue
+            }
+            (sanitized, .None)
+        }
+    }
+}
+
+priv fn is_cf_category_for_course(store: CourseStore, cf_cat_id: i64, course_id: i64) -> bool {
+    let .Some(cat) = store.cf_categories.lookup(cf_cat_id) else {
+        return false
+    }
+    if cat.component == "core_course" && cat.area == "course" && (cat.item_id == 0i64 || cat.item_id == course_id) {
+        return true
+    }
+    let keys = store.cf_shared.keys_view().to_vec()
+    for sid in keys {
+        if store.cf_shared.lookup(sid) is .Some(sh) {
+            if sh.category_id == cat.id && sh.component == "core_course" && sh.area == "course" && (sh.item_id == 0i64 || sh.item_id == course_id) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn CourseStore.set_cf_value(
+    mut store: CourseStore,
+    course_id: i64,
+    field_id: i64,
+    raw_value: str,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> CustomFieldData fails { CourseError } {
+    let _ = require_mutable_course(store, course_id, actor_id, actor_role)?
+    let .Some(field) = store.cf_fields.lookup(field_id) else {
+        fail CourseError.NotFound
+    }
+    if !is_cf_category_for_course(store, field.category_id, course_id) {
+        fail CourseError.InvalidInput
+    }
+    if field.locked && actor_role != lms.ui_model.Role.Admin {
+        fail CourseError.CustomFieldLocked
+    }
+
+    let (stored_value, intvalue) = validate_cf_value(field, raw_value)?
+
+    if field.unique_value && !stored_value.is_empty() {
+        let keys = store.cf_data.keys_view().to_vec()
+        for did in keys {
+            if store.cf_data.lookup(did) is .Some(d) {
+                if d.field_id == field_id && d.instance_id != course_id && d.value == stored_value {
+                    fail CourseError.DuplicateValue
+                }
+            }
+        }
+    }
+
+    let existing_opt: Option<CustomFieldData> = .None
+    let keys = store.cf_data.keys_view().to_vec()
+    for did in keys {
+        if store.cf_data.lookup(did) is .Some(d) {
+            if d.field_id == field_id && d.instance_id == course_id {
+                existing_opt = .Some(move d)
+            }
+        }
+    }
+
+    let data = match existing_opt {
+        .Some(prev) => CustomFieldData {
+            id: prev.id,
+            field_id,
+            instance_id: course_id,
+            value: stored_value,
+            intvalue,
+            context_id: course_id,
+            timecreated: prev.timecreated,
+            timemodified: now,
+        },
+        .None => {
+            let id = store.next_cf_data_id
+            store.next_cf_data_id = saturating_add_i64(store.next_cf_data_id, 1i64)
+            CustomFieldData {
+                id,
+                field_id,
+                instance_id: course_id,
+                value: stored_value,
+                intvalue,
+                context_id: course_id,
+                timecreated: now,
+                timemodified: now,
+            }
+        }
+    }
+    store.cf_data.insert(data.id, data.clone())
+    data
+}
+
+pub fn CourseStore.get_cf_value(
+    store: CourseStore,
+    course_id: i64,
+    field_id: i64,
+) -> Option<CustomFieldData> {
+    let keys = store.cf_data.keys_view().to_vec()
+    for did in keys {
+        if store.cf_data.lookup(did) is .Some(d) {
+            if d.field_id == field_id && d.instance_id == course_id {
+                return .Some(d)
+            }
+        }
+    }
+    .None
+}
+
+pub fn CourseStore.list_cf_data(store: CourseStore, course_id: i64) -> Vec<CustomFieldData> {
+    let out: Vec<CustomFieldData> = []
+    let keys = store.cf_data.keys_view().to_vec()
+    for did in keys {
+        if store.cf_data.lookup(did) is .Some(d) {
+            if d.instance_id == course_id {
+                out.push(move d)
+            }
+        }
+    }
+    out.sort_by(compare_cf_data_order)
+    out
+}
+
+pub fn CourseStore.get_cf_category(store: CourseStore, cf_cat_id: i64) -> Option<CustomFieldCategory> {
+    store.cf_categories.lookup(cf_cat_id)
+}
+
+pub fn CourseStore.get_cf_field(store: CourseStore, field_id: i64) -> Option<CustomFieldDef> {
+    store.cf_fields.lookup(field_id)
+}

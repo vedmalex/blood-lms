@@ -1,0 +1,1562 @@
+namespace lms.ui.courses
+
+pub const KEY_ROOT: str = "wf_w7_root"
+pub const KEY_CATEGORY_CREATE: str = "wf_w7_category_create"
+pub const KEY_COURSE_CREATE: str = "wf_w7_course_create"
+pub const KEY_COURSE_SAVE: str = "wf_w7_course_save"
+pub const KEY_COURSE_TOGGLE_VIS: str = "wf_w7_course_toggle_vis"
+pub const KEY_SECTION_MOVE: str = "wf_w7_section_move"
+pub const KEY_SECTION_DELETE: str = "wf_w7_section_delete"
+pub const KEY_GROUP_MANAGE: str = "wf_w7_group_manage"
+pub const KEY_COHORT_ASSIGN: str = "wf_w7_cohort_assign"
+pub const KEY_TAG_TOGGLE: str = "wf_w7_tag_toggle"
+pub const KEY_FAVOURITE_TOGGLE: str = "wf_w7_favourite_toggle"
+pub const KEY_COURSE_DELETE: str = "wf_w7_course_delete"
+
+@derive(Copy, Eq, Show)
+pub enum CourseUiMsg {
+    CategoryCreate,
+    CourseCreate,
+    CourseSave,
+    CourseToggleVis,
+    SectionMove,
+    SectionDelete,
+    GroupManage,
+    CohortAssign,
+    TagToggle,
+    FavouriteToggle,
+    CourseDelete,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CourseUiPerms {
+    pub is_owner: bool,
+    pub has_course: bool,
+    pub selected_section_num: u64,
+    pub actor_valid: bool = true,
+}
+
+pub struct CourseUiState {
+    pub active_category_id: Option<i64>,
+    pub active_course_id: Option<i64>,
+    pub selected_section_id: Option<i64>,
+    pub selected_section_num: u64,
+    pub course_owner_id: i64,
+    pub course_cacherev: u64,
+    pub lifecycle: lms.courses.CourseLifecycleState,
+    pub role: lms.ui_model.Role,
+    pub actor_id: i64,
+    pub locale: lms.ui_model.Locale,
+    pub motion: lms.ui_model.MotionPref,
+    pub now: i64,
+    pub pending_category_name: str,
+    pub pending_category_parent_id: i64,
+    pub pending_category_description: str,
+    pub pending_course_fullname: str,
+    pub pending_course_shortname: str,
+    pub pending_course_summary: str,
+    pub pending_course_format: lms.courses.CourseFormat,
+    pub pending_course_owner_id: i64,
+    pub pending_course_sections: u64,
+    pub pending_section_target_pos: i64,
+    pub pending_expected_rev: u64,
+    pub pending_group_name: str,
+    pub pending_group_member_user_id: i64,
+    pub pending_grouping_id: Option<i64>,
+    pub pending_cohort_name: str,
+    pub pending_cohort_idnumber: str,
+    pub pending_cohort_context_level: lms.auth.ContextLevel,
+    pub pending_cohort_context_id: i64,
+    pub pending_cohort_member_user_id: i64,
+    pub pending_tag_name: str,
+    pub pending_favourite_user_id: i64,
+    pub cat_seq: u64,
+    pub course_seq: u64,
+    pub group_seq: u64,
+    pub cohort_seq: u64,
+    pub focus_key: str,
+    pub last_error: str,
+    pub last_created_category_id: Option<i64>,
+    pub last_created_group_id: Option<i64>,
+    pub last_created_cohort_id: Option<i64>,
+    pub category_create_count: u64,
+    pub course_create_count: u64,
+    pub course_save_count: u64,
+    pub course_toggle_vis_count: u64,
+    pub section_move_count: u64,
+    pub section_delete_count: u64,
+    pub group_manage_count: u64,
+    pub cohort_assign_count: u64,
+    pub tag_toggle_count: u64,
+    pub favourite_toggle_count: u64,
+    pub course_delete_count: u64,
+    pub blocked_count: u64,
+    pub role_denied_count: u64,
+    pub stale_revision_count: u64,
+    pub section_zero_blocked_count: u64,
+    pub cycle_blocked_count: u64,
+    pub deletion_blocked_count: u64,
+    pub cross_course_blocked_count: u64,
+    pub cohort_context_blocked_count: u64,
+    pub tag_area_disabled_count: u64,
+    pub store: lms.courses.CourseStore,
+}
+
+pub fn all_action_keys() -> Vec<str> {
+    [
+        KEY_CATEGORY_CREATE,
+        KEY_COURSE_CREATE,
+        KEY_COHORT_ASSIGN,
+        KEY_COURSE_SAVE,
+        KEY_COURSE_TOGGLE_VIS,
+        KEY_COURSE_DELETE,
+        KEY_SECTION_MOVE,
+        KEY_SECTION_DELETE,
+        KEY_GROUP_MANAGE,
+        KEY_TAG_TOGGLE,
+        KEY_FAVOURITE_TOGGLE,
+    ]
+}
+
+priv fn to_ui_motion_pref(pref: lms.ui_model.MotionPref) -> ui.MotionPref {
+    match pref {
+        .Full => .Full,
+        .Reduced => .Reduced,
+        .Instant => .Instant,
+    }
+}
+
+pub fn to_ui_direction(dir: lms.ui_model.Direction) -> ui.Direction {
+    match dir {
+        .Ltr => .LeftToRight,
+        .Rtl => .RightToLeft,
+    }
+}
+
+pub fn sync_motion_pref(mut w: ui.Scene<CourseUiMsg>, pref: lms.ui_model.MotionPref) {
+    w.prefer(to_ui_motion_pref(pref))
+}
+
+priv fn can_manage(role: lms.ui_model.Role, perms: CourseUiPerms) -> bool {
+    perms.actor_valid && (role == .Admin || (role == .Teacher && perms.is_owner))
+}
+
+pub fn action_allowed(
+    lifecycle: lms.courses.CourseLifecycleState,
+    role: lms.ui_model.Role,
+    perms: CourseUiPerms,
+    action_key: str,
+) -> bool {
+    if lifecycle == .DeletionPending {
+        return false
+    }
+    if !perms.actor_valid {
+        return false
+    }
+    if !perms.has_course {
+        if role != .Admin {
+            return false
+        }
+        return match action_key {
+            "wf_w7_category_create" | "wf_w7_course_create" | "wf_w7_cohort_assign" => true,
+            _ => false,
+        }
+    }
+    let mgr = can_manage(role, perms)
+    let movable_sec = perms.selected_section_num > 0u64
+    match action_key {
+        "wf_w7_category_create"
+        | "wf_w7_course_create"
+        | "wf_w7_cohort_assign"
+        | "wf_w7_course_delete" => role == .Admin,
+        "wf_w7_course_save"
+        | "wf_w7_course_toggle_vis"
+        | "wf_w7_group_manage"
+        | "wf_w7_tag_toggle" => mgr,
+        "wf_w7_section_move" | "wf_w7_section_delete" => mgr && movable_sec,
+        "wf_w7_favourite_toggle" => {
+            match lifecycle {
+                .Active => role != .Guest,
+                .Hidden => mgr,
+                .DeletionPending => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+pub fn required_actions(
+    lifecycle: lms.courses.CourseLifecycleState,
+    role: lms.ui_model.Role,
+    perms: CourseUiPerms,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in all_action_keys() {
+        if action_allowed(lifecycle, role, perms, k) {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+pub fn forbidden_actions(
+    lifecycle: lms.courses.CourseLifecycleState,
+    role: lms.ui_model.Role,
+    perms: CourseUiPerms,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in all_action_keys() {
+        if !action_allowed(lifecycle, role, perms, k) {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+priv fn default_focus_key(
+    lifecycle: lms.courses.CourseLifecycleState,
+    role: lms.ui_model.Role,
+    perms: CourseUiPerms,
+) -> str {
+    for k in all_action_keys() {
+        if action_allowed(lifecycle, role, perms, k) {
+            return k.clone()
+        }
+    }
+    KEY_ROOT
+}
+
+priv fn find_section_zero_id(store: lms.courses.CourseStore, course_id: i64) -> Option<i64> {
+    let secs = store.list_sections(course_id)
+    for sec in secs {
+        if sec.section == 0i64 {
+            return .Some(sec.id)
+        }
+    }
+    .None
+}
+
+pub fn CourseUiState.with_store(
+    role: lms.ui_model.Role,
+    actor_id: i64,
+    move store: lms.courses.CourseStore,
+    now: i64,
+) -> CourseUiState {
+    let init_perms = CourseUiPerms {
+        is_owner: false,
+        has_course: false,
+        selected_section_num: 0u64,
+        actor_valid: actor_id > 0i64,
+    }
+    let init_focus = default_focus_key(lms.courses.CourseLifecycleState.Active, role, init_perms)
+    CourseUiState {
+        active_category_id: .None,
+        active_course_id: .None,
+        selected_section_id: .None,
+        selected_section_num: 0u64,
+        course_owner_id: 0i64,
+        course_cacherev: 0u64,
+        lifecycle: lms.courses.CourseLifecycleState.Active,
+        role,
+        actor_id,
+        locale: lms.ui_model.Locale.En,
+        motion: lms.ui_model.MotionPref.Full,
+        now,
+        pending_category_name: "",
+        pending_category_parent_id: 0i64,
+        pending_category_description: "",
+        pending_course_fullname: "",
+        pending_course_shortname: "",
+        pending_course_summary: "",
+        pending_course_format: lms.courses.CourseFormat.Topics,
+        pending_course_owner_id: 0i64,
+        pending_course_sections: 3u64,
+        pending_section_target_pos: 1i64,
+        pending_expected_rev: 1u64,
+        pending_group_name: "",
+        pending_group_member_user_id: 0i64,
+        pending_grouping_id: .None,
+        pending_cohort_name: "",
+        pending_cohort_idnumber: "",
+        pending_cohort_context_level: lms.auth.ContextLevel.System,
+        pending_cohort_context_id: lms.auth.SYSTEM_CONTEXT_ID,
+        pending_cohort_member_user_id: 0i64,
+        pending_tag_name: "featured",
+        pending_favourite_user_id: 0i64,
+        cat_seq: 0u64,
+        course_seq: 0u64,
+        group_seq: 0u64,
+        cohort_seq: 0u64,
+        focus_key: init_focus,
+        last_error: "",
+        last_created_category_id: .None,
+        last_created_group_id: .None,
+        last_created_cohort_id: .None,
+        category_create_count: 0u64,
+        course_create_count: 0u64,
+        course_save_count: 0u64,
+        course_toggle_vis_count: 0u64,
+        section_move_count: 0u64,
+        section_delete_count: 0u64,
+        group_manage_count: 0u64,
+        cohort_assign_count: 0u64,
+        tag_toggle_count: 0u64,
+        favourite_toggle_count: 0u64,
+        course_delete_count: 0u64,
+        blocked_count: 0u64,
+        role_denied_count: 0u64,
+        stale_revision_count: 0u64,
+        section_zero_blocked_count: 0u64,
+        cycle_blocked_count: 0u64,
+        deletion_blocked_count: 0u64,
+        cross_course_blocked_count: 0u64,
+        cohort_context_blocked_count: 0u64,
+        tag_area_disabled_count: 0u64,
+        store,
+    }
+}
+
+pub fn CourseUiState.new(role: lms.ui_model.Role, actor_id: i64, now: i64) -> CourseUiState {
+    CourseUiState.with_store(role, actor_id, lms.courses.CourseStore.new(1i64), now)
+}
+
+pub fn CourseUiState.is_owner(s: CourseUiState) -> bool {
+    s.actor_id > 0i64 && s.course_owner_id > 0i64 && s.actor_id == s.course_owner_id
+}
+
+pub fn CourseUiState.perms(s: CourseUiState) -> CourseUiPerms {
+    CourseUiPerms {
+        is_owner: s.is_owner(),
+        has_course: s.active_course_id.is_some(),
+        selected_section_num: s.selected_section_num,
+        actor_valid: s.actor_id > 0i64,
+    }
+}
+
+pub fn CourseUiState.sync_from_store(mut s: CourseUiState) {
+    match s.active_course_id {
+        .Some(cid) => {
+            match s.store.get_course(cid) {
+                .Some(course) => {
+                    s.active_category_id = .Some(course.category_id)
+                    s.course_owner_id = course.owner_id
+                    s.course_cacherev = course.cacherev
+                    s.pending_expected_rev = course.cacherev
+                    s.lifecycle = lms.courses.course_lifecycle_state(course)
+                    let keep_sec = false
+                    if s.selected_section_id is .Some(sid) {
+                        if s.store.get_section(sid) is .Some(sec) {
+                            if sec.course_id == cid {
+                                s.selected_section_num = if sec.section > 0i64 {
+                                    sec.section.to_u64()
+                                } else {
+                                    0u64
+                                }
+                                keep_sec = true
+                            }
+                        }
+                    }
+                    if !keep_sec {
+                        s.selected_section_id = find_section_zero_id(s.store, cid)
+                        s.selected_section_num = 0u64
+                    }
+                    s.focus_key = default_focus_key(s.lifecycle, s.role, s.perms())
+                }
+                .None => {
+                    s.active_course_id = .None
+                    s.selected_section_id = .None
+                    s.selected_section_num = 0u64
+                    s.course_owner_id = 0i64
+                    s.course_cacherev = 0u64
+                    s.pending_expected_rev = 0u64
+                    s.lifecycle = lms.courses.CourseLifecycleState.Active
+                    s.focus_key = default_focus_key(s.lifecycle, s.role, s.perms())
+                }
+            }
+        }
+        .None => {
+            s.selected_section_id = .None
+            s.selected_section_num = 0u64
+            s.course_owner_id = 0i64
+            s.course_cacherev = 0u64
+            s.pending_expected_rev = 0u64
+            s.lifecycle = lms.courses.CourseLifecycleState.Active
+            s.focus_key = default_focus_key(s.lifecycle, s.role, s.perms())
+        }
+    }
+}
+
+pub fn CourseUiState.select_course(mut s: CourseUiState, course_id: Option<i64>) {
+    s.active_course_id = course_id
+    s.selected_section_id = .None
+    s.selected_section_num = 0u64
+    s.last_error = ""
+    s.sync_from_store()
+}
+
+pub fn CourseUiState.select_section(mut s: CourseUiState, section_id: Option<i64>) {
+    s.selected_section_id = section_id
+    s.last_error = ""
+    match (s.active_course_id, section_id) {
+        (.Some(cid), .Some(sid)) => {
+            if s.store.get_section(sid) is .Some(sec) {
+                if sec.course_id == cid {
+                    s.selected_section_num = if sec.section > 0i64 {
+                        sec.section.to_u64()
+                    } else {
+                        0u64
+                    }
+                } else {
+                    s.selected_section_id = find_section_zero_id(s.store, cid)
+                    s.selected_section_num = 0u64
+                }
+            } else {
+                s.selected_section_id = find_section_zero_id(s.store, cid)
+                s.selected_section_num = 0u64
+            }
+        }
+        (.Some(cid), .None) => {
+            s.selected_section_id = find_section_zero_id(s.store, cid)
+            s.selected_section_num = 0u64
+        }
+        _ => {
+            s.selected_section_id = .None
+            s.selected_section_num = 0u64
+        }
+    }
+    s.focus_key = default_focus_key(s.lifecycle, s.role, s.perms())
+}
+
+pub fn CourseUiState.set_actor(mut s: CourseUiState, role: lms.ui_model.Role, actor_id: i64) {
+    s.role = role
+    s.actor_id = actor_id
+    s.focus_key = default_focus_key(s.lifecycle, s.role, s.perms())
+}
+
+pub fn control_id(action_key: str) -> ui.Id {
+    let root = ui.key(KEY_ROOT)
+    let scroll = root.child("courses_scroll")
+    match action_key {
+        "wf_w7_root" => root,
+        "wf_w7_category_create" => scroll.child("catalog_actions").child(KEY_CATEGORY_CREATE),
+        "wf_w7_course_create" => scroll.child("catalog_actions").child(KEY_COURSE_CREATE),
+        "wf_w7_cohort_assign" => scroll.child("catalog_actions").child(KEY_COHORT_ASSIGN),
+        "wf_w7_course_save" => scroll.child("course_actions").child(KEY_COURSE_SAVE),
+        "wf_w7_course_toggle_vis" => scroll.child("course_actions").child(KEY_COURSE_TOGGLE_VIS),
+        "wf_w7_course_delete" => scroll.child("course_actions").child(KEY_COURSE_DELETE),
+        "wf_w7_section_move" => scroll.child("section_actions").child(KEY_SECTION_MOVE),
+        "wf_w7_section_delete" => scroll.child("section_actions").child(KEY_SECTION_DELETE),
+        "wf_w7_group_manage" => scroll.child("collab_actions").child(KEY_GROUP_MANAGE),
+        "wf_w7_tag_toggle" => scroll.child("collab_actions").child(KEY_TAG_TOGGLE),
+        "wf_w7_favourite_toggle" => scroll.child("collab_actions").child(KEY_FAVOURITE_TOGGLE),
+        _ => ui.Id.none(),
+    }
+}
+
+pub fn control_key_path(action_key: str) -> str {
+    match action_key {
+        "wf_w7_root" => "wf_w7_root",
+        "wf_w7_category_create" => "wf_w7_root/courses_scroll/catalog_actions/wf_w7_category_create",
+        "wf_w7_course_create" => "wf_w7_root/courses_scroll/catalog_actions/wf_w7_course_create",
+        "wf_w7_cohort_assign" => "wf_w7_root/courses_scroll/catalog_actions/wf_w7_cohort_assign",
+        "wf_w7_course_save" => "wf_w7_root/courses_scroll/course_actions/wf_w7_course_save",
+        "wf_w7_course_toggle_vis" => "wf_w7_root/courses_scroll/course_actions/wf_w7_course_toggle_vis",
+        "wf_w7_course_delete" => "wf_w7_root/courses_scroll/course_actions/wf_w7_course_delete",
+        "wf_w7_section_move" => "wf_w7_root/courses_scroll/section_actions/wf_w7_section_move",
+        "wf_w7_section_delete" => "wf_w7_root/courses_scroll/section_actions/wf_w7_section_delete",
+        "wf_w7_group_manage" => "wf_w7_root/courses_scroll/collab_actions/wf_w7_group_manage",
+        "wf_w7_tag_toggle" => "wf_w7_root/courses_scroll/collab_actions/wf_w7_tag_toggle",
+        "wf_w7_favourite_toggle" => "wf_w7_root/courses_scroll/collab_actions/wf_w7_favourite_toggle",
+        _ => "",
+    }
+}
+
+pub fn control_key_from_id(id: ui.Id) -> str {
+    if id == ui.Id.none() {
+        return ""
+    }
+    if control_id(KEY_ROOT) == id {
+        return KEY_ROOT
+    }
+    for k in all_action_keys() {
+        if control_id(k) == id {
+            return k.clone()
+        }
+    }
+    ""
+}
+
+pub fn a11y_role_for(action_key: str) -> str {
+    match action_key {
+        "wf_w7_root" => "region",
+        "wf_w7_category_create"
+        | "wf_w7_course_create"
+        | "wf_w7_course_save"
+        | "wf_w7_course_toggle_vis"
+        | "wf_w7_section_move"
+        | "wf_w7_section_delete"
+        | "wf_w7_group_manage"
+        | "wf_w7_cohort_assign"
+        | "wf_w7_tag_toggle"
+        | "wf_w7_favourite_toggle"
+        | "wf_w7_course_delete" => "button",
+        _ => "",
+    }
+}
+
+pub fn a11y_name_for(action_key: str) -> str {
+    match action_key {
+        "wf_w7_root" => "Courses, categories, sections, groups, cohorts, tags and favourites",
+        "wf_w7_category_create" => "Create category",
+        "wf_w7_course_create" => "Create course",
+        "wf_w7_course_save" => "Save course",
+        "wf_w7_course_toggle_vis" => "Toggle course visibility",
+        "wf_w7_section_move" => "Move section",
+        "wf_w7_section_delete" => "Delete section",
+        "wf_w7_group_manage" => "Manage group",
+        "wf_w7_cohort_assign" => "Assign cohort",
+        "wf_w7_tag_toggle" => "Toggle tag",
+        "wf_w7_favourite_toggle" => "Toggle favourite",
+        "wf_w7_course_delete" => "Delete course",
+        _ => "",
+    }
+}
+
+pub fn control_visible(w: ui.Scene<CourseUiMsg>, action_key: str) -> bool {
+    let id = control_id(action_key)
+    if id == ui.Id.none() {
+        return false
+    }
+    w.rect_of(id).is_some()
+}
+
+pub fn control_enabled(w: ui.Scene<CourseUiMsg>, action_key: str) -> bool {
+    let id = control_id(action_key)
+    if id == ui.Id.none() {
+        return false
+    }
+    w.control(id).is_some()
+}
+
+priv fn course_error_code(err: lms.courses.CourseError) -> str {
+    match err {
+        .NotFound => "not_found",
+        .AccessDenied => "access_denied",
+        .InvalidInput => "invalid_input",
+        .CycleDetected => "cycle_detected",
+        .MaxDepthExceeded => "max_depth_exceeded",
+        .CategoryNotEmpty => "category_not_empty",
+        .DuplicateShortname => "duplicate_shortname",
+        .DuplicateIdnumber => "duplicate_idnumber",
+        .InvalidDateRange => "invalid_date_range",
+        .DeletionInProgress => "deletion_in_progress",
+        .SectionZeroImmutable => "section_zero_immutable",
+        .StaleRevision => "stale_revision",
+        .InvalidFormatOption => "invalid_format_option",
+        .CustomFieldLocked => "custom_field_locked",
+        .InvalidCustomFieldValue => "invalid_custom_field_value",
+        .DuplicateValue => "duplicate_value",
+        .CrossCourseMismatch => "cross_course_mismatch",
+        .CohortInvalidContext => "cohort_invalid_context",
+        .TagAreaDisabled => "tag_area_disabled",
+    }
+}
+
+priv fn record_course_error(mut s: CourseUiState, err: lms.courses.CourseError) {
+    s.blocked_count += 1u64
+    s.last_error = course_error_code(err)
+    match err {
+        .AccessDenied => { s.role_denied_count += 1u64 }
+        .StaleRevision => { s.stale_revision_count += 1u64 }
+        .SectionZeroImmutable => { s.section_zero_blocked_count += 1u64 }
+        .CycleDetected => { s.cycle_blocked_count += 1u64 }
+        .DeletionInProgress => { s.deletion_blocked_count += 1u64 }
+        .CrossCourseMismatch => { s.cross_course_blocked_count += 1u64 }
+        .CohortInvalidContext => { s.cohort_context_blocked_count += 1u64 }
+        .TagAreaDisabled => { s.tag_area_disabled_count += 1u64 }
+        _ => {}
+    }
+}
+
+priv fn action_button(
+    mut v: ui.View<CourseUiMsg>,
+    key: str,
+    style: ui.StyleId,
+    msg: CourseUiMsg,
+) {
+    v.button_styled(key, a11y_name_for(key), style, msg)
+    v.on_click(msg)
+}
+
+pub fn draw(s: CourseUiState, mut v: ui.View<CourseUiMsg>) {
+    let dir = lms.ui_model.locale_direction(s.locale)
+    let ui_dir = to_ui_direction(dir)
+    let loc_code = lms.ui_model.locale_code(s.locale)
+
+    let bg = ui.Color.srgb(248u8, 250u8, 252u8, 1.0)
+    let panel_bg = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let row_bg = ui.Color.srgb(241u8, 245u8, 249u8, 1.0)
+    let fg = ui.Color.srgb(15u8, 23u8, 42u8, 1.0)
+    let muted = ui.Color.srgb(71u8, 85u8, 105u8, 1.0)
+    let err_color = ui.Color.srgb(185u8, 28u8, 28u8, 1.0)
+    let border = ui.Color.srgb(203u8, 213u8, 225u8, 1.0)
+    let btn_bg = ui.Color.srgb(226u8, 232u8, 240u8, 1.0)
+    let btn_hover = ui.Color.srgb(203u8, 213u8, 225u8, 1.0)
+    let btn_pressed = ui.Color.srgb(148u8, 163u8, 184u8, 1.0)
+    let primary_bg = ui.Color.srgb(37u8, 99u8, 235u8, 1.0)
+    let primary_hover = ui.Color.srgb(29u8, 78u8, 216u8, 1.0)
+    let primary_pressed = ui.Color.srgb(30u8, 64u8, 175u8, 1.0)
+    let primary_fg = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let danger_bg = ui.Color.srgb(220u8, 38u8, 38u8, 1.0)
+    let danger_hover = ui.Color.srgb(185u8, 28u8, 28u8, 1.0)
+    let danger_pressed = ui.Color.srgb(153u8, 27u8, 27u8, 1.0)
+
+    let root_style = v.style(ui.Style {
+        direction: ui_dir,
+        pad: ui.Insets { left: 12.0, top: 12.0, right: 12.0, bottom: 12.0, specified: true },
+        bg: .Some(bg),
+        color: .Some(fg),
+    })
+    let section_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0, specified: true },
+        radius: 6.0,
+        border_w: 1.0,
+        bg: .Some(panel_bg),
+        border: .Some(border),
+        color: .Some(fg),
+    })
+    let row_style = v.style(ui.Style {
+        pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0, specified: true },
+        radius: 4.0,
+        bg: .Some(row_bg),
+        color: .Some(fg),
+    })
+    let text_style = v.style(ui.Style { color: .Some(fg) })
+    let muted_style = v.style(ui.Style { color: .Some(muted) })
+    let error_style = v.style(ui.Style { color: .Some(err_color) })
+    let btn_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true },
+        radius: 4.0,
+        border_w: 1.0,
+        bg: .Some(btn_bg),
+        hover_bg: .Some(btn_hover),
+        pressed_bg: .Some(btn_pressed),
+        border: .Some(border),
+        color: .Some(fg),
+    })
+    let primary_btn_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true },
+        radius: 4.0,
+        border_w: 1.0,
+        bg: .Some(primary_bg),
+        hover_bg: .Some(primary_hover),
+        pressed_bg: .Some(primary_pressed),
+        border: .Some(border),
+        color: .Some(primary_fg),
+    })
+    let danger_btn_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true },
+        radius: 4.0,
+        border_w: 1.0,
+        bg: .Some(danger_bg),
+        hover_bg: .Some(danger_hover),
+        pressed_bg: .Some(danger_pressed),
+        border: .Some(border),
+        color: .Some(primary_fg),
+    })
+
+    let has_course = false
+    let eff_lifecycle = s.lifecycle
+    let eff_owner_id = 0i64
+    let eff_cacherev = 0u64
+    let eff_sec_num = 0u64
+    let eff_course_id = 0i64
+    let eff_fullname = ""
+    let eff_shortname = ""
+    let eff_summary = ""
+    let eff_format_name = ""
+    let eff_marker = 0i64
+
+    if s.active_course_id is .Some(cid) {
+        if s.store.get_course(cid) is .Some(course) {
+            has_course = true
+            eff_course_id = course.id
+            eff_lifecycle = lms.courses.course_lifecycle_state(course)
+            eff_owner_id = course.owner_id
+            eff_cacherev = course.cacherev
+            eff_fullname = course.fullname
+            eff_shortname = course.shortname
+            eff_summary = course.summary_sanitized
+            eff_format_name = lms.courses.course_format_name(course.format)
+            eff_marker = course.marker
+            if s.selected_section_id is .Some(sid) {
+                if s.store.get_section(sid) is .Some(sec) {
+                    if sec.course_id == cid && sec.section > 0i64 {
+                        eff_sec_num = sec.section.to_u64()
+                    }
+                }
+            }
+        } else {
+            eff_lifecycle = lms.courses.CourseLifecycleState.Active
+        }
+    }
+
+    let eff_is_owner = s.actor_id > 0i64 && eff_owner_id > 0i64 && s.actor_id == eff_owner_id
+    let eff_perms = CourseUiPerms {
+        is_owner: eff_is_owner,
+        has_course,
+        selected_section_num: eff_sec_num,
+        actor_valid: s.actor_id > 0i64,
+    }
+
+    let can_cat_create = action_allowed(eff_lifecycle, s.role, eff_perms, KEY_CATEGORY_CREATE)
+    let can_course_create = action_allowed(eff_lifecycle, s.role, eff_perms, KEY_COURSE_CREATE)
+    let can_cohort_assign = action_allowed(eff_lifecycle, s.role, eff_perms, KEY_COHORT_ASSIGN)
+    let can_course_save = action_allowed(eff_lifecycle, s.role, eff_perms, KEY_COURSE_SAVE)
+    let can_course_toggle_vis = action_allowed(eff_lifecycle, s.role, eff_perms, KEY_COURSE_TOGGLE_VIS)
+    let can_course_delete = action_allowed(eff_lifecycle, s.role, eff_perms, KEY_COURSE_DELETE)
+    let can_section_move = action_allowed(eff_lifecycle, s.role, eff_perms, KEY_SECTION_MOVE)
+    let can_section_delete = action_allowed(eff_lifecycle, s.role, eff_perms, KEY_SECTION_DELETE)
+    let can_group_manage = action_allowed(eff_lifecycle, s.role, eff_perms, KEY_GROUP_MANAGE)
+    let can_tag_toggle = action_allowed(eff_lifecycle, s.role, eff_perms, KEY_TAG_TOGGLE)
+    let can_fav_toggle = action_allowed(eff_lifecycle, s.role, eff_perms, KEY_FAVOURITE_TOGGLE)
+
+    let any_action = can_cat_create ||
+        can_course_create ||
+        can_cohort_assign ||
+        can_course_save ||
+        can_course_toggle_vis ||
+        can_course_delete ||
+        can_section_move ||
+        can_section_delete ||
+        can_group_manage ||
+        can_tag_toggle ||
+        can_fav_toggle
+
+    v.col(KEY_ROOT, ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: root_style }) { mut v =>
+        v.describe_label(a11y_name_for(KEY_ROOT))
+        v.describe_locale(loc_code)
+
+        v.scroll("courses_scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+            v.col("status_section", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: section_style }) { mut v =>
+                let heading = if has_course {
+                    "Course State: ${lms.courses.course_lifecycle_state_name(eff_lifecycle)}"
+                } else {
+                    "Course State: Empty"
+                }
+                v.text("courses_heading", heading, text_style)
+                v.describe_heading()
+                v.describe_live_polite()
+
+                let course_str = if has_course { "$eff_course_id" } else { "none" }
+                let owner_str = if eff_is_owner { "yes" } else { "no" }
+                v.text(
+                    "courses_meta",
+                    "Role: ${lms.ui_model.role_name(s.role)} | Owner: $owner_str | Course: $course_str | Sec: $eff_sec_num | Rev: $eff_cacherev | Locale: $loc_code (${lms.ui_model.direction_name(dir)}) | Motion: ${lms.ui_model.motion_name(s.motion)} | Cats: ${s.store.category_count()} | Courses: ${s.store.course_count()} | Cohorts: ${s.store.cohort_count()} | Blocked: ${s.blocked_count}",
+                    muted_style,
+                )
+                if !s.last_error.is_empty() {
+                    v.text("courses_error", "Error: ${s.last_error}", error_style)
+                    v.describe_live_polite()
+                }
+            }
+
+            if can_cat_create || can_course_create || can_cohort_assign {
+                v.row("catalog_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: section_style }) { mut v =>
+                    if can_cat_create {
+                        action_button(mut v, KEY_CATEGORY_CREATE, primary_btn_style, .CategoryCreate)
+                    }
+                    if can_course_create {
+                        action_button(mut v, KEY_COURSE_CREATE, primary_btn_style, .CourseCreate)
+                    }
+                    if can_cohort_assign {
+                        action_button(mut v, KEY_COHORT_ASSIGN, btn_style, .CohortAssign)
+                    }
+                }
+            }
+
+            if !has_course {
+                v.col("empty_section", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: section_style }) { mut v =>
+                    let notice = if s.role == .Admin && s.actor_id > 0i64 {
+                        "No course selected. Create a category, course, or cohort to begin."
+                    } else {
+                        "No courses available. Read-only view."
+                    }
+                    v.text("empty_notice", notice, muted_style)
+                }
+            } else if !s.store.is_course_visible_to(eff_course_id, s.actor_id, s.role) {
+                v.col("course_restricted_section", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: section_style }) { mut v =>
+                    v.text("course_restricted_notice", "Course is hidden or inaccessible.", muted_style)
+                }
+            } else {
+                let secs = s.store.list_sections(eff_course_id)
+                let groups = s.store.list_course_groups(eff_course_id)
+                let tags = s.store.list_course_tags(eff_course_id)
+                let fav_uid = if s.pending_favourite_user_id > 0i64 {
+                    s.pending_favourite_user_id
+                } else {
+                    s.actor_id
+                }
+                let can_read_fav = s.role != lms.ui_model.Role.Guest &&
+                    s.actor_id > 0i64 &&
+                    (fav_uid == s.actor_id || s.role == lms.ui_model.Role.Admin)
+                let fav_str = if can_read_fav {
+                    if s.store.is_course_favourited(eff_course_id, fav_uid) {
+                        "yes"
+                    } else {
+                        "no"
+                    }
+                } else {
+                    "restricted"
+                }
+
+                v.col("course_overview_section", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: section_style }) { mut v =>
+                    v.text("course_title", "$eff_fullname ($eff_shortname) [$eff_format_name]", text_style)
+                    if !eff_summary.is_empty() {
+                        v.text("course_summary", "Summary: $eff_summary", muted_style)
+                    }
+                    v.text(
+                        "course_stats",
+                        "Sections: ${secs.len()} | Marker: $eff_marker | Groups: ${groups.len()} | Tags: ${tags.len()} | Favourite: $fav_str",
+                        muted_style,
+                    )
+                    if can_read_fav {
+                        v.text("course_fav_status", "Favourite: $fav_str", muted_style)
+                    } else {
+                        v.text("course_fav_restricted", "Favourite status restricted.", muted_style)
+                    }
+                    v.col("sections_list", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                        for sec in secs {
+                            let sel_mark = if s.selected_section_id == .Some(sec.id) { "*" } else { " " }
+                            let mk_mark = if eff_marker > 0i64 && sec.section == eff_marker { " [marker]" } else { "" }
+                            v.row("sec_${sec.id}", ui.Box { w: .Fill, h: .Hug, style: row_style }) { mut v =>
+                                v.text("sec_txt_${sec.id}", "$sel_mark #${sec.section} ${sec.name}$mk_mark", muted_style)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if can_course_save || can_course_toggle_vis || can_course_delete {
+                v.row("course_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: section_style }) { mut v =>
+                    if can_course_save {
+                        action_button(mut v, KEY_COURSE_SAVE, primary_btn_style, .CourseSave)
+                    }
+                    if can_course_toggle_vis {
+                        action_button(mut v, KEY_COURSE_TOGGLE_VIS, btn_style, .CourseToggleVis)
+                    }
+                    if can_course_delete {
+                        action_button(mut v, KEY_COURSE_DELETE, danger_btn_style, .CourseDelete)
+                    }
+                }
+            }
+
+            if can_section_move || can_section_delete {
+                v.row("section_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: section_style }) { mut v =>
+                    if can_section_move {
+                        action_button(mut v, KEY_SECTION_MOVE, btn_style, .SectionMove)
+                    }
+                    if can_section_delete {
+                        action_button(mut v, KEY_SECTION_DELETE, danger_btn_style, .SectionDelete)
+                    }
+                }
+            }
+
+            if can_group_manage || can_tag_toggle || can_fav_toggle {
+                v.row("collab_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: section_style }) { mut v =>
+                    if can_group_manage {
+                        action_button(mut v, KEY_GROUP_MANAGE, btn_style, .GroupManage)
+                    }
+                    if can_tag_toggle {
+                        action_button(mut v, KEY_TAG_TOGGLE, btn_style, .TagToggle)
+                    }
+                    if can_fav_toggle {
+                        action_button(mut v, KEY_FAVOURITE_TOGGLE, btn_style, .FavouriteToggle)
+                    }
+                }
+            }
+
+            if has_course && eff_lifecycle == .DeletionPending {
+                v.col("deletion_lock_section", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: section_style }) { mut v =>
+                    v.text(
+                        "deletion_lock_notice",
+                        "Course deletion in progress. All actions are locked until completion.",
+                        error_style,
+                    )
+                    v.describe_live_polite()
+                }
+            } else if has_course && !any_action {
+                v.col("readonly_section", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: section_style }) { mut v =>
+                    v.text(
+                        "readonly_notice",
+                        "No course actions available for current role and state.",
+                        muted_style,
+                    )
+                }
+            }
+        }
+    }
+}
+
+priv fn resolve_category_id_for_course_create(s: CourseUiState) -> i64 {
+    if s.active_category_id is .Some(cid) {
+        return cid
+    }
+    let cats = s.store.list_all_categories()
+    if cats.get_view(0u64) is .Some(first_cat) {
+        return first_cat.id
+    }
+    0i64
+}
+
+priv fn course_has_tag_norm(
+    store: lms.courses.CourseStore,
+    course_id: i64,
+    norm_name: str,
+) -> bool {
+    let tags = store.list_course_tags(course_id)
+    for t in tags {
+        if t.name == norm_name {
+            return true
+        }
+    }
+    false
+}
+
+pub fn on(
+    mut s: CourseUiState,
+    move msg: CourseUiMsg,
+    move cmds: ui.Cmds<CourseUiMsg>,
+) -> ui.Cmds<CourseUiMsg> {
+    let prev_lifecycle = s.lifecycle
+    let prev_course_id = s.active_course_id
+    let prev_section_num = s.selected_section_num
+
+    let eff_has_course = false
+    let eff_lifecycle = s.lifecycle
+    let eff_owner_id = 0i64
+    let eff_sec_num = 0u64
+    let opt_course: Option<lms.courses.Course> = .None
+
+    if s.active_course_id is .Some(cid) {
+        if s.store.get_course(cid) is .Some(course) {
+            eff_has_course = true
+            eff_lifecycle = lms.courses.course_lifecycle_state(course)
+            eff_owner_id = course.owner_id
+            s.lifecycle = eff_lifecycle
+            s.course_owner_id = course.owner_id
+            s.course_cacherev = course.cacherev
+            if s.selected_section_id is .Some(sid) {
+                if s.store.get_section(sid) is .Some(sec) {
+                    if sec.course_id == cid && sec.section > 0i64 {
+                        eff_sec_num = sec.section.to_u64()
+                    }
+                }
+            }
+            s.selected_section_num = eff_sec_num
+            opt_course = .Some(move course)
+        } else {
+            s.active_course_id = .None
+            s.selected_section_id = .None
+            s.selected_section_num = 0u64
+            s.course_owner_id = 0i64
+            s.course_cacherev = 0u64
+            s.lifecycle = lms.courses.CourseLifecycleState.Active
+            eff_lifecycle = lms.courses.CourseLifecycleState.Active
+        }
+    }
+
+    let eff_is_owner = s.actor_id > 0i64 && eff_owner_id > 0i64 && s.actor_id == eff_owner_id
+    let eff_perms = CourseUiPerms {
+        is_owner: eff_is_owner,
+        has_course: eff_has_course,
+        selected_section_num: eff_sec_num,
+        actor_valid: s.actor_id > 0i64,
+    }
+
+    match msg {
+        .CategoryCreate => {
+            if !action_allowed(eff_lifecycle, s.role, eff_perms, KEY_CATEGORY_CREATE) {
+                s.blocked_count += 1u64
+                if eff_lifecycle == .DeletionPending {
+                    s.deletion_blocked_count += 1u64
+                    s.last_error = "deletion_in_progress"
+                } else {
+                    s.role_denied_count += 1u64
+                    s.last_error = "access_denied"
+                }
+            } else {
+                let name = if s.pending_category_name.trim().is_empty() {
+                    "Category ${s.cat_seq + 1u64}"
+                } else {
+                    s.pending_category_name.clone()
+                }
+                let input = lms.courses.NewCategory {
+                    name,
+                    idnumber: "",
+                    description: s.pending_category_description.clone(),
+                    parent_id: s.pending_category_parent_id,
+                    visible: true,
+                    theme: "",
+                }
+                let res: Result<lms.courses.CourseCategory, lms.courses.CourseError> = try {
+                    s.store.create_category(input, s.role, s.now)?
+                }
+                match res {
+                    .Ok(cat) => {
+                        s.cat_seq += 1u64
+                        s.active_category_id = .Some(cat.id)
+                        s.last_created_category_id = .Some(cat.id)
+                        s.category_create_count += 1u64
+                        s.last_error = ""
+                    }
+                    .Err(err) => {
+                        record_course_error(mut s, err)
+                    }
+                }
+            }
+        }
+        .CourseCreate => {
+            if !action_allowed(eff_lifecycle, s.role, eff_perms, KEY_COURSE_CREATE) {
+                s.blocked_count += 1u64
+                if eff_lifecycle == .DeletionPending {
+                    s.deletion_blocked_count += 1u64
+                    s.last_error = "deletion_in_progress"
+                } else {
+                    s.role_denied_count += 1u64
+                    s.last_error = "access_denied"
+                }
+            } else {
+                let cat_id = resolve_category_id_for_course_create(s)
+                let fullname = if s.pending_course_fullname.trim().is_empty() {
+                    "Course ${s.course_seq + 1u64}"
+                } else {
+                    s.pending_course_fullname.clone()
+                }
+                let shortname = if s.pending_course_shortname.trim().is_empty() {
+                    "CRS-${s.course_seq + 1u64}"
+                } else {
+                    s.pending_course_shortname.clone()
+                }
+                let input = lms.courses.NewCourse {
+                    category_id: cat_id,
+                    owner_id: s.pending_course_owner_id,
+                    fullname,
+                    shortname,
+                    idnumber: "",
+                    summary: s.pending_course_summary.clone(),
+                    format: s.pending_course_format,
+                    num_sections: s.pending_course_sections,
+                    startdate: 0i64,
+                    enddate: 0i64,
+                    visible: true,
+                    showgrades: true,
+                    newsitems: 5i64,
+                    downloadcontent: false,
+                    groupmode: lms.courses.GroupMode.NoGroups,
+                    groupmodeforce: false,
+                    defaultgroupingid: 0i64,
+                    lang: "",
+                    theme: "",
+                    enablecompletion: false,
+                    originalcourseid: 0i64,
+                }
+                let res: Result<lms.courses.Course, lms.courses.CourseError> = try {
+                    s.store.create_course(input, s.role, s.now)?
+                }
+                match res {
+                    .Ok(created) => {
+                        s.course_seq += 1u64
+                        s.active_course_id = .Some(created.id)
+                        s.active_category_id = .Some(created.category_id)
+                        s.selected_section_id = .None
+                        s.selected_section_num = 0u64
+                        s.course_create_count += 1u64
+                        s.last_error = ""
+                        s.sync_from_store()
+                    }
+                    .Err(err) => {
+                        record_course_error(mut s, err)
+                    }
+                }
+            }
+        }
+        .CourseSave => {
+            let .Some(course) = opt_course else {
+                s.blocked_count += 1u64
+                s.last_error = "not_found"
+                return cmds
+            }
+            if !action_allowed(eff_lifecycle, s.role, eff_perms, KEY_COURSE_SAVE) {
+                s.blocked_count += 1u64
+                if eff_lifecycle == .DeletionPending {
+                    s.deletion_blocked_count += 1u64
+                    s.last_error = "deletion_in_progress"
+                } else {
+                    s.role_denied_count += 1u64
+                    s.last_error = "access_denied"
+                }
+            } else {
+                let cid = course.id
+                let base = lms.courses.UpdateCourse.from_course(course)
+                let new_full = if s.pending_course_fullname.trim().is_empty() {
+                    base.fullname.clone()
+                } else {
+                    s.pending_course_fullname.clone()
+                }
+                let new_short = if s.pending_course_shortname.trim().is_empty() {
+                    base.shortname.clone()
+                } else {
+                    s.pending_course_shortname.clone()
+                }
+                let new_summary = if s.pending_course_summary.is_empty() {
+                    base.summary.clone()
+                } else {
+                    s.pending_course_summary.clone()
+                }
+                let upd = lms.courses.UpdateCourse {
+                    fullname: new_full,
+                    shortname: new_short,
+                    idnumber: base.idnumber,
+                    summary: new_summary,
+                    format: s.pending_course_format,
+                    startdate: base.startdate,
+                    enddate: base.enddate,
+                    showgrades: base.showgrades,
+                    newsitems: base.newsitems,
+                    downloadcontent: base.downloadcontent,
+                    groupmode: base.groupmode,
+                    groupmodeforce: base.groupmodeforce,
+                    defaultgroupingid: base.defaultgroupingid,
+                    lang: base.lang,
+                    theme: base.theme,
+                    enablecompletion: base.enablecompletion,
+                }
+                let res: Result<lms.courses.Course, lms.courses.CourseError> = try {
+                    s.store.update_course(cid, upd, s.actor_id, s.role, s.now)?
+                }
+                match res {
+                    .Ok(_) => {
+                        s.course_save_count += 1u64
+                        s.last_error = ""
+                        s.sync_from_store()
+                    }
+                    .Err(err) => {
+                        record_course_error(mut s, err)
+                    }
+                }
+            }
+        }
+        .CourseToggleVis => {
+            let .Some(course) = opt_course else {
+                s.blocked_count += 1u64
+                s.last_error = "not_found"
+                return cmds
+            }
+            if !action_allowed(eff_lifecycle, s.role, eff_perms, KEY_COURSE_TOGGLE_VIS) {
+                s.blocked_count += 1u64
+                if eff_lifecycle == .DeletionPending {
+                    s.deletion_blocked_count += 1u64
+                    s.last_error = "deletion_in_progress"
+                } else {
+                    s.role_denied_count += 1u64
+                    s.last_error = "access_denied"
+                }
+            } else {
+                let next_vis = !course.visible
+                let res: Result<lms.courses.Course, lms.courses.CourseError> = try {
+                    s.store.set_course_visibility(course.id, next_vis, s.actor_id, s.role, s.now)?
+                }
+                match res {
+                    .Ok(_) => {
+                        s.course_toggle_vis_count += 1u64
+                        s.last_error = ""
+                        s.sync_from_store()
+                    }
+                    .Err(err) => {
+                        record_course_error(mut s, err)
+                    }
+                }
+            }
+        }
+        .SectionMove => {
+            let .Some(course) = opt_course else {
+                s.blocked_count += 1u64
+                s.last_error = "not_found"
+                return cmds
+            }
+            if !action_allowed(eff_lifecycle, s.role, eff_perms, KEY_SECTION_MOVE) {
+                s.blocked_count += 1u64
+                if eff_lifecycle == .DeletionPending {
+                    s.deletion_blocked_count += 1u64
+                    s.last_error = "deletion_in_progress"
+                } else if !can_manage(s.role, eff_perms) {
+                    s.role_denied_count += 1u64
+                    s.last_error = "access_denied"
+                } else {
+                    s.section_zero_blocked_count += 1u64
+                    s.last_error = "section_zero_immutable"
+                }
+            } else {
+                let .Some(sec_id) = s.selected_section_id else {
+                    s.blocked_count += 1u64
+                    s.last_error = "not_found"
+                    return cmds
+                }
+                let res: Result<Vec<lms.courses.CourseSection>, lms.courses.CourseError> = try {
+                    s.store.move_section(
+                        course.id,
+                        sec_id,
+                        s.pending_section_target_pos,
+                        s.pending_expected_rev,
+                        s.actor_id,
+                        s.role,
+                        s.now,
+                    )?
+                }
+                match res {
+                    .Ok(_) => {
+                        s.section_move_count += 1u64
+                        s.last_error = ""
+                        s.sync_from_store()
+                    }
+                    .Err(err) => {
+                        record_course_error(mut s, err)
+                    }
+                }
+            }
+        }
+        .SectionDelete => {
+            let .Some(course) = opt_course else {
+                s.blocked_count += 1u64
+                s.last_error = "not_found"
+                return cmds
+            }
+            if !action_allowed(eff_lifecycle, s.role, eff_perms, KEY_SECTION_DELETE) {
+                s.blocked_count += 1u64
+                if eff_lifecycle == .DeletionPending {
+                    s.deletion_blocked_count += 1u64
+                    s.last_error = "deletion_in_progress"
+                } else if !can_manage(s.role, eff_perms) {
+                    s.role_denied_count += 1u64
+                    s.last_error = "access_denied"
+                } else {
+                    s.section_zero_blocked_count += 1u64
+                    s.last_error = "section_zero_immutable"
+                }
+            } else {
+                let .Some(sec_id) = s.selected_section_id else {
+                    s.blocked_count += 1u64
+                    s.last_error = "not_found"
+                    return cmds
+                }
+                let res: Result<Vec<lms.courses.CourseSection>, lms.courses.CourseError> = try {
+                    s.store.delete_section(
+                        course.id,
+                        sec_id,
+                        s.pending_expected_rev,
+                        s.actor_id,
+                        s.role,
+                        s.now,
+                    )?
+                }
+                match res {
+                    .Ok(_) => {
+                        s.section_delete_count += 1u64
+                        s.last_error = ""
+                        s.sync_from_store()
+                    }
+                    .Err(err) => {
+                        record_course_error(mut s, err)
+                    }
+                }
+            }
+        }
+        .GroupManage => {
+            let .Some(course) = opt_course else {
+                s.blocked_count += 1u64
+                s.last_error = "not_found"
+                return cmds
+            }
+            if !action_allowed(eff_lifecycle, s.role, eff_perms, KEY_GROUP_MANAGE) {
+                s.blocked_count += 1u64
+                if eff_lifecycle == .DeletionPending {
+                    s.deletion_blocked_count += 1u64
+                    s.last_error = "deletion_in_progress"
+                } else {
+                    s.role_denied_count += 1u64
+                    s.last_error = "access_denied"
+                }
+            } else {
+                let reuse_gid: Option<i64> = .None
+                if s.pending_group_name.trim().is_empty() {
+                    if s.last_created_group_id is .Some(existing_gid) {
+                        if s.store.get_group(existing_gid) is .Some(grp) {
+                            if grp.course_id == course.id {
+                                reuse_gid = .Some(existing_gid)
+                            }
+                        }
+                    }
+                }
+                let res: Result<i64, lms.courses.CourseError> = try {
+                    let target_gid = match reuse_gid {
+                        .Some(egid) => egid,
+                        .None => {
+                            let gname = if s.pending_group_name.trim().is_empty() {
+                                "Group ${s.group_seq + 1u64}"
+                            } else {
+                                s.pending_group_name.clone()
+                            }
+                            let created = s.store.create_group(
+                                lms.courses.NewGroup {
+                                    course_id: course.id,
+                                    name: gname,
+                                    idnumber: "",
+                                    description: "",
+                                    visibility: lms.courses.GroupVisibility.All,
+                                    participation: true,
+                                },
+                                s.actor_id,
+                                s.role,
+                                s.now,
+                            )?
+                            s.group_seq += 1u64
+                            s.last_created_group_id = .Some(created.id)
+                            created.id
+                        }
+                    }
+                    if s.pending_group_member_user_id > 0i64 {
+                        let _ = s.store.add_group_member(
+                            target_gid,
+                            s.pending_group_member_user_id,
+                            s.actor_id,
+                            s.role,
+                            s.now,
+                        )?
+                    }
+                    if s.pending_grouping_id is .Some(grid) {
+                        let _ = s.store.assign_group_to_grouping(
+                            grid,
+                            target_gid,
+                            s.actor_id,
+                            s.role,
+                            s.now,
+                        )?
+                    }
+                    target_gid
+                }
+                match res {
+                    .Ok(_) => {
+                        s.group_manage_count += 1u64
+                        s.last_error = ""
+                    }
+                    .Err(err) => {
+                        record_course_error(mut s, err)
+                    }
+                }
+            }
+        }
+        .CohortAssign => {
+            if !action_allowed(eff_lifecycle, s.role, eff_perms, KEY_COHORT_ASSIGN) {
+                s.blocked_count += 1u64
+                if eff_lifecycle == .DeletionPending {
+                    s.deletion_blocked_count += 1u64
+                    s.last_error = "deletion_in_progress"
+                } else {
+                    s.role_denied_count += 1u64
+                    s.last_error = "access_denied"
+                }
+            } else {
+                let reuse_cid: Option<i64> = .None
+                if s.pending_cohort_name.trim().is_empty() && s.pending_cohort_member_user_id > 0i64 {
+                    if s.last_created_cohort_id is .Some(ecid) {
+                        if s.store.get_cohort(ecid).is_some() {
+                            reuse_cid = .Some(ecid)
+                        }
+                    }
+                }
+                let res: Result<i64, lms.courses.CourseError> = try {
+                    let target_cid = match reuse_cid {
+                        .Some(ecid) => ecid,
+                        .None => {
+                            let cname = if s.pending_cohort_name.trim().is_empty() {
+                                "Cohort ${s.cohort_seq + 1u64}"
+                            } else {
+                                s.pending_cohort_name.clone()
+                            }
+                            let cidnum = if s.pending_cohort_idnumber.trim().is_empty() {
+                                "COH-${s.cohort_seq + 1u64}"
+                            } else {
+                                s.pending_cohort_idnumber.clone()
+                            }
+                            let ctx_id = if s.pending_cohort_context_level == .Category && s.pending_cohort_context_id <= 0i64 {
+                                s.active_category_id ?? 0i64
+                            } else {
+                                s.pending_cohort_context_id
+                            }
+                            let created = s.store.create_cohort(
+                                lms.courses.NewCohort {
+                                    context_level: s.pending_cohort_context_level,
+                                    context_id: ctx_id,
+                                    name: cname,
+                                    idnumber: cidnum,
+                                    description: "",
+                                    visible: true,
+                                },
+                                s.role,
+                                s.now,
+                            )?
+                            s.cohort_seq += 1u64
+                            s.last_created_cohort_id = .Some(created.id)
+                            created.id
+                        }
+                    }
+                    if s.pending_cohort_member_user_id > 0i64 {
+                        let _ = s.store.add_cohort_member(
+                            target_cid,
+                            s.pending_cohort_member_user_id,
+                            s.role,
+                            s.now,
+                        )?
+                    }
+                    target_cid
+                }
+                match res {
+                    .Ok(_) => {
+                        s.cohort_assign_count += 1u64
+                        s.last_error = ""
+                    }
+                    .Err(err) => {
+                        record_course_error(mut s, err)
+                    }
+                }
+            }
+        }
+        .TagToggle => {
+            let .Some(course) = opt_course else {
+                s.blocked_count += 1u64
+                s.last_error = "not_found"
+                return cmds
+            }
+            if !action_allowed(eff_lifecycle, s.role, eff_perms, KEY_TAG_TOGGLE) {
+                s.blocked_count += 1u64
+                if eff_lifecycle == .DeletionPending {
+                    s.deletion_blocked_count += 1u64
+                    s.last_error = "deletion_in_progress"
+                } else {
+                    s.role_denied_count += 1u64
+                    s.last_error = "access_denied"
+                }
+            } else {
+                let raw_tag = if s.pending_tag_name.trim().is_empty() {
+                    "featured"
+                } else {
+                    s.pending_tag_name.clone()
+                }
+                let norm = std.text.ascii_lower_str(raw_tag.trim())
+                let exists = course_has_tag_norm(s.store, course.id, norm)
+                let res: Result<(), lms.courses.CourseError> = try {
+                    if exists {
+                        let _ = s.store.untag_course(course.id, raw_tag, s.actor_id, s.role, s.now)?
+                    } else {
+                        let _ = s.store.tag_course(course.id, raw_tag, s.actor_id, s.role, s.now)?
+                    }
+                }
+                match res {
+                    .Ok(_) => {
+                        s.tag_toggle_count += 1u64
+                        s.last_error = ""
+                    }
+                    .Err(err) => {
+                        record_course_error(mut s, err)
+                    }
+                }
+            }
+        }
+        .FavouriteToggle => {
+            let .Some(course) = opt_course else {
+                s.blocked_count += 1u64
+                s.last_error = "not_found"
+                return cmds
+            }
+            if !action_allowed(eff_lifecycle, s.role, eff_perms, KEY_FAVOURITE_TOGGLE) {
+                s.blocked_count += 1u64
+                if eff_lifecycle == .DeletionPending {
+                    s.deletion_blocked_count += 1u64
+                    s.last_error = "deletion_in_progress"
+                } else {
+                    s.role_denied_count += 1u64
+                    s.last_error = "access_denied"
+                }
+            } else {
+                let target_uid = if s.pending_favourite_user_id > 0i64 {
+                    s.pending_favourite_user_id
+                } else {
+                    s.actor_id
+                }
+                let currently_fav = s.store.is_course_favourited(course.id, target_uid)
+                let res: Result<Option<lms.courses.Favourite>, lms.courses.CourseError> = try {
+                    s.store.set_course_favourite(
+                        course.id,
+                        target_uid,
+                        !currently_fav,
+                        s.actor_id,
+                        s.role,
+                        s.now,
+                    )?
+                }
+                match res {
+                    .Ok(_) => {
+                        s.favourite_toggle_count += 1u64
+                        s.last_error = ""
+                    }
+                    .Err(err) => {
+                        record_course_error(mut s, err)
+                    }
+                }
+            }
+        }
+        .CourseDelete => {
+            let .Some(course) = opt_course else {
+                s.blocked_count += 1u64
+                s.last_error = "not_found"
+                return cmds
+            }
+            if !action_allowed(eff_lifecycle, s.role, eff_perms, KEY_COURSE_DELETE) {
+                s.blocked_count += 1u64
+                if eff_lifecycle == .DeletionPending {
+                    s.deletion_blocked_count += 1u64
+                    s.last_error = "deletion_in_progress"
+                } else {
+                    s.role_denied_count += 1u64
+                    s.last_error = "access_denied"
+                }
+            } else {
+                let res: Result<lms.courses.Course, lms.courses.CourseError> = try {
+                    s.store.begin_delete_course(course.id, s.role, s.now)?
+                }
+                match res {
+                    .Ok(_) => {
+                        s.course_delete_count += 1u64
+                        s.last_error = ""
+                        s.sync_from_store()
+                    }
+                    .Err(err) => {
+                        record_course_error(mut s, err)
+                    }
+                }
+            }
+        }
+    }
+
+    if s.lifecycle != prev_lifecycle ||
+        s.active_course_id != prev_course_id ||
+        s.selected_section_num != prev_section_num {
+        s.focus_key = default_focus_key(s.lifecycle, s.role, s.perms())
+        let target = control_id(s.focus_key)
+        if target != ui.Id.none() {
+            cmds.focus(target)
+        }
+    }
+    cmds
+}

@@ -1,0 +1,1113 @@
+namespace lms.ui.courses
+
+priv const TEST_ADMIN_ID: i64 = 1i64
+priv const TEST_OWNER_TEACHER_ID: i64 = 10i64
+priv const TEST_OTHER_TEACHER_ID: i64 = 11i64
+priv const TEST_STUDENT_ID: i64 = 20i64
+priv const TEST_STUDENT2_ID: i64 = 21i64
+priv const TEST_GUEST_ID: i64 = 0i64
+
+priv fn step_scene(
+    mut w: ui.Scene<CourseUiMsg>,
+    s: CourseUiState,
+    mut sh: ui.FakeShell,
+) {
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+}
+
+priv fn click_control(
+    mut w: ui.Scene<CourseUiMsg>,
+    mut s: CourseUiState,
+    mut sh: ui.FakeShell,
+    action_key: str,
+) {
+    let id = control_id(action_key)
+    let .Some(rect) = w.rect_of(id) else {
+        assert false
+        return
+    }
+    let cx = rect.x + rect.w * 0.5
+    let cy = rect.y + rect.h * 0.5
+    w.input_with(mut s, .Move { x: cx, y: cy }, draw, on)
+    w.input_with(mut s, .Down { x: cx, y: cy }, draw, on)
+    w.input_with(mut s, .Up { x: cx, y: cy }, draw, on)
+    step_scene(mut w, s, mut sh)
+}
+
+priv fn activate_control(
+    mut w: ui.Scene<CourseUiMsg>,
+    mut s: CourseUiState,
+    mut sh: ui.FakeShell,
+    action_key: str,
+) {
+    w.input_with(mut s, .Activate { id: control_id(action_key) }, draw, on)
+    step_scene(mut w, s, mut sh)
+}
+
+priv fn press_key(
+    mut w: ui.Scene<CourseUiMsg>,
+    mut s: CourseUiState,
+    mut sh: ui.FakeShell,
+    key: ui.KeyIn,
+    mods: ui.Mods,
+) {
+    w.input_with(mut s, .Key { key, mods }, draw, on)
+    step_scene(mut w, s, mut sh)
+}
+
+priv fn assert_ui_actions_gate(
+    w: ui.Scene<CourseUiMsg>,
+    lifecycle: lms.courses.CourseLifecycleState,
+    role: lms.ui_model.Role,
+    perms: CourseUiPerms,
+) {
+    let req = required_actions(lifecycle, role, perms)
+    let forb = forbidden_actions(lifecycle, role, perms)
+    let all = all_action_keys()
+    assert req.len() + forb.len() == all.len()
+    for key in req {
+        assert !forb.contains(key)
+        assert control_visible(w, key)
+        assert control_enabled(w, key)
+        assert a11y_role_for(key) == "button"
+        assert !a11y_name_for(key).is_empty()
+    }
+    for key in forb {
+        assert !req.contains(key)
+        assert !control_visible(w, key)
+        assert !control_enabled(w, key)
+    }
+}
+
+priv fn select_section_by_num(mut s: CourseUiState, section_num: u64) {
+    let .Some(cid) = s.active_course_id else {
+        s.select_section(.None)
+        return
+    }
+    let target = section_num.to_i64()
+    let secs = s.store.list_sections(cid)
+    for sec in secs {
+        if sec.section == target {
+            s.select_section(.Some(sec.id))
+            return
+        }
+    }
+    s.select_section(.None)
+}
+
+priv fn set_pending_cat(mut s: CourseUiState, name: str, parent_id: i64, description: str) {
+    s.pending_category_name = name.clone()
+    s.pending_category_parent_id = parent_id
+    s.pending_category_description = description.clone()
+}
+
+priv fn set_pending_crs(
+    mut s: CourseUiState,
+    fullname: str,
+    shortname: str,
+    summary: str,
+    format: lms.courses.CourseFormat,
+    owner_id: i64,
+    num_sections: u64,
+) {
+    s.pending_course_fullname = fullname.clone()
+    s.pending_course_shortname = shortname.clone()
+    s.pending_course_summary = summary.clone()
+    s.pending_course_format = format
+    s.pending_course_owner_id = owner_id
+    s.pending_course_sections = num_sections
+}
+
+priv fn set_pending_sec_move(mut s: CourseUiState, target_pos: i64, expected_rev: u64) {
+    s.pending_section_target_pos = target_pos
+    s.pending_expected_rev = expected_rev
+}
+
+priv fn set_pending_grp(
+    mut s: CourseUiState,
+    name: str,
+    member_user_id: i64,
+    grouping_id: Option<i64>,
+) {
+    s.pending_group_name = name.clone()
+    s.pending_group_member_user_id = member_user_id
+    s.pending_grouping_id = grouping_id
+}
+
+priv fn set_pending_coh(
+    mut s: CourseUiState,
+    name: str,
+    idnumber: str,
+    context_level: lms.auth.ContextLevel,
+    context_id: i64,
+    member_user_id: i64,
+) {
+    s.pending_cohort_name = name.clone()
+    s.pending_cohort_idnumber = idnumber.clone()
+    s.pending_cohort_context_level = context_level
+    s.pending_cohort_context_id = context_id
+    s.pending_cohort_member_user_id = member_user_id
+}
+
+priv fn build_course_fixture(
+    role: lms.ui_model.Role,
+    actor_id: i64,
+    now: i64,
+) -> (CourseUiState, i64, i64) fails { lms.courses.CourseError } {
+    let store = lms.courses.CourseStore.new(1i64)
+    let cat = store.create_category(
+        lms.courses.NewCategory.basic("Science", 0i64),
+        lms.ui_model.Role.Admin,
+        now,
+    )?
+    let course = store.create_course(
+        lms.courses.NewCourse.basic(cat.id, TEST_OWNER_TEACHER_ID, "Physics 101", "PHY101"),
+        lms.ui_model.Role.Admin,
+        now + 1i64,
+    )?
+    let s = CourseUiState.with_store(role, actor_id, move store, now + 10i64)
+    s.select_course(.Some(course.id))
+    (s, cat.id, course.id)
+}
+
+test "w7 ui actions matrix all states roles ownership section zero and post transition recheck" {
+    let roles: Vec<lms.ui_model.Role> = [.Admin, .Teacher, .Student, .Guest]
+
+    // 1. Empty state (has_course == false) across all roles
+    for r in roles {
+        let actor_id = match r {
+            .Admin => TEST_ADMIN_ID,
+            .Teacher => TEST_OWNER_TEACHER_ID,
+            .Student => TEST_STUDENT_ID,
+            .Guest => TEST_GUEST_ID,
+        }
+        let s = CourseUiState.new(r, actor_id, 1000i64)
+        let w = ui.Scene.open<CourseUiMsg>(256u64, 1024.0, 720.0)
+        let sh = ui.FakeShell {}
+        step_scene(mut w, s, mut sh)
+
+        let perms = s.perms()
+        assert !perms.has_course
+        assert_ui_actions_gate(w, .Active, r, perms)
+
+        let req = required_actions(.Active, r, perms)
+        if r == .Admin {
+            assert req.len() == 3u64
+            assert req.contains(KEY_CATEGORY_CREATE)
+            assert req.contains(KEY_COURSE_CREATE)
+            assert req.contains(KEY_COHORT_ASSIGN)
+            assert !req.contains(KEY_COURSE_SAVE)
+            assert !req.contains(KEY_COURSE_DELETE)
+            assert !req.contains(KEY_FAVOURITE_TOGGLE)
+        } else {
+            assert req.is_empty()
+        }
+    }
+
+    // 2. Active, Hidden, DeletionPending x all roles x ownership x section_num (0 vs 1)
+    let states: Vec<lms.courses.CourseLifecycleState> = [.Active, .Hidden, .DeletionPending]
+    let ownerships: Vec<bool> = [true, false]
+    let sec_nums: Vec<u64> = [0u64, 1u64]
+
+    for st in states {
+        for r in roles {
+            for is_own in ownerships {
+                for sec_num in sec_nums {
+                    let actor_id = match r {
+                        .Admin => if is_own { TEST_OWNER_TEACHER_ID } else { TEST_ADMIN_ID },
+                        .Teacher => if is_own { TEST_OWNER_TEACHER_ID } else { TEST_OTHER_TEACHER_ID },
+                        .Student => if is_own { TEST_OWNER_TEACHER_ID } else { TEST_STUDENT_ID },
+                        .Guest => TEST_GUEST_ID,
+                    }
+                    let (s, _, course_id) = build_course_fixture(r, actor_id, 1100i64)?
+                    if st == .Hidden {
+                        let _ = s.store.set_course_visibility(
+                            course_id,
+                            false,
+                            TEST_ADMIN_ID,
+                            lms.ui_model.Role.Admin,
+                            1120i64,
+                        )?
+                    } else if st == .DeletionPending {
+                        let _ = s.store.begin_delete_course(
+                            course_id,
+                            lms.ui_model.Role.Admin,
+                            1120i64,
+                        )?
+                    }
+                    s.sync_from_store()
+                    select_section_by_num(mut s, sec_num)
+                    assert s.lifecycle == st
+                    assert s.selected_section_num == sec_num
+
+                    let w = ui.Scene.open<CourseUiMsg>(256u64, 1024.0, 720.0)
+                    let sh = ui.FakeShell {}
+                    step_scene(mut w, s, mut sh)
+
+                    let perms = s.perms()
+                    assert perms.has_course
+                    assert_ui_actions_gate(w, st, r, perms)
+
+                    let req = required_actions(st, r, perms)
+                    match st {
+                        .DeletionPending => {
+                            // Fail-closed deletion lock for ALL roles including Admin
+                            assert req.is_empty()
+                            for k in all_action_keys() {
+                                assert !control_visible(w, k)
+                                assert !control_enabled(w, k)
+                            }
+                        }
+                        .Active => {
+                            if r == .Admin {
+                                let expected_len = if sec_num > 0u64 { 11u64 } else { 9u64 }
+                                assert req.len() == expected_len
+                                assert req.contains(KEY_CATEGORY_CREATE)
+                                assert req.contains(KEY_COURSE_CREATE)
+                                assert req.contains(KEY_COURSE_SAVE)
+                                assert req.contains(KEY_COURSE_TOGGLE_VIS)
+                                assert req.contains(KEY_GROUP_MANAGE)
+                                assert req.contains(KEY_COHORT_ASSIGN)
+                                assert req.contains(KEY_TAG_TOGGLE)
+                                assert req.contains(KEY_FAVOURITE_TOGGLE)
+                                assert req.contains(KEY_COURSE_DELETE)
+                                assert req.contains(KEY_SECTION_MOVE) == (sec_num > 0u64)
+                                assert req.contains(KEY_SECTION_DELETE) == (sec_num > 0u64)
+                            } else if r == .Teacher && perms.is_owner {
+                                let expected_len = if sec_num > 0u64 { 7u64 } else { 5u64 }
+                                assert req.len() == expected_len
+                                assert req.contains(KEY_COURSE_SAVE)
+                                assert req.contains(KEY_COURSE_TOGGLE_VIS)
+                                assert req.contains(KEY_GROUP_MANAGE)
+                                assert req.contains(KEY_TAG_TOGGLE)
+                                assert req.contains(KEY_FAVOURITE_TOGGLE)
+                                assert !req.contains(KEY_CATEGORY_CREATE)
+                                assert !req.contains(KEY_COURSE_CREATE)
+                                assert !req.contains(KEY_COHORT_ASSIGN)
+                                assert !req.contains(KEY_COURSE_DELETE)
+                                assert req.contains(KEY_SECTION_MOVE) == (sec_num > 0u64)
+                                assert req.contains(KEY_SECTION_DELETE) == (sec_num > 0u64)
+                            } else if r == .Guest {
+                                assert req.is_empty()
+                            } else {
+                                // Non-owner Teacher or Student in Active
+                                assert req.len() == 1u64
+                                assert req.contains(KEY_FAVOURITE_TOGGLE)
+                            }
+                        }
+                        .Hidden => {
+                            if r == .Admin {
+                                let expected_len = if sec_num > 0u64 { 11u64 } else { 9u64 }
+                                assert req.len() == expected_len
+                                assert req.contains(KEY_SECTION_MOVE) == (sec_num > 0u64)
+                                assert req.contains(KEY_SECTION_DELETE) == (sec_num > 0u64)
+                            } else if r == .Teacher && perms.is_owner {
+                                let expected_len = if sec_num > 0u64 { 7u64 } else { 5u64 }
+                                assert req.len() == expected_len
+                                assert req.contains(KEY_FAVOURITE_TOGGLE)
+                                assert !req.contains(KEY_COURSE_DELETE)
+                                assert req.contains(KEY_SECTION_MOVE) == (sec_num > 0u64)
+                                assert req.contains(KEY_SECTION_DELETE) == (sec_num > 0u64)
+                            } else {
+                                // Non-owner Teacher, Student, Guest see 0 actions on Hidden course
+                                assert req.is_empty()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Post-transition re-check: Empty -> CourseCreate -> Active -> Hidden -> Active -> DeletionPending -> complete_delete -> Empty
+    let s = CourseUiState.new(lms.ui_model.Role.Admin, TEST_ADMIN_ID, 2000i64)
+    let w = ui.Scene.open<CourseUiMsg>(256u64, 1024.0, 720.0)
+    let sh = ui.FakeShell {}
+    step_scene(mut w, s, mut sh)
+    assert_ui_actions_gate(w, .Active, .Admin, s.perms())
+
+    set_pending_cat(mut s, "Engineering", 0i64, "<p>Dept</p>")
+    click_control(mut w, mut s, mut sh, KEY_CATEGORY_CREATE)
+    assert s.store.category_count() == 1u64
+    assert s.last_error.is_empty()
+
+    set_pending_crs(
+        mut s,
+        "Systems 101",
+        "SYS101",
+        "<p>Intro</p>",
+        lms.courses.CourseFormat.Topics,
+        TEST_OWNER_TEACHER_ID,
+        3u64,
+    )
+    click_control(mut w, mut s, mut sh, KEY_COURSE_CREATE)
+    assert s.active_course_id.is_some()
+    assert s.lifecycle == .Active
+    assert s.selected_section_num == 0u64
+    assert_ui_actions_gate(w, .Active, .Admin, s.perms())
+
+    // Select section 1 -> section move/delete become visible
+    select_section_by_num(mut s, 1u64)
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    assert_ui_actions_gate(w, .Active, .Admin, s.perms())
+    assert control_visible(w, KEY_SECTION_MOVE)
+    assert control_visible(w, KEY_SECTION_DELETE)
+
+    // Toggle visibility Active -> Hidden -> Active
+    click_control(mut w, mut s, mut sh, KEY_COURSE_TOGGLE_VIS)
+    assert s.lifecycle == .Hidden
+    assert_ui_actions_gate(w, .Hidden, .Admin, s.perms())
+
+    click_control(mut w, mut s, mut sh, KEY_COURSE_TOGGLE_VIS)
+    assert s.lifecycle == .Active
+    assert_ui_actions_gate(w, .Active, .Admin, s.perms())
+
+    // CourseDelete -> DeletionPending (all 11 actions locked)
+    let .Some(created_cid) = s.active_course_id else {
+        assert false
+        return
+    }
+    click_control(mut w, mut s, mut sh, KEY_COURSE_DELETE)
+    assert s.lifecycle == .DeletionPending
+    assert_ui_actions_gate(w, .DeletionPending, .Admin, s.perms())
+    let lock_id = ui.key(KEY_ROOT).child("courses_scroll").child("deletion_lock_section")
+    assert w.rect_of(lock_id).is_some()
+
+    // Programmatic complete_delete_course -> back to Empty state
+    s.store.complete_delete_course(created_cid, lms.ui_model.Role.Admin, 2050i64)?
+    s.sync_from_store()
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    assert s.active_course_id.is_none()
+    assert s.lifecycle == .Active
+    assert s.store.course_count() == 0u64
+    assert_ui_actions_gate(w, .Active, .Admin, s.perms())
+    assert control_visible(w, KEY_CATEGORY_CREATE)
+    assert control_visible(w, KEY_COURSE_CREATE)
+    assert control_visible(w, KEY_COHORT_ASSIGN)
+}
+
+test "w7 ui mouse keyboard navigation focus transfer catalog editor and section concurrency" {
+    let s = CourseUiState.new(lms.ui_model.Role.Admin, TEST_ADMIN_ID, 3000i64)
+    let w = ui.Scene.open<CourseUiMsg>(256u64, 1024.0, 720.0)
+    let sh = ui.FakeShell {}
+    step_scene(mut w, s, mut sh)
+
+    let no_mods = ui.Mods {}
+    let shift_mods = ui.Mods { shift: true }
+
+    // 1. Keyboard Tab / Shift+Tab in Empty state: category_create -> course_create -> cohort_assign
+    press_key(mut w, mut s, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(KEY_CATEGORY_CREATE)
+    assert w.focus_visible()
+
+    press_key(mut w, mut s, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(KEY_COURSE_CREATE)
+
+    press_key(mut w, mut s, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(KEY_COHORT_ASSIGN)
+
+    press_key(mut w, mut s, mut sh, .Tab, shift_mods)
+    assert w.focused() == control_id(KEY_COURSE_CREATE)
+
+    press_key(mut w, mut s, mut sh, .Tab, shift_mods)
+    assert w.focused() == control_id(KEY_CATEGORY_CREATE)
+
+    // Activate CategoryCreate via keyboard Enter
+    set_pending_cat(mut s, "Mathematics", 0i64, "<p>Math dept</p><script>evil()</script>")
+    press_key(mut w, mut s, mut sh, .Enter, no_mods)
+    assert s.category_create_count == 1u64
+    assert s.last_error.is_empty()
+    let .Some(cat_id) = s.active_category_id else {
+        assert false
+        return
+    }
+    let .Some(cat) = s.store.get_category(cat_id) else {
+        assert false
+        return
+    }
+    assert !cat.description_sanitized.contains("<script")
+
+    // Tab to CourseCreate and activate via Enter -> creates course & transfers focus
+    press_key(mut w, mut s, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(KEY_COURSE_CREATE)
+    set_pending_crs(
+        mut s,
+        "Algebra I",
+        "ALG1",
+        "<p>Linear basics</p>",
+        lms.courses.CourseFormat.Weeks,
+        TEST_OWNER_TEACHER_ID,
+        3u64,
+    )
+    press_key(mut w, mut s, mut sh, .Enter, no_mods)
+    assert s.course_create_count == 1u64
+    assert s.active_course_id.is_some()
+    assert w.focused() == control_id(KEY_CATEGORY_CREATE)
+
+    let .Some(course_id) = s.active_course_id else {
+        assert false
+        return
+    }
+
+    // 2. Edit course via CourseSave with XSS payload -> sanitized & cacherev incremented
+    let rev_before_save = s.course_cacherev
+    set_pending_crs(
+        mut s,
+        "Algebra I Updated",
+        "ALG1",
+        "<p>Safe</p><img src=x onerror=\"alert(1)\"><script>bad()</script>",
+        lms.courses.CourseFormat.Topics,
+        TEST_OWNER_TEACHER_ID,
+        3u64,
+    )
+    s.now = 3020i64
+    click_control(mut w, mut s, mut sh, KEY_COURSE_SAVE)
+    assert s.course_save_count == 1u64
+    assert s.last_error.is_empty()
+    assert s.course_cacherev == rev_before_save + 1u64
+    let .Some(saved_c) = s.store.get_course(course_id) else {
+        assert false
+        return
+    }
+    assert saved_c.fullname == "Algebra I Updated"
+    assert saved_c.format == .Topics
+    assert !saved_c.summary_sanitized.contains("<script")
+    assert !saved_c.summary_sanitized.contains("onerror")
+
+    // 3. Section 0 protection: move/delete hidden and direct dispatch fails closed
+    assert s.selected_section_num == 0u64
+    assert !control_visible(w, KEY_SECTION_MOVE)
+    assert !control_visible(w, KEY_SECTION_DELETE)
+    let _ = on(mut s, .SectionMove, ui.Cmds.new<CourseUiMsg>())
+    assert s.last_error == "section_zero_immutable"
+    let _ = on(mut s, .SectionDelete, ui.Cmds.new<CourseUiMsg>())
+    assert s.last_error == "section_zero_immutable"
+    assert s.section_zero_blocked_count == 2u64
+    assert s.section_move_count == 0u64
+    assert s.section_delete_count == 0u64
+
+    // 4. Select section 2: test StaleRevision, SectionZeroImmutable target_pos=0, valid move, and delete
+    let secs_init = s.store.list_sections(course_id)
+    assert secs_init.len() == 4u64
+    let .Some(sec2) = secs_init.get_cloned(2u64) else {
+        assert false
+        return
+    }
+    s.select_section(.Some(sec2.id))
+    assert s.selected_section_num == 2u64
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    assert control_visible(w, KEY_SECTION_MOVE)
+    assert control_visible(w, KEY_SECTION_DELETE)
+
+    // Stale revision rejected without mutating sections
+    set_pending_sec_move(mut s, 1i64, s.course_cacherev - 1u64)
+    click_control(mut w, mut s, mut sh, KEY_SECTION_MOVE)
+    assert s.last_error == "stale_revision"
+    assert s.stale_revision_count == 1u64
+    assert s.section_move_count == 0u64
+
+    // Target pos 0 rejected with SectionZeroImmutable
+    set_pending_sec_move(mut s, 0i64, s.course_cacherev)
+    activate_control(mut w, mut s, mut sh, KEY_SECTION_MOVE)
+    assert s.last_error == "section_zero_immutable"
+    assert s.section_zero_blocked_count == 3u64
+    assert s.section_move_count == 0u64
+
+    // Valid move: section 2 -> position 1 with exact cacherev
+    let rev_before_move = s.course_cacherev
+    set_pending_sec_move(mut s, 1i64, rev_before_move)
+    s.now = 3040i64
+    click_control(mut w, mut s, mut sh, KEY_SECTION_MOVE)
+    assert s.last_error.is_empty()
+    assert s.section_move_count == 1u64
+    assert s.course_cacherev == rev_before_move + 1u64
+    assert s.selected_section_num == 1u64
+
+    let secs_after_move = s.store.list_sections(course_id)
+    assert secs_after_move.len() == 4u64
+    for i in 0u64..secs_after_move.len() {
+        let .Some(sc) = secs_after_move.get_cloned(i) else {
+            assert false
+            return
+        }
+        assert sc.section == i.to_i64()
+    }
+    let .Some(moved_pos1) = secs_after_move.get_cloned(1u64) else {
+        assert false
+        return
+    }
+    assert moved_pos1.id == sec2.id
+
+    // Switch to owner Teacher and delete selected section 1 -> contiguous 0..2, focus returns to CourseSave
+    s.set_actor(lms.ui_model.Role.Teacher, TEST_OWNER_TEACHER_ID)
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    assert control_visible(w, KEY_SECTION_DELETE)
+
+    s.now = 3060i64
+    activate_control(mut w, mut s, mut sh, KEY_SECTION_DELETE)
+    assert s.last_error.is_empty()
+    assert s.section_delete_count == 1u64
+    assert s.selected_section_num == 0u64
+    assert !control_visible(w, KEY_SECTION_MOVE)
+    assert !control_visible(w, KEY_SECTION_DELETE)
+    assert w.focused() == control_id(KEY_COURSE_SAVE)
+
+    let secs_after_del = s.store.list_sections(course_id)
+    assert secs_after_del.len() == 3u64
+    for i in 0u64..secs_after_del.len() {
+        let .Some(sc) = secs_after_del.get_cloned(i) else {
+            assert false
+            return
+        }
+        assert sc.section == i.to_i64()
+    }
+}
+
+test "w7 ui groups groupings cohorts tags favourites roles hidden and deletion lock" {
+    let (s, cat_id, course_id) = build_course_fixture(
+        lms.ui_model.Role.Teacher,
+        TEST_OWNER_TEACHER_ID,
+        4000i64,
+    )?
+    // Create a second course + grouping to test CrossCourseMismatch through UI
+    let other_course = s.store.create_course(
+        lms.courses.NewCourse.basic(cat_id, TEST_OWNER_TEACHER_ID, "Chemistry 101", "CHM101"),
+        lms.ui_model.Role.Admin,
+        4005i64,
+    )?
+    let other_grouping = s.store.create_grouping(
+        lms.courses.NewGrouping {
+            course_id: other_course.id,
+            name: "Chem Grouping",
+            idnumber: "CHG1",
+            description: "",
+        },
+        TEST_ADMIN_ID,
+        lms.ui_model.Role.Admin,
+        4006i64,
+    )?
+    let same_grouping = s.store.create_grouping(
+        lms.courses.NewGrouping {
+            course_id,
+            name: "Physics Grouping",
+            idnumber: "PHG1",
+            description: "",
+        },
+        TEST_OWNER_TEACHER_ID,
+        lms.ui_model.Role.Teacher,
+        4007i64,
+    )?
+
+    let w = ui.Scene.open<CourseUiMsg>(256u64, 1024.0, 720.0)
+    let sh = ui.FakeShell {}
+    step_scene(mut w, s, mut sh)
+
+    // 1. Owner Teacher manages group + member + same-course grouping
+    set_pending_grp(mut s, "Lab Alpha", TEST_STUDENT_ID, .Some(same_grouping.id))
+    click_control(mut w, mut s, mut sh, KEY_GROUP_MANAGE)
+    assert s.group_manage_count == 1u64
+    assert s.last_error.is_empty()
+    assert s.store.group_count() == 1u64
+    assert s.store.group_member_count() == 1u64
+    assert s.store.grouping_group_count() == 1u64
+
+    // Cross-course grouping assignment rejected with CrossCourseMismatch
+    set_pending_grp(mut s, "", TEST_STUDENT2_ID, .Some(other_grouping.id))
+    click_control(mut w, mut s, mut sh, KEY_GROUP_MANAGE)
+    assert s.last_error == "cross_course_mismatch"
+    assert s.cross_course_blocked_count == 1u64
+
+    // 2. Owner Teacher toggles tag on and off (normalized) + TagAreaDisabled check
+    s.pending_tag_name = "  Quantum Physics  "
+    click_control(mut w, mut s, mut sh, KEY_TAG_TOGGLE)
+    assert s.tag_toggle_count == 1u64
+    assert s.last_error.is_empty()
+    let tags1 = s.store.list_course_tags(course_id)
+    assert tags1.len() == 1u64
+    let .Some(t0) = tags1.get_cloned(0u64) else {
+        assert false
+        return
+    }
+    assert t0.name == "quantum physics"
+
+    // Toggle same tag with different casing -> removes tag
+    s.pending_tag_name = "QUANTUM PHYSICS"
+    click_control(mut w, mut s, mut sh, KEY_TAG_TOGGLE)
+    assert s.tag_toggle_count == 2u64
+    assert s.store.list_course_tags(course_id).is_empty()
+
+    // Disable tag area -> TagToggle fails closed
+    let _ = s.store.set_tag_area_enabled(
+        lms.courses.COURSE_TAG_COMPONENT,
+        lms.courses.COURSE_TAG_ITEMTYPE,
+        false,
+        lms.ui_model.Role.Admin,
+    )?
+    click_control(mut w, mut s, mut sh, KEY_TAG_TOGGLE)
+    assert s.last_error == "tag_area_disabled"
+    assert s.tag_area_disabled_count == 1u64
+    let _ = s.store.set_tag_area_enabled(
+        lms.courses.COURSE_TAG_COMPONENT,
+        lms.courses.COURSE_TAG_ITEMTYPE,
+        true,
+        lms.ui_model.Role.Admin,
+    )?
+
+    // 3. Admin cohort creation in System context + invalid Course context rejection
+    s.set_actor(lms.ui_model.Role.Admin, TEST_ADMIN_ID)
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    set_pending_coh(
+        mut s,
+        "Cohort 2026",
+        "COH2026",
+        lms.auth.ContextLevel.System,
+        lms.auth.SYSTEM_CONTEXT_ID,
+        TEST_STUDENT_ID,
+    )
+    click_control(mut w, mut s, mut sh, KEY_COHORT_ASSIGN)
+    assert s.cohort_assign_count == 1u64
+    assert s.last_error.is_empty()
+    assert s.store.cohort_count() == 1u64
+    assert s.store.cohort_member_count() == 1u64
+
+    // Invalid context level (Course) fails closed
+    set_pending_coh(
+        mut s,
+        "Bad Cohort",
+        "BADCOH",
+        lms.auth.ContextLevel.Course,
+        course_id,
+        0i64,
+    )
+    click_control(mut w, mut s, mut sh, KEY_COHORT_ASSIGN)
+    assert s.last_error == "cohort_invalid_context"
+    assert s.cohort_context_blocked_count == 1u64
+    assert s.store.cohort_count() == 1u64
+
+    // 4. Student & non-owner Teacher on Active course: can toggle ONLY own favourite; other 10 denied
+    s.set_actor(lms.ui_model.Role.Student, TEST_STUDENT_ID)
+    s.pending_favourite_user_id = 0i64
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    assert_ui_actions_gate(w, .Active, .Student, s.perms())
+
+    click_control(mut w, mut s, mut sh, KEY_FAVOURITE_TOGGLE)
+    assert s.favourite_toggle_count == 1u64
+    assert s.store.is_course_favourited(course_id, TEST_STUDENT_ID)
+    assert !s.store.is_course_favourited(course_id, TEST_STUDENT2_ID)
+
+    // Cross-user favourite write by Student fails closed
+    s.pending_favourite_user_id = TEST_STUDENT2_ID
+    click_control(mut w, mut s, mut sh, KEY_FAVOURITE_TOGGLE)
+    assert s.last_error == "access_denied"
+    assert !s.store.is_course_favourited(course_id, TEST_STUDENT2_ID)
+    s.pending_favourite_user_id = 0i64
+
+    // Non-owner Teacher denied on all 10 management actions in Active
+    s.set_actor(lms.ui_model.Role.Teacher, TEST_OTHER_TEACHER_ID)
+    let denied_before = s.role_denied_count
+    let _ = on(mut s, .CategoryCreate, ui.Cmds.new<CourseUiMsg>())
+    let _ = on(mut s, .CourseCreate, ui.Cmds.new<CourseUiMsg>())
+    let _ = on(mut s, .CourseSave, ui.Cmds.new<CourseUiMsg>())
+    let _ = on(mut s, .CourseToggleVis, ui.Cmds.new<CourseUiMsg>())
+    let _ = on(mut s, .SectionMove, ui.Cmds.new<CourseUiMsg>())
+    let _ = on(mut s, .SectionDelete, ui.Cmds.new<CourseUiMsg>())
+    let _ = on(mut s, .GroupManage, ui.Cmds.new<CourseUiMsg>())
+    let _ = on(mut s, .CohortAssign, ui.Cmds.new<CourseUiMsg>())
+    let _ = on(mut s, .TagToggle, ui.Cmds.new<CourseUiMsg>())
+    let _ = on(mut s, .CourseDelete, ui.Cmds.new<CourseUiMsg>())
+    assert s.role_denied_count == denied_before + 10u64
+
+    // Guest sees 0 actions and fails closed on FavouriteToggle
+    s.set_actor(lms.ui_model.Role.Guest, TEST_GUEST_ID)
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    assert_ui_actions_gate(w, .Active, .Guest, s.perms())
+    let _ = on(mut s, .FavouriteToggle, ui.Cmds.new<CourseUiMsg>())
+    assert s.last_error == "access_denied"
+
+    // 5. Hidden course: Student & non-owner Teacher lose FavouriteToggle too
+    s.set_actor(lms.ui_model.Role.Admin, TEST_ADMIN_ID)
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    click_control(mut w, mut s, mut sh, KEY_COURSE_TOGGLE_VIS)
+    assert s.lifecycle == .Hidden
+
+    s.set_actor(lms.ui_model.Role.Student, TEST_STUDENT2_ID)
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    assert_ui_actions_gate(w, .Hidden, .Student, s.perms())
+    let _ = on(mut s, .FavouriteToggle, ui.Cmds.new<CourseUiMsg>())
+    assert s.last_error == "access_denied"
+    assert !s.store.is_course_favourited(course_id, TEST_STUDENT2_ID)
+
+    // 6. DeletionPending: ALL 11 messages fail closed even for Admin!
+    s.set_actor(lms.ui_model.Role.Admin, TEST_ADMIN_ID)
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    click_control(mut w, mut s, mut sh, KEY_COURSE_DELETE)
+    assert s.lifecycle == .DeletionPending
+    assert_ui_actions_gate(w, .DeletionPending, .Admin, s.perms())
+
+    let del_blocked_before = s.deletion_blocked_count
+    let _ = on(mut s, .CategoryCreate, ui.Cmds.new<CourseUiMsg>())
+    assert s.last_error == "deletion_in_progress"
+    let _ = on(mut s, .CourseCreate, ui.Cmds.new<CourseUiMsg>())
+    assert s.last_error == "deletion_in_progress"
+    let _ = on(mut s, .CourseSave, ui.Cmds.new<CourseUiMsg>())
+    assert s.last_error == "deletion_in_progress"
+    let _ = on(mut s, .CourseToggleVis, ui.Cmds.new<CourseUiMsg>())
+    assert s.last_error == "deletion_in_progress"
+    let _ = on(mut s, .SectionMove, ui.Cmds.new<CourseUiMsg>())
+    assert s.last_error == "deletion_in_progress"
+    let _ = on(mut s, .SectionDelete, ui.Cmds.new<CourseUiMsg>())
+    assert s.last_error == "deletion_in_progress"
+    let _ = on(mut s, .GroupManage, ui.Cmds.new<CourseUiMsg>())
+    assert s.last_error == "deletion_in_progress"
+    let _ = on(mut s, .CohortAssign, ui.Cmds.new<CourseUiMsg>())
+    assert s.last_error == "deletion_in_progress"
+    let _ = on(mut s, .TagToggle, ui.Cmds.new<CourseUiMsg>())
+    assert s.last_error == "deletion_in_progress"
+    let _ = on(mut s, .FavouriteToggle, ui.Cmds.new<CourseUiMsg>())
+    assert s.last_error == "deletion_in_progress"
+    let _ = on(mut s, .CourseDelete, ui.Cmds.new<CourseUiMsg>())
+    assert s.last_error == "deletion_in_progress"
+    assert s.deletion_blocked_count == del_blocked_before + 11u64
+}
+
+test "w7 ui empty state error telemetry rtl arabic geometry motion pref and a11y metadata" {
+    // 1. Empty state & error banner telemetry (Admin vs Student)
+    let empty_admin = CourseUiState.new(lms.ui_model.Role.Admin, TEST_ADMIN_ID, 5000i64)
+    let w_empty = ui.Scene.open<CourseUiMsg>(256u64, 1024.0, 720.0)
+    let sh_empty = ui.FakeShell {}
+    step_scene(mut w_empty, empty_admin, mut sh_empty)
+
+    let empty_sec_id = ui.key(KEY_ROOT).child("courses_scroll").child("empty_section")
+    let err_txt_id = ui.key(KEY_ROOT).child("courses_scroll").child("status_section").child("courses_error")
+    assert w_empty.rect_of(empty_sec_id).is_some()
+    assert w_empty.rect_of(err_txt_id).is_none()
+    assert control_visible(w_empty, KEY_CATEGORY_CREATE)
+    assert control_visible(w_empty, KEY_COURSE_CREATE)
+    assert control_visible(w_empty, KEY_COHORT_ASSIGN)
+
+    // Attempting CourseCreate with no categories triggers "not_found" error banner
+    click_control(mut w_empty, mut empty_admin, mut sh_empty, KEY_COURSE_CREATE)
+    assert empty_admin.last_error == "not_found"
+    assert empty_admin.blocked_count == 1u64
+    assert w_empty.rect_of(err_txt_id).is_some()
+
+    // Student empty state has guidance section and 0 controls
+    let empty_student = CourseUiState.new(lms.ui_model.Role.Student, TEST_STUDENT_ID, 5000i64)
+    let w_stu = ui.Scene.open<CourseUiMsg>(256u64, 1024.0, 720.0)
+    let sh_stu = ui.FakeShell {}
+    step_scene(mut w_stu, empty_student, mut sh_stu)
+    assert w_stu.rect_of(empty_sec_id).is_some()
+    for k in all_action_keys() {
+        assert !control_visible(w_stu, k)
+        assert !control_enabled(w_stu, k)
+    }
+
+    // 2. Locale.Ar RTL geometry verification (LTR vs RTL horizontal inversion)
+    let (s, _, _) = build_course_fixture(lms.ui_model.Role.Admin, TEST_ADMIN_ID, 5100i64)?
+    select_section_by_num(mut s, 1u64)
+    let w = ui.Scene.open<CourseUiMsg>(256u64, 1024.0, 720.0)
+    let sh = ui.FakeShell {}
+    step_scene(mut w, s, mut sh)
+
+    assert lms.ui_model.locale_direction(s.locale) == .Ltr
+    assert to_ui_direction(.Ltr) == .LeftToRight
+    let .Some(r_cat_ltr) = w.rect_of(control_id(KEY_CATEGORY_CREATE)) else {
+        assert false
+        return
+    }
+    let .Some(r_crs_ltr) = w.rect_of(control_id(KEY_COURSE_CREATE)) else {
+        assert false
+        return
+    }
+    let .Some(r_save_ltr) = w.rect_of(control_id(KEY_COURSE_SAVE)) else {
+        assert false
+        return
+    }
+    let .Some(r_vis_ltr) = w.rect_of(control_id(KEY_COURSE_TOGGLE_VIS)) else {
+        assert false
+        return
+    }
+    assert r_cat_ltr.x < r_crs_ltr.x
+    assert r_save_ltr.x < r_vis_ltr.x
+
+    // Switch to Arabic RTL -> row geometry flips so first control sits to the right of second
+    s.locale = lms.ui_model.Locale.Ar
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    assert lms.ui_model.locale_direction(s.locale) == .Rtl
+    assert to_ui_direction(.Rtl) == .RightToLeft
+
+    let .Some(r_cat_rtl) = w.rect_of(control_id(KEY_CATEGORY_CREATE)) else {
+        assert false
+        return
+    }
+    let .Some(r_crs_rtl) = w.rect_of(control_id(KEY_COURSE_CREATE)) else {
+        assert false
+        return
+    }
+    let .Some(r_save_rtl) = w.rect_of(control_id(KEY_COURSE_SAVE)) else {
+        assert false
+        return
+    }
+    let .Some(r_vis_rtl) = w.rect_of(control_id(KEY_COURSE_TOGGLE_VIS)) else {
+        assert false
+        return
+    }
+    assert r_cat_rtl.x > r_crs_rtl.x
+    assert r_save_rtl.x > r_vis_rtl.x
+
+    // 3. MotionPref.Reduced and MotionPref.Instant via sync_motion_pref
+    s.motion = lms.ui_model.MotionPref.Reduced
+    sync_motion_pref(mut w, s.motion)
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    click_control(mut w, mut s, mut sh, KEY_COURSE_TOGGLE_VIS)
+    assert s.lifecycle == .Hidden
+
+    s.motion = lms.ui_model.MotionPref.Instant
+    sync_motion_pref(mut w, s.motion)
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    click_control(mut w, mut s, mut sh, KEY_COURSE_TOGGLE_VIS)
+    assert s.lifecycle == .Active
+
+    // 4. Canonical control_id, control_key_path, control_key_from_id, a11y_role_for, a11y_name_for
+    assert control_id(KEY_ROOT) != ui.Id.none()
+    assert control_key_from_id(control_id(KEY_ROOT)) == KEY_ROOT
+    assert control_key_path(KEY_ROOT) == KEY_ROOT
+    assert a11y_role_for(KEY_ROOT) == "region"
+    assert !a11y_name_for(KEY_ROOT).is_empty()
+
+    let keys = all_action_keys()
+    assert keys.len() == 11u64
+    for key in keys {
+        let id = control_id(key)
+        assert id != ui.Id.none()
+        assert control_key_from_id(id) == key
+        let kp = control_key_path(key)
+        assert kp.starts_with(KEY_ROOT)
+        assert kp.ends_with(key)
+        assert a11y_role_for(key) == "button"
+        assert !a11y_name_for(key).is_empty()
+    }
+    assert control_id("unknown_w7_key") == ui.Id.none()
+    assert control_key_from_id(ui.Id.none()) == ""
+    assert control_key_path("unknown_w7_key") == ""
+    assert a11y_role_for("unknown_w7_key") == ""
+    assert a11y_name_for("unknown_w7_key") == ""
+}
+
+test "w7 ui redraw allocation stability" {
+    let (s, _, course_id) = build_course_fixture(
+        lms.ui_model.Role.Admin,
+        TEST_ADMIN_ID,
+        6000i64,
+    )?
+    let _ = s.store.tag_course(course_id, "algorithms", TEST_ADMIN_ID, lms.ui_model.Role.Admin, 6001i64)?
+    let _ = s.store.set_course_favourite(
+        course_id,
+        TEST_ADMIN_ID,
+        true,
+        TEST_ADMIN_ID,
+        lms.ui_model.Role.Admin,
+        6002i64,
+    )?
+    let _ = s.store.create_group(
+        lms.courses.NewGroup {
+            course_id,
+            name: "G1",
+            idnumber: "",
+            description: "",
+            visibility: lms.courses.GroupVisibility.All,
+            participation: true,
+        },
+        TEST_ADMIN_ID,
+        lms.ui_model.Role.Admin,
+        6003i64,
+    )?
+    s.sync_from_store()
+    select_section_by_num(mut s, 1u64)
+
+    let w = ui.Scene.open<CourseUiMsg>(256u64, 1024.0, 720.0)
+    let sh = ui.FakeShell {}
+    sync_motion_pref(mut w, s.motion)
+
+    // Warm 2 frames
+    step_scene(mut w, s, mut sh)
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+
+    let presented_before = sh.presented
+    let a0 = std.perf.heap_allocs()
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    let a1 = std.perf.heap_allocs()
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    let a2 = std.perf.heap_allocs()
+
+    assert sh.presented == presented_before + 2u64
+    assert (a2 - a1) == (a1 - a0)
+}
+
+test "w7 ui hidden course visibility isolation cross user favourite read and invalid admin actor" {
+    let overview_id = ui.key(KEY_ROOT).child("courses_scroll").child("course_overview_section")
+    let restricted_id = ui.key(KEY_ROOT).child("courses_scroll").child("course_restricted_section")
+    let fav_restricted_id = overview_id.child("course_fav_restricted")
+    let fav_status_id = overview_id.child("course_fav_status")
+
+    // 1. MEDIUM-2a: Hidden course must NOT render course_overview_section for Student, Guest, or non-owner Teacher
+    let (s, _, course_id) = build_course_fixture(
+        lms.ui_model.Role.Admin,
+        TEST_ADMIN_ID,
+        7000i64,
+    )?
+    let _ = s.store.set_course_visibility(
+        course_id,
+        false,
+        TEST_ADMIN_ID,
+        lms.ui_model.Role.Admin,
+        7005i64,
+    )?
+    s.sync_from_store()
+    assert s.lifecycle == .Hidden
+
+    // Admin sees course_overview_section on Hidden course
+    let w = ui.Scene.open<CourseUiMsg>(256u64, 1024.0, 720.0)
+    let sh = ui.FakeShell {}
+    step_scene(mut w, s, mut sh)
+    assert w.rect_of(overview_id).is_some()
+    assert w.rect_of(restricted_id).is_none()
+
+    // Owner Teacher sees course_overview_section on Hidden course
+    s.set_actor(lms.ui_model.Role.Teacher, TEST_OWNER_TEACHER_ID)
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    assert w.rect_of(overview_id).is_some()
+    assert w.rect_of(restricted_id).is_none()
+
+    // Non-owner Teacher sees course_restricted_section (overview hidden)
+    s.set_actor(lms.ui_model.Role.Teacher, TEST_OTHER_TEACHER_ID)
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    assert w.rect_of(overview_id).is_none()
+    assert w.rect_of(restricted_id).is_some()
+
+    // Student sees course_restricted_section (overview hidden)
+    s.set_actor(lms.ui_model.Role.Student, TEST_STUDENT_ID)
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    assert w.rect_of(overview_id).is_none()
+    assert w.rect_of(restricted_id).is_some()
+
+    // Guest sees course_restricted_section (overview hidden)
+    s.set_actor(lms.ui_model.Role.Guest, TEST_GUEST_ID)
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    assert w.rect_of(overview_id).is_none()
+    assert w.rect_of(restricted_id).is_some()
+
+    // 2. MEDIUM-2b: Cross-user Favourite read isolation in draw() on Active course
+    let _ = s.store.set_course_visibility(
+        course_id,
+        true,
+        TEST_ADMIN_ID,
+        lms.ui_model.Role.Admin,
+        7010i64,
+    )?
+    let _ = s.store.set_course_favourite(
+        course_id,
+        TEST_STUDENT_ID,
+        true,
+        TEST_STUDENT_ID,
+        lms.ui_model.Role.Student,
+        7011i64,
+    )?
+    s.sync_from_store()
+    assert s.lifecycle == .Active
+
+    // Student 2 targeting Student 1's favourite -> restricted marker rendered, status node hidden
+    s.set_actor(lms.ui_model.Role.Student, TEST_STUDENT2_ID)
+    s.pending_favourite_user_id = TEST_STUDENT_ID
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    assert w.rect_of(overview_id).is_some()
+    assert w.rect_of(fav_restricted_id).is_some()
+    assert w.rect_of(fav_status_id).is_none()
+
+    // Guest targeting Student 1's favourite -> restricted marker rendered, status node hidden
+    s.set_actor(lms.ui_model.Role.Guest, TEST_GUEST_ID)
+    s.pending_favourite_user_id = TEST_STUDENT_ID
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    assert w.rect_of(overview_id).is_some()
+    assert w.rect_of(fav_restricted_id).is_some()
+    assert w.rect_of(fav_status_id).is_none()
+
+    // Student 2 viewing own favourite -> status node visible, restricted marker absent
+    s.set_actor(lms.ui_model.Role.Student, TEST_STUDENT2_ID)
+    s.pending_favourite_user_id = TEST_STUDENT2_ID
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    assert w.rect_of(fav_status_id).is_some()
+    assert w.rect_of(fav_restricted_id).is_none()
+
+    // Admin (valid actor_id > 0) viewing Student 1's favourite -> status node visible
+    s.set_actor(lms.ui_model.Role.Admin, TEST_ADMIN_ID)
+    s.pending_favourite_user_id = TEST_STUDENT_ID
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    assert w.rect_of(fav_status_id).is_some()
+    assert w.rect_of(fav_restricted_id).is_none()
+
+    // 3. LOW-5: Admin with actor_id == 0i64 cannot manage (matches lms.courses.can_manage_course)
+    s.select_section(.Some(s.store.list_sections(course_id)[1u64].id))
+    s.set_actor(lms.ui_model.Role.Admin, 0i64)
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    assert required_actions(.Active, .Admin, s.perms()).is_empty()
+    assert_ui_actions_gate(w, .Active, .Admin, s.perms())
+    for k in all_action_keys() {
+        assert !control_visible(w, k)
+        assert !control_enabled(w, k)
+    }
+
+    let denied_before = s.role_denied_count
+    let _ = on(mut s, .CategoryCreate, ui.Cmds.new<CourseUiMsg>())
+    assert s.last_error == "access_denied"
+    let _ = on(mut s, .CourseCreate, ui.Cmds.new<CourseUiMsg>())
+    assert s.last_error == "access_denied"
+    let _ = on(mut s, .CourseSave, ui.Cmds.new<CourseUiMsg>())
+    assert s.last_error == "access_denied"
+    let _ = on(mut s, .CourseToggleVis, ui.Cmds.new<CourseUiMsg>())
+    assert s.last_error == "access_denied"
+    let _ = on(mut s, .SectionMove, ui.Cmds.new<CourseUiMsg>())
+    assert s.last_error == "access_denied"
+    let _ = on(mut s, .SectionDelete, ui.Cmds.new<CourseUiMsg>())
+    assert s.last_error == "access_denied"
+    let _ = on(mut s, .GroupManage, ui.Cmds.new<CourseUiMsg>())
+    assert s.last_error == "access_denied"
+    let _ = on(mut s, .CohortAssign, ui.Cmds.new<CourseUiMsg>())
+    assert s.last_error == "access_denied"
+    let _ = on(mut s, .TagToggle, ui.Cmds.new<CourseUiMsg>())
+    assert s.last_error == "access_denied"
+    let _ = on(mut s, .FavouriteToggle, ui.Cmds.new<CourseUiMsg>())
+    assert s.last_error == "access_denied"
+    let _ = on(mut s, .CourseDelete, ui.Cmds.new<CourseUiMsg>())
+    assert s.last_error == "access_denied"
+    assert s.role_denied_count == denied_before + 11u64
+
+    // Empty state with Admin actor_id == 0i64 also has 0 allowed actions
+    let empty_bad_admin = CourseUiState.new(lms.ui_model.Role.Admin, 0i64, 7050i64)
+    assert required_actions(.Active, .Admin, empty_bad_admin.perms()).is_empty()
+}

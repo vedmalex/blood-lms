@@ -1,0 +1,3227 @@
+namespace lms
+
+pub const DST_W7_FORMAT_VERSION: str = "w7-jsonl-1"
+pub const DST_W7_BLOOD_VERSION: str = "0.0.28"
+pub const DST_W7_MOODLE_VERSION: str = "2026100502.02"
+pub const DST_W7_PROFILE: str = "courses-ui"
+pub const DST_W7_REVISION: str = "217341d"
+pub const DST_W7_SCENARIO: str = "w7-courses-ui-dst"
+pub const DST_W7_FONTS: str = "outline-deterministic-v1"
+pub const DST_W7_ACTOR_BUDGET: u64 = 4u64
+pub const DST_W7_STEP_BUDGET: u64 = 64u64
+pub const DST_W7_SWEEP_COUNT: u64 = 100u64
+pub const DST_W7_MIN_UNIQUE_DIGESTS: u64 = 90u64
+
+pub struct CoursesSweepSummary {
+    pub start_seed: i64,
+    pub count: u64,
+    pub passed: u64,
+    pub failed: u64,
+    pub unique_digests: u64,
+    pub deterministic: bool,
+    pub digests: Vec<str>,
+    pub first_error: str,
+}
+
+priv struct CoursesDstFixture {
+    base_id: i64,
+    init_now: i64,
+    viewport_w: u64,
+    viewport_h: u64,
+    viewport_wf: f32,
+    viewport_hf: f32,
+    scale: f64,
+    scale_f32: f32,
+    theme: str,
+    locale_enum: lms.ui_model.Locale,
+    locale: str,
+    motion_enum: lms.ui_model.MotionPref,
+    motion: str,
+    fixture_hash: str,
+}
+
+priv struct CoursesDstStepInput {
+    key: str,
+    msg: str,
+    role: str,
+}
+
+@derive(Copy)
+priv struct CoursesDstInvariants {
+    deletion_in_progress_blocks_writes: bool,
+    group_and_cohort_membership_unique: bool,
+    no_category_cycles: bool,
+    no_orphan_children_after_delete: bool,
+    role_and_ui_actions_enforced: bool,
+    sections_contiguous_no_loss: bool,
+    visibility_and_favourites_isolated: bool,
+}
+
+priv fn CoursesDstInvariants.all_ok(inv: CoursesDstInvariants) -> bool {
+    inv.deletion_in_progress_blocks_writes &&
+        inv.group_and_cohort_membership_unique &&
+        inv.no_category_cycles &&
+        inv.no_orphan_children_after_delete &&
+        inv.role_and_ui_actions_enforced &&
+        inv.sections_contiguous_no_loss &&
+        inv.visibility_and_favourites_isolated
+}
+
+@derive(Copy)
+priv struct CoursesStepCheckFlags {
+    deletion_ok: bool,
+    membership_ok: bool,
+    cycles_ok: bool,
+    orphans_ok: bool,
+    role_ui_ok: bool,
+    sections_ok: bool,
+    vis_fav_ok: bool,
+}
+
+priv fn courses_checks_all_true() -> CoursesStepCheckFlags {
+    CoursesStepCheckFlags {
+        deletion_ok: true,
+        membership_ok: true,
+        cycles_ok: true,
+        orphans_ok: true,
+        role_ui_ok: true,
+        sections_ok: true,
+        vis_fav_ok: true,
+    }
+}
+
+priv struct CoursesDstSnapshot {
+    cacherev: u64,
+    categories: u64,
+    cohorts: u64,
+    courses: u64,
+    groups: u64,
+    sections: u64,
+    status: str,
+    state_digest: str,
+}
+
+priv struct CoursesDstVerdict {
+    status: str,
+    first_divergence: str,
+    expected: str,
+    observed: str,
+}
+
+priv struct DeletionPendingSnapshot {
+    course_id: i64,
+    cacherev: u64,
+    fullname: str,
+    timemodified: i64,
+    visible: bool,
+    visibleold: bool,
+    category_id: i64,
+    section_count: u64,
+    format_opt_count: u64,
+    cf_data_count: u64,
+    group_count: u64,
+    grouping_count: u64,
+    tag_inst_count: u64,
+    fav_count: u64,
+}
+
+priv struct CoursesDstOracle {
+    admin_id: i64,
+    owner_id: i64,
+    other_teacher_id: i64,
+    student1_id: i64,
+    student2_id: i64,
+    expected_category_count: u64,
+    expected_course_count: u64,
+    expected_section_counts: Map<i64, u64>,
+    expected_cacherevs: Map<i64, u64>,
+    deleted_category_ids: Vec<i64>,
+    deleted_course_ids: Vec<i64>,
+    deletion_pending_snapshots: Map<i64, DeletionPendingSnapshot>,
+    expected_group_members: Map<i64, Vec<i64>>,
+    expected_cohort_members: Map<i64, Vec<i64>>,
+    expected_fav_users: Map<i64, Vec<i64>>,
+}
+
+priv struct CoursesDstState {
+    seed: i64,
+    revision: str,
+    fixture: CoursesDstFixture,
+    ui: lms.ui.courses.CourseUiState,
+    scene: ui.Scene<lms.ui.courses.CourseUiMsg>,
+    shell: ui.FakeShell,
+    oracle: CoursesDstOracle,
+    vtime: i64,
+    step: u64,
+    delivery_order: u64,
+    faults_hit: Vec<str>,
+    trace: str,
+}
+
+priv struct CoursesDstStepMeta {
+    actor: u64,
+    action: str,
+    control_key: str,
+    input_kind: str,
+    fault: str,
+    focus_before: str,
+    focus_after: str,
+    observed: str,
+}
+
+priv fn courses_dst_blake3_tag(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let digest = std.hash.blake3(bytes.view_of())
+    "blake3:${std.enc.hex_32(digest)}"
+}
+
+priv fn courses_dst_build_fixture(seed: i64, mut rng: std.rand.Rng) -> CoursesDstFixture {
+    let base_id = rng.range_i64(1000i64, 99999i64)
+    let init_now = 40_000i64 + rng.range_i64(0i64, 50_000i64)
+
+    let vp_idx = rng.below(3u64)
+    let (viewport_w, viewport_h, viewport_wf, viewport_hf): (u64, u64, f32, f32) = if vp_idx == 0u64 {
+        (800u64, 600u64, 800.0, 600.0)
+    } else if vp_idx == 1u64 {
+        (960u64, 640u64, 960.0, 640.0)
+    } else {
+        (1024u64, 768u64, 1024.0, 768.0)
+    }
+    let scale_idx = rng.below(2u64)
+    let (scale, scale_f32): (f64, f32) = if scale_idx == 0u64 {
+        (1.0, 1.0)
+    } else {
+        (2.0, 2.0)
+    }
+
+    let themes = ["light", "dark", "high_contrast"]
+    let theme = themes[rng.below(themes.len())].clone()
+
+    let loc_idx = rng.below(3u64)
+    let locale_enum = if loc_idx == 0u64 {
+        lms.ui_model.Locale.En
+    } else if loc_idx == 1u64 {
+        lms.ui_model.Locale.Ru
+    } else {
+        lms.ui_model.Locale.Ar
+    }
+    let locale = lms.ui_model.locale_code(locale_enum)
+
+    let mot_idx = rng.below(3u64)
+    let motion_enum = if mot_idx == 0u64 {
+        lms.ui_model.MotionPref.Full
+    } else if mot_idx == 1u64 {
+        lms.ui_model.MotionPref.Reduced
+    } else {
+        lms.ui_model.MotionPref.Instant
+    }
+    let motion = lms.ui_model.motion_name(motion_enum)
+
+    let canonical = "moodle=$DST_W7_MOODLE_VERSION|profile=$DST_W7_PROFILE|seed=$seed|base=$base_id|now=$init_now|vp=${viewport_w}x${viewport_h}|sc=$scale|th=$theme|loc=$locale|mot=$motion"
+    let fixture_hash = courses_dst_blake3_tag(canonical)
+
+    CoursesDstFixture {
+        base_id,
+        init_now,
+        viewport_w,
+        viewport_h,
+        viewport_wf,
+        viewport_hf,
+        scale,
+        scale_f32,
+        theme,
+        locale_enum,
+        locale,
+        motion_enum,
+        motion,
+        fixture_hash,
+    }
+}
+
+priv fn courses_dst_step_scene(mut s: CoursesDstState) {
+    let _ = s.scene.step_with(s.ui, mut s.shell, ui.OutlineText {}, lms.ui.courses.draw)
+}
+
+priv fn courses_dst_sync_and_step(mut s: CoursesDstState) {
+    s.ui.sync_from_store()
+    s.scene.invalidate()
+    courses_dst_step_scene(mut s)
+}
+
+priv fn courses_dst_current_focus_key(s: CoursesDstState) -> str {
+    let k = lms.ui.courses.control_key_from_id(s.scene.focused())
+    if k.is_empty() {
+        s.ui.focus_key.clone()
+    } else {
+        k
+    }
+}
+
+priv fn courses_dst_click_control(mut s: CoursesDstState, action_key: str) -> bool {
+    let id = lms.ui.courses.control_id(action_key)
+    let .Some(rect) = s.scene.rect_of(id) else {
+        return false
+    }
+    let cx = rect.x + rect.w * 0.5
+    let cy = rect.y + rect.h * 0.5
+    s.scene.input_with(mut s.ui, .Move { x: cx, y: cy }, lms.ui.courses.draw, lms.ui.courses.on)
+    s.scene.input_with(mut s.ui, .Down { x: cx, y: cy }, lms.ui.courses.draw, lms.ui.courses.on)
+    s.scene.input_with(mut s.ui, .Up { x: cx, y: cy }, lms.ui.courses.draw, lms.ui.courses.on)
+    courses_dst_step_scene(mut s)
+    true
+}
+
+priv fn courses_dst_activate_control(mut s: CoursesDstState, action_key: str) {
+    s.scene.input_with(
+        mut s.ui,
+        .Activate { id: lms.ui.courses.control_id(action_key) },
+        lms.ui.courses.draw,
+        lms.ui.courses.on,
+    )
+    courses_dst_step_scene(mut s)
+}
+
+priv fn courses_dst_press_key(mut s: CoursesDstState, key: ui.KeyIn, mods: ui.Mods) {
+    s.scene.input_with(mut s.ui, .Key { key, mods }, lms.ui.courses.draw, lms.ui.courses.on)
+    courses_dst_step_scene(mut s)
+}
+
+priv fn courses_dst_dispatch_on(mut s: CoursesDstState, move msg: lms.ui.courses.CourseUiMsg) {
+    let _ = lms.ui.courses.on(mut s.ui, move msg, ui.Cmds.new<lms.ui.courses.CourseUiMsg>())
+    s.scene.invalidate()
+    courses_dst_step_scene(mut s)
+}
+
+priv fn courses_dst_record_fault(mut s: CoursesDstState, marker: str) {
+    if !s.faults_hit.contains(marker) {
+        s.faults_hit.push(marker.clone())
+        s.faults_hit.sort()
+    }
+}
+
+priv fn courses_dst_advance(mut s: CoursesDstState, dt: i64) {
+    s.step += 1u64
+    s.vtime += dt
+    s.ui.now = s.vtime
+    s.delivery_order += 1u64
+}
+
+priv fn courses_dst_step_input(key: str, msg: str, role: str) -> CoursesDstStepInput {
+    CoursesDstStepInput {
+        key: key.clone(),
+        msg: msg.clone(),
+        role: role.clone(),
+    }
+}
+
+priv fn courses_dst_vec_add_unique(mut v: Vec<i64>, val: i64) {
+    if !v.contains(val) {
+        v.push(val)
+        v.sort()
+    }
+}
+
+priv fn courses_dst_vec_remove(mut v: Vec<i64>, val: i64) {
+    let out: Vec<i64> = []
+    for x in v {
+        if x != val {
+            out.push(x)
+        }
+    }
+    v = move out
+}
+
+priv fn courses_dst_oracle_add_group_member(mut oracle: CoursesDstOracle, gid: i64, uid: i64) {
+    let cur = match oracle.expected_group_members.lookup(gid) {
+        .Some(v) => v,
+        .None => [],
+    }
+    courses_dst_vec_add_unique(mut cur, uid)
+    oracle.expected_group_members.insert(gid, move cur)
+}
+
+priv fn courses_dst_oracle_add_cohort_member(mut oracle: CoursesDstOracle, coh_id: i64, uid: i64) {
+    let cur = match oracle.expected_cohort_members.lookup(coh_id) {
+        .Some(v) => v,
+        .None => [],
+    }
+    courses_dst_vec_add_unique(mut cur, uid)
+    oracle.expected_cohort_members.insert(coh_id, move cur)
+}
+
+priv fn courses_dst_oracle_set_fav(mut oracle: CoursesDstOracle, uid: i64, course_id: i64, is_fav: bool) {
+    let cur = match oracle.expected_fav_users.lookup(uid) {
+        .Some(v) => v,
+        .None => [],
+    }
+    if is_fav {
+        courses_dst_vec_add_unique(mut cur, course_id)
+    } else {
+        courses_dst_vec_remove(mut cur, course_id)
+    }
+    oracle.expected_fav_users.insert(uid, move cur)
+}
+
+priv fn courses_dst_known_users(o: CoursesDstOracle) -> Vec<i64> {
+    [o.admin_id, o.owner_id, o.other_teacher_id, o.student1_id, o.student2_id]
+}
+
+priv fn courses_dst_count_course_favs(store: lms.courses.CourseStore, o: CoursesDstOracle, course_id: i64) -> u64 {
+    let users = courses_dst_known_users(o)
+    let cnt: u64 = 0u64
+    for uid in users {
+        if store.is_course_favourited(course_id, uid) {
+            cnt += 1u64
+        }
+    }
+    cnt
+}
+
+priv fn courses_dst_capture_pending_snapshot(
+    store: lms.courses.CourseStore,
+    o: CoursesDstOracle,
+    course: lms.courses.Course,
+) -> DeletionPendingSnapshot {
+    let cid = course.id
+    DeletionPendingSnapshot {
+        course_id: cid,
+        cacherev: course.cacherev,
+        fullname: course.fullname.clone(),
+        timemodified: course.timemodified,
+        visible: course.visible,
+        visibleold: course.visibleold,
+        category_id: course.category_id,
+        section_count: store.list_sections(cid).len(),
+        format_opt_count: store.list_format_options(cid).len(),
+        cf_data_count: store.list_cf_data(cid).len(),
+        group_count: store.list_course_groups(cid).len(),
+        grouping_count: store.list_course_groupings(cid).len(),
+        tag_inst_count: store.list_course_tag_instances(cid).len(),
+        fav_count: courses_dst_count_course_favs(store, o, cid),
+    }
+}
+
+priv fn courses_dst_role_actor(role: lms.ui_model.Role) -> u64 {
+    match role {
+        .Admin => 0u64,
+        .Teacher => 1u64,
+        .Student => 2u64,
+        .Guest => 3u64,
+    }
+}
+
+priv fn courses_dst_ui_status_label(ui_s: lms.ui.courses.CourseUiState) -> str {
+    if ui_s.active_course_id.is_none() {
+        "Empty"
+    } else {
+        lms.courses.course_lifecycle_state_name(ui_s.lifecycle)
+    }
+}
+
+priv fn courses_dst_compute_state_digest(s: CoursesDstState) -> str {
+    let cats = s.ui.store.list_all_categories()
+    let cats_acc = ""
+    for i in 0u64..cats.len() {
+        let c = cats[i]
+        let vf = if c.visible { "1" } else { "0" }
+        let vo = if c.visibleold { "1" } else { "0" }
+        cats_acc.push("${c.id}:p${c.parent_id}:d${c.depth}:cc${c.coursecount}:$vf$vo:${c.path},")
+    }
+    let courses = s.ui.store.list_all_courses()
+    let crs_acc = ""
+    for i in 0u64..courses.len() {
+        let c = courses[i]
+        let secs = s.ui.store.list_sections(c.id)
+        let sec_ids = ""
+        for j in 0u64..secs.len() {
+            sec_ids.push("${secs[j].section}=${secs[j].id};")
+        }
+        let vf = if c.visible { "1" } else { "0" }
+        let dp = if c.deletioninprogress { "D" } else { "A" }
+        crs_acc.push("${c.id}:cat${c.category_id}:r${c.cacherev}:m${c.marker}:$vf$dp:${lms.courses.course_format_name(c.format)}:[$sec_ids],")
+    }
+    let cohorts = s.ui.store.list_cohorts()
+    let coh_acc = ""
+    for i in 0u64..cohorts.len() {
+        let ch = cohorts[i]
+        let mems = s.ui.store.list_cohort_members(ch.id)
+        coh_acc.push("${ch.id}:ctx${ch.context_id}:m${mems.len()},")
+    }
+    let buf = "base=${s.fixture.base_id}|vtime=${s.vtime}|step=${s.step}|deliv=${s.delivery_order}|st=${courses_dst_ui_status_label(s.ui)}|role=${lms.ui_model.role_name(s.ui.role)}|loc=${s.fixture.locale}|mot=${s.fixture.motion}|cc=${s.ui.store.category_count()}|crc=${s.ui.store.course_count()}|sc=${s.ui.store.section_count()}|fo=${s.ui.store.format_option_count()}|cfc=${s.ui.store.cf_category_count()}|cff=${s.ui.store.cf_field_count()}|cfd=${s.ui.store.cf_data_count()}|cfs=${s.ui.store.cf_shared_count()}|gc=${s.ui.store.group_count()}|gmc=${s.ui.store.group_member_count()}|grc=${s.ui.store.grouping_count()}|ggc=${s.ui.store.grouping_group_count()}|chc=${s.ui.store.cohort_count()}|chmc=${s.ui.store.cohort_member_count()}|tc=${s.ui.store.tag_count()}|tic=${s.ui.store.tag_instance_count()}|fc=${s.ui.store.favourite_count()}|u_cc=${s.ui.category_create_count}|u_crc=${s.ui.course_create_count}|u_sv=${s.ui.course_save_count}|u_tv=${s.ui.course_toggle_vis_count}|u_sm=${s.ui.section_move_count}|u_sd=${s.ui.section_delete_count}|u_gm=${s.ui.group_manage_count}|u_ca=${s.ui.cohort_assign_count}|u_tt=${s.ui.tag_toggle_count}|u_ft=${s.ui.favourite_toggle_count}|u_cd=${s.ui.course_delete_count}|blk=${s.ui.blocked_count}|rd=${s.ui.role_denied_count}|sr=${s.ui.stale_revision_count}|sz=${s.ui.section_zero_blocked_count}|cy=${s.ui.cycle_blocked_count}|db=${s.ui.deletion_blocked_count}|xc=${s.ui.cross_course_blocked_count}|chb=${s.ui.cohort_context_blocked_count}|td=${s.ui.tag_area_disabled_count}|foc=${courses_dst_current_focus_key(s)}|a11y=${s.scene.a11y_count()}|cats=$cats_acc|crs=$crs_acc|cohs=$coh_acc"
+    courses_dst_blake3_tag(buf)
+}
+
+priv fn courses_dst_check_invariants(
+    s: CoursesDstState,
+    control_key: str,
+    flags: CoursesStepCheckFlags,
+) -> (CoursesDstInvariants, CoursesDstSnapshot, str, str, str) {
+    let deletion_ok = flags.deletion_ok
+    let membership_ok = flags.membership_ok
+    let cycles_ok = flags.cycles_ok
+    let orphans_ok = flags.orphans_ok
+    let role_ui_ok = flags.role_ui_ok
+    let sections_ok = flags.sections_ok
+    let vis_fav_ok = flags.vis_fav_ok
+
+    let all_cats = s.ui.store.list_all_categories()
+    let all_courses = s.ui.store.list_all_courses()
+    let all_cohorts = s.ui.store.list_cohorts()
+    let known_users = courses_dst_known_users(s.oracle)
+
+    // -------------------------------------------------------------------------
+    // 1. no_category_cycles: exact count, acyclic parent chain, depth/path/coursecount parity
+    // -------------------------------------------------------------------------
+    if s.ui.store.category_count() != s.oracle.expected_category_count ||
+        all_cats.len() != s.oracle.expected_category_count {
+        cycles_ok = false
+    }
+    let cat_map: Map<i64, lms.courses.CourseCategory> = Map.new()
+    for i in 0u64..all_cats.len() {
+        let cat = all_cats[i]
+        cat_map.insert(cat.id, cat.clone())
+    }
+    for i in 0u64..s.oracle.deleted_category_ids.len() {
+        let del_cat = s.oracle.deleted_category_ids[i]
+        if cat_map.contains(del_cat) || s.ui.store.get_category(del_cat).is_some() {
+            orphans_ok = false
+        }
+    }
+    for i in 0u64..all_cats.len() {
+        let cat = all_cats[i]
+        if cat.depth == 0u64 || cat.depth > lms.courses.MAX_CATEGORY_DEPTH {
+            cycles_ok = false
+        }
+        if lms.content.sanitize_markup(cat.description_sanitized) != cat.description_sanitized {
+            cycles_ok = false
+        }
+        let visited: Set<i64> = Set.new()
+        let curr = cat.id
+        let chain: Vec<i64> = []
+        let guard: u64 = 0u64
+        while curr > 0i64 && guard <= lms.courses.MAX_CATEGORY_DEPTH + 2u64 {
+            if !visited.insert(curr) {
+                cycles_ok = false
+                break
+            }
+            chain.push(curr)
+            let .Some(node) = cat_map.lookup(curr) else {
+                cycles_ok = false
+                orphans_ok = false
+                break
+            }
+            curr = node.parent_id
+            guard += 1u64
+        }
+        if curr != 0i64 {
+            cycles_ok = false
+        }
+        if chain.len() != cat.depth {
+            cycles_ok = false
+        }
+        // Reconstruct expected path "/anc/.../id"
+        let exp_path = ""
+        let clen = chain.len()
+        for ci in 0u64..clen {
+            let rev_idx = clen - 1u64 - ci
+            exp_path.push("/${chain[rev_idx]}")
+        }
+        if exp_path != cat.path {
+            cycles_ok = false
+        }
+        // Verify coursecount equals direct courses in this category
+        let direct_cnt: i64 = 0i64
+        for ci in 0u64..all_courses.len() {
+            if all_courses[ci].category_id == cat.id {
+                direct_cnt += 1i64
+            }
+        }
+        if cat.coursecount != direct_cnt {
+            cycles_ok = false
+        }
+        // Visibility consistency: visible category cannot have hidden ancestor
+        if cat.visible && cat.parent_id > 0i64 {
+            if !s.ui.store.is_category_effectively_visible(cat.parent_id) {
+                vis_fav_ok = false
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. sections_contiguous_no_loss + 3. no_orphan_children_after_delete +
+    // 4. deletion_in_progress_blocks_writes + 5. group_and_cohort_membership_unique
+    // -------------------------------------------------------------------------
+    if s.ui.store.course_count() != s.oracle.expected_course_count ||
+        all_courses.len() != s.oracle.expected_course_count {
+        sections_ok = false
+    }
+
+    let sum_sections: u64 = 0u64
+    let sum_format_opts: u64 = 0u64
+    let sum_cf_data: u64 = 0u64
+    let sum_groups: u64 = 0u64
+    let sum_group_members: u64 = 0u64
+    let sum_groupings: u64 = 0u64
+    let sum_grouping_groups: u64 = 0u64
+    let sum_tag_instances: u64 = 0u64
+    let live_course_ids: Set<i64> = Set.new()
+
+    for i in 0u64..all_courses.len() {
+        let c = all_courses[i]
+        let _ = live_course_ids.insert(c.id)
+
+        if !cat_map.contains(c.category_id) {
+            orphans_ok = false
+        }
+        if lms.content.sanitize_markup(c.summary_sanitized) != c.summary_sanitized {
+            sections_ok = false
+        }
+
+        // cacherev exact match with oracle
+        if c.cacherev < 1u64 {
+            sections_ok = false
+        }
+        match s.oracle.expected_cacherevs.lookup(c.id) {
+            .Some(exp_rev) => {
+                if c.cacherev != exp_rev {
+                    sections_ok = false
+                }
+            }
+            .None => {
+                sections_ok = false
+            }
+        }
+
+        // Sections strictly contiguous 0..N-1, section 0 present, marker in range
+        let secs = s.ui.store.list_sections(c.id)
+        sum_sections += secs.len()
+        if secs.is_empty() {
+            sections_ok = false
+        }
+        match s.oracle.expected_section_counts.lookup(c.id) {
+            .Some(exp_sc) => {
+                if secs.len() != exp_sc {
+                    sections_ok = false
+                }
+            }
+            .None => {
+                sections_ok = false
+            }
+        }
+        let seen_sec_ids: Set<i64> = Set.new()
+        for si in 0u64..secs.len() {
+            let sec = secs[si]
+            if sec.course_id != c.id || sec.section != si.to_i64() || !seen_sec_ids.insert(sec.id) {
+                sections_ok = false
+            }
+        }
+        if c.marker < 0i64 || c.marker >= secs.len().to_i64() {
+            sections_ok = false
+        }
+
+        // Format options belong to live course and (if section_id > 0) live section of same course
+        let fopts = s.ui.store.list_format_options(c.id)
+        sum_format_opts += fopts.len()
+        for fi in 0u64..fopts.len() {
+            let opt = fopts[fi]
+            if opt.section_id > 0i64 {
+                if !seen_sec_ids.contains(opt.section_id) {
+                    orphans_ok = false
+                }
+            }
+        }
+
+        // Custom field data belongs to live course
+        let cfds = s.ui.store.list_cf_data(c.id)
+        sum_cf_data += cfds.len()
+
+        // Groups and group member uniqueness
+        let grps = s.ui.store.list_course_groups(c.id)
+        sum_groups += grps.len()
+        let course_group_ids: Set<i64> = Set.new()
+        for gi in 0u64..grps.len() {
+            let g = grps[gi]
+            let _ = course_group_ids.insert(g.id)
+            let mem_res: Result<Vec<lms.courses.GroupMember>, lms.courses.CourseError> = try {
+                s.ui.store.get_visible_group_members(g.id, s.oracle.admin_id, .Admin)?
+            }
+            match mem_res {
+                .Ok(mems) => {
+                    sum_group_members += mems.len()
+                    let seen_u: Set<i64> = Set.new()
+                    let actual_u: Vec<i64> = []
+                    for mi in 0u64..mems.len() {
+                        let uid = mems[mi].user_id
+                        if !seen_u.insert(uid) {
+                            membership_ok = false
+                        }
+                        actual_u.push(uid)
+                    }
+                    actual_u.sort()
+                    if s.oracle.expected_group_members.lookup(g.id) is .Some(exp_u) {
+                        if actual_u != exp_u {
+                            membership_ok = false
+                        }
+                    }
+                }
+                .Err(_) => {
+                    membership_ok = false
+                }
+            }
+        }
+
+        // Groupings, defaultgroupingid same-course check, and grouping-group uniqueness & same-course check
+        let grpings = s.ui.store.list_course_groupings(c.id)
+        sum_groupings += grpings.len()
+        let course_grouping_ids: Set<i64> = Set.new()
+        for gri in 0u64..grpings.len() {
+            let gr = grpings[gri]
+            let _ = course_grouping_ids.insert(gr.id)
+            let ggs = s.ui.store.list_grouping_groups(gr.id)
+            sum_grouping_groups += ggs.len()
+            let seen_gg: Set<i64> = Set.new()
+            for ggi in 0u64..ggs.len() {
+                let gg = ggs[ggi]
+                if !seen_gg.insert(gg.group_id) || !course_group_ids.contains(gg.group_id) {
+                    membership_ok = false
+                }
+            }
+        }
+        if c.defaultgroupingid != 0i64 && !course_grouping_ids.contains(c.defaultgroupingid) {
+            membership_ok = false
+        }
+
+        // Tag instances contiguous ordering 0..k-1
+        let tinsts = s.ui.store.list_course_tag_instances(c.id)
+        sum_tag_instances += tinsts.len()
+        let seen_tags: Set<i64> = Set.new()
+        for ti in 0u64..tinsts.len() {
+            let inst = tinsts[ti]
+            if inst.ordering != ti.to_i64() || !seen_tags.insert(inst.tag_id) {
+                orphans_ok = false
+            }
+        }
+
+        // Deletion-in-progress write-lock immutability & UI lock
+        if c.deletioninprogress {
+            match s.oracle.deletion_pending_snapshots.lookup(c.id) {
+                .Some(ps) => {
+                    let cur_favs = courses_dst_count_course_favs(s.ui.store, s.oracle, c.id)
+                    if c.cacherev != ps.cacherev ||
+                        c.fullname != ps.fullname ||
+                        c.timemodified != ps.timemodified ||
+                        c.visible != ps.visible ||
+                        c.visibleold != ps.visibleold ||
+                        c.category_id != ps.category_id ||
+                        secs.len() != ps.section_count ||
+                        fopts.len() != ps.format_opt_count ||
+                        cfds.len() != ps.cf_data_count ||
+                        grps.len() != ps.group_count ||
+                        grpings.len() != ps.grouping_count ||
+                        tinsts.len() != ps.tag_inst_count ||
+                        cur_favs != ps.fav_count {
+                        deletion_ok = false
+                    }
+                }
+                .None => {
+                    deletion_ok = false
+                }
+            }
+            if s.ui.active_course_id == .Some(c.id) {
+                if s.ui.lifecycle != .DeletionPending {
+                    deletion_ok = false
+                }
+                let all_k = lms.ui.courses.all_action_keys()
+                for ki in 0u64..all_k.len() {
+                    if lms.ui.courses.control_visible(s.scene, all_k[ki]) ||
+                        lms.ui.courses.control_enabled(s.scene, all_k[ki]) {
+                        deletion_ok = false
+                    }
+                }
+            }
+            // Deletion-in-progress course is invisible to all roles
+            if s.ui.store.is_course_visible_to(c.id, s.oracle.admin_id, .Admin) ||
+                s.ui.store.is_course_visible_to(c.id, s.oracle.student1_id, .Student) ||
+                s.ui.store.is_course_visible_to(c.id, 0i64, .Guest) {
+                vis_fav_ok = false
+            }
+        } else {
+            if s.oracle.deletion_pending_snapshots.contains(c.id) {
+                deletion_ok = false
+            }
+            let eff_cat_vis = s.ui.store.is_category_effectively_visible(c.category_id)
+            if !c.visible || !eff_cat_vis {
+                if s.ui.store.is_course_visible_to(c.id, s.oracle.student1_id, .Student) ||
+                    s.ui.store.is_course_visible_to(c.id, 0i64, .Guest) {
+                    vis_fav_ok = false
+                }
+                if c.owner_id != s.oracle.other_teacher_id &&
+                    s.ui.store.is_course_visible_to(c.id, s.oracle.other_teacher_id, .Teacher) {
+                    vis_fav_ok = false
+                }
+            }
+        }
+    }
+
+    // Verify every snapshot in deletion_pending_snapshots corresponds to an existing pending course
+    let snap_keys = s.oracle.deletion_pending_snapshots.keys_view().to_vec()
+    for ki in 0u64..snap_keys.len() {
+        let sk = snap_keys[ki]
+        match s.ui.store.get_course(sk) {
+            .Some(c) => {
+                if !c.deletioninprogress {
+                    deletion_ok = false
+                }
+            }
+            .None => {
+                deletion_ok = false
+            }
+        }
+    }
+
+    // Cohorts: valid context (System / existing Category) + unique membership
+    let sum_cohort_members: u64 = 0u64
+    for i in 0u64..all_cohorts.len() {
+        let coh = all_cohorts[i]
+        match coh.context_level {
+            lms.auth.ContextLevel.System => {
+                if coh.context_id != lms.auth.SYSTEM_CONTEXT_ID {
+                    orphans_ok = false
+                    membership_ok = false
+                }
+            }
+            lms.auth.ContextLevel.Category => {
+                if !cat_map.contains(coh.context_id) {
+                    orphans_ok = false
+                }
+            }
+            lms.auth.ContextLevel.Course | lms.auth.ContextLevel.Module | lms.auth.ContextLevel.User => {
+                membership_ok = false
+            }
+        }
+        let cmems = s.ui.store.list_cohort_members(coh.id)
+        sum_cohort_members += cmems.len()
+        let seen_cu: Set<i64> = Set.new()
+        let actual_cu: Vec<i64> = []
+        for ci in 0u64..cmems.len() {
+            let uid = cmems[ci].user_id
+            if !seen_cu.insert(uid) {
+                membership_ok = false
+            }
+            actual_cu.push(uid)
+        }
+        actual_cu.sort()
+        if s.oracle.expected_cohort_members.lookup(coh.id) is .Some(exp_cu) {
+            if actual_cu != exp_cu {
+                membership_ok = false
+            }
+        }
+    }
+
+    // Verify zero orphans for every deleted course
+    for i in 0u64..s.oracle.deleted_course_ids.len() {
+        let dcid = s.oracle.deleted_course_ids[i]
+        if s.ui.store.get_course(dcid).is_some() ||
+            !s.ui.store.list_sections(dcid).is_empty() ||
+            !s.ui.store.list_format_options(dcid).is_empty() ||
+            !s.ui.store.list_cf_data(dcid).is_empty() ||
+            !s.ui.store.list_course_groups(dcid).is_empty() ||
+            !s.ui.store.list_course_groupings(dcid).is_empty() ||
+            !s.ui.store.list_course_tag_instances(dcid).is_empty() ||
+            courses_dst_count_course_favs(s.ui.store, s.oracle, dcid) > 0u64 {
+            orphans_ok = false
+        }
+    }
+
+    // Verify store totals equal live entity sums (no hidden orphans anywhere)
+    if sum_sections != s.ui.store.section_count() ||
+        sum_format_opts != s.ui.store.format_option_count() ||
+        sum_cf_data != s.ui.store.cf_data_count() ||
+        sum_groups != s.ui.store.group_count() ||
+        sum_group_members != s.ui.store.group_member_count() ||
+        sum_groupings != s.ui.store.grouping_count() ||
+        sum_grouping_groups != s.ui.store.grouping_group_count() ||
+        sum_cohort_members != s.ui.store.cohort_member_count() ||
+        sum_tag_instances != s.ui.store.tag_instance_count() {
+        orphans_ok = false
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. visibility_and_favourites_isolated
+    // -------------------------------------------------------------------------
+    let stud_cats = s.ui.store.list_visible_categories(.Student)
+    for i in 0u64..stud_cats.len() {
+        if !s.ui.store.is_category_effectively_visible(stud_cats[i].id) {
+            vis_fav_ok = false
+        }
+    }
+    let guest_cats = s.ui.store.list_visible_categories(.Guest)
+    if guest_cats.len() != stud_cats.len() {
+        vis_fav_ok = false
+    }
+    let stud_courses = s.ui.store.list_visible_courses(s.oracle.student1_id, .Student)
+    for i in 0u64..stud_courses.len() {
+        let sc = stud_courses[i]
+        if !sc.visible || sc.deletioninprogress || !s.ui.store.is_category_effectively_visible(sc.category_id) {
+            vis_fav_ok = false
+        }
+    }
+    // Cross-user and Guest favourite read isolation probes
+    let cross_fav: Result<Vec<lms.courses.Favourite>, lms.courses.CourseError> = try {
+        s.ui.store.list_user_favourites(s.oracle.student1_id, s.oracle.student2_id, .Student)?
+    }
+    let guest_fav: Result<Vec<lms.courses.Favourite>, lms.courses.CourseError> = try {
+        s.ui.store.list_user_favourites(s.oracle.student1_id, 0i64, .Guest)?
+    }
+    if cross_fav != .Err(lms.courses.CourseError.AccessDenied) ||
+        guest_fav != .Err(lms.courses.CourseError.AccessDenied) {
+        vis_fav_ok = false
+    }
+    // Per-user favourite ordering, live course check, oracle match, and total sum
+    let sum_favs: u64 = 0u64
+    for ui_idx in 0u64..known_users.len() {
+        let uid = known_users[ui_idx]
+        let f_res: Result<Vec<lms.courses.Favourite>, lms.courses.CourseError> = try {
+            s.ui.store.list_user_favourites(uid, s.oracle.admin_id, .Admin)?
+        }
+        match f_res {
+            .Ok(favs) => {
+                sum_favs += favs.len()
+                let actual_cids: Vec<i64> = []
+                for fi in 0u64..favs.len() {
+                    let fav = favs[fi]
+                    if fav.ordering != fi.to_i64() || fav.user_id != uid {
+                        vis_fav_ok = false
+                    }
+                    if !live_course_ids.contains(fav.item_id) {
+                        orphans_ok = false
+                    }
+                    actual_cids.push(fav.item_id)
+                }
+                actual_cids.sort()
+                if s.oracle.expected_fav_users.lookup(uid) is .Some(exp_cids) {
+                    if actual_cids != exp_cids {
+                        vis_fav_ok = false
+                    }
+                }
+            }
+            .Err(_) => {
+                vis_fav_ok = false
+            }
+        }
+    }
+    if sum_favs != s.ui.store.favourite_count() {
+        orphans_ok = false
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. role_and_ui_actions_enforced: domain ACL + live ui.Scene parity on all 11 keys
+    // -------------------------------------------------------------------------
+    if !lms.courses.can_manage_course(s.oracle.admin_id, .Admin, s.oracle.owner_id) ||
+        !lms.courses.can_manage_course(s.oracle.owner_id, .Teacher, s.oracle.owner_id) ||
+        lms.courses.can_manage_course(s.oracle.other_teacher_id, .Teacher, s.oracle.owner_id) ||
+        lms.courses.can_manage_course(s.oracle.student1_id, .Student, s.oracle.owner_id) ||
+        lms.courses.can_manage_course(0i64, .Guest, s.oracle.owner_id) {
+        role_ui_ok = false
+    }
+
+    let perms = s.ui.perms()
+    let req = lms.ui.courses.required_actions(s.ui.lifecycle, s.ui.role, perms)
+    let forb = lms.ui.courses.forbidden_actions(s.ui.lifecycle, s.ui.role, perms)
+    if req.len() + forb.len() != lms.ui.courses.all_action_keys().len() {
+        role_ui_ok = false
+    }
+    for i in 0u64..req.len() {
+        let k = req[i]
+        if !lms.ui.courses.control_visible(s.scene, k) ||
+            !lms.ui.courses.control_enabled(s.scene, k) ||
+            lms.ui.courses.a11y_role_for(k).is_empty() ||
+            lms.ui.courses.a11y_name_for(k).is_empty() {
+            role_ui_ok = false
+        }
+    }
+    for i in 0u64..forb.len() {
+        let k = forb[i]
+        if lms.ui.courses.control_visible(s.scene, k) ||
+            lms.ui.courses.control_enabled(s.scene, k) {
+            role_ui_ok = false
+        }
+    }
+    if s.scene.a11y_count() == 0u64 ||
+        lms.ui.courses.control_key_path(control_key).is_empty() ||
+        lms.ui.courses.a11y_role_for(control_key).is_empty() ||
+        lms.ui.courses.a11y_name_for(control_key).is_empty() {
+        role_ui_ok = false
+    }
+
+    let inv = CoursesDstInvariants {
+        deletion_in_progress_blocks_writes: deletion_ok,
+        group_and_cohort_membership_unique: membership_ok,
+        no_category_cycles: cycles_ok,
+        no_orphan_children_after_delete: orphans_ok,
+        role_and_ui_actions_enforced: role_ui_ok,
+        sections_contiguous_no_loss: sections_ok,
+        visibility_and_favourites_isolated: vis_fav_ok,
+    }
+
+    let snap = CoursesDstSnapshot {
+        cacherev: s.ui.course_cacherev,
+        categories: s.ui.store.category_count(),
+        cohorts: s.ui.store.cohort_count(),
+        courses: s.ui.store.course_count(),
+        groups: s.ui.store.group_count(),
+        sections: s.ui.store.section_count(),
+        status: courses_dst_ui_status_label(s.ui),
+        state_digest: courses_dst_compute_state_digest(s),
+    }
+
+    let first_div = ""
+    let exp_msg = ""
+    let obs_msg = "ok"
+    if !deletion_ok {
+        first_div = "invariant:deletion_in_progress_blocks_writes"
+        exp_msg = "courses with deletioninprogress=true reject all writes and lock all 11 UI controls"
+        obs_msg = "write succeeded or UI control remained enabled during deletioninprogress"
+    } else if !membership_ok {
+        first_div = "invariant:group_and_cohort_membership_unique"
+        exp_msg = "group/cohort memberships are unique, cohorts stay in System/Category, groupings stay within course"
+        obs_msg = "duplicate membership, invalid cohort context, or cross-course grouping link detected"
+    } else if !cycles_ok {
+        first_div = "invariant:no_category_cycles"
+        exp_msg = "category tree is strictly acyclic with exact depth, path, and coursecount"
+        obs_msg = "category cycle or corrupted depth/path/coursecount detected"
+    } else if !orphans_ok {
+        first_div = "invariant:no_orphan_children_after_delete"
+        exp_msg = "deleted courses and categories leave zero orphan sections, options, fields, groups, cohorts, tags, or favourites"
+        obs_msg = "orphan child record detected after delete"
+    } else if !role_ui_ok {
+        first_div = "invariant:role_and_ui_actions_enforced"
+        exp_msg = "role ACL and all 11 UI_ACTIONS gates match live ui.Scene"
+        obs_msg = "role ACL violated or UI_ACTIONS visibility/enabled mismatch"
+    } else if !sections_ok {
+        first_div = "invariant:sections_contiguous_no_loss"
+        exp_msg = "sections remain contiguous 0..N-1 with valid marker and monotonic cacherev"
+        obs_msg = "non-contiguous sections, lost section, invalid marker, or cacherev mismatch"
+    } else if !vis_fav_ok {
+        first_div = "invariant:visibility_and_favourites_isolated"
+        exp_msg = "hidden categories/courses are invisible to Student/Guest and favourites are strictly user-isolated"
+        obs_msg = "hidden entity leaked or favourite isolation violated"
+    }
+
+    (inv, snap, first_div, exp_msg, obs_msg)
+}
+
+priv fn courses_dst_write_header(s: CoursesDstState) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("actor_budget", DST_W7_ACTOR_BUDGET)
+    w.field_str("blood_version", DST_W7_BLOOD_VERSION)
+    w.field_str("fixture_hash", s.fixture.fixture_hash)
+    w.field_str("fonts", DST_W7_FONTS)
+    w.field_str("format_version", DST_W7_FORMAT_VERSION)
+    w.field_str("locale", s.fixture.locale)
+    w.field_str("moodle_version", DST_W7_MOODLE_VERSION)
+    w.field_str("motion", s.fixture.motion)
+    w.field_str("profile", DST_W7_PROFILE)
+    w.field_str("record", "header")
+    w.field_str("revision", s.revision)
+    w.field_f64("scale", s.fixture.scale)
+    w.field_str("scenario", DST_W7_SCENARIO)
+    w.field_i64("seed", s.seed)
+    w.field_u64("step_budget", DST_W7_STEP_BUDGET)
+    w.field_str("theme", s.fixture.theme)
+    w.field_u64("viewport_h", s.fixture.viewport_h)
+    w.field_u64("viewport_w", s.fixture.viewport_w)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn courses_dst_write_step(
+    s: CoursesDstState,
+    meta: CoursesDstStepMeta,
+    inp: CoursesDstStepInput,
+    inv: CoursesDstInvariants,
+    snap: CoursesDstSnapshot,
+) -> str {
+    let a11y_name = lms.ui.courses.a11y_name_for(meta.control_key)
+    let a11y_role = lms.ui.courses.a11y_role_for(meta.control_key)
+    let action_enabled = lms.ui.courses.control_enabled(s.scene, meta.control_key)
+    let action_visible = lms.ui.courses.control_visible(s.scene, meta.control_key)
+    let key_path = lms.ui.courses.control_key_path(meta.control_key)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("a11y_name", a11y_name)
+    w.field_str("a11y_role", a11y_role)
+    w.field_str("action", meta.action)
+    w.field_bool("action_enabled", action_enabled)
+    w.field_bool("action_visible", action_visible)
+    w.field_u64("actor", meta.actor)
+    w.field_u64("delivery_order", s.delivery_order)
+    w.field_str("fault", meta.fault)
+    w.field_str("focus_after", meta.focus_after)
+    w.field_str("focus_before", meta.focus_before)
+    w.field_object("input") { mut iw =>
+        iw.field_str("key", inp.key)
+        iw.field_str("msg", inp.msg)
+        iw.field_str("role", inp.role)
+    }
+    w.field_str("input_kind", meta.input_kind)
+    w.field_object("invariants") { mut ivw =>
+        ivw.field_bool("deletion_in_progress_blocks_writes", inv.deletion_in_progress_blocks_writes)
+        ivw.field_bool("group_and_cohort_membership_unique", inv.group_and_cohort_membership_unique)
+        ivw.field_bool("no_category_cycles", inv.no_category_cycles)
+        ivw.field_bool("no_orphan_children_after_delete", inv.no_orphan_children_after_delete)
+        ivw.field_bool("role_and_ui_actions_enforced", inv.role_and_ui_actions_enforced)
+        ivw.field_bool("sections_contiguous_no_loss", inv.sections_contiguous_no_loss)
+        ivw.field_bool("visibility_and_favourites_isolated", inv.visibility_and_favourites_isolated)
+    }
+    w.field_str("key_path", key_path)
+    w.field_str("observed", meta.observed)
+    w.field_str("record", "step")
+    w.field_object("state") { mut sw =>
+        sw.field_u64("cacherev", snap.cacherev)
+        sw.field_u64("categories", snap.categories)
+        sw.field_u64("cohorts", snap.cohorts)
+        sw.field_u64("courses", snap.courses)
+        sw.field_u64("groups", snap.groups)
+        sw.field_u64("sections", snap.sections)
+        sw.field_str("status", snap.status)
+    }
+    w.field_u64("step", s.step)
+    w.field_i64("vtime", s.vtime)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn courses_dst_write_summary(
+    s: CoursesDstState,
+    state_digest: str,
+    verdict: CoursesDstVerdict,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("expected", verdict.expected)
+    w.field_array("faults_hit") { mut fw =>
+        for i in 0u64..s.faults_hit.len() {
+            fw.str(s.faults_hit[i])
+        }
+    }
+    w.field_str("first_divergence", verdict.first_divergence)
+    w.field_str("observed", verdict.observed)
+    w.field_str("record", "summary")
+    w.field_str("replay_cmd", "DST_MODE=w7 DST_SEED=${s.seed} ./scripts/dst")
+    w.field_i64("seed", s.seed)
+    w.field_str("state_digest", state_digest)
+    w.field_str("status", verdict.status)
+    w.field_u64("steps", s.step)
+    w.field_i64("vtime", s.vtime)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn courses_dst_finish_step(
+    mut s: CoursesDstState,
+    actor: u64,
+    action: str,
+    control_key: str,
+    input_kind: str,
+    inp: CoursesDstStepInput,
+    fault: str,
+    focus_before: str,
+    observed: str,
+    flags: CoursesStepCheckFlags,
+) -> (bool, CoursesDstSnapshot, str, str, str) {
+    let focus_after = courses_dst_current_focus_key(s)
+    let (inv, snap, div, exp_m, obs_m) = courses_dst_check_invariants(s, control_key, flags)
+    let meta = CoursesDstStepMeta {
+        actor,
+        action: action.clone(),
+        control_key: control_key.clone(),
+        input_kind: input_kind.clone(),
+        fault: fault.clone(),
+        focus_before: focus_before.clone(),
+        focus_after,
+        observed: observed.clone(),
+    }
+    s.trace.push(courses_dst_write_step(s, meta, inp, inv, snap))
+    if !inv.all_ok() {
+        return (false, snap, div, exp_m, obs_m)
+    }
+    (true, snap, "", "", "ok")
+}
+
+priv fn courses_dst_fail_trace(
+    mut s: CoursesDstState,
+    snap: CoursesDstSnapshot,
+    div: str,
+    exp_m: str,
+    obs_m: str,
+) -> str {
+    let v = CoursesDstVerdict {
+        status: "FAIL",
+        first_divergence: div.clone(),
+        expected: exp_m.clone(),
+        observed: obs_m.clone(),
+    }
+    s.trace.push(courses_dst_write_summary(s, snap.state_digest, v))
+    s.trace.clone()
+}
+
+priv fn courses_dst_has_all_mandatory_faults(hits: [str]) -> (bool, str) {
+    let required = [
+        "category_cycle_rejected",
+        "concurrent_delete_blocked_write",
+        "cross_course_grouping_rejected",
+        "locked_customfield_rejected",
+        "section_zero_delete_blocked",
+        "stale_section_move_rejected",
+        "unauthorized_role_or_hidden_denied",
+    ]
+    for i in 0u64..required.len() {
+        let req = required[i]
+        let present = false
+        for j in 0u64..hits.len() {
+            if hits[j] == req {
+                present = true
+            }
+        }
+        if !present {
+            return (false, req.clone())
+        }
+    }
+    (true, "")
+}
+
+priv fn courses_dst_init_state(seed: i64, revision: str) -> (CoursesDstState, std.rand.Rng) {
+    let rng = std.rand.seeded(seed.to_u64())
+    let fixture = courses_dst_build_fixture(seed, mut rng)
+
+    let admin_id = 100i64 + (fixture.base_id % 50i64)
+    let owner_id = admin_id + 1i64
+    let other_teacher_id = admin_id + 2i64
+    let student1_id = admin_id + 3i64
+    let student2_id = admin_id + 4i64
+
+    let store = lms.courses.CourseStore.new(1i64)
+    let vtime = fixture.init_now
+    let ui_state = lms.ui.courses.CourseUiState.with_store(
+        .Admin,
+        admin_id,
+        move store,
+        vtime,
+    )
+    ui_state.locale = fixture.locale_enum
+    ui_state.motion = fixture.motion_enum
+
+    let scene = ui.Scene.open<lms.ui.courses.CourseUiMsg>(256u64, fixture.viewport_wf, fixture.viewport_hf)
+    scene.set_pixel_scale(fixture.scale_f32)
+    lms.ui.courses.sync_motion_pref(mut scene, ui_state.motion)
+    let shell = ui.FakeShell {}
+
+    let fav_map: Map<i64, Vec<i64>> = Map.new()
+    fav_map.insert(admin_id, [])
+    fav_map.insert(owner_id, [])
+    fav_map.insert(other_teacher_id, [])
+    fav_map.insert(student1_id, [])
+    fav_map.insert(student2_id, [])
+
+    let oracle = CoursesDstOracle {
+        admin_id,
+        owner_id,
+        other_teacher_id,
+        student1_id,
+        student2_id,
+        expected_category_count: 0u64,
+        expected_course_count: 0u64,
+        expected_section_counts: Map.new(),
+        expected_cacherevs: Map.new(),
+        deleted_category_ids: [],
+        deleted_course_ids: [],
+        deletion_pending_snapshots: Map.new(),
+        expected_group_members: Map.new(),
+        expected_cohort_members: Map.new(),
+        expected_fav_users: move fav_map,
+    }
+
+    let s = CoursesDstState {
+        seed,
+        revision: revision.clone(),
+        fixture,
+        ui: move ui_state,
+        scene: move scene,
+        shell: move shell,
+        oracle,
+        vtime,
+        step: 0u64,
+        delivery_order: 0u64,
+        faults_hit: [],
+        trace: "",
+    }
+    courses_dst_step_scene(mut s)
+    (move s, move rng)
+}
+
+priv fn simulate_courses_inner(seed: i64, revision: str) -> str {
+    let (s, rng) = courses_dst_init_state(seed, revision)
+    s.trace.push(courses_dst_write_header(s))
+
+    let last_snap = CoursesDstSnapshot {
+        cacherev: 0u64,
+        categories: 0u64,
+        cohorts: 0u64,
+        courses: 0u64,
+        groups: 0u64,
+        sections: 0u64,
+        status: "Empty",
+        state_digest: "",
+    }
+    let no_mods = ui.Mods {}
+    let shift_mods = ui.Mods { shift: true }
+
+    // -------------------------------------------------------------------------
+    // Step 1: Empty Guest UI redraw (.Reduced/.Instant) + Category tree A->B->C +
+    //         Cycle rejection (category_cycle_rejected) + Nested visibleold cascade
+    // -------------------------------------------------------------------------
+    courses_dst_advance(mut s, 2i64)
+    let fb1 = courses_dst_current_focus_key(s)
+    let fl1 = courses_checks_all_true()
+
+    // Exercise CourseUiState.new, sync_motion_pref (.Reduced / .Instant), redraw stability
+    let guest_ui = lms.ui.courses.CourseUiState.new(.Guest, 0i64, s.vtime)
+    let guest_scene = ui.Scene.open<lms.ui.courses.CourseUiMsg>(128u64, s.fixture.viewport_wf, s.fixture.viewport_hf)
+    lms.ui.courses.sync_motion_pref(mut guest_scene, .Reduced)
+    let guest_shell = ui.FakeShell {}
+    let _ = guest_scene.step_with(guest_ui, mut guest_shell, ui.OutlineText {}, lms.ui.courses.draw)
+    let g_a11y_1 = guest_scene.a11y_count()
+    lms.ui.courses.sync_motion_pref(mut guest_scene, .Instant)
+    let _ = guest_scene.step_with(guest_ui, mut guest_shell, ui.OutlineText {}, lms.ui.courses.draw)
+    let g_a11y_2 = guest_scene.a11y_count()
+    if g_a11y_1 == 0u64 || g_a11y_1 != g_a11y_2 ||
+        lms.ui.courses.control_visible(guest_scene, lms.ui.courses.KEY_CATEGORY_CREATE) {
+        fl1.role_ui_ok = false
+    }
+
+    // Create Category A (root) via UI click wf_w7_category_create
+    s.ui.pending_category_name = "Faculty ${s.fixture.base_id}"
+    s.ui.pending_category_parent_id = 0i64
+    s.ui.pending_category_description = "<p>Faculty root <script>alert(1)</script></p>"
+    if !courses_dst_click_control(mut s, lms.ui.courses.KEY_CATEGORY_CREATE) {
+        fl1.role_ui_ok = false
+    }
+    let cat_a_id = s.ui.last_created_category_id ?? 0i64
+    if cat_a_id <= 0i64 {
+        fl1.cycles_ok = false
+    } else {
+        s.oracle.expected_category_count += 1u64
+    }
+
+    // Create Category B (child of A) via UI click
+    s.ui.pending_category_name = "Department ${s.fixture.base_id}"
+    s.ui.pending_category_parent_id = cat_a_id
+    s.ui.pending_category_description = "<p>Dept B</p>"
+    if !courses_dst_click_control(mut s, lms.ui.courses.KEY_CATEGORY_CREATE) {
+        fl1.role_ui_ok = false
+    }
+    let cat_b_id = s.ui.last_created_category_id ?? 0i64
+    if cat_b_id <= 0i64 {
+        fl1.cycles_ok = false
+    } else {
+        s.oracle.expected_category_count += 1u64
+        let upd_b: Result<lms.courses.CourseCategory, lms.courses.CourseError> = try {
+            s.ui.store.update_category(
+                cat_b_id,
+                lms.courses.UpdateCategory {
+                    name: "Department ${s.fixture.base_id}",
+                    idnumber: "DEPT-${s.fixture.base_id}",
+                    description: "<p>Dept B updated <script>bad()</script></p>",
+                    theme: "",
+                },
+                .Admin,
+                s.vtime,
+            )?
+        }
+        match upd_b {
+            .Ok(ub) => {
+                if ub.description_sanitized.contains("<script") || ub.idnumber != "DEPT-${s.fixture.base_id}" {
+                    fl1.cycles_ok = false
+                }
+            }
+            .Err(_) => {
+                fl1.cycles_ok = false
+            }
+        }
+    }
+
+    // Create Category C (child of B) via domain
+    let cat_c_res: Result<lms.courses.CourseCategory, lms.courses.CourseError> = try {
+        s.ui.store.create_category(
+            lms.courses.NewCategory.basic("Program ${s.fixture.base_id}", cat_b_id),
+            .Admin,
+            s.vtime,
+        )?
+    }
+    let cat_c_id = match cat_c_res {
+        .Ok(cc) => {
+            s.oracle.expected_category_count += 1u64
+            cc.id
+        }
+        .Err(_) => {
+            fl1.cycles_ok = false
+            0i64
+        }
+    }
+
+    // Non-Admin category creation denied
+    let t_cat_res: Result<lms.courses.CourseCategory, lms.courses.CourseError> = try {
+        s.ui.store.create_category(lms.courses.NewCategory.basic("Forbidden", 0i64), .Teacher, s.vtime)?
+    }
+    if t_cat_res != .Err(lms.courses.CourseError.AccessDenied) {
+        fl1.role_ui_ok = false
+    }
+
+    // Cycle probes: move_category(A, A), move_category(A, C), delete_category(A, Some(C))
+    let cyc_self: Result<lms.courses.CourseCategory, lms.courses.CourseError> = try {
+        s.ui.store.move_category(cat_a_id, cat_a_id, .Admin, s.vtime)?
+    }
+    let cyc_desc: Result<lms.courses.CourseCategory, lms.courses.CourseError> = try {
+        s.ui.store.move_category(cat_a_id, cat_c_id, .Admin, s.vtime)?
+    }
+    let cyc_del: Result<(), lms.courses.CourseError> = try {
+        s.ui.store.delete_category(cat_a_id, .Some(cat_c_id), .Admin, s.vtime)?
+    }
+    if cyc_self != .Err(lms.courses.CourseError.CycleDetected) ||
+        cyc_desc != .Err(lms.courses.CourseError.CycleDetected) ||
+        cyc_del != .Err(lms.courses.CourseError.CycleDetected) {
+        fl1.cycles_ok = false
+    }
+
+    // Nested visibleold cascade: hide B -> hide A -> show A (B stays hidden!) -> show B (C restored!)
+    let vo_res: Result<(), lms.courses.CourseError> = try {
+        let b1 = s.ui.store.set_category_visibility(cat_b_id, false, .Admin, s.vtime)?
+        if b1.visible || b1.visibleold {
+            fl1.vis_fav_ok = false
+        }
+        if s.ui.store.get_category(cat_c_id) is .Some(c1) {
+            if c1.visible || !c1.visibleold {
+                fl1.vis_fav_ok = false
+            }
+        } else {
+            fl1.vis_fav_ok = false
+        }
+        let a1 = s.ui.store.set_category_visibility(cat_a_id, false, .Admin, s.vtime)?
+        if a1.visible || a1.visibleold {
+            fl1.vis_fav_ok = false
+        }
+        if s.ui.store.get_category(cat_b_id) is .Some(b2) {
+            if b2.visible || b2.visibleold {
+                fl1.vis_fav_ok = false
+            }
+        }
+        let a2 = s.ui.store.set_category_visibility(cat_a_id, true, .Admin, s.vtime)?
+        if !a2.visible || !a2.visibleold {
+            fl1.vis_fav_ok = false
+        }
+        // B must stay hidden after showing A; C must still stay hidden with visibleold=true
+        if s.ui.store.get_category(cat_b_id) is .Some(b3) {
+            if b3.visible || b3.visibleold {
+                fl1.vis_fav_ok = false
+            }
+        }
+        if s.ui.store.get_category(cat_c_id) is .Some(c3) {
+            if c3.visible || !c3.visibleold {
+                fl1.vis_fav_ok = false
+            }
+        }
+        // Showing B restores B and C
+        let b4 = s.ui.store.set_category_visibility(cat_b_id, true, .Admin, s.vtime)?
+        if !b4.visible || !b4.visibleold {
+            fl1.vis_fav_ok = false
+        }
+        if s.ui.store.get_category(cat_c_id) is .Some(c4) {
+            if !c4.visible || !c4.visibleold {
+                fl1.vis_fav_ok = false
+            }
+        }
+    }
+    if !vo_res.is_ok() {
+        fl1.vis_fav_ok = false
+    }
+
+    s.ui.active_category_id = .Some(cat_b_id)
+    courses_dst_sync_and_step(mut s)
+    courses_dst_record_fault(mut s, "category_cycle_rejected")
+    let inp1 = courses_dst_step_input(lms.ui.courses.KEY_CATEGORY_CREATE, "CategoryCycleAndVisibleOld", lms.ui_model.role_name(s.ui.role))
+    let (ok1, snap1, div1, exp1, obs1) = courses_dst_finish_step(
+        mut s, 0u64, "category_cycle_and_visibleold", lms.ui.courses.KEY_CATEGORY_CREATE, "pointer",
+        inp1, "category_cycle_rejected", fb1, "cycle_rejected_visibleold_cascade_ok", fl1,
+    )
+    last_snap = snap1
+    if !ok1 {
+        return courses_dst_fail_trace(mut s, last_snap, div1, exp1, obs1)
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 2: Cohorts (System, Category, CohortInvalidContext probe) +
+    //         delete_category(C, Some(B)) with cohort transfer (0 orphans)
+    // -------------------------------------------------------------------------
+    courses_dst_advance(mut s, 2i64)
+    let fb2 = courses_dst_current_focus_key(s)
+    let fl2 = courses_checks_all_true()
+
+    // Create System cohort via UI wf_w7_cohort_assign with student1_id
+    s.ui.pending_cohort_name = "Global Cohort ${s.fixture.base_id}"
+    s.ui.pending_cohort_idnumber = "SYS-COH-${s.fixture.base_id}"
+    s.ui.pending_cohort_context_level = lms.auth.ContextLevel.System
+    s.ui.pending_cohort_context_id = lms.auth.SYSTEM_CONTEXT_ID
+    s.ui.pending_cohort_member_user_id = s.oracle.student1_id
+    if !courses_dst_click_control(mut s, lms.ui.courses.KEY_COHORT_ASSIGN) {
+        fl2.role_ui_ok = false
+    }
+    let sys_coh_id = s.ui.last_created_cohort_id ?? 0i64
+    if sys_coh_id <= 0i64 {
+        fl2.membership_ok = false
+    } else {
+        courses_dst_oracle_add_cohort_member(mut s.oracle, sys_coh_id, s.oracle.student1_id)
+    }
+
+    // Probe CohortInvalidContext (Course context) via UI wf_w7_cohort_assign & domain
+    let prev_chb = s.ui.cohort_context_blocked_count
+    s.ui.pending_cohort_name = "Invalid Course Cohort"
+    s.ui.pending_cohort_idnumber = "BAD-COH-${s.fixture.base_id}"
+    s.ui.pending_cohort_context_level = lms.auth.ContextLevel.Course
+    s.ui.pending_cohort_context_id = 999i64
+    s.ui.pending_cohort_member_user_id = 0i64
+    if !courses_dst_click_control(mut s, lms.ui.courses.KEY_COHORT_ASSIGN) {
+        fl2.role_ui_ok = false
+    }
+    if s.ui.last_error != "cohort_invalid_context" || s.ui.cohort_context_blocked_count != prev_chb + 1u64 {
+        fl2.membership_ok = false
+    }
+    let bad_coh_u: Result<lms.courses.Cohort, lms.courses.CourseError> = try {
+        s.ui.store.create_cohort(
+            lms.courses.NewCohort {
+                context_level: lms.auth.ContextLevel.User,
+                context_id: s.oracle.student1_id,
+                name: "User Cohort",
+                idnumber: "BAD-U-${s.fixture.base_id}",
+                description: "",
+                visible: true,
+            },
+            .Admin,
+            s.vtime,
+        )?
+    }
+    if bad_coh_u != .Err(lms.courses.CourseError.CohortInvalidContext) {
+        fl2.membership_ok = false
+    }
+
+    // Create Category cohort in C, add student2_id twice (idempotent uniqueness), then delete C -> transfer to B
+    let cat_coh_res: Result<lms.courses.Cohort, lms.courses.CourseError> = try {
+        s.ui.store.create_cohort(
+            lms.courses.NewCohort {
+                context_level: lms.auth.ContextLevel.Category,
+                context_id: cat_c_id,
+                name: "Program Cohort ${s.fixture.base_id}",
+                idnumber: "CAT-COH-${s.fixture.base_id}",
+                description: "<p>Cat cohort</p>",
+                visible: true,
+            },
+            .Admin,
+            s.vtime,
+        )?
+    }
+    let cat_coh_id = match cat_coh_res {
+        .Ok(coh) => {
+            let m1: Result<lms.courses.CohortMember, lms.courses.CourseError> = try {
+                s.ui.store.add_cohort_member(coh.id, s.oracle.student2_id, .Admin, s.vtime)?
+            }
+            let m2: Result<lms.courses.CohortMember, lms.courses.CourseError> = try {
+                s.ui.store.add_cohort_member(coh.id, s.oracle.student2_id, .Admin, s.vtime)?
+            }
+            if !m1.is_ok() || !m2.is_ok() {
+                fl2.membership_ok = false
+            } else {
+                courses_dst_oracle_add_cohort_member(mut s.oracle, coh.id, s.oracle.student2_id)
+            }
+            coh.id
+        }
+        .Err(_) => {
+            fl2.membership_ok = false
+            0i64
+        }
+    }
+
+    // delete_category(C, None) fails with CategoryNotEmpty because C holds cat_coh_id
+    let del_empty_err: Result<(), lms.courses.CourseError> = try {
+        s.ui.store.delete_category(cat_c_id, .None, .Admin, s.vtime)?
+    }
+    if del_empty_err != .Err(lms.courses.CourseError.CategoryNotEmpty) {
+        fl2.orphans_ok = false
+    }
+
+    // delete_category(C, Some(B)) transfers cohort to B and leaves 0 orphans
+    let del_xfer: Result<(), lms.courses.CourseError> = try {
+        s.ui.store.delete_category(cat_c_id, .Some(cat_b_id), .Admin, s.vtime)?
+    }
+    if !del_xfer.is_ok() {
+        fl2.orphans_ok = false
+    } else {
+        s.oracle.expected_category_count -= 1u64
+        s.oracle.deleted_category_ids.push(cat_c_id)
+        if s.ui.store.get_cohort(cat_coh_id) is .Some(moved_coh) {
+            if moved_coh.context_id != cat_b_id {
+                fl2.orphans_ok = false
+            }
+        } else {
+            fl2.orphans_ok = false
+        }
+    }
+
+    // Exercise remove_cohort_member and delete_cohort on a temporary cohort (0 orphans)
+    let tmp_coh_res: Result<(), lms.courses.CourseError> = try {
+        let coh_tmp = s.ui.store.create_cohort(
+            lms.courses.NewCohort {
+                context_level: lms.auth.ContextLevel.System,
+                context_id: lms.auth.SYSTEM_CONTEXT_ID,
+                name: "Temp Cohort ${s.fixture.base_id}",
+                idnumber: "TMP-COH-${s.fixture.base_id}",
+                description: "",
+                visible: true,
+            },
+            .Admin,
+            s.vtime,
+        )?
+        let _ = s.ui.store.add_cohort_member(coh_tmp.id, s.oracle.student1_id, .Admin, s.vtime)?
+        let _ = s.ui.store.add_cohort_member(coh_tmp.id, s.oracle.student2_id, .Admin, s.vtime)?
+        let removed_m = s.ui.store.remove_cohort_member(coh_tmp.id, s.oracle.student2_id, .Admin)?
+        if !removed_m || s.ui.store.list_cohort_members(coh_tmp.id).len() != 1u64 {
+            fl2.membership_ok = false
+        }
+        s.ui.store.delete_cohort(coh_tmp.id, .Admin)?
+        if s.ui.store.get_cohort(coh_tmp.id).is_some() || !s.ui.store.list_cohort_members(coh_tmp.id).is_empty() {
+            fl2.orphans_ok = false
+        }
+    }
+    if !tmp_coh_res.is_ok() {
+        fl2.orphans_ok = false
+    }
+
+    s.ui.pending_cohort_context_level = lms.auth.ContextLevel.System
+    s.ui.pending_cohort_context_id = lms.auth.SYSTEM_CONTEXT_ID
+    courses_dst_sync_and_step(mut s)
+    let inp2 = courses_dst_step_input(lms.ui.courses.KEY_COHORT_ASSIGN, "CohortInvalidContextAndCatDelete", lms.ui_model.role_name(s.ui.role))
+    let (ok2, snap2, div2, exp2, obs2) = courses_dst_finish_step(
+        mut s, 0u64, "cohort_invalid_context_and_category_delete", lms.ui.courses.KEY_COHORT_ASSIGN, "pointer",
+        inp2, "none", fb2, "cohort_transferred_zero_orphans", fl2,
+    )
+    last_snap = snap2
+    if !ok2 {
+        return courses_dst_fail_trace(mut s, last_snap, div2, exp2, obs2)
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 3: Create 4 courses covering all 4 CourseFormats + validate CourseFormatOptions
+    // -------------------------------------------------------------------------
+    courses_dst_advance(mut s, 2i64)
+    let fb3 = courses_dst_current_focus_key(s)
+    let fl3 = courses_checks_all_true()
+
+    // Course 1 (Topics, 4 sections: 0..4) via UI click wf_w7_course_create
+    s.ui.active_category_id = .Some(cat_b_id)
+    s.ui.pending_course_fullname = "Algorithms ${s.fixture.base_id}"
+    s.ui.pending_course_shortname = "ALG-${s.fixture.base_id}"
+    s.ui.pending_course_summary = "<p>Intro <script>alert(7)</script> course</p>"
+    s.ui.pending_course_format = lms.courses.CourseFormat.Topics
+    s.ui.pending_course_owner_id = s.oracle.owner_id
+    s.ui.pending_course_sections = 4u64
+    if !courses_dst_click_control(mut s, lms.ui.courses.KEY_COURSE_CREATE) {
+        fl3.role_ui_ok = false
+    }
+    let course1_id = s.ui.active_course_id ?? 0i64
+    if course1_id <= 0i64 {
+        fl3.sections_ok = false
+    } else {
+        s.oracle.expected_course_count += 1u64
+        s.oracle.expected_section_counts.insert(course1_id, 5u64)
+        s.oracle.expected_cacherevs.insert(course1_id, 1u64)
+    }
+
+    // Create Courses 2 (Weeks), 3 (Social), 4 (SingleActivity)
+    let c2_in = lms.courses.NewCourse.basic(cat_b_id, s.oracle.owner_id, "Weekly Seminar ${s.fixture.base_id}", "WKS-${s.fixture.base_id}")
+    let c2_spec = lms.courses.NewCourse {
+        category_id: c2_in.category_id,
+        owner_id: c2_in.owner_id,
+        fullname: c2_in.fullname,
+        shortname: c2_in.shortname,
+        idnumber: "ID-WKS-${s.fixture.base_id}",
+        summary: "<p>Weeks summary</p>",
+        format: lms.courses.CourseFormat.Weeks,
+        num_sections: 3u64,
+        startdate: s.vtime,
+        enddate: s.vtime + 86400i64,
+        visible: true,
+        showgrades: true,
+        newsitems: 5i64,
+        downloadcontent: false,
+        groupmode: lms.courses.GroupMode.SeparateGroups,
+        groupmodeforce: false,
+        defaultgroupingid: 0i64,
+        lang: "en",
+        theme: "",
+        enablecompletion: true,
+        originalcourseid: 0i64,
+    }
+    let c3_in = lms.courses.NewCourse.basic(cat_a_id, s.oracle.owner_id, "Social Forum ${s.fixture.base_id}", "SOC-${s.fixture.base_id}")
+    let c3_spec = lms.courses.NewCourse {
+        category_id: c3_in.category_id,
+        owner_id: c3_in.owner_id,
+        fullname: c3_in.fullname,
+        shortname: c3_in.shortname,
+        idnumber: "",
+        summary: "<p>Social summary</p>",
+        format: lms.courses.CourseFormat.Social,
+        num_sections: 1u64,
+        startdate: 0i64,
+        enddate: 0i64,
+        visible: true,
+        showgrades: false,
+        newsitems: 0i64,
+        downloadcontent: false,
+        groupmode: lms.courses.GroupMode.NoGroups,
+        groupmodeforce: false,
+        defaultgroupingid: 0i64,
+        lang: "",
+        theme: "",
+        enablecompletion: false,
+        originalcourseid: 0i64,
+    }
+    let c4_in = lms.courses.NewCourse.basic(cat_b_id, s.oracle.owner_id, "Single Quiz ${s.fixture.base_id}", "SGL-${s.fixture.base_id}")
+    let c4_spec = lms.courses.NewCourse {
+        category_id: c4_in.category_id,
+        owner_id: c4_in.owner_id,
+        fullname: c4_in.fullname,
+        shortname: c4_in.shortname,
+        idnumber: "",
+        summary: "<p>Single activity</p>",
+        format: lms.courses.CourseFormat.SingleActivity,
+        num_sections: 1u64,
+        startdate: 0i64,
+        enddate: 0i64,
+        visible: true,
+        showgrades: true,
+        newsitems: 1i64,
+        downloadcontent: false,
+        groupmode: lms.courses.GroupMode.VisibleGroups,
+        groupmodeforce: false,
+        defaultgroupingid: 0i64,
+        lang: "",
+        theme: "",
+        enablecompletion: false,
+        originalcourseid: 0i64,
+    }
+
+    let c2_res: Result<lms.courses.Course, lms.courses.CourseError> = try { s.ui.store.create_course(c2_spec, .Admin, s.vtime)? }
+    let c3_res: Result<lms.courses.Course, lms.courses.CourseError> = try { s.ui.store.create_course(c3_spec, .Admin, s.vtime)? }
+    let c4_res: Result<lms.courses.Course, lms.courses.CourseError> = try { s.ui.store.create_course(c4_spec, .Admin, s.vtime)? }
+    let course2_id = match c2_res {
+        .Ok(c) => {
+            s.oracle.expected_course_count += 1u64
+            s.oracle.expected_section_counts.insert(c.id, 4u64)
+            s.oracle.expected_cacherevs.insert(c.id, 1u64)
+            c.id
+        }
+        .Err(_) => { fl3.sections_ok = false; 0i64 }
+    }
+    let course3_id = match c3_res {
+        .Ok(c) => {
+            s.oracle.expected_course_count += 1u64
+            s.oracle.expected_section_counts.insert(c.id, 2u64)
+            s.oracle.expected_cacherevs.insert(c.id, 1u64)
+            c.id
+        }
+        .Err(_) => { fl3.sections_ok = false; 0i64 }
+    }
+    let course4_id = match c4_res {
+        .Ok(c) => {
+            s.oracle.expected_course_count += 1u64
+            s.oracle.expected_section_counts.insert(c.id, 2u64)
+            s.oracle.expected_cacherevs.insert(c.id, 1u64)
+            c.id
+        }
+        .Err(_) => { fl3.sections_ok = false; 0i64 }
+    }
+
+    // Validate CourseFormatOptions across all 4 formats (+ negative InvalidFormatOption probes)
+    let c1_secs_init = s.ui.store.list_sections(course1_id)
+    let c1_sec2_id = if c1_secs_init.len() > 2u64 { c1_secs_init[2].id } else { 0i64 }
+    let fo_res: Result<(), lms.courses.CourseError> = try {
+        let _ = s.ui.store.set_format_option(course1_id, .Topics, 0i64, "hiddensections", "1", s.oracle.owner_id, .Teacher, s.vtime)?
+        let _ = s.ui.store.set_format_option(course1_id, .Topics, c1_sec2_id, "coursedisplay", "1", s.oracle.owner_id, .Teacher, s.vtime)?
+        let _ = s.ui.store.set_format_option(course2_id, .Weeks, 0i64, "automaticenddate", "1", s.oracle.owner_id, .Teacher, s.vtime)?
+        let _ = s.ui.store.set_format_option(course3_id, .Social, 0i64, "numdiscussions", "12", s.oracle.owner_id, .Teacher, s.vtime)?
+        let _ = s.ui.store.set_format_option(course4_id, .SingleActivity, 0i64, "activitytype", "quiz", s.oracle.owner_id, .Teacher, s.vtime)?
+    }
+    if !fo_res.is_ok() {
+        fl3.sections_ok = false
+    } else {
+        s.oracle.expected_cacherevs.insert(course1_id, 3u64)
+        s.oracle.expected_cacherevs.insert(course2_id, 2u64)
+        s.oracle.expected_cacherevs.insert(course3_id, 2u64)
+        s.oracle.expected_cacherevs.insert(course4_id, 2u64)
+    }
+
+    // Verify get_format_option reads back saved options accurately
+    if s.ui.store.get_format_option(course1_id, .Topics, 0i64, "hiddensections") is .Some(opt1) {
+        if opt1.value != "1" {
+            fl3.sections_ok = false
+        }
+    } else {
+        fl3.sections_ok = false
+    }
+    if s.ui.store.get_format_option(course4_id, .SingleActivity, 0i64, "activitytype") is .Some(opt4) {
+        if opt4.value != "quiz" {
+            fl3.sections_ok = false
+        }
+    } else {
+        fl3.sections_ok = false
+    }
+
+    // Move Course 3 from Category A to Category B and verify category_id + cacherev + coursecount
+    let mv_c3: Result<lms.courses.Course, lms.courses.CourseError> = try {
+        s.ui.store.move_course_to_category(course3_id, cat_b_id, .Admin, s.vtime)?
+    }
+    match mv_c3 {
+        .Ok(moved3) => {
+            if moved3.category_id != cat_b_id {
+                fl3.cycles_ok = false
+            }
+            s.oracle.expected_cacherevs.insert(course3_id, moved3.cacherev)
+        }
+        .Err(_) => {
+            fl3.cycles_ok = false
+        }
+    }
+
+    let bad_fo1: Result<lms.courses.CourseFormatOption, lms.courses.CourseError> = try {
+        s.ui.store.set_format_option(course1_id, .Topics, 0i64, "numdiscussions", "5", s.oracle.owner_id, .Teacher, s.vtime)?
+    }
+    let bad_fo2: Result<lms.courses.CourseFormatOption, lms.courses.CourseError> = try {
+        s.ui.store.set_format_option(course3_id, .Social, 0i64, "numdiscussions", "0", s.oracle.owner_id, .Teacher, s.vtime)?
+    }
+    let bad_fo3: Result<lms.courses.CourseFormatOption, lms.courses.CourseError> = try {
+        s.ui.store.set_format_option(course4_id, .SingleActivity, 0i64, "activitytype", "Bad Quiz!", s.oracle.owner_id, .Teacher, s.vtime)?
+    }
+    if bad_fo1 != .Err(lms.courses.CourseError.InvalidFormatOption) ||
+        bad_fo2 != .Err(lms.courses.CourseError.InvalidFormatOption) ||
+        bad_fo3 != .Err(lms.courses.CourseError.InvalidFormatOption) {
+        fl3.sections_ok = false
+    }
+
+    courses_dst_sync_and_step(mut s)
+    let inp3 = courses_dst_step_input(lms.ui.courses.KEY_COURSE_CREATE, "CreateCoursesFourFormats", lms.ui_model.role_name(s.ui.role))
+    let (ok3, snap3, div3, exp3, obs3) = courses_dst_finish_step(
+        mut s, 0u64, "create_courses_four_formats", lms.ui.courses.KEY_COURSE_CREATE, "pointer",
+        inp3, "none", fb3, "four_formats_and_options_verified", fl3,
+    )
+    last_snap = snap3
+    if !ok3 {
+        return courses_dst_fail_trace(mut s, last_snap, div3, exp3, obs3)
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 4: CustomFields (all 6 types + customfield_shared + unique_value +
+    //         locked_customfield_rejected)
+    // -------------------------------------------------------------------------
+    courses_dst_advance(mut s, 2i64)
+    let fb4 = courses_dst_current_focus_key(s)
+    let fl4 = courses_checks_all_true()
+
+    // Non-admin schema creation denied
+    let bad_cf_acl: Result<lms.courses.CustomFieldCategory, lms.courses.CourseError> = try {
+        s.ui.store.create_cf_category(
+            lms.courses.NewCustomFieldCategory {
+                name: "Denied",
+                description: "",
+                component: "core_course",
+                area: "course",
+                item_id: 0i64,
+                context_id: lms.auth.SYSTEM_CONTEXT_ID,
+                shared: false,
+            },
+            .Teacher,
+            s.vtime,
+        )?
+    }
+    if bad_cf_acl != .Err(lms.courses.CourseError.AccessDenied) {
+        fl4.role_ui_ok = false
+    }
+
+    let cf_setup: Result<(i64, i64, i64, i64, i64, i64), lms.courses.CourseError> = try {
+        let cf_cat = s.ui.store.create_cf_category(
+            lms.courses.NewCustomFieldCategory {
+                name: "Course Metadata",
+                description: "<p>Meta</p>",
+                component: "core_course",
+                area: "course",
+                item_id: 0i64,
+                context_id: lms.auth.SYSTEM_CONTEXT_ID,
+                shared: true,
+            },
+            .Admin,
+            s.vtime,
+        )?
+        // Shared link deduplicated and readable via list_cf_shared
+        let sh1 = s.ui.store.share_cf_category(cf_cat.id, "core_course", "course", 0i64, .Admin, s.vtime)?
+        let sh2 = s.ui.store.share_cf_category(cf_cat.id, "core_course", "course", 0i64, .Admin, s.vtime)?
+        let shared_list = s.ui.store.list_cf_shared(cf_cat.id)
+        if sh1.id != sh2.id || s.ui.store.cf_shared_count() != 1u64 || shared_list.len() != 1u64 {
+            fl4.role_ui_ok = false
+        }
+        let f_chk = s.ui.store.create_cf_field(
+            lms.courses.NewCustomFieldDef {
+                category_id: cf_cat.id,
+                shortname: "accredited",
+                name: "Accredited",
+                field_type: .Checkbox,
+                description: "",
+                required: true,
+                unique_value: false,
+                locked: false,
+                min_num: .None,
+                max_num: .None,
+                options: [],
+            },
+            .Admin,
+            s.vtime,
+        )?
+        let f_date = s.ui.store.create_cf_field(
+            lms.courses.NewCustomFieldDef {
+                category_id: cf_cat.id,
+                shortname: "examdate",
+                name: "Exam Date",
+                field_type: .Date,
+                description: "",
+                required: false,
+                unique_value: false,
+                locked: false,
+                min_num: .None,
+                max_num: .None,
+                options: [],
+            },
+            .Admin,
+            s.vtime,
+        )?
+        let f_num = s.ui.store.create_cf_field(
+            lms.courses.NewCustomFieldDef {
+                category_id: cf_cat.id,
+                shortname: "credits",
+                name: "Credits",
+                field_type: .Number,
+                description: "",
+                required: true,
+                unique_value: false,
+                locked: false,
+                min_num: .Some(1i64),
+                max_num: .Some(30i64),
+                options: [],
+            },
+            .Admin,
+            s.vtime,
+        )?
+        let f_sel = s.ui.store.create_cf_field(
+            lms.courses.NewCustomFieldDef {
+                category_id: cf_cat.id,
+                shortname: "level",
+                name: "Level",
+                field_type: .Select,
+                description: "",
+                required: true,
+                unique_value: false,
+                locked: false,
+                min_num: .None,
+                max_num: .None,
+                options: ["Intro", "Intermediate", "Advanced"],
+            },
+            .Admin,
+            s.vtime,
+        )?
+        let f_txt = s.ui.store.create_cf_field(
+            lms.courses.NewCustomFieldDef {
+                category_id: cf_cat.id,
+                shortname: "code",
+                name: "Course Code",
+                field_type: .Text,
+                description: "",
+                required: true,
+                unique_value: true,
+                locked: false,
+                min_num: .None,
+                max_num: .None,
+                options: [],
+            },
+            .Admin,
+            s.vtime,
+        )?
+        let f_area = s.ui.store.create_cf_field(
+            lms.courses.NewCustomFieldDef {
+                category_id: cf_cat.id,
+                shortname: "auditnote",
+                name: "Audit Note",
+                field_type: .Textarea,
+                description: "",
+                required: false,
+                unique_value: false,
+                locked: true,
+                min_num: .None,
+                max_num: .None,
+                options: [],
+            },
+            .Admin,
+            s.vtime,
+        )?
+
+        let _ = s.ui.store.set_cf_value(course1_id, f_chk.id, "1", s.oracle.owner_id, .Teacher, s.vtime)?
+        let _ = s.ui.store.set_cf_value(course1_id, f_date.id, "${s.vtime + 3600i64}", s.oracle.owner_id, .Teacher, s.vtime)?
+        let _ = s.ui.store.set_cf_value(course1_id, f_num.id, "6", s.oracle.owner_id, .Teacher, s.vtime)?
+        let _ = s.ui.store.set_cf_value(course1_id, f_sel.id, "Advanced", s.oracle.owner_id, .Teacher, s.vtime)?
+        let _ = s.ui.store.set_cf_value(course1_id, f_txt.id, "CS-${s.fixture.base_id}", s.oracle.owner_id, .Teacher, s.vtime)?
+        let _ = s.ui.store.set_cf_value(course1_id, f_area.id, "<p>Verified</p><script>bad()</script>", s.oracle.admin_id, .Admin, s.vtime)?
+        (f_chk.id, f_date.id, f_num.id, f_sel.id, f_txt.id, f_area.id)
+    }
+    let (f_chk_id, _, f_num_id, f_sel_id, f_txt_id, f_area_id) = match cf_setup {
+        .Ok(ids) => ids,
+        .Err(_) => {
+            fl4.role_ui_ok = false
+            (0i64, 0i64, 0i64, 0i64, 0i64, 0i64)
+        }
+    }
+
+    // Verify get_cf_value reads back typed & sanitized customfield values
+    if s.ui.store.get_cf_value(course1_id, f_num_id) is .Some(cf_num_val) {
+        if cf_num_val.value != "6" || cf_num_val.intvalue != .Some(6i64) {
+            fl4.role_ui_ok = false
+        }
+    } else {
+        fl4.role_ui_ok = false
+    }
+    if s.ui.store.get_cf_value(course1_id, f_area_id) is .Some(cf_area_val) {
+        if cf_area_val.value.contains("<script") {
+            fl4.role_ui_ok = false
+        }
+    } else {
+        fl4.role_ui_ok = false
+    }
+
+    // Negative customfield checks: invalid checkbox/number/select, duplicate unique_value, locked field by non-Admin
+    let bad_chk: Result<lms.courses.CustomFieldData, lms.courses.CourseError> = try {
+        s.ui.store.set_cf_value(course2_id, f_chk_id, "0", s.oracle.owner_id, .Teacher, s.vtime)?
+    }
+    let bad_num: Result<lms.courses.CustomFieldData, lms.courses.CourseError> = try {
+        s.ui.store.set_cf_value(course2_id, f_num_id, "99", s.oracle.owner_id, .Teacher, s.vtime)?
+    }
+    let bad_sel: Result<lms.courses.CustomFieldData, lms.courses.CourseError> = try {
+        s.ui.store.set_cf_value(course2_id, f_sel_id, "Nonexistent", s.oracle.owner_id, .Teacher, s.vtime)?
+    }
+    let dup_txt: Result<lms.courses.CustomFieldData, lms.courses.CourseError> = try {
+        s.ui.store.set_cf_value(course2_id, f_txt_id, "CS-${s.fixture.base_id}", s.oracle.owner_id, .Teacher, s.vtime)?
+    }
+    let locked_err: Result<lms.courses.CustomFieldData, lms.courses.CourseError> = try {
+        s.ui.store.set_cf_value(course1_id, f_area_id, "Teacher hijack", s.oracle.owner_id, .Teacher, s.vtime)?
+    }
+    if bad_chk != .Err(lms.courses.CourseError.InvalidCustomFieldValue) ||
+        bad_num != .Err(lms.courses.CourseError.InvalidCustomFieldValue) ||
+        bad_sel != .Err(lms.courses.CourseError.InvalidCustomFieldValue) ||
+        dup_txt != .Err(lms.courses.CourseError.DuplicateValue) ||
+        locked_err != .Err(lms.courses.CourseError.CustomFieldLocked) {
+        fl4.role_ui_ok = false
+    }
+
+    courses_dst_record_fault(mut s, "locked_customfield_rejected")
+    let inp4 = courses_dst_step_input(lms.ui.courses.KEY_COURSE_SAVE, "CustomFieldsSixTypesAndLocked", lms.ui_model.role_name(s.ui.role))
+    let (ok4, snap4, div4, exp4, obs4) = courses_dst_finish_step(
+        mut s, 0u64, "customfields_six_types_and_locked", lms.ui.courses.KEY_COURSE_SAVE, "api",
+        inp4, "locked_customfield_rejected", fb4, "six_cf_types_shared_unique_locked_ok", fl4,
+    )
+    last_snap = snap4
+    if !ok4 {
+        return courses_dst_fail_trace(mut s, last_snap, div4, exp4, obs4)
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 5: Section 0 move blocked (section_zero_move_blocked) + marker tracking +
+    //         move_section + stale_section_move_rejected
+    // -------------------------------------------------------------------------
+    courses_dst_advance(mut s, 2i64)
+    let fb5 = courses_dst_current_focus_key(s)
+    let fl5 = courses_checks_all_true()
+
+    s.ui.set_actor(.Teacher, s.oracle.owner_id)
+    s.ui.select_course(.Some(course1_id))
+    // Mark section 2 on Course 1
+    let mk_res: Result<lms.courses.Course, lms.courses.CourseError> = try {
+        s.ui.store.set_course_marker(course1_id, 2i64, s.oracle.owner_id, .Teacher, s.vtime)?
+    }
+    if !mk_res.is_ok() {
+        fl5.sections_ok = false
+    } else {
+        let cur_r = s.oracle.expected_cacherevs.lookup(course1_id) ?? 0u64
+        s.oracle.expected_cacherevs.insert(course1_id, cur_r + 1u64)
+    }
+    courses_dst_sync_and_step(mut s)
+
+    // Probe section_zero_move_blocked: section 0 selected -> wf_w7_section_move hidden, on(.SectionMove) & domain reject
+    let c1_secs = s.ui.store.list_sections(course1_id)
+    let sec0_id = c1_secs[0].id
+    let sec1_id = c1_secs[1].id
+    let sec2_id = c1_secs[2].id
+    s.ui.select_section(.Some(sec0_id))
+    s.scene.invalidate()
+    courses_dst_step_scene(mut s)
+    let prev_sz = s.ui.section_zero_blocked_count
+    if lms.ui.courses.control_visible(s.scene, lms.ui.courses.KEY_SECTION_MOVE) {
+        fl5.role_ui_ok = false
+    }
+    courses_dst_dispatch_on(mut s, .SectionMove)
+    if s.ui.last_error != "section_zero_immutable" || s.ui.section_zero_blocked_count != prev_sz + 1u64 {
+        fl5.sections_ok = false
+    }
+    let dom_sz_m1: Result<Vec<lms.courses.CourseSection>, lms.courses.CourseError> = try {
+        s.ui.store.move_section(course1_id, sec0_id, 1i64, s.ui.course_cacherev, s.oracle.owner_id, .Teacher, s.vtime)?
+    }
+    let dom_sz_m2: Result<Vec<lms.courses.CourseSection>, lms.courses.CourseError> = try {
+        s.ui.store.move_section(course1_id, sec1_id, 0i64, s.ui.course_cacherev, s.oracle.owner_id, .Teacher, s.vtime)?
+    }
+    if dom_sz_m1 != .Err(lms.courses.CourseError.SectionZeroImmutable) ||
+        dom_sz_m2 != .Err(lms.courses.CourseError.SectionZeroImmutable) {
+        fl5.sections_ok = false
+    }
+
+    // Exercise set_section_visibility on section 1 (hide then restore) and update cacherev
+    let sv_res: Result<(), lms.courses.CourseError> = try {
+        let s1_h = s.ui.store.set_section_visibility(course1_id, sec1_id, false, s.oracle.owner_id, .Teacher, s.vtime)?
+        if s1_h.visible {
+            fl5.sections_ok = false
+        }
+        let s1_v = s.ui.store.set_section_visibility(course1_id, sec1_id, true, s.oracle.owner_id, .Teacher, s.vtime)?
+        if !s1_v.visible {
+            fl5.sections_ok = false
+        }
+    }
+    if !sv_res.is_ok() {
+        fl5.sections_ok = false
+    } else {
+        let cur_r2 = s.oracle.expected_cacherevs.lookup(course1_id) ?? 0u64
+        s.oracle.expected_cacherevs.insert(course1_id, cur_r2 + 2u64)
+    }
+    courses_dst_sync_and_step(mut s)
+
+    // Select marked section 2, move it to position 3 via UI click wf_w7_section_move
+    let stale_rev = s.ui.course_cacherev
+    s.ui.select_section(.Some(sec2_id))
+    s.ui.pending_section_target_pos = 3i64
+    s.ui.pending_expected_rev = stale_rev
+    s.scene.invalidate()
+    courses_dst_step_scene(mut s)
+    if !courses_dst_click_control(mut s, lms.ui.courses.KEY_SECTION_MOVE) {
+        fl5.role_ui_ok = false
+    }
+    if s.ui.selected_section_num != 3u64 || !s.ui.last_error.is_empty() {
+        fl5.sections_ok = false
+    } else {
+        s.oracle.expected_cacherevs.insert(course1_id, stale_rev + 1u64)
+    }
+    // Verify course.marker tracked section 2 to position 3
+    if s.ui.store.get_course(course1_id) is .Some(mc) {
+        if mc.marker != 3i64 {
+            fl5.sections_ok = false
+        }
+    }
+
+    // Stale move attempt with outdated stale_rev -> rejected with StaleRevision
+    let prev_sr = s.ui.stale_revision_count
+    s.ui.pending_section_target_pos = 1i64
+    s.ui.pending_expected_rev = stale_rev
+    if !courses_dst_click_control(mut s, lms.ui.courses.KEY_SECTION_MOVE) {
+        fl5.role_ui_ok = false
+    }
+    if s.ui.last_error != "stale_revision" || s.ui.stale_revision_count != prev_sr + 1u64 {
+        fl5.sections_ok = false
+    }
+    let stale_del: Result<Vec<lms.courses.CourseSection>, lms.courses.CourseError> = try {
+        s.ui.store.delete_section(course1_id, sec2_id, stale_rev, s.oracle.owner_id, .Teacher, s.vtime)?
+    }
+    if stale_del != .Err(lms.courses.CourseError.StaleRevision) {
+        fl5.sections_ok = false
+    }
+
+    courses_dst_record_fault(mut s, "stale_section_move_rejected")
+    let inp5 = courses_dst_step_input(lms.ui.courses.KEY_SECTION_MOVE, "SectionMoveAndStaleReject", lms.ui_model.role_name(s.ui.role))
+    let (ok5, snap5, div5, exp5, obs5) = courses_dst_finish_step(
+        mut s, 1u64, "section_zero_move_and_stale_move_rejected", lms.ui.courses.KEY_SECTION_MOVE, "pointer",
+        inp5, "stale_section_move_rejected", fb5, "marker_tracked_and_stale_move_rejected", fl5,
+    )
+    last_snap = snap5
+    if !ok5 {
+        return courses_dst_fail_trace(mut s, last_snap, div5, exp5, obs5)
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 6: Section 0 delete blocked (section_zero_delete_blocked) +
+    //         delete marked section (resets marker to 0 & cleans section format options)
+    // -------------------------------------------------------------------------
+    courses_dst_advance(mut s, 2i64)
+    let fb6 = courses_dst_current_focus_key(s)
+    let fl6 = courses_checks_all_true()
+
+    s.ui.select_section(.Some(sec0_id))
+    s.scene.invalidate()
+    courses_dst_step_scene(mut s)
+    let prev_sz2 = s.ui.section_zero_blocked_count
+    if lms.ui.courses.control_visible(s.scene, lms.ui.courses.KEY_SECTION_DELETE) {
+        fl6.role_ui_ok = false
+    }
+    courses_dst_dispatch_on(mut s, .SectionDelete)
+    if s.ui.last_error != "section_zero_immutable" || s.ui.section_zero_blocked_count != prev_sz2 + 1u64 {
+        fl6.sections_ok = false
+    }
+    let dom_sz_d: Result<Vec<lms.courses.CourseSection>, lms.courses.CourseError> = try {
+        s.ui.store.delete_section(course1_id, sec0_id, s.ui.course_cacherev, s.oracle.owner_id, .Teacher, s.vtime)?
+    }
+    if dom_sz_d != .Err(lms.courses.CourseError.SectionZeroImmutable) {
+        fl6.sections_ok = false
+    }
+
+    // Delete marked section (sec2_id, currently at position 3) via UI click wf_w7_section_delete
+    let rev_before_del = s.ui.course_cacherev
+    s.ui.select_section(.Some(sec2_id))
+    s.ui.pending_expected_rev = rev_before_del
+    s.scene.invalidate()
+    courses_dst_step_scene(mut s)
+    if !courses_dst_click_control(mut s, lms.ui.courses.KEY_SECTION_DELETE) {
+        fl6.role_ui_ok = false
+    }
+    if !s.ui.last_error.is_empty() {
+        fl6.sections_ok = false
+    } else {
+        s.oracle.expected_section_counts.insert(course1_id, 4u64)
+        s.oracle.expected_cacherevs.insert(course1_id, rev_before_del + 1u64)
+    }
+    if s.ui.store.get_course(course1_id) is .Some(mc2) {
+        if mc2.marker != 0i64 {
+            fl6.sections_ok = false
+        }
+    }
+
+    courses_dst_record_fault(mut s, "section_zero_delete_blocked")
+    let inp6 = courses_dst_step_input(lms.ui.courses.KEY_ROOT, "SectionZeroDeleteBlocked", lms.ui_model.role_name(s.ui.role))
+    let (ok6, snap6, div6, exp6, obs6) = courses_dst_finish_step(
+        mut s, 1u64, "section_zero_delete_blocked_and_marked_deleted", lms.ui.courses.KEY_ROOT, "pointer",
+        inp6, "section_zero_delete_blocked", fb6, "sec0_protected_marked_deleted_marker_reset", fl6,
+    )
+    last_snap = snap6
+    if !ok6 {
+        return courses_dst_fail_trace(mut s, last_snap, div6, exp6, obs6)
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 7: Groups, GroupVisibility (All/Members/Own/None), Groupings &
+    //         cross_course_grouping_rejected
+    // -------------------------------------------------------------------------
+    courses_dst_advance(mut s, 2i64)
+    let fb7 = courses_dst_current_focus_key(s)
+    let fl7 = courses_checks_all_true()
+
+    // Create Group 1 on Course 1 + add student1_id via UI click wf_w7_group_manage
+    s.ui.pending_group_name = "Team Alpha ${s.fixture.base_id}"
+    s.ui.pending_group_member_user_id = s.oracle.student1_id
+    s.ui.pending_grouping_id = .None
+    if !courses_dst_click_control(mut s, lms.ui.courses.KEY_GROUP_MANAGE) {
+        fl7.role_ui_ok = false
+    }
+    let grp1_id = s.ui.last_created_group_id ?? 0i64
+    if grp1_id <= 0i64 {
+        fl7.membership_ok = false
+    } else {
+        courses_dst_oracle_add_group_member(mut s.oracle, grp1_id, s.oracle.student1_id)
+    }
+    // Idempotent duplicate add via UI reuse
+    s.ui.pending_group_name = ""
+    if !courses_dst_click_control(mut s, lms.ui.courses.KEY_GROUP_MANAGE) {
+        fl7.role_ui_ok = false
+    }
+
+    // Exercise all 4 GroupVisibility modes on Course 1
+    let gvis_res: Result<(i64, i64), lms.courses.CourseError> = try {
+        let g_mem = s.ui.store.create_group(
+            lms.courses.NewGroup {
+                course_id: course1_id,
+                name: "MembersOnly",
+                idnumber: "",
+                description: "",
+                visibility: .Members,
+                participation: true,
+            },
+            s.oracle.owner_id, .Teacher, s.vtime,
+        )?
+        let _ = s.ui.store.add_group_member(g_mem.id, s.oracle.student1_id, s.oracle.owner_id, .Teacher, s.vtime)?
+        let _ = s.ui.store.add_group_member(g_mem.id, s.oracle.student2_id, s.oracle.owner_id, .Teacher, s.vtime)?
+        courses_dst_oracle_add_group_member(mut s.oracle, g_mem.id, s.oracle.student1_id)
+        courses_dst_oracle_add_group_member(mut s.oracle, g_mem.id, s.oracle.student2_id)
+        if s.ui.store.get_visible_group_members(g_mem.id, s.oracle.student1_id, .Student)?.len() != 2u64 ||
+            s.ui.store.get_visible_group_members(g_mem.id, s.oracle.other_teacher_id, .Teacher)?.len() != 0u64 ||
+            s.ui.store.get_visible_group_members(g_mem.id, 0i64, .Guest)?.len() != 0u64 {
+            fl7.vis_fav_ok = false
+        }
+
+        let g_own = s.ui.store.create_group(
+            lms.courses.NewGroup {
+                course_id: course1_id,
+                name: "OwnOnly",
+                idnumber: "",
+                description: "",
+                visibility: .Own,
+                participation: true,
+            },
+            s.oracle.owner_id, .Teacher, s.vtime,
+        )?
+        let _ = s.ui.store.add_group_member(g_own.id, s.oracle.student1_id, s.oracle.owner_id, .Teacher, s.vtime)?
+        let _ = s.ui.store.add_group_member(g_own.id, s.oracle.student2_id, s.oracle.owner_id, .Teacher, s.vtime)?
+        courses_dst_oracle_add_group_member(mut s.oracle, g_own.id, s.oracle.student1_id)
+        courses_dst_oracle_add_group_member(mut s.oracle, g_own.id, s.oracle.student2_id)
+        let own_seen = s.ui.store.get_visible_group_members(g_own.id, s.oracle.student1_id, .Student)?
+        if own_seen.len() != 1u64 || own_seen[0].user_id != s.oracle.student1_id {
+            fl7.vis_fav_ok = false
+        }
+
+        let g_none = s.ui.store.create_group(
+            lms.courses.NewGroup {
+                course_id: course1_id,
+                name: "HiddenMembers",
+                idnumber: "",
+                description: "",
+                visibility: .None,
+                participation: true,
+            },
+            s.oracle.owner_id, .Teacher, s.vtime,
+        )?
+        let _ = s.ui.store.add_group_member(g_none.id, s.oracle.student1_id, s.oracle.owner_id, .Teacher, s.vtime)?
+        courses_dst_oracle_add_group_member(mut s.oracle, g_none.id, s.oracle.student1_id)
+        if !s.ui.store.get_visible_group_members(g_none.id, s.oracle.student1_id, .Student)?.is_empty() ||
+            s.ui.store.get_visible_group_members(g_none.id, s.oracle.owner_id, .Teacher)?.len() != 1u64 {
+            fl7.vis_fav_ok = false
+        }
+
+        // Grouping on Course 1 + Group on Course 2
+        let gr1 = s.ui.store.create_grouping(
+            lms.courses.NewGrouping {
+                course_id: course1_id,
+                name: "Grouping C1",
+                idnumber: "GR1-${s.fixture.base_id}",
+                description: "",
+            },
+            s.oracle.owner_id, .Teacher, s.vtime,
+        )?
+        let _ = s.ui.store.assign_group_to_grouping(gr1.id, grp1_id, s.oracle.owner_id, .Teacher, s.vtime)?
+        let _ = s.ui.store.assign_group_to_grouping(gr1.id, grp1_id, s.oracle.owner_id, .Teacher, s.vtime)?
+
+        let g_c2 = s.ui.store.create_group(
+            lms.courses.NewGroup {
+                course_id: course2_id,
+                name: "Team C2",
+                idnumber: "",
+                description: "",
+                visibility: .All,
+                participation: true,
+            },
+            s.oracle.owner_id, .Teacher, s.vtime,
+        )?
+        courses_dst_oracle_add_group_member(mut s.oracle, g_c2.id, s.oracle.student2_id)
+        let _ = s.ui.store.add_group_member(g_c2.id, s.oracle.student2_id, s.oracle.owner_id, .Teacher, s.vtime)?
+
+        // Temporary grouping & temporary group on Course 2: exercise get_grouping,
+        // unassign_group_from_grouping, remove_group_member, delete_group, and delete_grouping
+        let gr_tmp = s.ui.store.create_grouping(
+            lms.courses.NewGrouping {
+                course_id: course2_id,
+                name: "Temp C2",
+                idnumber: "",
+                description: "",
+            },
+            s.oracle.owner_id, .Teacher, s.vtime,
+        )?
+        if s.ui.store.get_grouping(gr1.id).is_none() || s.ui.store.get_grouping(gr_tmp.id).is_none() {
+            fl7.membership_ok = false
+        }
+        let g_tmp = s.ui.store.create_group(
+            lms.courses.NewGroup {
+                course_id: course2_id,
+                name: "Temp Group C2",
+                idnumber: "",
+                description: "",
+                visibility: .All,
+                participation: true,
+            },
+            s.oracle.owner_id, .Teacher, s.vtime,
+        )?
+        let _ = s.ui.store.add_group_member(g_tmp.id, s.oracle.student1_id, s.oracle.owner_id, .Teacher, s.vtime)?
+        let _ = s.ui.store.assign_group_to_grouping(gr_tmp.id, g_tmp.id, s.oracle.owner_id, .Teacher, s.vtime)?
+        let un_ok = s.ui.store.unassign_group_from_grouping(gr_tmp.id, g_tmp.id, s.oracle.owner_id, .Teacher)?
+        let rm_ok = s.ui.store.remove_group_member(g_tmp.id, s.oracle.student1_id, s.oracle.owner_id, .Teacher)?
+        if !un_ok || !rm_ok {
+            fl7.membership_ok = false
+        }
+        s.ui.store.delete_group(g_tmp.id, s.oracle.owner_id, .Teacher)?
+        if s.ui.store.get_group(g_tmp.id).is_some() {
+            fl7.orphans_ok = false
+        }
+        let _ = s.ui.store.set_course_groupmode(
+            course2_id,
+            lms.courses.CourseGroupModeUpdate {
+                groupmode: .SeparateGroups,
+                groupmodeforce: false,
+                defaultgroupingid: gr_tmp.id,
+            },
+            s.oracle.owner_id, .Teacher, s.vtime,
+        )?
+        s.ui.store.delete_grouping(gr_tmp.id, s.oracle.owner_id, .Teacher, s.vtime)?
+        if s.ui.store.get_grouping(gr_tmp.id).is_some() {
+            fl7.orphans_ok = false
+        }
+        if s.ui.store.get_course(course2_id) is .Some(c2_after) {
+            if c2_after.defaultgroupingid != 0i64 {
+                fl7.membership_ok = false
+            }
+            s.oracle.expected_cacherevs.insert(course2_id, c2_after.cacherev)
+        }
+        (gr1.id, g_c2.id)
+    }
+    let (gr1_id, g_c2_id) = match gvis_res {
+        .Ok(pair) => pair,
+        .Err(_) => {
+            fl7.membership_ok = false
+            (0i64, 0i64)
+        }
+    }
+
+    // Cross-course grouping mismatch probe (domain + UI)
+    let x_assign: Result<lms.courses.GroupingGroup, lms.courses.CourseError> = try {
+        s.ui.store.assign_group_to_grouping(gr1_id, g_c2_id, s.oracle.owner_id, .Teacher, s.vtime)?
+    }
+    let x_def: Result<lms.courses.Course, lms.courses.CourseError> = try {
+        s.ui.store.set_course_groupmode(
+            course2_id,
+            lms.courses.CourseGroupModeUpdate {
+                groupmode: .SeparateGroups,
+                groupmodeforce: false,
+                defaultgroupingid: gr1_id,
+            },
+            s.oracle.owner_id, .Teacher, s.vtime,
+        )?
+    }
+    if x_assign != .Err(lms.courses.CourseError.CrossCourseMismatch) ||
+        x_def != .Err(lms.courses.CourseError.CrossCourseMismatch) {
+        fl7.membership_ok = false
+    }
+
+    // Also exercise cross-course mismatch through UI wf_w7_group_manage on Course 2
+    s.ui.select_course(.Some(course2_id))
+    courses_dst_sync_and_step(mut s)
+    let prev_xc = s.ui.cross_course_blocked_count
+    s.ui.pending_group_name = ""
+    s.ui.last_created_group_id = .Some(g_c2_id)
+    s.ui.pending_group_member_user_id = 0i64
+    s.ui.pending_grouping_id = .Some(gr1_id)
+    if !courses_dst_click_control(mut s, lms.ui.courses.KEY_GROUP_MANAGE) {
+        fl7.role_ui_ok = false
+    }
+    if s.ui.last_error != "cross_course_mismatch" || s.ui.cross_course_blocked_count != prev_xc + 1u64 {
+        fl7.membership_ok = false
+    }
+    s.ui.pending_grouping_id = .None
+    s.ui.select_course(.Some(course1_id))
+    courses_dst_sync_and_step(mut s)
+
+    courses_dst_record_fault(mut s, "cross_course_grouping_rejected")
+    let inp7 = courses_dst_step_input(lms.ui.courses.KEY_GROUP_MANAGE, "GroupsVisAndCrossCourseReject", lms.ui_model.role_name(s.ui.role))
+    let (ok7, snap7, div7, exp7, obs7) = courses_dst_finish_step(
+        mut s, 1u64, "groups_visibility_and_cross_course_rejected", lms.ui.courses.KEY_GROUP_MANAGE, "pointer",
+        inp7, "cross_course_grouping_rejected", fb7, "group_visibility_and_cross_course_rejected", fl7,
+    )
+    last_snap = snap7
+    if !ok7 {
+        return courses_dst_fail_trace(mut s, last_snap, div7, exp7, obs7)
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 8: Tags (normalization + TagAreaDisabled probe) + Favourites isolation +
+    //         Guest / Non-Owner / Hidden Student denied (unauthorized_role_or_hidden_denied)
+    // -------------------------------------------------------------------------
+    courses_dst_advance(mut s, 2i64)
+    let fb8 = courses_dst_current_focus_key(s)
+    let fl8 = courses_checks_all_true()
+
+    // Tag via UI wf_w7_tag_toggle with mixed-case/whitespace -> normalized
+    s.ui.pending_tag_name = "  BloodLMS  "
+    if !courses_dst_click_control(mut s, lms.ui.courses.KEY_TAG_TOGGLE) {
+        fl8.role_ui_ok = false
+    }
+    let dup_tag: Result<lms.courses.TagInstance, lms.courses.CourseError> = try {
+        s.ui.store.tag_course(course1_id, "BLOODLMS", s.oracle.owner_id, .Teacher, s.vtime)?
+    }
+    let tag2: Result<lms.courses.TagInstance, lms.courses.CourseError> = try {
+        s.ui.store.tag_course(course1_id, "Algorithms", s.oracle.owner_id, .Teacher, s.vtime)?
+    }
+    if !dup_tag.is_ok() || !tag2.is_ok() || s.ui.store.list_course_tags(course1_id).len() != 2u64 {
+        fl8.orphans_ok = false
+    }
+
+    // Probe TagAreaDisabled via UI wf_w7_tag_toggle
+    let dis_r: Result<lms.courses.TagArea, lms.courses.CourseError> = try {
+        s.ui.store.set_tag_area_enabled(lms.courses.COURSE_TAG_COMPONENT, lms.courses.COURSE_TAG_ITEMTYPE, false, .Admin)?
+    }
+    if !dis_r.is_ok() {
+        fl8.role_ui_ok = false
+    }
+    let prev_td = s.ui.tag_area_disabled_count
+    s.ui.pending_tag_name = "DisabledTag"
+    if !courses_dst_click_control(mut s, lms.ui.courses.KEY_TAG_TOGGLE) {
+        fl8.role_ui_ok = false
+    }
+    if s.ui.last_error != "tag_area_disabled" || s.ui.tag_area_disabled_count != prev_td + 1u64 {
+        fl8.role_ui_ok = false
+    }
+    let ena_r: Result<lms.courses.TagArea, lms.courses.CourseError> = try {
+        s.ui.store.set_tag_area_enabled(lms.courses.COURSE_TAG_COMPONENT, lms.courses.COURSE_TAG_ITEMTYPE, true, .Admin)?
+    }
+    if !ena_r.is_ok() {
+        fl8.role_ui_ok = false
+    }
+
+    // Student 1 favourites Active Course 1 via UI click wf_w7_favourite_toggle
+    s.ui.set_actor(.Student, s.oracle.student1_id)
+    s.ui.pending_favourite_user_id = 0i64
+    courses_dst_sync_and_step(mut s)
+    if !courses_dst_click_control(mut s, lms.ui.courses.KEY_FAVOURITE_TOGGLE) {
+        fl8.role_ui_ok = false
+    }
+    courses_dst_oracle_set_fav(mut s.oracle, s.oracle.student1_id, course1_id, true)
+    if !s.ui.store.is_course_favourited(course1_id, s.oracle.student1_id) ||
+        s.ui.store.is_course_favourited(course1_id, s.oracle.student2_id) {
+        fl8.vis_fav_ok = false
+    }
+
+    // Cross-user favourite write denied
+    let x_fav_w: Result<Option<lms.courses.Favourite>, lms.courses.CourseError> = try {
+        s.ui.store.set_course_favourite(course1_id, s.oracle.student1_id, false, s.oracle.student2_id, .Student, s.vtime)?
+    }
+    if x_fav_w != .Err(lms.courses.CourseError.AccessDenied) {
+        fl8.vis_fav_ok = false
+    }
+
+    // Cross-user favourite read UI isolation: Student 2 targeting Student 1's favourite
+    let overview_id = ui.key(lms.ui.courses.KEY_ROOT).child("courses_scroll").child("course_overview_section")
+    let restricted_id = ui.key(lms.ui.courses.KEY_ROOT).child("courses_scroll").child("course_restricted_section")
+    let fav_restricted_id = overview_id.child("course_fav_restricted")
+    let fav_status_id = overview_id.child("course_fav_status")
+    s.ui.set_actor(.Student, s.oracle.student2_id)
+    s.ui.pending_favourite_user_id = s.oracle.student1_id
+    courses_dst_sync_and_step(mut s)
+    if s.scene.rect_of(overview_id).is_none() ||
+        s.scene.rect_of(fav_restricted_id).is_none() ||
+        s.scene.rect_of(fav_status_id).is_some() {
+        fl8.vis_fav_ok = false
+    }
+    s.ui.pending_favourite_user_id = 0i64
+
+    // Guest favourite & UI denial
+    let g_fav_w: Result<Option<lms.courses.Favourite>, lms.courses.CourseError> = try {
+        s.ui.store.set_course_favourite(course1_id, 1i64, true, 0i64, .Guest, s.vtime)?
+    }
+    if g_fav_w != .Err(lms.courses.CourseError.AccessDenied) {
+        fl8.vis_fav_ok = false
+    }
+    s.ui.set_actor(.Guest, 0i64)
+    courses_dst_sync_and_step(mut s)
+    courses_dst_dispatch_on(mut s, .FavouriteToggle)
+    if s.ui.last_error != "access_denied" {
+        fl8.role_ui_ok = false
+    }
+
+    // Non-owner Teacher denied on CourseSave
+    s.ui.set_actor(.Teacher, s.oracle.other_teacher_id)
+    courses_dst_sync_and_step(mut s)
+    courses_dst_dispatch_on(mut s, .CourseSave)
+    if s.ui.last_error != "access_denied" {
+        fl8.role_ui_ok = false
+    }
+
+    // Owner hides Course 1 -> Student 2 cannot favourite hidden course, Student UI has 0 actions -> Owner unhides
+    s.ui.set_actor(.Teacher, s.oracle.owner_id)
+    courses_dst_sync_and_step(mut s)
+    let rev_vis1 = s.ui.course_cacherev
+    if !courses_dst_click_control(mut s, lms.ui.courses.KEY_COURSE_TOGGLE_VIS) {
+        fl8.role_ui_ok = false
+    }
+    s.oracle.expected_cacherevs.insert(course1_id, rev_vis1 + 1u64)
+    if s.ui.lifecycle != .Hidden {
+        fl8.vis_fav_ok = false
+    }
+    let vis_admin = s.ui.store.list_visible_courses(s.oracle.admin_id, .Admin)
+    let vis_stud = s.ui.store.list_visible_courses(s.oracle.student1_id, .Student)
+    if vis_admin.len() <= vis_stud.len() {
+        fl8.vis_fav_ok = false
+    }
+    for vi in 0u64..vis_stud.len() {
+        if vis_stud[vi].id == course1_id {
+            fl8.vis_fav_ok = false
+        }
+    }
+    let hid_fav: Result<Option<lms.courses.Favourite>, lms.courses.CourseError> = try {
+        s.ui.store.set_course_favourite(course1_id, s.oracle.student2_id, true, s.oracle.student2_id, .Student, s.vtime)?
+    }
+    if hid_fav != .Err(lms.courses.CourseError.AccessDenied) {
+        fl8.vis_fav_ok = false
+    }
+    s.ui.set_actor(.Student, s.oracle.student2_id)
+    courses_dst_sync_and_step(mut s)
+    if lms.ui.courses.control_visible(s.scene, lms.ui.courses.KEY_FAVOURITE_TOGGLE) {
+        fl8.role_ui_ok = false
+    }
+    if s.scene.rect_of(overview_id).is_some() ||
+        s.scene.rect_of(restricted_id).is_none() ||
+        s.scene.rect_of(fav_status_id).is_some() {
+        fl8.vis_fav_ok = false
+    }
+
+    // Restore Course 1 to Active
+    s.ui.set_actor(.Teacher, s.oracle.owner_id)
+    courses_dst_sync_and_step(mut s)
+    if !courses_dst_click_control(mut s, lms.ui.courses.KEY_COURSE_TOGGLE_VIS) {
+        fl8.role_ui_ok = false
+    }
+    s.oracle.expected_cacherevs.insert(course1_id, rev_vis1 + 2u64)
+
+    courses_dst_record_fault(mut s, "unauthorized_role_or_hidden_denied")
+    let inp8 = courses_dst_step_input(lms.ui.courses.KEY_COURSE_TOGGLE_VIS, "TagsFavIsolationAndUnauthorizedDenied", lms.ui_model.role_name(s.ui.role))
+    let (ok8, snap8, div8, exp8, obs8) = courses_dst_finish_step(
+        mut s, courses_dst_role_actor(s.ui.role), "tags_favourites_and_unauthorized_hidden_denied", lms.ui.courses.KEY_COURSE_TOGGLE_VIS, "pointer",
+        inp8, "unauthorized_role_or_hidden_denied", fb8, "tag_disabled_fav_isolated_hidden_denied", fl8,
+    )
+    last_snap = snap8
+    if !ok8 {
+        return courses_dst_fail_trace(mut s, last_snap, div8, exp8, obs8)
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 9: Two-phase delete Phase 1 (begin_delete_course on Course 4) ->
+    //         concurrent_delete_blocked_write & all 11 UI controls locked
+    // -------------------------------------------------------------------------
+    courses_dst_advance(mut s, 2i64)
+    let fb9 = courses_dst_current_focus_key(s)
+    let fl9 = courses_checks_all_true()
+
+    // Populate Course 4 with children before deletion (cf_data, group+member, grouping+link, tag, favourite)
+    let pop4_res: Result<(i64, i64), lms.courses.CourseError> = try {
+        let _ = s.ui.store.set_cf_value(course4_id, f_num_id, "4", s.oracle.admin_id, .Admin, s.vtime)?
+        let g4 = s.ui.store.create_group(
+            lms.courses.NewGroup {
+                course_id: course4_id,
+                name: "C4 Group",
+                idnumber: "",
+                description: "",
+                visibility: .All,
+                participation: true,
+            },
+            s.oracle.admin_id, .Admin, s.vtime,
+        )?
+        let _ = s.ui.store.add_group_member(g4.id, s.oracle.student1_id, s.oracle.admin_id, .Admin, s.vtime)?
+        courses_dst_oracle_add_group_member(mut s.oracle, g4.id, s.oracle.student1_id)
+        let gr4 = s.ui.store.create_grouping(
+            lms.courses.NewGrouping {
+                course_id: course4_id,
+                name: "C4 Grouping",
+                idnumber: "",
+                description: "",
+            },
+            s.oracle.admin_id, .Admin, s.vtime,
+        )?
+        let _ = s.ui.store.assign_group_to_grouping(gr4.id, g4.id, s.oracle.admin_id, .Admin, s.vtime)?
+        let _ = s.ui.store.tag_course(course4_id, "ToBeDeleted", s.oracle.admin_id, .Admin, s.vtime)?
+        let _ = s.ui.store.set_course_favourite(course4_id, s.oracle.student1_id, true, s.oracle.student1_id, .Student, s.vtime)?
+        courses_dst_oracle_set_fav(mut s.oracle, s.oracle.student1_id, course4_id, true)
+        (g4.id, gr4.id)
+    }
+    let (g4_id, _) = match pop4_res {
+        .Ok(pair) => pair,
+        .Err(_) => { fl9.orphans_ok = false; (0i64, 0i64) }
+    }
+
+    s.ui.set_actor(.Admin, s.oracle.admin_id)
+    s.ui.select_course(.Some(course4_id))
+    courses_dst_sync_and_step(mut s)
+    let c4_rev_before = s.ui.course_cacherev
+    courses_dst_activate_control(mut s, lms.ui.courses.KEY_COURSE_DELETE)
+    if s.ui.lifecycle != .DeletionPending || s.ui.course_delete_count != 1u64 {
+        fl9.deletion_ok = false
+    } else {
+        s.oracle.expected_cacherevs.insert(course4_id, c4_rev_before + 1u64)
+        if s.ui.store.get_course(course4_id) is .Some(pending_c4) {
+            let snap_p4 = courses_dst_capture_pending_snapshot(s.ui.store, s.oracle, pending_c4)
+            s.oracle.deletion_pending_snapshots.insert(course4_id, move snap_p4)
+        }
+    }
+
+    // Attempt concurrent writes while deletioninprogress=true -> all rejected with DeletionInProgress
+    let d_add_sec: Result<lms.courses.CourseSection, lms.courses.CourseError> = try {
+        s.ui.store.add_section(course4_id, "Blocked", "", s.oracle.admin_id, .Admin, s.vtime)?
+    }
+    let d_cf: Result<lms.courses.CustomFieldData, lms.courses.CourseError> = try {
+        s.ui.store.set_cf_value(course4_id, f_num_id, "9", s.oracle.admin_id, .Admin, s.vtime)?
+    }
+    let d_grp: Result<lms.courses.CourseGroup, lms.courses.CourseError> = try {
+        s.ui.store.create_group(
+            lms.courses.NewGroup {
+                course_id: course4_id,
+                name: "BlockedGrp",
+                idnumber: "",
+                description: "",
+                visibility: .All,
+                participation: true,
+            },
+            s.oracle.admin_id, .Admin, s.vtime,
+        )?
+    }
+    let d_tag: Result<lms.courses.TagInstance, lms.courses.CourseError> = try {
+        s.ui.store.tag_course(course4_id, "BlockedTag", s.oracle.admin_id, .Admin, s.vtime)?
+    }
+    let d_fav: Result<Option<lms.courses.Favourite>, lms.courses.CourseError> = try {
+        s.ui.store.set_course_favourite(course4_id, s.oracle.student2_id, true, s.oracle.student2_id, .Student, s.vtime)?
+    }
+    if d_add_sec != .Err(lms.courses.CourseError.DeletionInProgress) ||
+        d_cf != .Err(lms.courses.CourseError.DeletionInProgress) ||
+        d_grp != .Err(lms.courses.CourseError.DeletionInProgress) ||
+        d_tag != .Err(lms.courses.CourseError.DeletionInProgress) ||
+        d_fav != .Err(lms.courses.CourseError.DeletionInProgress) {
+        fl9.deletion_ok = false
+    }
+
+    // Category visibility cascade and category delete must NOT mutate or move a DeletionPending course
+    let probe_time = s.vtime + 1i64
+    let pending_snap_opt = s.oracle.deletion_pending_snapshots.lookup(course4_id)
+    let cat_hide_r: Result<lms.courses.CourseCategory, lms.courses.CourseError> = try {
+        s.ui.store.set_category_visibility(cat_b_id, false, .Admin, probe_time)?
+    }
+    if !cat_hide_r.is_ok() {
+        fl9.deletion_ok = false
+    } else if pending_snap_opt is .Some(ps) {
+        if s.ui.store.get_course(course4_id) is .Some(c4_after_hide) {
+            if c4_after_hide.visible != ps.visible ||
+                c4_after_hide.visibleold != ps.visibleold ||
+                c4_after_hide.category_id != ps.category_id ||
+                c4_after_hide.timemodified != ps.timemodified {
+                fl9.deletion_ok = false
+            }
+        } else {
+            fl9.deletion_ok = false
+        }
+    }
+    let cat_show_r: Result<lms.courses.CourseCategory, lms.courses.CourseError> = try {
+        s.ui.store.set_category_visibility(cat_b_id, true, .Admin, probe_time)?
+    }
+    if !cat_show_r.is_ok() {
+        fl9.deletion_ok = false
+    } else if pending_snap_opt is .Some(ps) {
+        if s.ui.store.get_course(course4_id) is .Some(c4_after_show) {
+            if c4_after_show.visible != ps.visible ||
+                c4_after_show.visibleold != ps.visibleold ||
+                c4_after_show.category_id != ps.category_id ||
+                c4_after_show.timemodified != ps.timemodified {
+                fl9.deletion_ok = false
+            }
+        } else {
+            fl9.deletion_ok = false
+        }
+    }
+    let d_cat_del: Result<(), lms.courses.CourseError> = try {
+        s.ui.store.delete_category(cat_b_id, .Some(cat_a_id), .Admin, probe_time)?
+    }
+    if d_cat_del != .Err(lms.courses.CourseError.DeletionInProgress) {
+        fl9.deletion_ok = false
+    } else if pending_snap_opt is .Some(ps) {
+        if s.ui.store.get_course(course4_id) is .Some(c4_after_del_cat) {
+            if c4_after_del_cat.visible != ps.visible ||
+                c4_after_del_cat.visibleold != ps.visibleold ||
+                c4_after_del_cat.category_id != ps.category_id ||
+                c4_after_del_cat.timemodified != ps.timemodified {
+                fl9.deletion_ok = false
+            }
+        } else {
+            fl9.deletion_ok = false
+        }
+    }
+
+    // Attempt UI dispatch during DeletionPending -> deletion_blocked_count increments
+    let prev_db = s.ui.deletion_blocked_count
+    courses_dst_dispatch_on(mut s, .CourseSave)
+    if s.ui.last_error != "deletion_in_progress" || s.ui.deletion_blocked_count != prev_db + 1u64 {
+        fl9.deletion_ok = false
+    }
+    courses_dst_dispatch_on(mut s, .CourseToggleVis)
+    if s.ui.last_error != "deletion_in_progress" || s.ui.deletion_blocked_count != prev_db + 2u64 {
+        fl9.deletion_ok = false
+    }
+
+    courses_dst_record_fault(mut s, "concurrent_delete_blocked_write")
+    let inp9 = courses_dst_step_input(lms.ui.courses.KEY_ROOT, "BeginDeleteAndBlockWrites", lms.ui_model.role_name(s.ui.role))
+    let (ok9, snap9, div9, exp9, obs9) = courses_dst_finish_step(
+        mut s, 0u64, "begin_delete_blocks_writes_and_ui", lms.ui.courses.KEY_ROOT, "activate",
+        inp9, "concurrent_delete_blocked_write", fb9, "deletioninprogress_blocked_writes_and_11_controls", fl9,
+    )
+    last_snap = snap9
+    if !ok9 {
+        return courses_dst_fail_trace(mut s, last_snap, div9, exp9, obs9)
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 10: Two-phase delete Phase 2 (complete_delete_course on Course 4) -> 0 orphans
+    // -------------------------------------------------------------------------
+    courses_dst_advance(mut s, 2i64)
+    let fb10 = courses_dst_current_focus_key(s)
+    let fl10 = courses_checks_all_true()
+
+    let comp_res: Result<(), lms.courses.CourseError> = try {
+        s.ui.store.complete_delete_course(course4_id, .Admin, s.vtime)?
+    }
+    if !comp_res.is_ok() {
+        fl10.orphans_ok = false
+    } else {
+        s.oracle.expected_course_count -= 1u64
+        let _ = s.oracle.expected_cacherevs.remove(course4_id)
+        let _ = s.oracle.expected_section_counts.remove(course4_id)
+        let _ = s.oracle.deletion_pending_snapshots.remove(course4_id)
+        let _ = s.oracle.expected_group_members.remove(g4_id)
+        courses_dst_oracle_set_fav(mut s.oracle, s.oracle.student1_id, course4_id, false)
+        s.oracle.deleted_course_ids.push(course4_id)
+    }
+    courses_dst_sync_and_step(mut s)
+    if s.ui.active_course_id.is_some() {
+        fl10.role_ui_ok = false
+    }
+
+    let inp10 = courses_dst_step_input(lms.ui.courses.KEY_COURSE_CREATE, "CompleteDeleteCourse", lms.ui_model.role_name(s.ui.role))
+    let (ok10, snap10, div10, exp10, obs10) = courses_dst_finish_step(
+        mut s, 0u64, "complete_delete_course_zero_orphans", lms.ui.courses.KEY_COURSE_CREATE, "api",
+        inp10, "none", fb10, "course4_deleted_zero_orphans", fl10,
+    )
+    last_snap = snap10
+    if !ok10 {
+        return courses_dst_fail_trace(mut s, last_snap, div10, exp10, obs10)
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 11: Keyboard Tab / Shift+Tab focus traversal + Enter save + redraw stability
+    // -------------------------------------------------------------------------
+    courses_dst_advance(mut s, 2i64)
+    let fb11 = courses_dst_current_focus_key(s)
+    let fl11 = courses_checks_all_true()
+
+    s.ui.set_actor(.Admin, s.oracle.admin_id)
+    s.ui.select_course(.Some(course1_id))
+    let secs_k = s.ui.store.list_sections(course1_id)
+    if secs_k.len() > 1u64 {
+        s.ui.select_section(.Some(secs_k[1].id))
+    }
+    s.scene.invalidate()
+    courses_dst_step_scene(mut s)
+
+    s.scene.input_with(
+        mut s.ui,
+        .Focus { id: lms.ui.courses.control_id(lms.ui.courses.KEY_CATEGORY_CREATE) },
+        lms.ui.courses.draw,
+        lms.ui.courses.on,
+    )
+    courses_dst_step_scene(mut s)
+    courses_dst_press_key(mut s, .Tab, no_mods)
+    if s.scene.focused() != lms.ui.courses.control_id(lms.ui.courses.KEY_COURSE_CREATE) {
+        fl11.role_ui_ok = false
+    }
+    courses_dst_press_key(mut s, .Tab, shift_mods)
+    if s.scene.focused() != lms.ui.courses.control_id(lms.ui.courses.KEY_CATEGORY_CREATE) {
+        fl11.role_ui_ok = false
+    }
+
+    // Focus CourseSave and trigger via Enter
+    let rev_k = s.ui.course_cacherev
+    s.ui.pending_course_fullname = "Algorithms Updated ${s.fixture.base_id}"
+    s.ui.pending_course_shortname = "ALG-${s.fixture.base_id}"
+    s.ui.pending_course_summary = "<p>Updated <svg onload=\"x()\"></svg> summary</p>"
+    s.ui.pending_course_format = lms.courses.CourseFormat.Topics
+    s.scene.input_with(
+        mut s.ui,
+        .Focus { id: lms.ui.courses.control_id(lms.ui.courses.KEY_COURSE_SAVE) },
+        lms.ui.courses.draw,
+        lms.ui.courses.on,
+    )
+    courses_dst_step_scene(mut s)
+    courses_dst_press_key(mut s, .Enter, no_mods)
+    if s.ui.course_cacherev != rev_k + 1u64 || !s.ui.last_error.is_empty() {
+        fl11.sections_ok = false
+    } else {
+        s.oracle.expected_cacherevs.insert(course1_id, rev_k + 1u64)
+    }
+
+    let a11y_before = s.scene.a11y_count()
+    courses_dst_step_scene(mut s)
+    if s.scene.a11y_count() != a11y_before {
+        fl11.role_ui_ok = false
+    }
+
+    let inp11 = courses_dst_step_input(lms.ui.courses.KEY_COURSE_SAVE, "KeyboardFocusAndSave", lms.ui_model.role_name(s.ui.role))
+    let (ok11, snap11, div11, exp11, obs11) = courses_dst_finish_step(
+        mut s, 0u64, "keyboard_focus_save_and_redraw", lms.ui.courses.KEY_COURSE_SAVE, "keyboard",
+        inp11, "none", fb11, "tab_shift_tab_enter_save_redraw_stable", fl11,
+    )
+    last_snap = snap11
+    if !ok11 {
+        return courses_dst_fail_trace(mut s, last_snap, div11, exp11, obs11)
+    }
+
+    // -------------------------------------------------------------------------
+    // Seed-driven randomized Course/UI DST tail (6..12 steps, distinct per seed)
+    // -------------------------------------------------------------------------
+    let extra_iters = 6u64 + rng.below(7u64)
+    for iter in 0u64..extra_iters {
+        let dt = 1i64 + rng.below(9u64).to_i64()
+        courses_dst_advance(mut s, dt)
+        let fb = courses_dst_current_focus_key(s)
+        let op = rng.below(6u64)
+        let fl = courses_checks_all_true()
+
+        s.ui.set_actor(.Teacher, s.oracle.owner_id)
+        s.ui.select_course(.Some(course1_id))
+        courses_dst_sync_and_step(mut s)
+
+        if op == 0u64 {
+            // Add section + move last section to pos 1 + stale move probe
+            let add_r: Result<lms.courses.CourseSection, lms.courses.CourseError> = try {
+                s.ui.store.add_section(course1_id, "Topic $iter", "<p>Body $iter</p>", s.oracle.owner_id, .Teacher, s.vtime)?
+            }
+            match add_r {
+                .Ok(new_sec) => {
+                    let prev_sc = s.oracle.expected_section_counts.lookup(course1_id) ?? 0u64
+                    s.oracle.expected_section_counts.insert(course1_id, prev_sc + 1u64)
+                    let prev_rv = s.oracle.expected_cacherevs.lookup(course1_id) ?? 0u64
+                    s.oracle.expected_cacherevs.insert(course1_id, prev_rv + 1u64)
+                    courses_dst_sync_and_step(mut s)
+
+                    let rev_ok = s.ui.course_cacherev
+                    s.ui.select_section(.Some(new_sec.id))
+                    s.ui.pending_section_target_pos = 1i64
+                    s.ui.pending_expected_rev = rev_ok
+                    s.scene.invalidate()
+                    courses_dst_step_scene(mut s)
+                    if !courses_dst_click_control(mut s, lms.ui.courses.KEY_SECTION_MOVE) {
+                        fl.role_ui_ok = false
+                    } else {
+                        s.oracle.expected_cacherevs.insert(course1_id, rev_ok + 1u64)
+                    }
+                    // Stale probe
+                    s.ui.pending_expected_rev = rev_ok
+                    if !courses_dst_click_control(mut s, lms.ui.courses.KEY_SECTION_MOVE) {
+                        fl.role_ui_ok = false
+                    }
+                    if s.ui.last_error != "stale_revision" {
+                        fl.sections_ok = false
+                    }
+                    // Clean up temporary section so course stays compact inside the scroll viewport
+                    // even if a seed rolls op==0 repeatedly.
+                    let cur_rv_del = s.oracle.expected_cacherevs.lookup(course1_id) ?? 0u64
+                    let del_r: Result<Vec<lms.courses.CourseSection>, lms.courses.CourseError> = try {
+                        s.ui.store.delete_section(course1_id, new_sec.id, cur_rv_del, s.oracle.owner_id, .Teacher, s.vtime)?
+                    }
+                    if !del_r.is_ok() {
+                        fl.sections_ok = false
+                    } else {
+                        let sc_after = s.oracle.expected_section_counts.lookup(course1_id) ?? 1u64
+                        s.oracle.expected_section_counts.insert(course1_id, sc_after - 1u64)
+                        s.oracle.expected_cacherevs.insert(course1_id, cur_rv_del + 1u64)
+                        courses_dst_sync_and_step(mut s)
+                    }
+                }
+                .Err(_) => {
+                    fl.sections_ok = false
+                }
+            }
+            let inp = courses_dst_step_input(lms.ui.courses.KEY_SECTION_MOVE, "RandSectionAddMoveStale_$iter", lms.ui_model.role_name(s.ui.role))
+            let (ok, snap, div, exp_m, obs_m) = courses_dst_finish_step(
+                mut s, courses_dst_role_actor(s.ui.role), "rand_section_add_move_stale", lms.ui.courses.KEY_SECTION_MOVE, "pointer",
+                inp, "stale_section_move_rejected", fb, "rand_section_contiguous_stale_rejected", fl,
+            )
+            last_snap = snap
+            if !ok {
+                return courses_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        } else if op == 1u64 {
+            // Randomized XSS save + unauthorized role probe
+            let rev_b = s.ui.course_cacherev
+            s.ui.pending_course_fullname = "Alg R$iter ${s.fixture.base_id}"
+            s.ui.pending_course_shortname = "ALG-${s.fixture.base_id}"
+            s.ui.pending_course_summary = "<p>Rand $iter <script>evil($seed)</script></p>"
+            s.ui.pending_course_format = lms.courses.CourseFormat.Topics
+            if !courses_dst_click_control(mut s, lms.ui.courses.KEY_COURSE_SAVE) {
+                fl.role_ui_ok = false
+            } else {
+                s.oracle.expected_cacherevs.insert(course1_id, rev_b + 1u64)
+            }
+            let denied_r: Result<lms.courses.Course, lms.courses.CourseError> = try {
+                s.ui.store.set_course_visibility(course1_id, false, s.oracle.other_teacher_id, .Teacher, s.vtime)?
+            }
+            if denied_r != .Err(lms.courses.CourseError.AccessDenied) {
+                fl.role_ui_ok = false
+            }
+            let inp = courses_dst_step_input(lms.ui.courses.KEY_COURSE_SAVE, "RandCourseSaveAndAcl_$iter", lms.ui_model.role_name(s.ui.role))
+            let (ok, snap, div, exp_m, obs_m) = courses_dst_finish_step(
+                mut s, courses_dst_role_actor(s.ui.role), "rand_course_save_and_acl", lms.ui.courses.KEY_COURSE_SAVE, "pointer",
+                inp, "unauthorized_role_or_hidden_denied", fb, "rand_save_sanitized_acl_denied", fl,
+            )
+            last_snap = snap
+            if !ok {
+                return courses_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        } else if op == 2u64 {
+            // Randomized customfield number update + locked field denied probe
+            let credits_val = 1i64 + rng.below(25u64).to_i64()
+            let cf_ok: Result<lms.courses.CustomFieldData, lms.courses.CourseError> = try {
+                s.ui.store.set_cf_value(course1_id, f_num_id, "$credits_val", s.oracle.owner_id, .Teacher, s.vtime)?
+            }
+            let cf_lk: Result<lms.courses.CustomFieldData, lms.courses.CourseError> = try {
+                s.ui.store.set_cf_value(course1_id, f_area_id, "Denied $iter", s.oracle.owner_id, .Teacher, s.vtime)?
+            }
+            if !cf_ok.is_ok() || cf_lk != .Err(lms.courses.CourseError.CustomFieldLocked) {
+                fl.role_ui_ok = false
+            }
+            let inp = courses_dst_step_input(lms.ui.courses.KEY_COURSE_SAVE, "RandCustomFieldLocked_$iter", lms.ui_model.role_name(s.ui.role))
+            let (ok, snap, div, exp_m, obs_m) = courses_dst_finish_step(
+                mut s, courses_dst_role_actor(s.ui.role), "rand_customfield_and_locked_probe", lms.ui.courses.KEY_COURSE_SAVE, "api",
+                inp, "locked_customfield_rejected", fb, "rand_cf_credits_${credits_val}_locked_denied", fl,
+            )
+            last_snap = snap
+            if !ok {
+                return courses_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        } else if op == 3u64 {
+            // Randomized group add + idempotent member + cross-course grouping probe
+            let mem_uid = if (rng.below(2u64) == 0u64) { s.oracle.student1_id } else { s.oracle.student2_id }
+            s.ui.pending_group_name = "RandGrp_${iter}_${s.fixture.base_id}"
+            s.ui.pending_group_member_user_id = mem_uid
+            s.ui.pending_grouping_id = .None
+            if !courses_dst_click_control(mut s, lms.ui.courses.KEY_GROUP_MANAGE) {
+                fl.role_ui_ok = false
+            }
+            if s.ui.last_created_group_id is .Some(rgid) {
+                courses_dst_oracle_add_group_member(mut s.oracle, rgid, mem_uid)
+                let dup_gm: Result<lms.courses.GroupMember, lms.courses.CourseError> = try {
+                    s.ui.store.add_group_member(rgid, mem_uid, s.oracle.owner_id, .Teacher, s.vtime)?
+                }
+                if !dup_gm.is_ok() {
+                    fl.membership_ok = false
+                }
+            }
+            let x_chk: Result<lms.courses.GroupingGroup, lms.courses.CourseError> = try {
+                s.ui.store.assign_group_to_grouping(gr1_id, g_c2_id, s.oracle.owner_id, .Teacher, s.vtime)?
+            }
+            if x_chk != .Err(lms.courses.CourseError.CrossCourseMismatch) {
+                fl.membership_ok = false
+            }
+            let inp = courses_dst_step_input(lms.ui.courses.KEY_GROUP_MANAGE, "RandGroupCrossCourse_$iter", lms.ui_model.role_name(s.ui.role))
+            let (ok, snap, div, exp_m, obs_m) = courses_dst_finish_step(
+                mut s, courses_dst_role_actor(s.ui.role), "rand_group_and_cross_course_probe", lms.ui.courses.KEY_GROUP_MANAGE, "pointer",
+                inp, "cross_course_grouping_rejected", fb, "rand_group_unique_cross_course_rejected", fl,
+            )
+            last_snap = snap
+            if !ok {
+                return courses_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        } else if op == 4u64 {
+            // Randomized tag toggle + student favourite toggle with isolation
+            s.ui.pending_tag_name = "Tag_${iter % 3u64}"
+            if !courses_dst_click_control(mut s, lms.ui.courses.KEY_TAG_TOGGLE) {
+                fl.role_ui_ok = false
+            }
+            let fav_uid = if (rng.below(2u64) == 0u64) { s.oracle.student1_id } else { s.oracle.student2_id }
+            s.ui.set_actor(.Student, fav_uid)
+            s.ui.pending_favourite_user_id = 0i64
+            courses_dst_sync_and_step(mut s)
+            let was_fav = s.ui.store.is_course_favourited(course1_id, fav_uid)
+            if !courses_dst_click_control(mut s, lms.ui.courses.KEY_FAVOURITE_TOGGLE) {
+                fl.role_ui_ok = false
+            } else {
+                courses_dst_oracle_set_fav(mut s.oracle, fav_uid, course1_id, !was_fav)
+            }
+            let inp = courses_dst_step_input(lms.ui.courses.KEY_FAVOURITE_TOGGLE, "RandTagAndFavToggle_$iter", lms.ui_model.role_name(s.ui.role))
+            let (ok, snap, div, exp_m, obs_m) = courses_dst_finish_step(
+                mut s, courses_dst_role_actor(s.ui.role), "rand_tag_and_favourite_toggle", lms.ui.courses.KEY_FAVOURITE_TOGGLE, "pointer",
+                inp, "none", fb, "rand_tag_fav_isolated_ok", fl,
+            )
+            last_snap = snap
+            if !ok {
+                return courses_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        } else {
+            // Randomized category create + cycle reject + keyboard Tab/Shift+Tab + redraw stability
+            s.ui.set_actor(.Admin, s.oracle.admin_id)
+            courses_dst_sync_and_step(mut s)
+            s.ui.pending_category_name = "SubCat_${iter}_${s.fixture.base_id}"
+            s.ui.pending_category_parent_id = cat_b_id
+            s.ui.pending_category_description = "<p>Sub $iter</p>"
+            if !courses_dst_click_control(mut s, lms.ui.courses.KEY_CATEGORY_CREATE) {
+                fl.role_ui_ok = false
+            } else {
+                s.oracle.expected_category_count += 1u64
+                if s.ui.last_created_category_id is .Some(sub_id) {
+                    let cyc_r: Result<lms.courses.CourseCategory, lms.courses.CourseError> = try {
+                        s.ui.store.move_category(cat_a_id, sub_id, .Admin, s.vtime)?
+                    }
+                    if cyc_r != .Err(lms.courses.CourseError.CycleDetected) {
+                        fl.cycles_ok = false
+                    }
+                }
+            }
+            s.scene.input_with(
+                mut s.ui,
+                .Focus { id: lms.ui.courses.control_id(lms.ui.courses.KEY_CATEGORY_CREATE) },
+                lms.ui.courses.draw,
+                lms.ui.courses.on,
+            )
+            courses_dst_step_scene(mut s)
+            courses_dst_press_key(mut s, .Tab, no_mods)
+            if s.scene.focused() != lms.ui.courses.control_id(lms.ui.courses.KEY_COURSE_CREATE) {
+                fl.role_ui_ok = false
+            }
+            courses_dst_press_key(mut s, .Tab, shift_mods)
+            if s.scene.focused() != lms.ui.courses.control_id(lms.ui.courses.KEY_CATEGORY_CREATE) {
+                fl.role_ui_ok = false
+            }
+            let a1 = s.scene.a11y_count()
+            courses_dst_step_scene(mut s)
+            if s.scene.a11y_count() != a1 {
+                fl.role_ui_ok = false
+            }
+            let inp = courses_dst_step_input(lms.ui.courses.KEY_CATEGORY_CREATE, "RandCatCycleAndTab_$iter", lms.ui_model.role_name(s.ui.role))
+            let (ok, snap, div, exp_m, obs_m) = courses_dst_finish_step(
+                mut s, courses_dst_role_actor(s.ui.role), "rand_category_cycle_and_keyboard", lms.ui.courses.KEY_CATEGORY_CREATE, "keyboard",
+                inp, "category_cycle_rejected", fb, "rand_cat_cycle_rejected_redraw_stable", fl,
+            )
+            last_snap = snap
+            if !ok {
+                return courses_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        }
+    }
+
+    // Post-run checks: all 7 mandatory fault markers hit and step budget respected.
+    let (all_faults, missing_fault) = courses_dst_has_all_mandatory_faults(s.faults_hit.view_of())
+    if !all_faults {
+        return courses_dst_fail_trace(mut s, last_snap, "post:mandatory_fault_missing", missing_fault, "missing")
+    }
+    if s.step == 0u64 || s.step > DST_W7_STEP_BUDGET {
+        return courses_dst_fail_trace(mut s, last_snap, "post:step_budget", "1..=$DST_W7_STEP_BUDGET", "${s.step}")
+    }
+
+    let ok_v = CoursesDstVerdict {
+        status: "PASS",
+        first_divergence: "",
+        expected: "",
+        observed: "ok",
+    }
+    s.trace.push(courses_dst_write_summary(s, last_snap.state_digest, ok_v))
+    s.trace
+}
+
+/// Run the W7 Course/UI DST simulation for `seed`, returning a canonical JSONL trace
+/// conforming to `docs/DST_PROTOCOL.md` and `docs/WAVE7_PLAN.md` (`w7-jsonl-1`).
+pub fn simulate_courses_jsonl(seed: i64) -> str {
+    simulate_courses_jsonl_with_rev(seed, DST_W7_REVISION)
+}
+
+/// Run the W7 Course/UI DST simulation with an explicit revision tag.
+pub fn simulate_courses_jsonl_with_rev(seed: i64, revision: str) -> str {
+    simulate_courses_inner(seed, revision)
+}
+
+/// Run a multi-seed sweep (`start_seed .. start_seed + count`), executing each seed twice
+/// and verifying byte-identical JSONL determinism, PASS status, and unique digest count.
+pub fn sweep_courses_dst(start_seed: i64, count: u64) -> CoursesSweepSummary {
+    let digests: Vec<str> = Vec.with_capacity<str>(count)
+    let seen_digests: Set<str> = Set.new()
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+    let deterministic = true
+    let first_error = ""
+
+    for offset in 0u64..count {
+        let seed = start_seed + offset.to_i64()
+        let first = simulate_courses_jsonl(seed)
+        let second = simulate_courses_jsonl(seed)
+        if first != second {
+            deterministic = false
+            failed += 1u64
+            if first_error.is_empty() {
+                first_error = "nondeterminism profile=courses-ui seed=$seed"
+            }
+        } else if !first.contains("\"status\":\"PASS\"") || first.contains("\"status\":\"FAIL\"") {
+            failed += 1u64
+            if first_error.is_empty() {
+                first_error = "failed profile=courses-ui seed=$seed"
+            }
+        } else {
+            passed += 1u64
+            let tag = courses_dst_blake3_tag(first)
+            let _ = seen_digests.insert(tag.clone())
+            digests.push(move tag)
+        }
+    }
+
+    CoursesSweepSummary {
+        start_seed,
+        count,
+        passed,
+        failed,
+        unique_digests: seen_digests.len(),
+        deterministic,
+        digests: move digests,
+        first_error,
+    }
+}
+
+/// Public dispatcher for `main.blood` CLI integration:
+/// - `mode == "w7-sweep"`: runs 100 seeds (`seed .. seed + 100`) x 2 runs, checks byte-identical
+///   determinism and >= 90 unique digests, and emits TSV `seed\tdigest` + `PASS ...` (or `FAIL ...`).
+/// - `mode == "w7"`: emits canonical `w7-jsonl-1` JSONL trace for `seed`.
+/// - any other mode: fail-closed `FAIL unknown courses DST mode '...'`.
+pub fn dst_run_courses_mode(mode: str, seed: i64) -> str {
+    if mode == "w7-sweep" {
+        let sum = sweep_courses_dst(seed, DST_W7_SWEEP_COUNT)
+        let out = "seed\tdigest\n"
+        for i in 0u64..sum.digests.len() {
+            let s = seed + i.to_i64()
+            out.push("$s\t${sum.digests[i]}\n")
+        }
+        if !sum.deterministic || sum.failed > 0u64 {
+            out.push("FAIL ${sum.first_error}\n")
+        } else if sum.unique_digests < DST_W7_MIN_UNIQUE_DIGESTS {
+            out.push("FAIL unique_digests=${sum.unique_digests} < $DST_W7_MIN_UNIQUE_DIGESTS\n")
+        } else {
+            out.push("PASS profile=courses-ui passed=${sum.passed} unique=${sum.unique_digests} deterministic=true\n")
+        }
+        return out
+    }
+    if mode == "w7" {
+        return simulate_courses_jsonl(seed)
+    }
+    "FAIL unknown courses DST mode '$mode'\n"
+}

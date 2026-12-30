@@ -1,0 +1,771 @@
+namespace lms.courses
+
+pub const MAX_CATEGORY_DEPTH: u64 = 60u64
+pub const MAX_INITIAL_SECTIONS: u64 = 1000u64
+pub const MAX_CF_TEXT_LEN: u64 = 255u64
+pub const DEFAULT_TAG_COLL_ID: i64 = 1i64
+pub const DEFAULT_TAG_AREA_ID: i64 = 1i64
+pub const COURSE_TAG_COMPONENT: str = "core"
+pub const COURSE_TAG_ITEMTYPE: str = "course"
+pub const COURSE_FAV_COMPONENT: str = "core_course"
+pub const COURSE_FAV_ITEMTYPE: str = "courses"
+
+@derive(Copy, Eq, Show)
+pub enum CourseError {
+    NotFound,
+    AccessDenied,
+    InvalidInput,
+    CycleDetected,
+    MaxDepthExceeded,
+    CategoryNotEmpty,
+    DuplicateShortname,
+    DuplicateIdnumber,
+    InvalidDateRange,
+    DeletionInProgress,
+    SectionZeroImmutable,
+    StaleRevision,
+    InvalidFormatOption,
+    CustomFieldLocked,
+    InvalidCustomFieldValue,
+    DuplicateValue,
+    CrossCourseMismatch,
+    CohortInvalidContext,
+    TagAreaDisabled,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CourseFormat {
+    Topics,
+    Weeks,
+    Social,
+    SingleActivity,
+}
+
+pub fn course_format_name(fmt: CourseFormat) -> str {
+    match fmt {
+        .Topics => "topics",
+        .Weeks => "weeks",
+        .Social => "social",
+        .SingleActivity => "singleactivity",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum GroupMode {
+    NoGroups,
+    SeparateGroups,
+    VisibleGroups,
+}
+
+@derive(Copy, Eq, Show)
+pub enum GroupVisibility {
+    All,
+    Members,
+    Own,
+    None,
+}
+
+@derive(Copy, Eq, Show)
+pub enum CustomFieldType {
+    Checkbox,
+    Date,
+    Number,
+    Select,
+    Text,
+    Textarea,
+}
+
+@derive(Copy, Eq, Show)
+pub enum CourseLifecycleState {
+    Active,
+    Hidden,
+    DeletionPending,
+}
+
+pub fn course_lifecycle_state(course: Course) -> CourseLifecycleState {
+    if course.deletioninprogress {
+        .DeletionPending
+    } else if course.visible {
+        .Active
+    } else {
+        .Hidden
+    }
+}
+
+pub fn course_lifecycle_state_name(state: CourseLifecycleState) -> str {
+    match state {
+        .Active => "Active",
+        .Hidden => "Hidden",
+        .DeletionPending => "DeletionPending",
+    }
+}
+
+@derive(Eq, Show)
+pub struct CourseCategory {
+    pub id: i64,
+    pub name: str,
+    pub idnumber: str,
+    pub description_sanitized: str,
+    pub parent_id: i64,
+    pub sortorder: i64,
+    pub coursecount: i64,
+    pub visible: bool,
+    pub visibleold: bool,
+    pub depth: u64,
+    pub path: str,
+    pub theme: str,
+    pub timemodified: i64,
+}
+
+@derive(Eq, Show)
+pub struct Course {
+    pub id: i64,
+    pub category_id: i64,
+    pub owner_id: i64,
+    pub sortorder: i64,
+    pub fullname: str,
+    pub shortname: str,
+    pub idnumber: str,
+    pub summary_sanitized: str,
+    pub format: CourseFormat,
+    pub showgrades: bool,
+    pub newsitems: i64,
+    pub startdate: i64,
+    pub enddate: i64,
+    pub marker: i64,
+    pub visible: bool,
+    pub visibleold: bool,
+    pub downloadcontent: bool,
+    pub groupmode: GroupMode,
+    pub groupmodeforce: bool,
+    pub defaultgroupingid: i64,
+    pub lang: str,
+    pub theme: str,
+    pub timecreated: i64,
+    pub timemodified: i64,
+    pub enablecompletion: bool,
+    pub cacherev: u64,
+    pub originalcourseid: i64,
+    pub deletioninprogress: bool,
+}
+
+@derive(Eq, Show)
+pub struct CourseSection {
+    pub id: i64,
+    pub course_id: i64,
+    pub section: i64,
+    pub name: str,
+    pub summary_sanitized: str,
+    pub visible: bool,
+    pub timemodified: i64,
+}
+
+@derive(Eq, Show)
+pub struct CourseFormatOption {
+    pub id: i64,
+    pub course_id: i64,
+    pub format: CourseFormat,
+    pub section_id: i64,
+    pub name: str,
+    pub value: str,
+}
+
+@derive(Eq, Show)
+pub struct CustomFieldCategory {
+    pub id: i64,
+    pub name: str,
+    pub description_sanitized: str,
+    pub sortorder: i64,
+    pub component: str,
+    pub area: str,
+    pub item_id: i64,
+    pub context_id: i64,
+    pub shared: bool,
+    pub timecreated: i64,
+    pub timemodified: i64,
+}
+
+@derive(Eq, Show)
+pub struct CustomFieldDef {
+    pub id: i64,
+    pub category_id: i64,
+    pub shortname: str,
+    pub name: str,
+    pub field_type: CustomFieldType,
+    pub description_sanitized: str,
+    pub sortorder: i64,
+    pub required: bool,
+    pub unique_value: bool,
+    pub locked: bool,
+    pub min_num: Option<i64>,
+    pub max_num: Option<i64>,
+    pub options: Vec<str>,
+    pub timecreated: i64,
+    pub timemodified: i64,
+}
+
+@derive(Eq, Show)
+pub struct CustomFieldData {
+    pub id: i64,
+    pub field_id: i64,
+    pub instance_id: i64,
+    pub value: str,
+    pub intvalue: Option<i64>,
+    pub context_id: i64,
+    pub timecreated: i64,
+    pub timemodified: i64,
+}
+
+@derive(Eq, Show)
+pub struct CustomFieldShared {
+    pub id: i64,
+    pub category_id: i64,
+    pub component: str,
+    pub area: str,
+    pub item_id: i64,
+    pub timecreated: i64,
+    pub timemodified: i64,
+}
+
+@derive(Eq, Show)
+pub struct CourseGroup {
+    pub id: i64,
+    pub course_id: i64,
+    pub idnumber: str,
+    pub name: str,
+    pub description_sanitized: str,
+    pub visibility: GroupVisibility,
+    pub participation: bool,
+    pub timecreated: i64,
+    pub timemodified: i64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct GroupMember {
+    pub id: i64,
+    pub group_id: i64,
+    pub user_id: i64,
+    pub timeadded: i64,
+}
+
+@derive(Eq, Show)
+pub struct Grouping {
+    pub id: i64,
+    pub course_id: i64,
+    pub name: str,
+    pub idnumber: str,
+    pub description_sanitized: str,
+    pub timecreated: i64,
+    pub timemodified: i64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct GroupingGroup {
+    pub id: i64,
+    pub grouping_id: i64,
+    pub group_id: i64,
+    pub timeadded: i64,
+}
+
+@derive(Eq, Show)
+pub struct Cohort {
+    pub id: i64,
+    pub context_level: lms.auth.ContextLevel,
+    pub context_id: i64,
+    pub name: str,
+    pub idnumber: str,
+    pub description_sanitized: str,
+    pub visible: bool,
+    pub timecreated: i64,
+    pub timemodified: i64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CohortMember {
+    pub id: i64,
+    pub cohort_id: i64,
+    pub user_id: i64,
+    pub timeadded: i64,
+}
+
+@derive(Eq, Show)
+pub struct TagCollection {
+    pub id: i64,
+    pub name: str,
+    pub isdefault: bool,
+    pub searchable: bool,
+    pub sortorder: i64,
+}
+
+@derive(Eq, Show)
+pub struct TagArea {
+    pub id: i64,
+    pub component: str,
+    pub itemtype: str,
+    pub enabled: bool,
+    pub tagcoll_id: i64,
+}
+
+@derive(Eq, Show)
+pub struct Tag {
+    pub id: i64,
+    pub user_id: i64,
+    pub tagcoll_id: i64,
+    pub name: str,
+    pub rawname: str,
+    pub isstandard: bool,
+    pub timemodified: i64,
+}
+
+@derive(Eq, Show)
+pub struct TagInstance {
+    pub id: i64,
+    pub tag_id: i64,
+    pub component: str,
+    pub itemtype: str,
+    pub item_id: i64,
+    pub context_id: i64,
+    pub ti_userid: i64,
+    pub ordering: i64,
+    pub timecreated: i64,
+    pub timemodified: i64,
+}
+
+@derive(Eq, Show)
+pub struct Favourite {
+    pub id: i64,
+    pub component: str,
+    pub itemtype: str,
+    pub item_id: i64,
+    pub context_id: i64,
+    pub user_id: i64,
+    pub ordering: i64,
+    pub timecreated: i64,
+    pub timemodified: i64,
+}
+
+@derive(Eq, Show)
+pub struct NewCategory {
+    pub name: str,
+    pub idnumber: str,
+    pub description: str,
+    pub parent_id: i64,
+    pub visible: bool,
+    pub theme: str,
+}
+
+pub fn NewCategory.basic(name: str, parent_id: i64 = 0i64) -> NewCategory {
+    NewCategory {
+        name: name.clone(),
+        idnumber: "",
+        description: "",
+        parent_id,
+        visible: true,
+        theme: "",
+    }
+}
+
+@derive(Eq, Show)
+pub struct UpdateCategory {
+    pub name: str,
+    pub idnumber: str,
+    pub description: str,
+    pub theme: str,
+}
+
+@derive(Eq, Show)
+pub struct NewCourse {
+    pub category_id: i64,
+    pub owner_id: i64,
+    pub fullname: str,
+    pub shortname: str,
+    pub idnumber: str,
+    pub summary: str,
+    pub format: CourseFormat,
+    pub num_sections: u64,
+    pub startdate: i64,
+    pub enddate: i64,
+    pub visible: bool,
+    pub showgrades: bool,
+    pub newsitems: i64,
+    pub downloadcontent: bool,
+    pub groupmode: GroupMode,
+    pub groupmodeforce: bool,
+    pub defaultgroupingid: i64,
+    pub lang: str,
+    pub theme: str,
+    pub enablecompletion: bool,
+    pub originalcourseid: i64,
+}
+
+pub fn NewCourse.basic(
+    category_id: i64,
+    owner_id: i64,
+    fullname: str,
+    shortname: str,
+) -> NewCourse {
+    NewCourse {
+        category_id,
+        owner_id,
+        fullname: fullname.clone(),
+        shortname: shortname.clone(),
+        idnumber: "",
+        summary: "",
+        format: CourseFormat.Topics,
+        num_sections: 3u64,
+        startdate: 0i64,
+        enddate: 0i64,
+        visible: true,
+        showgrades: true,
+        newsitems: 5i64,
+        downloadcontent: false,
+        groupmode: GroupMode.NoGroups,
+        groupmodeforce: false,
+        defaultgroupingid: 0i64,
+        lang: "",
+        theme: "",
+        enablecompletion: false,
+        originalcourseid: 0i64,
+    }
+}
+
+@derive(Eq, Show)
+pub struct UpdateCourse {
+    pub fullname: str,
+    pub shortname: str,
+    pub idnumber: str,
+    pub summary: str,
+    pub format: CourseFormat,
+    pub startdate: i64,
+    pub enddate: i64,
+    pub showgrades: bool,
+    pub newsitems: i64,
+    pub downloadcontent: bool,
+    pub groupmode: GroupMode,
+    pub groupmodeforce: bool,
+    pub defaultgroupingid: i64,
+    pub lang: str,
+    pub theme: str,
+    pub enablecompletion: bool,
+}
+
+pub fn UpdateCourse.from_course(course: Course) -> UpdateCourse {
+    UpdateCourse {
+        fullname: course.fullname.clone(),
+        shortname: course.shortname.clone(),
+        idnumber: course.idnumber.clone(),
+        summary: course.summary_sanitized.clone(),
+        format: course.format,
+        startdate: course.startdate,
+        enddate: course.enddate,
+        showgrades: course.showgrades,
+        newsitems: course.newsitems,
+        downloadcontent: course.downloadcontent,
+        groupmode: course.groupmode,
+        groupmodeforce: course.groupmodeforce,
+        defaultgroupingid: course.defaultgroupingid,
+        lang: course.lang.clone(),
+        theme: course.theme.clone(),
+        enablecompletion: course.enablecompletion,
+    }
+}
+
+@derive(Eq, Show)
+pub struct NewCustomFieldCategory {
+    pub name: str,
+    pub description: str,
+    pub component: str,
+    pub area: str,
+    pub item_id: i64,
+    pub context_id: i64,
+    pub shared: bool,
+}
+
+@derive(Eq, Show)
+pub struct NewCustomFieldDef {
+    pub category_id: i64,
+    pub shortname: str,
+    pub name: str,
+    pub field_type: CustomFieldType,
+    pub description: str,
+    pub required: bool,
+    pub unique_value: bool,
+    pub locked: bool,
+    pub min_num: Option<i64>,
+    pub max_num: Option<i64>,
+    pub options: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct NewGroup {
+    pub course_id: i64,
+    pub name: str,
+    pub idnumber: str,
+    pub description: str,
+    pub visibility: GroupVisibility,
+    pub participation: bool,
+}
+
+@derive(Eq, Show)
+pub struct NewGrouping {
+    pub course_id: i64,
+    pub name: str,
+    pub idnumber: str,
+    pub description: str,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CourseGroupModeUpdate {
+    pub groupmode: GroupMode,
+    pub groupmodeforce: bool,
+    pub defaultgroupingid: i64,
+}
+
+@derive(Eq, Show)
+pub struct NewCohort {
+    pub context_level: lms.auth.ContextLevel,
+    pub context_id: i64,
+    pub name: str,
+    pub idnumber: str,
+    pub description: str,
+    pub visible: bool,
+}
+
+pub struct CourseStore {
+    priv categories: Map<i64, CourseCategory>,
+    priv courses: Map<i64, Course>,
+    priv sections: Map<i64, CourseSection>,
+    priv format_options: Map<i64, CourseFormatOption>,
+    priv cf_categories: Map<i64, CustomFieldCategory>,
+    priv cf_fields: Map<i64, CustomFieldDef>,
+    priv cf_data: Map<i64, CustomFieldData>,
+    priv cf_shared: Map<i64, CustomFieldShared>,
+    priv groups: Map<i64, CourseGroup>,
+    priv group_members: Map<i64, GroupMember>,
+    priv groupings: Map<i64, Grouping>,
+    priv grouping_groups: Map<i64, GroupingGroup>,
+    priv cohorts: Map<i64, Cohort>,
+    priv cohort_members: Map<i64, CohortMember>,
+    priv tag_colls: Map<i64, TagCollection>,
+    priv tag_areas: Map<i64, TagArea>,
+    priv tags: Map<i64, Tag>,
+    priv tag_instances: Map<i64, TagInstance>,
+    priv favourites: Map<i64, Favourite>,
+    priv next_category_id: i64,
+    priv next_course_id: i64,
+    priv next_section_id: i64,
+    priv next_format_option_id: i64,
+    priv next_cf_category_id: i64,
+    priv next_cf_field_id: i64,
+    priv next_cf_data_id: i64,
+    priv next_cf_shared_id: i64,
+    priv next_group_id: i64,
+    priv next_group_member_id: i64,
+    priv next_grouping_id: i64,
+    priv next_grouping_group_id: i64,
+    priv next_cohort_id: i64,
+    priv next_cohort_member_id: i64,
+    priv next_tag_coll_id: i64,
+    priv next_tag_area_id: i64,
+    priv next_tag_id: i64,
+    priv next_tag_instance_id: i64,
+    priv next_favourite_id: i64,
+}
+
+pub fn CourseStore.new(start_id: i64 = 1i64) -> CourseStore {
+    let init_id = if start_id > 0i64 { start_id } else { 1i64 }
+    let tag_colls: Map<i64, TagCollection> = Map.new()
+    tag_colls.insert(
+        DEFAULT_TAG_COLL_ID,
+        TagCollection {
+            id: DEFAULT_TAG_COLL_ID,
+            name: "Default collection",
+            isdefault: true,
+            searchable: true,
+            sortorder: 1i64,
+        },
+    )
+    let tag_areas: Map<i64, TagArea> = Map.new()
+    tag_areas.insert(
+        DEFAULT_TAG_AREA_ID,
+        TagArea {
+            id: DEFAULT_TAG_AREA_ID,
+            component: COURSE_TAG_COMPONENT,
+            itemtype: COURSE_TAG_ITEMTYPE,
+            enabled: true,
+            tagcoll_id: DEFAULT_TAG_COLL_ID,
+        },
+    )
+    CourseStore {
+        categories: Map.new(),
+        courses: Map.new(),
+        sections: Map.new(),
+        format_options: Map.new(),
+        cf_categories: Map.new(),
+        cf_fields: Map.new(),
+        cf_data: Map.new(),
+        cf_shared: Map.new(),
+        groups: Map.new(),
+        group_members: Map.new(),
+        groupings: Map.new(),
+        grouping_groups: Map.new(),
+        cohorts: Map.new(),
+        cohort_members: Map.new(),
+        tag_colls,
+        tag_areas,
+        tags: Map.new(),
+        tag_instances: Map.new(),
+        favourites: Map.new(),
+        next_category_id: init_id,
+        next_course_id: init_id,
+        next_section_id: init_id,
+        next_format_option_id: init_id,
+        next_cf_category_id: init_id,
+        next_cf_field_id: init_id,
+        next_cf_data_id: init_id,
+        next_cf_shared_id: init_id,
+        next_group_id: init_id,
+        next_group_member_id: init_id,
+        next_grouping_id: init_id,
+        next_grouping_group_id: init_id,
+        next_cohort_id: init_id,
+        next_cohort_member_id: init_id,
+        next_tag_coll_id: DEFAULT_TAG_COLL_ID + 1i64,
+        next_tag_area_id: DEFAULT_TAG_AREA_ID + 1i64,
+        next_tag_id: init_id,
+        next_tag_instance_id: init_id,
+        next_favourite_id: init_id,
+    }
+}
+
+pub fn CourseStore.category_count(store: CourseStore) -> u64 {
+    store.categories.len()
+}
+
+pub fn CourseStore.course_count(store: CourseStore) -> u64 {
+    store.courses.len()
+}
+
+pub fn CourseStore.section_count(store: CourseStore) -> u64 {
+    store.sections.len()
+}
+
+pub fn CourseStore.format_option_count(store: CourseStore) -> u64 {
+    store.format_options.len()
+}
+
+pub fn CourseStore.cf_category_count(store: CourseStore) -> u64 {
+    store.cf_categories.len()
+}
+
+pub fn CourseStore.cf_field_count(store: CourseStore) -> u64 {
+    store.cf_fields.len()
+}
+
+pub fn CourseStore.cf_data_count(store: CourseStore) -> u64 {
+    store.cf_data.len()
+}
+
+pub fn CourseStore.cf_shared_count(store: CourseStore) -> u64 {
+    store.cf_shared.len()
+}
+
+pub fn CourseStore.group_count(store: CourseStore) -> u64 {
+    store.groups.len()
+}
+
+pub fn CourseStore.group_member_count(store: CourseStore) -> u64 {
+    store.group_members.len()
+}
+
+pub fn CourseStore.grouping_count(store: CourseStore) -> u64 {
+    store.groupings.len()
+}
+
+pub fn CourseStore.grouping_group_count(store: CourseStore) -> u64 {
+    store.grouping_groups.len()
+}
+
+pub fn CourseStore.cohort_count(store: CourseStore) -> u64 {
+    store.cohorts.len()
+}
+
+pub fn CourseStore.cohort_member_count(store: CourseStore) -> u64 {
+    store.cohort_members.len()
+}
+
+pub fn CourseStore.tag_count(store: CourseStore) -> u64 {
+    store.tags.len()
+}
+
+pub fn CourseStore.tag_instance_count(store: CourseStore) -> u64 {
+    store.tag_instances.len()
+}
+
+pub fn CourseStore.favourite_count(store: CourseStore) -> u64 {
+    store.favourites.len()
+}
+
+pub fn can_manage_course(actor_id: i64, actor_role: lms.ui_model.Role, owner_id: i64) -> bool {
+    match actor_role {
+        lms.ui_model.Role.Admin => actor_id > 0i64,
+        lms.ui_model.Role.Teacher => actor_id > 0i64 && owner_id > 0i64 && actor_id == owner_id,
+        lms.ui_model.Role.Student | lms.ui_model.Role.Guest => false,
+    }
+}
+
+priv fn require_admin(actor_role: lms.ui_model.Role) fails { CourseError } {
+    if actor_role != lms.ui_model.Role.Admin {
+        fail CourseError.AccessDenied
+    }
+}
+
+priv fn saturating_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a > std.i64.MAX - b {
+        std.i64.MAX
+    } else if b < 0i64 && a < std.i64.MIN - b {
+        std.i64.MIN
+    } else {
+        a + b
+    }
+}
+
+priv fn has_control_char(s: str) -> bool {
+    let n = s.len()
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_disallowed_multiline_control(s: str) -> bool {
+    let n = s.len()
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b == 0u8 || b == 127u8 || (b < 32u8 && b != 9u8 && b != 10u8 && b != 13u8) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_nonempty_line(raw: str) -> str fails { CourseError } {
+    if has_control_char(raw) {
+        fail CourseError.InvalidInput
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail CourseError.InvalidInput
+    }
+    trimmed
+}
+
+priv fn validate_optional_line(raw: str) -> str fails { CourseError } {
+    if has_control_char(raw) {
+        fail CourseError.InvalidInput
+    }
+    raw.trim()
+}

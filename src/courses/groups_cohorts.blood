@@ -1,0 +1,704 @@
+namespace lms.courses
+
+priv fn compare_group_members_order(a: GroupMember, b: GroupMember) -> Ordering {
+    if a.user_id < b.user_id {
+        Ordering.Less
+    } else if a.user_id > b.user_id {
+        Ordering.Greater
+    } else if a.id < b.id {
+        Ordering.Less
+    } else if a.id > b.id {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn compare_cohort_members_order(a: CohortMember, b: CohortMember) -> Ordering {
+    if a.user_id < b.user_id {
+        Ordering.Less
+    } else if a.user_id > b.user_id {
+        Ordering.Greater
+    } else if a.id < b.id {
+        Ordering.Less
+    } else if a.id > b.id {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn group_idnumber_exists(store: CourseStore, course_id: i64, idnumber: str) -> bool {
+    if idnumber.is_empty() {
+        return false
+    }
+    let keys = store.groups.keys_view().to_vec()
+    for gid in keys {
+        if store.groups.lookup(gid) is .Some(g) {
+            if g.course_id == course_id && g.idnumber == idnumber {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn grouping_idnumber_exists(store: CourseStore, course_id: i64, idnumber: str) -> bool {
+    if idnumber.is_empty() {
+        return false
+    }
+    let keys = store.groupings.keys_view().to_vec()
+    for grid in keys {
+        if store.groupings.lookup(grid) is .Some(gr) {
+            if gr.course_id == course_id && gr.idnumber == idnumber {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn cohort_idnumber_exists(store: CourseStore, idnumber: str) -> bool {
+    if idnumber.is_empty() {
+        return false
+    }
+    let keys = store.cohorts.keys_view().to_vec()
+    for cid in keys {
+        if store.cohorts.lookup(cid) is .Some(c) {
+            if c.idnumber == idnumber {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn CourseStore.create_group(
+    mut store: CourseStore,
+    input: NewGroup,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> CourseGroup fails { CourseError } {
+    let _ = require_mutable_course(store, input.course_id, actor_id, actor_role)?
+    let name = validate_nonempty_line(input.name)?
+    let idnumber = validate_optional_line(input.idnumber)?
+    if group_idnumber_exists(store, input.course_id, idnumber) {
+        fail CourseError.DuplicateIdnumber
+    }
+    let description_sanitized = lms.content.sanitize_markup(input.description)
+
+    let id = store.next_group_id
+    store.next_group_id = saturating_add_i64(store.next_group_id, 1i64)
+    let grp = CourseGroup {
+        id,
+        course_id: input.course_id,
+        idnumber,
+        name,
+        description_sanitized,
+        visibility: input.visibility,
+        participation: input.participation,
+        timecreated: now,
+        timemodified: now,
+    }
+    store.groups.insert(id, grp.clone())
+    grp
+}
+
+pub fn CourseStore.delete_group(
+    mut store: CourseStore,
+    group_id: i64,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+) fails { CourseError } {
+    let .Some(grp) = store.groups.lookup(group_id) else {
+        fail CourseError.NotFound
+    }
+    let _ = require_mutable_course(store, grp.course_id, actor_id, actor_role)?
+
+    let _ = store.groups.remove(group_id)
+
+    let gm_ids: Vec<i64> = []
+    let all_gm = store.group_members.keys_view().to_vec()
+    for gmid in all_gm {
+        if store.group_members.lookup(gmid) is .Some(gm) {
+            if gm.group_id == group_id {
+                gm_ids.push(gmid)
+            }
+        }
+    }
+    for gmid in gm_ids {
+        let _ = store.group_members.remove(gmid)
+    }
+
+    let gg_ids: Vec<i64> = []
+    let all_gg = store.grouping_groups.keys_view().to_vec()
+    for ggid in all_gg {
+        if store.grouping_groups.lookup(ggid) is .Some(gg) {
+            if gg.group_id == group_id {
+                gg_ids.push(ggid)
+            }
+        }
+    }
+    for ggid in gg_ids {
+        let _ = store.grouping_groups.remove(ggid)
+    }
+}
+
+pub fn CourseStore.add_group_member(
+    mut store: CourseStore,
+    group_id: i64,
+    user_id: i64,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> GroupMember fails { CourseError } {
+    let .Some(grp) = store.groups.lookup(group_id) else {
+        fail CourseError.NotFound
+    }
+    let _ = require_mutable_course(store, grp.course_id, actor_id, actor_role)?
+    if user_id <= 0i64 {
+        fail CourseError.InvalidInput
+    }
+
+    // Idempotent on (group_id, user_id)
+    let keys = store.group_members.keys_view().to_vec()
+    for gmid in keys {
+        if store.group_members.lookup(gmid) is .Some(gm) {
+            if gm.group_id == group_id && gm.user_id == user_id {
+                return gm
+            }
+        }
+    }
+
+    let id = store.next_group_member_id
+    store.next_group_member_id = saturating_add_i64(store.next_group_member_id, 1i64)
+    let member = GroupMember {
+        id,
+        group_id,
+        user_id,
+        timeadded: now,
+    }
+    store.group_members.insert(id, member)
+    member
+}
+
+pub fn CourseStore.remove_group_member(
+    mut store: CourseStore,
+    group_id: i64,
+    user_id: i64,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+) -> bool fails { CourseError } {
+    let .Some(grp) = store.groups.lookup(group_id) else {
+        fail CourseError.NotFound
+    }
+    let _ = require_mutable_course(store, grp.course_id, actor_id, actor_role)?
+
+    let to_remove: Option<i64> = .None
+    let keys = store.group_members.keys_view().to_vec()
+    for gmid in keys {
+        if store.group_members.lookup(gmid) is .Some(gm) {
+            if gm.group_id == group_id && gm.user_id == user_id {
+                to_remove = .Some(gmid)
+            }
+        }
+    }
+    if to_remove is .Some(gmid) {
+        let _ = store.group_members.remove(gmid)
+        true
+    } else {
+        false
+    }
+}
+
+pub fn CourseStore.get_visible_group_members(
+    store: CourseStore,
+    group_id: i64,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+) -> Vec<GroupMember> fails { CourseError } {
+    let .Some(grp) = store.groups.lookup(group_id) else {
+        fail CourseError.NotFound
+    }
+    let .Some(course) = store.courses.lookup(grp.course_id) else {
+        fail CourseError.NotFound
+    }
+
+    let all: Vec<GroupMember> = []
+    let keys = store.group_members.keys_view().to_vec()
+    for gmid in keys {
+        if store.group_members.lookup(gmid) is .Some(gm) {
+            if gm.group_id == group_id {
+                all.push(gm)
+            }
+        }
+    }
+    all.sort_by(compare_group_members_order)
+
+    match actor_role {
+        lms.ui_model.Role.Admin => {
+            if actor_id > 0i64 { all } else { [] }
+        }
+        lms.ui_model.Role.Guest => [],
+        lms.ui_model.Role.Teacher => {
+            if actor_id > 0i64 && course.owner_id > 0i64 && actor_id == course.owner_id {
+                return all
+            }
+            if !store.is_course_visible_to(course.id, actor_id, actor_role) {
+                return []
+            }
+            filter_group_members_by_visibility(all, grp.visibility, actor_id)
+        }
+        lms.ui_model.Role.Student => {
+            if !store.is_course_visible_to(course.id, actor_id, actor_role) {
+                return []
+            }
+            filter_group_members_by_visibility(all, grp.visibility, actor_id)
+        }
+    }
+}
+
+priv fn filter_group_members_by_visibility(
+    all: Vec<GroupMember>,
+    visibility: GroupVisibility,
+    actor_id: i64,
+) -> Vec<GroupMember> {
+    if actor_id <= 0i64 {
+        return []
+    }
+    let self_member: Option<GroupMember> = .None
+    for gm in all {
+        if gm.user_id == actor_id {
+            self_member = .Some(gm)
+        }
+    }
+    match visibility {
+        GroupVisibility.All => all,
+        GroupVisibility.Members => {
+            if self_member.is_some() { all } else { [] }
+        }
+        GroupVisibility.Own => {
+            if self_member is .Some(me) { [me] } else { [] }
+        }
+        GroupVisibility.None => [],
+    }
+}
+
+pub fn CourseStore.get_group(store: CourseStore, group_id: i64) -> Option<CourseGroup> {
+    store.groups.lookup(group_id)
+}
+
+pub fn CourseStore.list_course_groups(store: CourseStore, course_id: i64) -> Vec<CourseGroup> {
+    let keys = store.groups.keys_view().to_vec()
+    keys.sort()
+    let out: Vec<CourseGroup> = []
+    for gid in keys {
+        if store.groups.lookup(gid) is .Some(g) {
+            if g.course_id == course_id {
+                out.push(move g)
+            }
+        }
+    }
+    out
+}
+
+pub fn CourseStore.create_grouping(
+    mut store: CourseStore,
+    input: NewGrouping,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> Grouping fails { CourseError } {
+    let _ = require_mutable_course(store, input.course_id, actor_id, actor_role)?
+    let name = validate_nonempty_line(input.name)?
+    let idnumber = validate_optional_line(input.idnumber)?
+    if grouping_idnumber_exists(store, input.course_id, idnumber) {
+        fail CourseError.DuplicateIdnumber
+    }
+    let description_sanitized = lms.content.sanitize_markup(input.description)
+
+    let id = store.next_grouping_id
+    store.next_grouping_id = saturating_add_i64(store.next_grouping_id, 1i64)
+    let gr = Grouping {
+        id,
+        course_id: input.course_id,
+        name,
+        idnumber,
+        description_sanitized,
+        timecreated: now,
+        timemodified: now,
+    }
+    store.groupings.insert(id, gr.clone())
+    gr
+}
+
+pub fn CourseStore.assign_group_to_grouping(
+    mut store: CourseStore,
+    grouping_id: i64,
+    group_id: i64,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> GroupingGroup fails { CourseError } {
+    let .Some(gr) = store.groupings.lookup(grouping_id) else {
+        fail CourseError.NotFound
+    }
+    let .Some(grp) = store.groups.lookup(group_id) else {
+        fail CourseError.NotFound
+    }
+    let _ = require_mutable_course(store, gr.course_id, actor_id, actor_role)?
+    if gr.course_id != grp.course_id {
+        fail CourseError.CrossCourseMismatch
+    }
+
+    // Deduplicate (grouping_id, group_id)
+    let keys = store.grouping_groups.keys_view().to_vec()
+    for ggid in keys {
+        if store.grouping_groups.lookup(ggid) is .Some(gg) {
+            if gg.grouping_id == grouping_id && gg.group_id == group_id {
+                return gg
+            }
+        }
+    }
+
+    let id = store.next_grouping_group_id
+    store.next_grouping_group_id = saturating_add_i64(store.next_grouping_group_id, 1i64)
+    let link = GroupingGroup {
+        id,
+        grouping_id,
+        group_id,
+        timeadded: now,
+    }
+    store.grouping_groups.insert(id, link)
+    link
+}
+
+pub fn CourseStore.unassign_group_from_grouping(
+    mut store: CourseStore,
+    grouping_id: i64,
+    group_id: i64,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+) -> bool fails { CourseError } {
+    let .Some(gr) = store.groupings.lookup(grouping_id) else {
+        fail CourseError.NotFound
+    }
+    let _ = require_mutable_course(store, gr.course_id, actor_id, actor_role)?
+
+    let to_remove: Option<i64> = .None
+    let keys = store.grouping_groups.keys_view().to_vec()
+    for ggid in keys {
+        if store.grouping_groups.lookup(ggid) is .Some(gg) {
+            if gg.grouping_id == grouping_id && gg.group_id == group_id {
+                to_remove = .Some(ggid)
+            }
+        }
+    }
+    if to_remove is .Some(ggid) {
+        let _ = store.grouping_groups.remove(ggid)
+        true
+    } else {
+        false
+    }
+}
+
+pub fn CourseStore.delete_grouping(
+    mut store: CourseStore,
+    grouping_id: i64,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) fails { CourseError } {
+    let .Some(gr) = store.groupings.lookup(grouping_id) else {
+        fail CourseError.NotFound
+    }
+    let course = require_mutable_course(store, gr.course_id, actor_id, actor_role)?
+
+    let _ = store.groupings.remove(grouping_id)
+    let gg_ids: Vec<i64> = []
+    let keys = store.grouping_groups.keys_view().to_vec()
+    for ggid in keys {
+        if store.grouping_groups.lookup(ggid) is .Some(gg) {
+            if gg.grouping_id == grouping_id {
+                gg_ids.push(ggid)
+            }
+        }
+    }
+    for ggid in gg_ids {
+        let _ = store.grouping_groups.remove(ggid)
+    }
+
+    if course.defaultgroupingid == grouping_id {
+        let updated = Course {
+            id: course.id,
+            category_id: course.category_id,
+            owner_id: course.owner_id,
+            sortorder: course.sortorder,
+            fullname: course.fullname,
+            shortname: course.shortname,
+            idnumber: course.idnumber,
+            summary_sanitized: course.summary_sanitized,
+            format: course.format,
+            showgrades: course.showgrades,
+            newsitems: course.newsitems,
+            startdate: course.startdate,
+            enddate: course.enddate,
+            marker: course.marker,
+            visible: course.visible,
+            visibleold: course.visibleold,
+            downloadcontent: course.downloadcontent,
+            groupmode: course.groupmode,
+            groupmodeforce: course.groupmodeforce,
+            defaultgroupingid: 0i64,
+            lang: course.lang,
+            theme: course.theme,
+            timecreated: course.timecreated,
+            timemodified: now,
+            enablecompletion: course.enablecompletion,
+            cacherev: course.cacherev + 1u64,
+            originalcourseid: course.originalcourseid,
+            deletioninprogress: course.deletioninprogress,
+        }
+        store.courses.insert(course.id, move updated)
+    }
+}
+
+pub fn CourseStore.set_course_groupmode(
+    mut store: CourseStore,
+    course_id: i64,
+    update: CourseGroupModeUpdate,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> Course fails { CourseError } {
+    let existing = require_mutable_course(store, course_id, actor_id, actor_role)?
+    validate_course_defaultgrouping(store, course_id, update.defaultgroupingid)?
+    let updated = Course {
+        id: existing.id,
+        category_id: existing.category_id,
+        owner_id: existing.owner_id,
+        sortorder: existing.sortorder,
+        fullname: existing.fullname,
+        shortname: existing.shortname,
+        idnumber: existing.idnumber,
+        summary_sanitized: existing.summary_sanitized,
+        format: existing.format,
+        showgrades: existing.showgrades,
+        newsitems: existing.newsitems,
+        startdate: existing.startdate,
+        enddate: existing.enddate,
+        marker: existing.marker,
+        visible: existing.visible,
+        visibleold: existing.visibleold,
+        downloadcontent: existing.downloadcontent,
+        groupmode: update.groupmode,
+        groupmodeforce: update.groupmodeforce,
+        defaultgroupingid: update.defaultgroupingid,
+        lang: existing.lang,
+        theme: existing.theme,
+        timecreated: existing.timecreated,
+        timemodified: now,
+        enablecompletion: existing.enablecompletion,
+        cacherev: existing.cacherev + 1u64,
+        originalcourseid: existing.originalcourseid,
+        deletioninprogress: existing.deletioninprogress,
+    }
+    store.courses.insert(course_id, updated.clone())
+    updated
+}
+
+pub fn CourseStore.get_grouping(store: CourseStore, grouping_id: i64) -> Option<Grouping> {
+    store.groupings.lookup(grouping_id)
+}
+
+pub fn CourseStore.list_course_groupings(store: CourseStore, course_id: i64) -> Vec<Grouping> {
+    let keys = store.groupings.keys_view().to_vec()
+    keys.sort()
+    let out: Vec<Grouping> = []
+    for grid in keys {
+        if store.groupings.lookup(grid) is .Some(gr) {
+            if gr.course_id == course_id {
+                out.push(move gr)
+            }
+        }
+    }
+    out
+}
+
+pub fn CourseStore.list_grouping_groups(store: CourseStore, grouping_id: i64) -> Vec<GroupingGroup> {
+    let keys = store.grouping_groups.keys_view().to_vec()
+    keys.sort()
+    let out: Vec<GroupingGroup> = []
+    for ggid in keys {
+        if store.grouping_groups.lookup(ggid) is .Some(gg) {
+            if gg.grouping_id == grouping_id {
+                out.push(gg)
+            }
+        }
+    }
+    out
+}
+
+pub fn CourseStore.create_cohort(
+    mut store: CourseStore,
+    input: NewCohort,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> Cohort fails { CourseError } {
+    require_admin(actor_role)?
+    match input.context_level {
+        lms.auth.ContextLevel.System => {
+            if input.context_id != lms.auth.SYSTEM_CONTEXT_ID {
+                fail CourseError.CohortInvalidContext
+            }
+        }
+        lms.auth.ContextLevel.Category => {
+            if store.categories.lookup(input.context_id) is .None {
+                fail CourseError.NotFound
+            }
+        }
+        lms.auth.ContextLevel.Course | lms.auth.ContextLevel.Module | lms.auth.ContextLevel.User => {
+            fail CourseError.CohortInvalidContext
+        }
+    }
+    let name = validate_nonempty_line(input.name)?
+    let idnumber = validate_optional_line(input.idnumber)?
+    if cohort_idnumber_exists(store, idnumber) {
+        fail CourseError.DuplicateIdnumber
+    }
+    let description_sanitized = lms.content.sanitize_markup(input.description)
+
+    let id = store.next_cohort_id
+    store.next_cohort_id = saturating_add_i64(store.next_cohort_id, 1i64)
+    let coh = Cohort {
+        id,
+        context_level: input.context_level,
+        context_id: input.context_id,
+        name,
+        idnumber,
+        description_sanitized,
+        visible: input.visible,
+        timecreated: now,
+        timemodified: now,
+    }
+    store.cohorts.insert(id, coh.clone())
+    coh
+}
+
+pub fn CourseStore.add_cohort_member(
+    mut store: CourseStore,
+    cohort_id: i64,
+    user_id: i64,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> CohortMember fails { CourseError } {
+    require_admin(actor_role)?
+    if store.cohorts.lookup(cohort_id) is .None {
+        fail CourseError.NotFound
+    }
+    if user_id <= 0i64 {
+        fail CourseError.InvalidInput
+    }
+
+    let keys = store.cohort_members.keys_view().to_vec()
+    for cmid in keys {
+        if store.cohort_members.lookup(cmid) is .Some(cm) {
+            if cm.cohort_id == cohort_id && cm.user_id == user_id {
+                return cm
+            }
+        }
+    }
+
+    let id = store.next_cohort_member_id
+    store.next_cohort_member_id = saturating_add_i64(store.next_cohort_member_id, 1i64)
+    let member = CohortMember {
+        id,
+        cohort_id,
+        user_id,
+        timeadded: now,
+    }
+    store.cohort_members.insert(id, member)
+    member
+}
+
+pub fn CourseStore.remove_cohort_member(
+    mut store: CourseStore,
+    cohort_id: i64,
+    user_id: i64,
+    actor_role: lms.ui_model.Role,
+) -> bool fails { CourseError } {
+    require_admin(actor_role)?
+    if store.cohorts.lookup(cohort_id) is .None {
+        fail CourseError.NotFound
+    }
+    let to_remove: Option<i64> = .None
+    let keys = store.cohort_members.keys_view().to_vec()
+    for cmid in keys {
+        if store.cohort_members.lookup(cmid) is .Some(cm) {
+            if cm.cohort_id == cohort_id && cm.user_id == user_id {
+                to_remove = .Some(cmid)
+            }
+        }
+    }
+    if to_remove is .Some(cmid) {
+        let _ = store.cohort_members.remove(cmid)
+        true
+    } else {
+        false
+    }
+}
+
+pub fn CourseStore.delete_cohort(
+    mut store: CourseStore,
+    cohort_id: i64,
+    actor_role: lms.ui_model.Role,
+) fails { CourseError } {
+    require_admin(actor_role)?
+    if store.cohorts.lookup(cohort_id) is .None {
+        fail CourseError.NotFound
+    }
+    let _ = store.cohorts.remove(cohort_id)
+    let cm_ids: Vec<i64> = []
+    let keys = store.cohort_members.keys_view().to_vec()
+    for cmid in keys {
+        if store.cohort_members.lookup(cmid) is .Some(cm) {
+            if cm.cohort_id == cohort_id {
+                cm_ids.push(cmid)
+            }
+        }
+    }
+    for cmid in cm_ids {
+        let _ = store.cohort_members.remove(cmid)
+    }
+}
+
+pub fn CourseStore.get_cohort(store: CourseStore, cohort_id: i64) -> Option<Cohort> {
+    store.cohorts.lookup(cohort_id)
+}
+
+pub fn CourseStore.list_cohorts(store: CourseStore) -> Vec<Cohort> {
+    let keys = store.cohorts.keys_view().to_vec()
+    keys.sort()
+    let out: Vec<Cohort> = []
+    for cid in keys {
+        if store.cohorts.lookup(cid) is .Some(c) {
+            out.push(move c)
+        }
+    }
+    out
+}
+
+pub fn CourseStore.list_cohort_members(store: CourseStore, cohort_id: i64) -> Vec<CohortMember> {
+    let out: Vec<CohortMember> = []
+    let keys = store.cohort_members.keys_view().to_vec()
+    for cmid in keys {
+        if store.cohort_members.lookup(cmid) is .Some(cm) {
+            if cm.cohort_id == cohort_id {
+                out.push(cm)
+            }
+        }
+    }
+    out.sort_by(compare_cohort_members_order)
+    out
+}

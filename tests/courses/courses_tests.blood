@@ -1,0 +1,1380 @@
+namespace lms.courses
+
+priv fn mk_admin_store_with_cat() -> (CourseStore, CourseCategory) fails { CourseError } {
+    let store = CourseStore.new()
+    let cat = store.create_category(
+        NewCategory.basic("Science", 0i64),
+        lms.ui_model.Role.Admin,
+        100i64,
+    )?
+    (store, cat)
+}
+
+test "categories acl depth path sortorder and max depth" {
+    let store = CourseStore.new()
+
+    // Non-admin cannot create category
+    assert (try store.create_category(NewCategory.basic("Denied", 0i64), lms.ui_model.Role.Teacher, 10i64)) == .Err(CourseError.AccessDenied)
+    assert (try store.create_category(NewCategory.basic("Denied", 0i64), lms.ui_model.Role.Student, 10i64)) == .Err(CourseError.AccessDenied)
+    assert (try store.create_category(NewCategory.basic("Denied", 0i64), lms.ui_model.Role.Guest, 10i64)) == .Err(CourseError.AccessDenied)
+
+    let root = store.create_category(
+        NewCategory {
+            name: "  Root Cat  ",
+            idnumber: "CAT-ROOT",
+            description: "<p>Welcome</p><script>alert(1)</script>",
+            parent_id: 0i64,
+            visible: true,
+            theme: "boost",
+        },
+        lms.ui_model.Role.Admin,
+        10i64,
+    )?
+    assert root.name == "Root Cat"
+    assert root.depth == 1u64
+    assert root.path == "/${root.id}"
+    assert root.description_sanitized == "<p>Welcome</p>"
+    assert !root.description_sanitized.contains("script")
+
+    // Update category (admin only, XSS sanitized)
+    assert (try store.update_category(
+        root.id,
+        UpdateCategory { name: "X", idnumber: "", description: "", theme: "" },
+        lms.ui_model.Role.Teacher,
+        11i64,
+    )) == .Err(CourseError.AccessDenied)
+    let root_upd = store.update_category(
+        root.id,
+        UpdateCategory {
+            name: "Root Updated",
+            idnumber: "CAT-ROOT",
+            description: "<p>Clean</p><iframe src=\"x\">y</iframe>",
+            theme: "classic",
+        },
+        lms.ui_model.Role.Admin,
+        12i64,
+    )?
+    assert root_upd.name == "Root Updated"
+    assert root_upd.description_sanitized == "<p>Clean</p>"
+    assert root_upd.theme == "classic"
+
+    // Duplicate idnumber rejected
+    assert (try store.create_category(
+        NewCategory {
+            name: "Other",
+            idnumber: "CAT-ROOT",
+            description: "",
+            parent_id: 0i64,
+            visible: true,
+            theme: "",
+        },
+        lms.ui_model.Role.Admin,
+        13i64,
+    )) == .Err(CourseError.DuplicateIdnumber)
+
+    // Build chain up to MAX_CATEGORY_DEPTH (60)
+    let parent_id = root.id
+    for d in 2u64..=MAX_CATEGORY_DEPTH {
+        let ch = store.create_category(
+            NewCategory.basic("Depth $d", parent_id),
+            lms.ui_model.Role.Admin,
+            10i64 + d.to_i64(),
+        )?
+        assert ch.depth == d
+        parent_id = ch.id
+    }
+
+    // Depth 61 must fail MaxDepthExceeded
+    assert (try store.create_category(
+        NewCategory.basic("Depth 61", parent_id),
+        lms.ui_model.Role.Admin,
+        99i64,
+    )) == .Err(CourseError.MaxDepthExceeded)
+}
+
+test "categories acyclicity on move and subtree path recalculation" {
+    let store = CourseStore.new()
+    let a = store.create_category(NewCategory.basic("A", 0i64), lms.ui_model.Role.Admin, 10i64)?
+    let b = store.create_category(NewCategory.basic("B", a.id), lms.ui_model.Role.Admin, 11i64)?
+    let c = store.create_category(NewCategory.basic("C", b.id), lms.ui_model.Role.Admin, 12i64)?
+    let d = store.create_category(NewCategory.basic("D", 0i64), lms.ui_model.Role.Admin, 13i64)?
+
+    // Self-move, direct child, deep descendant -> CycleDetected
+    assert (try store.move_category(a.id, a.id, lms.ui_model.Role.Admin, 20i64)) == .Err(CourseError.CycleDetected)
+    assert (try store.move_category(a.id, b.id, lms.ui_model.Role.Admin, 21i64)) == .Err(CourseError.CycleDetected)
+    assert (try store.move_category(a.id, c.id, lms.ui_model.Role.Admin, 22i64)) == .Err(CourseError.CycleDetected)
+    assert (try store.move_category(b.id, d.id, lms.ui_model.Role.Teacher, 23i64)) == .Err(CourseError.AccessDenied)
+
+    // Valid move: move B (with child C) under D
+    let moved_b = store.move_category(b.id, d.id, lms.ui_model.Role.Admin, 30i64)?
+    assert moved_b.parent_id == d.id
+    assert moved_b.depth == 2u64
+    assert moved_b.path == "/${d.id}/${b.id}"
+
+    let .Some(updated_c) = store.get_category(c.id) else {
+        assert false
+        return
+    }
+    assert updated_c.depth == 3u64
+    assert updated_c.path == "/${d.id}/${b.id}/${c.id}"
+    assert updated_c.sortorder > moved_b.sortorder
+}
+
+test "categories nested visibleold cascade hide B hide A show A show B and move to hidden" {
+    let store = CourseStore.new()
+    let a = store.create_category(NewCategory.basic("A", 0i64), lms.ui_model.Role.Admin, 10i64)?
+    let b = store.create_category(NewCategory.basic("B", a.id), lms.ui_model.Role.Admin, 11i64)?
+    let c1 = store.create_course(NewCourse.basic(b.id, 10i64, "Course 1", "C1"), lms.ui_model.Role.Admin, 12i64)?
+    let c2_in = NewCourse {
+        category_id: b.id,
+        owner_id: 10i64,
+        fullname: "Course 2",
+        shortname: "C2",
+        idnumber: "",
+        summary: "",
+        format: CourseFormat.Topics,
+        num_sections: 1u64,
+        startdate: 0i64,
+        enddate: 0i64,
+        visible: false,
+        showgrades: true,
+        newsitems: 0i64,
+        downloadcontent: false,
+        groupmode: GroupMode.NoGroups,
+        groupmodeforce: false,
+        defaultgroupingid: 0i64,
+        lang: "",
+        theme: "",
+        enablecompletion: false,
+        originalcourseid: 0i64,
+    }
+    let c2 = store.create_course(c2_in, lms.ui_model.Role.Admin, 13i64)?
+
+    // 1. Hide B: B(v=F, vo=F), C1(v=F, vo=T), C2(v=F, vo=F)
+    let b1 = store.set_category_visibility(b.id, false, lms.ui_model.Role.Admin, 20i64)?
+    assert !b1.visible && !b1.visibleold
+    let .Some(c1_1) = store.get_course(c1.id) else {
+        assert false
+        return
+    }
+    let .Some(c2_1) = store.get_course(c2.id) else {
+        assert false
+        return
+    }
+    assert !c1_1.visible && c1_1.visibleold
+    assert !c2_1.visible && !c2_1.visibleold
+
+    // 2. Hide A: A(v=F, vo=F), B MUST keep vo=F, C1 keeps vo=T, C2 keeps vo=F
+    let a1 = store.set_category_visibility(a.id, false, lms.ui_model.Role.Admin, 21i64)?
+    assert !a1.visible && !a1.visibleold
+    let .Some(b2) = store.get_category(b.id) else {
+        assert false
+        return
+    }
+    assert !b2.visible && !b2.visibleold
+
+    // 3. Show A: A becomes visible, B MUST remain hidden (vo=F), C1 remains hidden
+    let a2 = store.set_category_visibility(a.id, true, lms.ui_model.Role.Admin, 22i64)?
+    assert a2.visible && a2.visibleold
+    let .Some(b3) = store.get_category(b.id) else {
+        assert false
+        return
+    }
+    let .Some(c1_3) = store.get_course(c1.id) else {
+        assert false
+        return
+    }
+    assert !b3.visible && !b3.visibleold
+    assert !c1_3.visible && c1_3.visibleold
+
+    // 4. Show B: B becomes visible, C1 restored to visible, C2 stays hidden
+    let b4 = store.set_category_visibility(b.id, true, lms.ui_model.Role.Admin, 23i64)?
+    assert b4.visible && b4.visibleold
+    let .Some(c1_4) = store.get_course(c1.id) else {
+        assert false
+        return
+    }
+    let .Some(c2_4) = store.get_course(c2.id) else {
+        assert false
+        return
+    }
+    assert c1_4.visible && c1_4.visibleold
+    assert !c2_4.visible && !c2_4.visibleold
+
+    // 5. Deferred show under hidden ancestor: hide A, hide B, show B (while A hidden), then show A
+    let _ = store.set_category_visibility(a.id, false, lms.ui_model.Role.Admin, 30i64)?
+    let _ = store.set_category_visibility(b.id, false, lms.ui_model.Role.Admin, 31i64)?
+    let b_def = store.set_category_visibility(b.id, true, lms.ui_model.Role.Admin, 32i64)?
+    assert !b_def.visible && b_def.visibleold
+    let _ = store.set_category_visibility(a.id, true, lms.ui_model.Role.Admin, 33i64)?
+    let .Some(b_restored) = store.get_category(b.id) else {
+        assert false
+        return
+    }
+    let .Some(c1_restored) = store.get_course(c1.id) else {
+        assert false
+        return
+    }
+    assert b_restored.visible && b_restored.visibleold
+    assert c1_restored.visible
+
+    // 6. Move visible category into hidden category sets visible=false, visibleold=true
+    let h = store.create_category(
+        NewCategory {
+            name: "Hidden Target",
+            idnumber: "",
+            description: "",
+            parent_id: 0i64,
+            visible: false,
+            theme: "",
+        },
+        lms.ui_model.Role.Admin,
+        40i64,
+    )?
+    let b_moved = store.move_category(b.id, h.id, lms.ui_model.Role.Admin, 41i64)?
+    assert !b_moved.visible && b_moved.visibleold
+    let .Some(c1_moved) = store.get_course(c1.id) else {
+        assert false
+        return
+    }
+    assert !c1_moved.visible && c1_moved.visibleold
+    assert store.list_visible_categories(lms.ui_model.Role.Student).len() == 1u64
+    assert store.list_visible_categories(lms.ui_model.Role.Admin).len() == 3u64
+    assert store.list_visible_courses(50i64, lms.ui_model.Role.Student).is_empty()
+    assert store.list_visible_courses(0i64, lms.ui_model.Role.Guest).is_empty()
+    assert store.list_visible_courses(10i64, lms.ui_model.Role.Teacher).len() == 2u64
+}
+
+test "move_course_to_category hidden vs visible target and direct course visibility" {
+    let store = CourseStore.new()
+    let v_cat = store.create_category(NewCategory.basic("Visible", 0i64), lms.ui_model.Role.Admin, 10i64)?
+    let h_cat = store.create_category(
+        NewCategory { name: "Hidden", idnumber: "", description: "", parent_id: 0i64, visible: false, theme: "" },
+        lms.ui_model.Role.Admin,
+        11i64,
+    )?
+    let c = store.create_course(NewCourse.basic(v_cat.id, 10i64, "Physics", "PHY1"), lms.ui_model.Role.Admin, 12i64)?
+
+    // Non-admin cannot move course between categories
+    assert (try store.move_course_to_category(c.id, h_cat.id, lms.ui_model.Role.Teacher, 13i64)) == .Err(CourseError.AccessDenied)
+
+    // Move visible course into hidden category -> visible=false, visibleold=true
+    let c_in_h = store.move_course_to_category(c.id, h_cat.id, lms.ui_model.Role.Admin, 14i64)?
+    assert !c_in_h.visible && c_in_h.visibleold
+    let .Some(v_cat_1) = store.get_category(v_cat.id) else {
+        assert false
+        return
+    }
+    let .Some(h_cat_1) = store.get_category(h_cat.id) else {
+        assert false
+        return
+    }
+    assert v_cat_1.coursecount == 0i64 && h_cat_1.coursecount == 1i64
+
+    // Direct hide sets visible=false, visibleold=false
+    let c_hid = store.set_course_visibility(c.id, false, 10i64, lms.ui_model.Role.Teacher, 15i64)?
+    assert !c_hid.visible && !c_hid.visibleold
+
+    // Move hidden course to visible category preserves its current visible=false
+    let c_back = store.move_course_to_category(c.id, v_cat.id, lms.ui_model.Role.Admin, 16i64)?
+    assert !c_back.visible && !c_back.visibleold
+    assert course_lifecycle_state(c_back) == CourseLifecycleState.Hidden
+
+    // Direct show in visible category makes it Active
+    let c_shown = store.set_course_visibility(c.id, true, 10i64, lms.ui_model.Role.Teacher, 17i64)?
+    assert c_shown.visible && c_shown.visibleold
+    assert course_lifecycle_state(c_shown) == CourseLifecycleState.Active
+}
+
+test "delete_category empty check and atomic move of courses subcats and cohorts" {
+    let store = CourseStore.new()
+    let src = store.create_category(NewCategory.basic("Src", 0i64), lms.ui_model.Role.Admin, 10i64)?
+    let sub = store.create_category(NewCategory.basic("Sub", src.id), lms.ui_model.Role.Admin, 11i64)?
+    let dst = store.create_category(NewCategory.basic("Dst", 0i64), lms.ui_model.Role.Admin, 12i64)?
+    let course = store.create_course(NewCourse.basic(src.id, 10i64, "Math", "MATH1"), lms.ui_model.Role.Admin, 13i64)?
+    let coh = store.create_cohort(
+        NewCohort {
+            context_level: lms.auth.ContextLevel.Category,
+            context_id: src.id,
+            name: "Src Cohort",
+            idnumber: "COH-SRC",
+            description: "",
+            visible: true,
+        },
+        lms.ui_model.Role.Admin,
+        14i64,
+    )?
+
+    assert (try store.delete_category(src.id, .None, lms.ui_model.Role.Admin, 20i64)) == .Err(CourseError.CategoryNotEmpty)
+    assert (try store.delete_category(src.id, .Some(src.id), lms.ui_model.Role.Admin, 21i64)) == .Err(CourseError.CycleDetected)
+    assert (try store.delete_category(src.id, .Some(sub.id), lms.ui_model.Role.Admin, 22i64)) == .Err(CourseError.CycleDetected)
+    assert (try store.delete_category(src.id, .Some(9999i64), lms.ui_model.Role.Admin, 23i64)) == .Err(CourseError.NotFound)
+
+    // Category with ONLY a cohort cannot be deleted with .None
+    let coh_only_cat = store.create_category(NewCategory.basic("CohOnly", 0i64), lms.ui_model.Role.Admin, 24i64)?
+    let _ = store.create_cohort(
+        NewCohort {
+            context_level: lms.auth.ContextLevel.Category,
+            context_id: coh_only_cat.id,
+            name: "Solo Cohort",
+            idnumber: "COH-SOLO",
+            description: "",
+            visible: true,
+        },
+        lms.ui_model.Role.Admin,
+        25i64,
+    )?
+    assert (try store.delete_category(coh_only_cat.id, .None, lms.ui_model.Role.Admin, 26i64)) == .Err(CourseError.CategoryNotEmpty)
+
+    // Atomic delete with move to dst
+    store.delete_category(src.id, .Some(dst.id), lms.ui_model.Role.Admin, 30i64)?
+    assert store.get_category(src.id) is .None
+
+    let .Some(moved_sub) = store.get_category(sub.id) else {
+        assert false
+        return
+    }
+    assert moved_sub.parent_id == dst.id
+    assert moved_sub.depth == 2u64
+    assert moved_sub.path == "/${dst.id}/${sub.id}"
+
+    let .Some(moved_course) = store.get_course(course.id) else {
+        assert false
+        return
+    }
+    assert moved_course.category_id == dst.id
+
+    let .Some(moved_coh) = store.get_cohort(coh.id) else {
+        assert false
+        return
+    }
+    assert moved_coh.context_id == dst.id
+
+    let .Some(updated_dst) = store.get_category(dst.id) else {
+        assert false
+        return
+    }
+    assert updated_dst.coursecount == 1i64
+
+    // Empty leaf category can be deleted with .None
+    let leaf = store.create_category(NewCategory.basic("Leaf", 0i64), lms.ui_model.Role.Admin, 31i64)?
+    store.delete_category(leaf.id, .None, lms.ui_model.Role.Admin, 32i64)?
+    assert store.get_category(leaf.id) is .None
+}
+
+test "courses validation shortname idnumber dates xss and acl" {
+    let (store, cat) = mk_admin_store_with_cat()?
+
+    assert (try store.create_course(NewCourse.basic(cat.id, 10i64, "Bio", "BIO101"), lms.ui_model.Role.Teacher, 10i64)) == .Err(CourseError.AccessDenied)
+
+    let c1_in = NewCourse {
+        category_id: cat.id,
+        owner_id: 10i64,
+        fullname: "Biology 101",
+        shortname: "Bio101",
+        idnumber: "ID-BIO-1",
+        summary: "<p>Intro</p><iframe src=\"https://evil.test\">x</iframe>",
+        format: CourseFormat.Topics,
+        num_sections: 2u64,
+        startdate: 1000i64,
+        enddate: 2000i64,
+        visible: true,
+        showgrades: true,
+        newsitems: 3i64,
+        downloadcontent: false,
+        groupmode: GroupMode.NoGroups,
+        groupmodeforce: false,
+        defaultgroupingid: 0i64,
+        lang: "en",
+        theme: "",
+        enablecompletion: true,
+        originalcourseid: 0i64,
+    }
+    let c1 = store.create_course(c1_in, lms.ui_model.Role.Admin, 100i64)?
+    assert c1.summary_sanitized == "<p>Intro</p>"
+    assert store.list_sections(c1.id).len() == 3u64
+    let .Some(cat_after) = store.get_category(cat.id) else {
+        assert false
+        return
+    }
+    assert cat_after.coursecount == 1i64
+
+    // Duplicate shortname case-insensitive
+    assert (try store.create_course(NewCourse.basic(cat.id, 10i64, "Other", "BIO101"), lms.ui_model.Role.Admin, 101i64)) == .Err(CourseError.DuplicateShortname)
+
+    // Duplicate idnumber
+    let dup_id_in = NewCourse.basic(cat.id, 10i64, "Other", "BIO102")
+    let dup_id = NewCourse {
+        category_id: dup_id_in.category_id,
+        owner_id: dup_id_in.owner_id,
+        fullname: dup_id_in.fullname,
+        shortname: dup_id_in.shortname,
+        idnumber: "ID-BIO-1",
+        summary: "",
+        format: CourseFormat.Topics,
+        num_sections: 1u64,
+        startdate: 0i64,
+        enddate: 0i64,
+        visible: true,
+        showgrades: true,
+        newsitems: 0i64,
+        downloadcontent: false,
+        groupmode: GroupMode.NoGroups,
+        groupmodeforce: false,
+        defaultgroupingid: 0i64,
+        lang: "",
+        theme: "",
+        enablecompletion: false,
+        originalcourseid: 0i64,
+    }
+    assert (try store.create_course(dup_id, lms.ui_model.Role.Admin, 102i64)) == .Err(CourseError.DuplicateIdnumber)
+
+    // Invalid date range (enddate < startdate)
+    let bad_dates = NewCourse {
+        category_id: cat.id,
+        owner_id: 10i64,
+        fullname: "Bad Dates",
+        shortname: "BAD1",
+        idnumber: "",
+        summary: "",
+        format: CourseFormat.Topics,
+        num_sections: 1u64,
+        startdate: 5000i64,
+        enddate: 4000i64,
+        visible: true,
+        showgrades: true,
+        newsitems: 0i64,
+        downloadcontent: false,
+        groupmode: GroupMode.NoGroups,
+        groupmodeforce: false,
+        defaultgroupingid: 0i64,
+        lang: "",
+        theme: "",
+        enablecompletion: false,
+        originalcourseid: 0i64,
+    }
+    assert (try store.create_course(bad_dates, lms.ui_model.Role.Admin, 103i64)) == .Err(CourseError.InvalidDateRange)
+
+    // Owner teacher can update; non-owner teacher and student cannot
+    let upd = UpdateCourse.from_course(c1)
+    assert (try store.update_course(c1.id, upd, 99i64, lms.ui_model.Role.Teacher, 104i64)) == .Err(CourseError.AccessDenied)
+    assert (try store.update_course(c1.id, upd, 50i64, lms.ui_model.Role.Student, 105i64)) == .Err(CourseError.AccessDenied)
+    let c1_upd = store.update_course(c1.id, upd, 10i64, lms.ui_model.Role.Teacher, 106i64)?
+    assert c1_upd.cacherev == 2u64
+}
+
+test "sections zero immutable optimistic cacherev marker tracking and format option cleanup" {
+    let (store, cat) = mk_admin_store_with_cat()?
+    let c = store.create_course(NewCourse.basic(cat.id, 10i64, "Algorithms", "ALG1"), lms.ui_model.Role.Admin, 10i64)?
+    let secs = store.list_sections(c.id)
+    assert secs.len() == 4u64
+    let s0 = secs[0u64]
+    let s1 = secs[1u64]
+    let s2 = secs[2u64]
+    let s3 = secs[3u64]
+    assert s0.section == 0i64 && s0.name == "General"
+
+    // Section 0 cannot be moved, targeted at pos 0, or deleted
+    assert (try store.move_section(c.id, s0.id, 2i64, c.cacherev, 10i64, lms.ui_model.Role.Teacher, 20i64)) == .Err(CourseError.SectionZeroImmutable)
+    assert (try store.move_section(c.id, s1.id, 0i64, c.cacherev, 10i64, lms.ui_model.Role.Teacher, 21i64)) == .Err(CourseError.SectionZeroImmutable)
+    assert (try store.delete_section(c.id, s0.id, c.cacherev, 10i64, lms.ui_model.Role.Teacher, 22i64)) == .Err(CourseError.SectionZeroImmutable)
+
+    // Add a new section + toggle visibility
+    let s4 = store.add_section(c.id, "Graphs", "<p>BFS</p><script>x</script>", 10i64, lms.ui_model.Role.Teacher, 23i64)?
+    assert s4.section == 4i64 && s4.summary_sanitized == "<p>BFS</p>"
+    let s4_hid = store.set_section_visibility(c.id, s4.id, false, 10i64, lms.ui_model.Role.Teacher, 24i64)?
+    assert !s4_hid.visible
+
+    // Set marker to section 2 (s2) and attach section-level format option to s1
+    let c_marked = store.set_course_marker(c.id, 2i64, 10i64, lms.ui_model.Role.Teacher, 25i64)?
+    assert c_marked.marker == 2i64
+    let _ = store.set_format_option(c.id, CourseFormat.Topics, s1.id, "hiddensections", "1", 10i64, lms.ui_model.Role.Teacher, 26i64)?
+    let .Some(c_before_race) = store.get_course(c.id) else {
+        assert false
+        return
+    }
+    let rev_shared = c_before_race.cacherev
+
+    // Actor A moves s2 (marked) to position 3 -> succeeds, marker follows s2 to 3
+    let after_move = store.move_section(c.id, s2.id, 3i64, rev_shared, 10i64, lms.ui_model.Role.Teacher, 30i64)?
+    assert after_move.len() == 5u64
+    for i in 0u64..5u64 {
+        assert after_move[i].section == i.to_i64()
+    }
+    assert after_move[0u64].id == s0.id
+    assert after_move[1u64].id == s1.id
+    assert after_move[2u64].id == s3.id
+    assert after_move[3u64].id == s2.id
+    assert after_move[4u64].id == s4.id
+    let .Some(c_after_move) = store.get_course(c.id) else {
+        assert false
+        return
+    }
+    assert c_after_move.marker == 3i64
+    assert c_after_move.cacherev == rev_shared + 1u64
+
+    // Actor B using stale rev_shared fails StaleRevision
+    assert (try store.move_section(c.id, s3.id, 1i64, rev_shared, 1i64, lms.ui_model.Role.Admin, 31i64)) == .Err(CourseError.StaleRevision)
+    assert (try store.delete_section(c.id, s1.id, rev_shared, 1i64, lms.ui_model.Role.Admin, 32i64)) == .Err(CourseError.StaleRevision)
+
+    // Delete s1 -> renumbers 0..3, marker follows s2 to 2, section format option cleaned
+    let after_del1 = store.delete_section(c.id, s1.id, c_after_move.cacherev, 10i64, lms.ui_model.Role.Teacher, 40i64)?
+    assert after_del1.len() == 4u64
+    assert after_del1[0u64].section == 0i64 && after_del1[1u64].section == 1i64 && after_del1[2u64].section == 2i64 && after_del1[3u64].section == 3i64
+    assert after_del1[2u64].id == s2.id
+    assert store.get_format_option(c.id, CourseFormat.Topics, s1.id, "hiddensections") is .None
+    let .Some(c_after_del1) = store.get_course(c.id) else {
+        assert false
+        return
+    }
+    assert c_after_del1.marker == 2i64
+
+    // Delete s2 (the marked section itself) -> marker resets to 0
+    let after_del2 = store.delete_section(c.id, s2.id, c_after_del1.cacherev, 10i64, lms.ui_model.Role.Teacher, 41i64)?
+    assert after_del2.len() == 3u64
+    let .Some(c_after_del2) = store.get_course(c.id) else {
+        assert false
+        return
+    }
+    assert c_after_del2.marker == 0i64
+}
+
+test "two phase course deletion blocks all writes and cleans all orphans" {
+    let (store, cat) = mk_admin_store_with_cat()?
+    let c = store.create_course(NewCourse.basic(cat.id, 10i64, "DeleteMe", "DEL1"), lms.ui_model.Role.Admin, 10i64)?
+    let c_keep = store.create_course(NewCourse.basic(cat.id, 10i64, "KeepMe", "KEEP1"), lms.ui_model.Role.Admin, 10i64)?
+    let secs = store.list_sections(c.id)
+    let _ = store.set_format_option(c.id, CourseFormat.Topics, 0i64, "hiddensections", "1", 10i64, lms.ui_model.Role.Teacher, 11i64)?
+
+    let cf_cat = store.create_cf_category(
+        NewCustomFieldCategory {
+            name: "Meta",
+            description: "",
+            component: "core_course",
+            area: "course",
+            item_id: 0i64,
+            context_id: 1i64,
+            shared: false,
+        },
+        lms.ui_model.Role.Admin,
+        12i64,
+    )?
+    let cf_f = store.create_cf_field(
+        NewCustomFieldDef {
+            category_id: cf_cat.id,
+            shortname: "code",
+            name: "Code",
+            field_type: CustomFieldType.Text,
+            description: "",
+            required: false,
+            unique_value: false,
+            locked: false,
+            min_num: .None,
+            max_num: .None,
+            options: [],
+        },
+        lms.ui_model.Role.Admin,
+        13i64,
+    )?
+    let _ = store.set_cf_value(c.id, cf_f.id, "CS-DEL", 10i64, lms.ui_model.Role.Teacher, 14i64)?
+
+    let grp = store.create_group(
+        NewGroup {
+            course_id: c.id,
+            name: "G1",
+            idnumber: "G1",
+            description: "",
+            visibility: GroupVisibility.All,
+            participation: true,
+        },
+        10i64,
+        lms.ui_model.Role.Teacher,
+        15i64,
+    )?
+    let _ = store.add_group_member(grp.id, 50i64, 10i64, lms.ui_model.Role.Teacher, 16i64)?
+    let grping = store.create_grouping(
+        NewGrouping { course_id: c.id, name: "GR1", idnumber: "", description: "" },
+        10i64,
+        lms.ui_model.Role.Teacher,
+        17i64,
+    )?
+    let _ = store.assign_group_to_grouping(grping.id, grp.id, 10i64, lms.ui_model.Role.Teacher, 18i64)?
+    let _ = store.tag_course(c.id, "Physics", 10i64, lms.ui_model.Role.Teacher, 19i64)?
+    let _ = store.set_course_favourite(c.id, 50i64, true, 50i64, lms.ui_model.Role.Student, 20i64)?
+    let _ = store.set_course_favourite(c_keep.id, 50i64, true, 50i64, lms.ui_model.Role.Student, 20i64)?
+
+    assert (try store.begin_delete_course(c.id, lms.ui_model.Role.Teacher, 21i64)) == .Err(CourseError.AccessDenied)
+    assert (try store.complete_delete_course(c.id, lms.ui_model.Role.Admin, 22i64)) == .Err(CourseError.InvalidInput)
+
+    // Phase 1: begin_delete_course
+    let c_del = store.begin_delete_course(c.id, lms.ui_model.Role.Admin, 25i64)?
+    assert c_del.deletioninprogress
+    assert course_lifecycle_state(c_del) == CourseLifecycleState.DeletionPending
+
+    // Hidden from Student/Guest while deletioninprogress
+    assert !store.is_course_visible_to(c.id, 50i64, lms.ui_model.Role.Student)
+
+    // ALL writes fail DeletionInProgress
+    assert (try store.update_course(c.id, UpdateCourse.from_course(c_del), 1i64, lms.ui_model.Role.Admin, 26i64)) == .Err(CourseError.DeletionInProgress)
+    assert (try store.move_course_to_category(c.id, cat.id, lms.ui_model.Role.Admin, 26i64)) == .Err(CourseError.DeletionInProgress)
+    assert (try store.set_course_visibility(c.id, false, 1i64, lms.ui_model.Role.Admin, 26i64)) == .Err(CourseError.DeletionInProgress)
+    assert (try store.add_section(c.id, "New", "", 1i64, lms.ui_model.Role.Admin, 26i64)) == .Err(CourseError.DeletionInProgress)
+    assert (try store.move_section(c.id, secs[1u64].id, 2i64, c_del.cacherev, 1i64, lms.ui_model.Role.Admin, 26i64)) == .Err(CourseError.DeletionInProgress)
+    assert (try store.delete_section(c.id, secs[1u64].id, c_del.cacherev, 1i64, lms.ui_model.Role.Admin, 26i64)) == .Err(CourseError.DeletionInProgress)
+    assert (try store.set_format_option(c.id, CourseFormat.Topics, 0i64, "coursedisplay", "1", 1i64, lms.ui_model.Role.Admin, 26i64)) == .Err(CourseError.DeletionInProgress)
+    assert (try store.set_cf_value(c.id, cf_f.id, "X", 1i64, lms.ui_model.Role.Admin, 26i64)) == .Err(CourseError.DeletionInProgress)
+    assert (try store.add_group_member(grp.id, 51i64, 1i64, lms.ui_model.Role.Admin, 26i64)) == .Err(CourseError.DeletionInProgress)
+    assert (try store.tag_course(c.id, "Other", 1i64, lms.ui_model.Role.Admin, 26i64)) == .Err(CourseError.DeletionInProgress)
+    assert (try store.set_course_favourite(c.id, 50i64, false, 50i64, lms.ui_model.Role.Student, 26i64)) == .Err(CourseError.DeletionInProgress)
+
+    // Phase 2: complete_delete_course -> 0 orphans & user favourite ordering compacted
+    store.complete_delete_course(c.id, lms.ui_model.Role.Admin, 30i64)?
+    assert store.course_count() == 1u64
+    assert store.list_sections(c.id).is_empty()
+    assert store.format_option_count() == 0u64
+    assert store.cf_data_count() == 0u64
+    assert store.group_count() == 0u64
+    assert store.group_member_count() == 0u64
+    assert store.grouping_count() == 0u64
+    assert store.grouping_group_count() == 0u64
+    assert store.tag_instance_count() == 0u64
+    assert store.favourite_count() == 1u64
+    let favs_after = store.list_user_favourites(50i64, 50i64, lms.ui_model.Role.Student)?
+    assert favs_after.len() == 1u64 && favs_after[0u64].item_id == c_keep.id && favs_after[0u64].ordering == 0i64
+    let .Some(cat_end) = store.get_category(cat.id) else {
+        assert false
+        return
+    }
+    assert cat_end.coursecount == 1i64
+}
+
+test "all four course formats option validation and mismatch rejection" {
+    let (store, cat) = mk_admin_store_with_cat()?
+
+    // 1. Topics
+    let ct = store.create_course(NewCourse.basic(cat.id, 10i64, "Topics C", "F-TOP"), lms.ui_model.Role.Admin, 10i64)?
+    let o1 = store.set_format_option(ct.id, CourseFormat.Topics, 0i64, "hiddensections", "1", 10i64, lms.ui_model.Role.Teacher, 11i64)?
+    let o1_upd = store.set_format_option(ct.id, CourseFormat.Topics, 0i64, "hiddensections", "0", 10i64, lms.ui_model.Role.Teacher, 12i64)?
+    assert o1_upd.id == o1.id && o1_upd.value == "0"
+    let _ = store.set_format_option(ct.id, CourseFormat.Topics, 0i64, "coursedisplay", "1", 10i64, lms.ui_model.Role.Teacher, 13i64)?
+    assert (try store.set_format_option(ct.id, CourseFormat.Topics, 0i64, "automaticenddate", "1", 10i64, lms.ui_model.Role.Teacher, 14i64)) == .Err(CourseError.InvalidFormatOption)
+    assert (try store.set_format_option(ct.id, CourseFormat.Weeks, 0i64, "hiddensections", "1", 10i64, lms.ui_model.Role.Teacher, 15i64)) == .Err(CourseError.InvalidFormatOption)
+    assert store.list_format_options(ct.id).len() == 2u64
+
+    // 2. Weeks
+    let cw_in = NewCourse {
+        category_id: cat.id,
+        owner_id: 10i64,
+        fullname: "Weeks C",
+        shortname: "F-WK",
+        idnumber: "",
+        summary: "",
+        format: CourseFormat.Weeks,
+        num_sections: 1u64,
+        startdate: 0i64,
+        enddate: 0i64,
+        visible: true,
+        showgrades: true,
+        newsitems: 0i64,
+        downloadcontent: false,
+        groupmode: GroupMode.NoGroups,
+        groupmodeforce: false,
+        defaultgroupingid: 0i64,
+        lang: "",
+        theme: "",
+        enablecompletion: false,
+        originalcourseid: 0i64,
+    }
+    let cw = store.create_course(cw_in, lms.ui_model.Role.Admin, 20i64)?
+    let _ = store.set_format_option(cw.id, CourseFormat.Weeks, 0i64, "automaticenddate", "1", 10i64, lms.ui_model.Role.Teacher, 21i64)?
+    assert (try store.set_format_option(cw.id, CourseFormat.Weeks, 0i64, "automaticenddate", "2", 10i64, lms.ui_model.Role.Teacher, 22i64)) == .Err(CourseError.InvalidFormatOption)
+
+    // 3. Social
+    let cs_in = NewCourse {
+        category_id: cat.id,
+        owner_id: 10i64,
+        fullname: "Social C",
+        shortname: "F-SOC",
+        idnumber: "",
+        summary: "",
+        format: CourseFormat.Social,
+        num_sections: 0u64,
+        startdate: 0i64,
+        enddate: 0i64,
+        visible: true,
+        showgrades: true,
+        newsitems: 0i64,
+        downloadcontent: false,
+        groupmode: GroupMode.NoGroups,
+        groupmodeforce: false,
+        defaultgroupingid: 0i64,
+        lang: "",
+        theme: "",
+        enablecompletion: false,
+        originalcourseid: 0i64,
+    }
+    let cs = store.create_course(cs_in, lms.ui_model.Role.Admin, 30i64)?
+    let _ = store.set_format_option(cs.id, CourseFormat.Social, 0i64, "numdiscussions", "10", 10i64, lms.ui_model.Role.Teacher, 31i64)?
+    assert (try store.set_format_option(cs.id, CourseFormat.Social, 0i64, "numdiscussions", "0", 10i64, lms.ui_model.Role.Teacher, 32i64)) == .Err(CourseError.InvalidFormatOption)
+    assert (try store.set_format_option(cs.id, CourseFormat.Social, 0i64, "numdiscussions", "abc", 10i64, lms.ui_model.Role.Teacher, 33i64)) == .Err(CourseError.InvalidFormatOption)
+
+    // 4. SingleActivity
+    let csa_in = NewCourse {
+        category_id: cat.id,
+        owner_id: 10i64,
+        fullname: "Single C",
+        shortname: "F-SA",
+        idnumber: "",
+        summary: "",
+        format: CourseFormat.SingleActivity,
+        num_sections: 0u64,
+        startdate: 0i64,
+        enddate: 0i64,
+        visible: true,
+        showgrades: true,
+        newsitems: 0i64,
+        downloadcontent: false,
+        groupmode: GroupMode.NoGroups,
+        groupmodeforce: false,
+        defaultgroupingid: 0i64,
+        lang: "",
+        theme: "",
+        enablecompletion: false,
+        originalcourseid: 0i64,
+    }
+    let csa = store.create_course(csa_in, lms.ui_model.Role.Admin, 40i64)?
+    let _ = store.set_format_option(csa.id, CourseFormat.SingleActivity, 0i64, "activitytype", "quiz", 10i64, lms.ui_model.Role.Teacher, 41i64)?
+    assert (try store.set_format_option(csa.id, CourseFormat.SingleActivity, 0i64, "activitytype", "BAD-TYPE!", 10i64, lms.ui_model.Role.Teacher, 42i64)) == .Err(CourseError.InvalidFormatOption)
+}
+
+test "customfields all six types shared locked unique and acl" {
+    let (store, cat) = mk_admin_store_with_cat()?
+    let c1 = store.create_course(NewCourse.basic(cat.id, 10i64, "C1", "CF1"), lms.ui_model.Role.Admin, 10i64)?
+    let c2 = store.create_course(NewCourse.basic(cat.id, 10i64, "C2", "CF2"), lms.ui_model.Role.Admin, 11i64)?
+
+    // Non-admin cannot create schema or share category
+    assert (try store.create_cf_category(
+        NewCustomFieldCategory {
+            name: "Bad",
+            description: "",
+            component: "core_course",
+            area: "course",
+            item_id: 0i64,
+            context_id: 1i64,
+            shared: true,
+        },
+        lms.ui_model.Role.Teacher,
+        12i64,
+    )) == .Err(CourseError.AccessDenied)
+
+    let cf_cat = store.create_cf_category(
+        NewCustomFieldCategory {
+            name: "Academic Meta",
+            description: "<p>Meta</p>",
+            component: "core_course",
+            area: "course",
+            item_id: 0i64,
+            context_id: 1i64,
+            shared: true,
+        },
+        lms.ui_model.Role.Admin,
+        13i64,
+    )?
+
+    let unshared_cat = store.create_cf_category(
+        NewCustomFieldCategory {
+            name: "Private Meta",
+            description: "",
+            component: "core_course",
+            area: "private",
+            item_id: 0i64,
+            context_id: 1i64,
+            shared: false,
+        },
+        lms.ui_model.Role.Admin,
+        13i64,
+    )?
+    assert (try store.share_cf_category(unshared_cat.id, "core_course", "course", 0i64, lms.ui_model.Role.Admin, 14i64)) == .Err(CourseError.InvalidInput)
+
+    // Share category idempotently without duplicates
+    let sh1 = store.share_cf_category(cf_cat.id, "core_course", "course", 0i64, lms.ui_model.Role.Admin, 14i64)?
+    let sh2 = store.share_cf_category(cf_cat.id, "core_course", "course", 0i64, lms.ui_model.Role.Admin, 15i64)?
+    assert sh1.id == sh2.id
+    assert store.cf_shared_count() == 1u64
+    assert store.list_cf_shared(cf_cat.id).len() == 1u64
+    assert (try store.share_cf_category(cf_cat.id, "core_course", "course", 0i64, lms.ui_model.Role.Teacher, 16i64)) == .Err(CourseError.AccessDenied)
+
+    // 1. Checkbox (required)
+    let f_chk = store.create_cf_field(
+        NewCustomFieldDef {
+            category_id: cf_cat.id,
+            shortname: "accredited",
+            name: "Accredited",
+            field_type: CustomFieldType.Checkbox,
+            description: "",
+            required: true,
+            unique_value: false,
+            locked: false,
+            min_num: .None,
+            max_num: .None,
+            options: [],
+        },
+        lms.ui_model.Role.Admin,
+        20i64,
+    )?
+    assert (try store.set_cf_value(c1.id, f_chk.id, "0", 10i64, lms.ui_model.Role.Teacher, 21i64)) == .Err(CourseError.InvalidCustomFieldValue)
+    assert (try store.set_cf_value(c1.id, f_chk.id, "yes", 10i64, lms.ui_model.Role.Teacher, 21i64)) == .Err(CourseError.InvalidCustomFieldValue)
+    let d_chk = store.set_cf_value(c1.id, f_chk.id, "1", 10i64, lms.ui_model.Role.Teacher, 22i64)?
+    assert d_chk.intvalue == .Some(1i64)
+
+    // 2. Date
+    let f_date = store.create_cf_field(
+        NewCustomFieldDef {
+            category_id: cf_cat.id,
+            shortname: "exam_date",
+            name: "Exam Date",
+            field_type: CustomFieldType.Date,
+            description: "",
+            required: true,
+            unique_value: false,
+            locked: false,
+            min_num: .None,
+            max_num: .None,
+            options: [],
+        },
+        lms.ui_model.Role.Admin,
+        23i64,
+    )?
+    assert (try store.set_cf_value(c1.id, f_date.id, "-5", 10i64, lms.ui_model.Role.Teacher, 24i64)) == .Err(CourseError.InvalidCustomFieldValue)
+    let d_date = store.set_cf_value(c1.id, f_date.id, "1735600000", 10i64, lms.ui_model.Role.Teacher, 25i64)?
+    assert d_date.intvalue == .Some(1735600000i64)
+
+    // 3. Number with [min_num, max_num]
+    let f_num = store.create_cf_field(
+        NewCustomFieldDef {
+            category_id: cf_cat.id,
+            shortname: "credits",
+            name: "Credits",
+            field_type: CustomFieldType.Number,
+            description: "",
+            required: false,
+            unique_value: false,
+            locked: false,
+            min_num: .Some(1i64),
+            max_num: .Some(12i64),
+            options: [],
+        },
+        lms.ui_model.Role.Admin,
+        26i64,
+    )?
+    assert (try store.set_cf_value(c1.id, f_num.id, "0", 10i64, lms.ui_model.Role.Teacher, 27i64)) == .Err(CourseError.InvalidCustomFieldValue)
+    assert (try store.set_cf_value(c1.id, f_num.id, "13", 10i64, lms.ui_model.Role.Teacher, 27i64)) == .Err(CourseError.InvalidCustomFieldValue)
+    let d_num_empty = store.set_cf_value(c1.id, f_num.id, "", 10i64, lms.ui_model.Role.Teacher, 27i64)?
+    assert d_num_empty.intvalue is .None
+    let d_num = store.set_cf_value(c1.id, f_num.id, "6", 10i64, lms.ui_model.Role.Teacher, 28i64)?
+    assert d_num.intvalue == .Some(6i64) && d_num.id == d_num_empty.id
+
+    // 4. Select
+    let f_sel = store.create_cf_field(
+        NewCustomFieldDef {
+            category_id: cf_cat.id,
+            shortname: "level",
+            name: "Level",
+            field_type: CustomFieldType.Select,
+            description: "",
+            required: true,
+            unique_value: false,
+            locked: false,
+            min_num: .None,
+            max_num: .None,
+            options: ["Intro", "Intermediate", "Advanced"],
+        },
+        lms.ui_model.Role.Admin,
+        29i64,
+    )?
+    assert (try store.set_cf_value(c1.id, f_sel.id, "Expert", 10i64, lms.ui_model.Role.Teacher, 30i64)) == .Err(CourseError.InvalidCustomFieldValue)
+    let d_sel = store.set_cf_value(c1.id, f_sel.id, "Advanced", 10i64, lms.ui_model.Role.Teacher, 31i64)?
+    assert d_sel.intvalue == .Some(3i64)
+
+    // 5. Text (locked + unique_value + max 255)
+    let f_txt = store.create_cf_field(
+        NewCustomFieldDef {
+            category_id: cf_cat.id,
+            shortname: "registry_code",
+            name: "Registry Code",
+            field_type: CustomFieldType.Text,
+            description: "",
+            required: true,
+            unique_value: true,
+            locked: true,
+            min_num: .None,
+            max_num: .None,
+            options: [],
+        },
+        lms.ui_model.Role.Admin,
+        32i64,
+    )?
+    assert (try store.set_cf_value(c1.id, f_txt.id, "REG-001", 10i64, lms.ui_model.Role.Teacher, 33i64)) == .Err(CourseError.CustomFieldLocked)
+    assert (try store.set_cf_value(c1.id, f_txt.id, "line1\nline2", 1i64, lms.ui_model.Role.Admin, 34i64)) == .Err(CourseError.InvalidCustomFieldValue)
+    let too_long = std.bytes.Bytes.new()
+    for _ in 0u64..260u64 {
+        too_long.push_byte(65u8)
+    }
+    let long_str = too_long.to_str() ?? ""
+    assert (try store.set_cf_value(c1.id, f_txt.id, long_str, 1i64, lms.ui_model.Role.Admin, 34i64)) == .Err(CourseError.InvalidCustomFieldValue)
+    let d_txt = store.set_cf_value(c1.id, f_txt.id, "REG-001<script>x</script>", 1i64, lms.ui_model.Role.Admin, 35i64)?
+    assert d_txt.value == "REG-001"
+    assert (try store.set_cf_value(c2.id, f_txt.id, "REG-001", 1i64, lms.ui_model.Role.Admin, 36i64)) == .Err(CourseError.DuplicateValue)
+
+    // 6. Textarea
+    let f_ta = store.create_cf_field(
+        NewCustomFieldDef {
+            category_id: cf_cat.id,
+            shortname: "syllabus",
+            name: "Syllabus",
+            field_type: CustomFieldType.Textarea,
+            description: "",
+            required: true,
+            unique_value: false,
+            locked: false,
+            min_num: .None,
+            max_num: .None,
+            options: [],
+        },
+        lms.ui_model.Role.Admin,
+        37i64,
+    )?
+    let d_ta = store.set_cf_value(c1.id, f_ta.id, "<p>Week 1</p>\n<p>Week 2</p><script>bad()</script>", 10i64, lms.ui_model.Role.Teacher, 38i64)?
+    assert d_ta.value == "<p>Week 1</p>\n<p>Week 2</p>"
+    assert store.list_cf_data(c1.id).len() == 6u64
+    assert store.get_cf_value(c1.id, f_ta.id) == .Some(d_ta)
+
+    // Duplicate field shortname in same (component, area) rejected
+    assert (try store.create_cf_field(
+        NewCustomFieldDef {
+            category_id: cf_cat.id,
+            shortname: "SYLLABUS",
+            name: "Dup",
+            field_type: CustomFieldType.Text,
+            description: "",
+            required: false,
+            unique_value: false,
+            locked: false,
+            min_num: .None,
+            max_num: .None,
+            options: [],
+        },
+        lms.ui_model.Role.Admin,
+        39i64,
+    )) == .Err(CourseError.DuplicateShortname)
+}
+
+test "groups visibility all four modes cross course grouping and cascade cleanup" {
+    let (store, cat) = mk_admin_store_with_cat()?
+    let c1 = store.create_course(NewCourse.basic(cat.id, 10i64, "Course A", "GA"), lms.ui_model.Role.Admin, 10i64)?
+    let c2 = store.create_course(NewCourse.basic(cat.id, 10i64, "Course B", "GB"), lms.ui_model.Role.Admin, 11i64)?
+
+    let g_all = store.create_group(NewGroup { course_id: c1.id, name: "All", idnumber: "", description: "", visibility: GroupVisibility.All, participation: true }, 10i64, lms.ui_model.Role.Teacher, 12i64)?
+    let g_mem = store.create_group(NewGroup { course_id: c1.id, name: "Mem", idnumber: "", description: "", visibility: GroupVisibility.Members, participation: true }, 10i64, lms.ui_model.Role.Teacher, 13i64)?
+    let g_own = store.create_group(NewGroup { course_id: c1.id, name: "Own", idnumber: "", description: "", visibility: GroupVisibility.Own, participation: true }, 10i64, lms.ui_model.Role.Teacher, 14i64)?
+    let g_none = store.create_group(NewGroup { course_id: c1.id, name: "None", idnumber: "", description: "", visibility: GroupVisibility.None, participation: true }, 10i64, lms.ui_model.Role.Teacher, 15i64)?
+
+    // Add students 50 and 51 to all 4 groups; test idempotency
+    let m1 = store.add_group_member(g_all.id, 50i64, 10i64, lms.ui_model.Role.Teacher, 16i64)?
+    let m1_dup = store.add_group_member(g_all.id, 50i64, 10i64, lms.ui_model.Role.Teacher, 17i64)?
+    assert m1.id == m1_dup.id
+    let _ = store.add_group_member(g_all.id, 51i64, 10i64, lms.ui_model.Role.Teacher, 18i64)?
+
+    let _ = store.add_group_member(g_mem.id, 50i64, 10i64, lms.ui_model.Role.Teacher, 19i64)?
+    let _ = store.add_group_member(g_mem.id, 51i64, 10i64, lms.ui_model.Role.Teacher, 19i64)?
+    let _ = store.add_group_member(g_own.id, 50i64, 10i64, lms.ui_model.Role.Teacher, 19i64)?
+    let _ = store.add_group_member(g_own.id, 51i64, 10i64, lms.ui_model.Role.Teacher, 19i64)?
+    let _ = store.add_group_member(g_none.id, 50i64, 10i64, lms.ui_model.Role.Teacher, 19i64)?
+    let _ = store.add_group_member(g_none.id, 51i64, 10i64, lms.ui_model.Role.Teacher, 19i64)?
+
+    // Visibility matrix: student 50 = member, student 99 = non-member, teacher 10 = owner, teacher 98 = non-owner, admin 1, guest 0
+    assert store.get_visible_group_members(g_all.id, 99i64, lms.ui_model.Role.Student)?.len() == 2u64
+    assert store.get_visible_group_members(g_all.id, 0i64, lms.ui_model.Role.Guest)?.is_empty()
+
+    assert store.get_visible_group_members(g_mem.id, 50i64, lms.ui_model.Role.Student)?.len() == 2u64
+    assert store.get_visible_group_members(g_mem.id, 99i64, lms.ui_model.Role.Student)?.is_empty()
+
+    let own_50 = store.get_visible_group_members(g_own.id, 50i64, lms.ui_model.Role.Student)?
+    assert own_50.len() == 1u64 && own_50[0u64].user_id == 50i64
+    assert store.get_visible_group_members(g_own.id, 99i64, lms.ui_model.Role.Student)?.is_empty()
+
+    assert store.get_visible_group_members(g_none.id, 50i64, lms.ui_model.Role.Student)?.is_empty()
+    assert store.get_visible_group_members(g_none.id, 98i64, lms.ui_model.Role.Teacher)?.is_empty()
+    assert store.get_visible_group_members(g_none.id, 10i64, lms.ui_model.Role.Teacher)?.len() == 2u64
+    assert store.get_visible_group_members(g_none.id, 1i64, lms.ui_model.Role.Admin)?.len() == 2u64
+
+    // Remove single group member
+    assert store.remove_group_member(g_none.id, 51i64, 10i64, lms.ui_model.Role.Teacher)?
+    assert !store.remove_group_member(g_none.id, 51i64, 10i64, lms.ui_model.Role.Teacher)?
+    assert store.get_visible_group_members(g_none.id, 1i64, lms.ui_model.Role.Admin)?.len() == 1u64
+
+    // Groupings + CrossCourseMismatch
+    let gr1 = store.create_grouping(NewGrouping { course_id: c1.id, name: "GR-C1", idnumber: "", description: "" }, 10i64, lms.ui_model.Role.Teacher, 20i64)?
+    let gr2 = store.create_grouping(NewGrouping { course_id: c2.id, name: "GR-C2", idnumber: "", description: "" }, 10i64, lms.ui_model.Role.Teacher, 21i64)?
+    assert (try store.assign_group_to_grouping(gr2.id, g_all.id, 10i64, lms.ui_model.Role.Teacher, 22i64)) == .Err(CourseError.CrossCourseMismatch)
+    assert (try store.set_course_groupmode(
+        c1.id,
+        CourseGroupModeUpdate { groupmode: GroupMode.SeparateGroups, groupmodeforce: true, defaultgroupingid: gr2.id },
+        10i64,
+        lms.ui_model.Role.Teacher,
+        23i64,
+    )) == .Err(CourseError.CrossCourseMismatch)
+
+    let gg1 = store.assign_group_to_grouping(gr1.id, g_all.id, 10i64, lms.ui_model.Role.Teacher, 24i64)?
+    let gg1_dup = store.assign_group_to_grouping(gr1.id, g_all.id, 10i64, lms.ui_model.Role.Teacher, 25i64)?
+    assert gg1.id == gg1_dup.id
+    assert store.list_grouping_groups(gr1.id).len() == 1u64
+    let c1_gm = store.set_course_groupmode(
+        c1.id,
+        CourseGroupModeUpdate { groupmode: GroupMode.SeparateGroups, groupmodeforce: true, defaultgroupingid: gr1.id },
+        10i64,
+        lms.ui_model.Role.Teacher,
+        26i64,
+    )?
+    assert c1_gm.defaultgroupingid == gr1.id
+
+    // Unassign + re-assign then delete_grouping resets defaultgroupingid = 0 and cleans GroupingGroup
+    assert store.unassign_group_from_grouping(gr1.id, g_all.id, 10i64, lms.ui_model.Role.Teacher)?
+    let _ = store.assign_group_to_grouping(gr1.id, g_all.id, 10i64, lms.ui_model.Role.Teacher, 26i64)?
+    store.delete_grouping(gr1.id, 10i64, lms.ui_model.Role.Teacher, 27i64)?
+    let .Some(c1_after_gr) = store.get_course(c1.id) else {
+        assert false
+        return
+    }
+    assert c1_after_gr.defaultgroupingid == 0i64
+    assert store.grouping_group_count() == 0u64
+
+    // delete_group cleans GroupMember
+    let before_gm = store.group_member_count()
+    store.delete_group(g_all.id, 10i64, lms.ui_model.Role.Teacher)?
+    assert store.group_member_count() == before_gm - 2u64
+}
+
+test "cohorts context levels acl deduplication and cascade delete" {
+    let (store, cat) = mk_admin_store_with_cat()?
+
+    assert (try store.create_cohort(
+        NewCohort { context_level: lms.auth.ContextLevel.System, context_id: lms.auth.SYSTEM_CONTEXT_ID, name: "Denied", idnumber: "", description: "", visible: true },
+        lms.ui_model.Role.Teacher,
+        10i64,
+    )) == .Err(CourseError.AccessDenied)
+
+    assert (try store.create_cohort(
+        NewCohort { context_level: lms.auth.ContextLevel.Course, context_id: 1i64, name: "BadCourse", idnumber: "", description: "", visible: true },
+        lms.ui_model.Role.Admin,
+        11i64,
+    )) == .Err(CourseError.CohortInvalidContext)
+    assert (try store.create_cohort(
+        NewCohort { context_level: lms.auth.ContextLevel.Module, context_id: 1i64, name: "BadMod", idnumber: "", description: "", visible: true },
+        lms.ui_model.Role.Admin,
+        12i64,
+    )) == .Err(CourseError.CohortInvalidContext)
+    assert (try store.create_cohort(
+        NewCohort { context_level: lms.auth.ContextLevel.User, context_id: 1i64, name: "BadUser", idnumber: "", description: "", visible: true },
+        lms.ui_model.Role.Admin,
+        13i64,
+    )) == .Err(CourseError.CohortInvalidContext)
+    assert (try store.create_cohort(
+        NewCohort { context_level: lms.auth.ContextLevel.Category, context_id: 9999i64, name: "MissingCat", idnumber: "", description: "", visible: true },
+        lms.ui_model.Role.Admin,
+        14i64,
+    )) == .Err(CourseError.NotFound)
+
+    let sys_coh = store.create_cohort(
+        NewCohort { context_level: lms.auth.ContextLevel.System, context_id: lms.auth.SYSTEM_CONTEXT_ID, name: "All 2026", idnumber: "SYS-2026", description: "", visible: true },
+        lms.ui_model.Role.Admin,
+        15i64,
+    )?
+    let cat_coh = store.create_cohort(
+        NewCohort { context_level: lms.auth.ContextLevel.Category, context_id: cat.id, name: "Sci 2026", idnumber: "SCI-2026", description: "", visible: true },
+        lms.ui_model.Role.Admin,
+        16i64,
+    )?
+
+    let cm1 = store.add_cohort_member(sys_coh.id, 50i64, lms.ui_model.Role.Admin, 17i64)?
+    let cm1_dup = store.add_cohort_member(sys_coh.id, 50i64, lms.ui_model.Role.Admin, 18i64)?
+    assert cm1.id == cm1_dup.id
+    let _ = store.add_cohort_member(sys_coh.id, 51i64, lms.ui_model.Role.Admin, 19i64)?
+    assert store.list_cohort_members(sys_coh.id).len() == 2u64
+    assert store.remove_cohort_member(sys_coh.id, 51i64, lms.ui_model.Role.Admin)?
+    assert store.list_cohort_members(sys_coh.id).len() == 1u64
+    assert store.cohort_count() == 2u64
+    assert cat_coh.context_id == cat.id
+
+    store.delete_cohort(sys_coh.id, lms.ui_model.Role.Admin)?
+    assert store.cohort_count() == 1u64
+    assert store.cohort_member_count() == 0u64
+}
+
+test "tags normalization ordering deduplication and tag area disabled" {
+    let (store, cat) = mk_admin_store_with_cat()?
+    let c = store.create_course(NewCourse.basic(cat.id, 10i64, "Tag Course", "TAG1"), lms.ui_model.Role.Admin, 10i64)?
+
+    let t1 = store.tag_course(c.id, "  Linear Algebra  ", 10i64, lms.ui_model.Role.Teacher, 11i64)?
+    let t1_dup = store.tag_course(c.id, "LINEAR ALGEBRA", 10i64, lms.ui_model.Role.Teacher, 12i64)?
+    assert t1.id == t1_dup.id && t1.ordering == 0i64
+    let t2 = store.tag_course(c.id, "Math", 10i64, lms.ui_model.Role.Teacher, 13i64)?
+    let t3 = store.tag_course(c.id, "STEM", 10i64, lms.ui_model.Role.Teacher, 14i64)?
+    assert t2.ordering == 1i64 && t3.ordering == 2i64
+
+    let tags = store.list_course_tags(c.id)
+    assert tags.len() == 3u64
+    assert tags[0u64].name == "linear algebra" && tags[0u64].rawname == "Linear Algebra"
+    assert tags[1u64].name == "math"
+    assert tags[2u64].name == "stem"
+
+    // Untag middle tag -> ordering stays contiguous 0..1
+    let removed = store.untag_course(c.id, "  MATH ", 10i64, lms.ui_model.Role.Teacher, 15i64)?
+    assert removed
+    let insts = store.list_course_tag_instances(c.id)
+    assert insts.len() == 2u64
+    assert insts[0u64].ordering == 0i64 && insts[1u64].ordering == 1i64
+
+    // Disable tag area -> TagAreaDisabled; non-admin cannot toggle tag area
+    assert (try store.set_tag_area_enabled(COURSE_TAG_COMPONENT, COURSE_TAG_ITEMTYPE, false, lms.ui_model.Role.Teacher)) == .Err(CourseError.AccessDenied)
+    let _ = store.set_tag_area_enabled(COURSE_TAG_COMPONENT, COURSE_TAG_ITEMTYPE, false, lms.ui_model.Role.Admin)?
+    assert (try store.tag_course(c.id, "NewTag", 10i64, lms.ui_model.Role.Teacher, 16i64)) == .Err(CourseError.TagAreaDisabled)
+    let _ = store.set_tag_area_enabled(COURSE_TAG_COMPONENT, COURSE_TAG_ITEMTYPE, true, lms.ui_model.Role.Admin)?
+    let t4 = store.tag_course(c.id, "NewTag", 10i64, lms.ui_model.Role.Teacher, 17i64)?
+    assert t4.ordering == 2i64
+}
+
+test "favourites isolation guest denial hidden course denial and contiguous ordering" {
+    let (store, cat) = mk_admin_store_with_cat()?
+    let c1 = store.create_course(NewCourse.basic(cat.id, 10i64, "Fav 1", "FAV1"), lms.ui_model.Role.Admin, 10i64)?
+    let c2 = store.create_course(NewCourse.basic(cat.id, 10i64, "Fav 2", "FAV2"), lms.ui_model.Role.Admin, 11i64)?
+    let c_hid = store.create_course(NewCourse.basic(cat.id, 10i64, "Hidden", "FAVH"), lms.ui_model.Role.Admin, 12i64)?
+    let _ = store.set_course_visibility(c_hid.id, false, 10i64, lms.ui_model.Role.Teacher, 13i64)?
+
+    // Guest cannot favourite or list favourites
+    assert (try store.set_course_favourite(c1.id, 50i64, true, 0i64, lms.ui_model.Role.Guest, 14i64)) == .Err(CourseError.AccessDenied)
+    assert (try store.list_user_favourites(50i64, 0i64, lms.ui_model.Role.Guest)) == .Err(CourseError.AccessDenied)
+
+    // Student & non-owner teacher cannot favourite hidden course; owner teacher can
+    assert (try store.set_course_favourite(c_hid.id, 50i64, true, 50i64, lms.ui_model.Role.Student, 15i64)) == .Err(CourseError.AccessDenied)
+    assert (try store.set_course_favourite(c_hid.id, 99i64, true, 99i64, lms.ui_model.Role.Teacher, 16i64)) == .Err(CourseError.AccessDenied)
+    let owner_fav = store.set_course_favourite(c_hid.id, 10i64, true, 10i64, lms.ui_model.Role.Teacher, 17i64)?
+    assert owner_fav.is_some()
+
+    // Student 50 favourites c1 and c2; cross-user read/write denied for student 51, allowed for Admin
+    let _ = store.set_course_favourite(c1.id, 50i64, true, 50i64, lms.ui_model.Role.Student, 18i64)?
+    let _ = store.set_course_favourite(c2.id, 50i64, true, 50i64, lms.ui_model.Role.Student, 19i64)?
+    assert store.is_course_favourited(c1.id, 50i64)
+    assert !store.is_course_favourited(c1.id, 51i64)
+    assert (try store.set_course_favourite(c1.id, 50i64, false, 51i64, lms.ui_model.Role.Student, 20i64)) == .Err(CourseError.AccessDenied)
+    assert (try store.list_user_favourites(50i64, 51i64, lms.ui_model.Role.Student)) == .Err(CourseError.AccessDenied)
+
+    let admin_view = store.list_user_favourites(50i64, 1i64, lms.ui_model.Role.Admin)?
+    assert admin_view.len() == 2u64
+    assert admin_view[0u64].ordering == 0i64 && admin_view[1u64].ordering == 1i64
+
+    // Remove first favourite -> ordering compacts to [0]
+    let _ = store.set_course_favourite(c1.id, 50i64, false, 50i64, lms.ui_model.Role.Student, 21i64)?
+    let after_unfav = store.list_user_favourites(50i64, 50i64, lms.ui_model.Role.Student)?
+    assert after_unfav.len() == 1u64
+    assert after_unfav[0u64].item_id == c2.id && after_unfav[0u64].ordering == 0i64
+}
+
+test "delete_category into hidden target and move_category max depth guard" {
+    let store = CourseStore.new()
+    let hidden_dst = store.create_category(
+        NewCategory { name: "HiddenDst", idnumber: "", description: "", parent_id: 0i64, visible: false, theme: "" },
+        lms.ui_model.Role.Admin,
+        10i64,
+    )?
+    let src = store.create_category(NewCategory.basic("Src", 0i64), lms.ui_model.Role.Admin, 11i64)?
+    let child = store.create_category(NewCategory.basic("Child", src.id), lms.ui_model.Role.Admin, 12i64)?
+    let course = store.create_course(NewCourse.basic(src.id, 10i64, "VisibleC", "VC1"), lms.ui_model.Role.Admin, 13i64)?
+
+    // Delete src moving into hidden_dst -> moved visible elements become visible=false, visibleold=true
+    store.delete_category(src.id, .Some(hidden_dst.id), lms.ui_model.Role.Admin, 20i64)?
+    let .Some(ch_after) = store.get_category(child.id) else {
+        assert false
+        return
+    }
+    let .Some(c_after) = store.get_course(course.id) else {
+        assert false
+        return
+    }
+    assert !ch_after.visible && ch_after.visibleold
+    assert !c_after.visible && c_after.visibleold
+
+    // When hidden_dst is later shown, both child and course are restored!
+    let _ = store.set_category_visibility(hidden_dst.id, true, lms.ui_model.Role.Admin, 30i64)?
+    let .Some(ch_shown) = store.get_category(child.id) else {
+        assert false
+        return
+    }
+    let .Some(c_shown) = store.get_course(course.id) else {
+        assert false
+        return
+    }
+    assert ch_shown.visible && c_shown.visible
+
+    // Verify move_category respects MAX_CATEGORY_DEPTH for subtrees
+    let deep_root = store.create_category(NewCategory.basic("Deep1", 0i64), lms.ui_model.Role.Admin, 40i64)?
+    let cur = deep_root.id
+    for d in 2u64..=59u64 {
+        let next = store.create_category(NewCategory.basic("Deep$d", cur), lms.ui_model.Role.Admin, 40i64 + d.to_i64())?
+        cur = next.id
+    }
+    // Moving a 2-level subtree (hidden_dst -> child) under depth-59 node would put child at depth 61 -> MaxDepthExceeded
+    assert (try store.move_category(hidden_dst.id, cur, lms.ui_model.Role.Admin, 200i64)) == .Err(CourseError.MaxDepthExceeded)
+}
+
+test "helpers format names lifecycle states can_manage_course and list queries" {
+    assert course_format_name(CourseFormat.Topics) == "topics"
+    assert course_format_name(CourseFormat.Weeks) == "weeks"
+    assert course_format_name(CourseFormat.Social) == "social"
+    assert course_format_name(CourseFormat.SingleActivity) == "singleactivity"
+    assert course_lifecycle_state_name(CourseLifecycleState.Active) == "Active"
+    assert course_lifecycle_state_name(CourseLifecycleState.Hidden) == "Hidden"
+    assert course_lifecycle_state_name(CourseLifecycleState.DeletionPending) == "DeletionPending"
+
+    assert can_manage_course(1i64, lms.ui_model.Role.Admin, 99i64)
+    assert can_manage_course(10i64, lms.ui_model.Role.Teacher, 10i64)
+    assert !can_manage_course(11i64, lms.ui_model.Role.Teacher, 10i64)
+    assert !can_manage_course(10i64, lms.ui_model.Role.Student, 10i64)
+    assert !can_manage_course(10i64, lms.ui_model.Role.Guest, 10i64)
+
+    let (store, cat) = mk_admin_store_with_cat()?
+    let c = store.create_course(NewCourse.basic(cat.id, 10i64, "Query C", "QC1"), lms.ui_model.Role.Admin, 10i64)?
+    let g = store.create_group(NewGroup { course_id: c.id, name: "G", idnumber: "", description: "", visibility: GroupVisibility.All, participation: true }, 10i64, lms.ui_model.Role.Teacher, 11i64)?
+    let gr = store.create_grouping(NewGrouping { course_id: c.id, name: "GR", idnumber: "", description: "" }, 10i64, lms.ui_model.Role.Teacher, 12i64)?
+    let coh = store.create_cohort(NewCohort { context_level: lms.auth.ContextLevel.System, context_id: lms.auth.SYSTEM_CONTEXT_ID, name: "Coh", idnumber: "", description: "", visible: true }, lms.ui_model.Role.Admin, 13i64)?
+
+    assert store.list_all_categories().len() == 1u64
+    assert store.list_all_courses().len() == 1u64
+    assert store.list_course_groups(c.id).len() == 1u64
+    assert store.get_group(g.id) == .Some(g)
+    assert store.list_course_groupings(c.id).len() == 1u64
+    assert store.get_grouping(gr.id) == .Some(gr)
+    assert store.list_cohorts().len() == 1u64
+    assert store.get_cohort(coh.id) == .Some(coh)
+}
+
+test "da medium-1 deletioninprogress course untouched by category hide show and blocks delete_category move" {
+    let store = CourseStore.new()
+    let cat = store.create_category(NewCategory.basic("DelGuard", 0i64), lms.ui_model.Role.Admin, 10i64)?
+    let dst = store.create_category(NewCategory.basic("DstCat", 0i64), lms.ui_model.Role.Admin, 11i64)?
+    let c_vis = store.create_course(NewCourse.basic(cat.id, 10i64, "DelVis", "DV1"), lms.ui_model.Role.Admin, 12i64)?
+    let c_hid = store.create_course(NewCourse.basic(cat.id, 10i64, "DelHid", "DH1"), lms.ui_model.Role.Admin, 13i64)?
+    // Hide c_hid via category hide -> visible=false, visibleold=true; then show -> back to visible
+    let _ = store.set_category_visibility(cat.id, false, lms.ui_model.Role.Admin, 14i64)?
+    // Begin deletion on c_hid while hidden (visible=false, visibleold=true, timemodified=15)
+    let c_hid_del = store.begin_delete_course(c_hid.id, lms.ui_model.Role.Admin, 15i64)?
+    assert !c_hid_del.visible && c_hid_del.visibleold && c_hid_del.timemodified == 15i64
+
+    // Show category at t=20: c_vis restores to visible, but c_hid_del MUST remain untouched!
+    let _ = store.set_category_visibility(cat.id, true, lms.ui_model.Role.Admin, 20i64)?
+    let .Some(c_hid_after_show) = store.get_course(c_hid.id) else {
+        assert false
+        return
+    }
+    assert !c_hid_after_show.visible && c_hid_after_show.visibleold && c_hid_after_show.timemodified == 15i64
+
+    // Begin deletion on c_vis while visible (visible=true, visibleold=true, timemodified=25)
+    let c_vis_del = store.begin_delete_course(c_vis.id, lms.ui_model.Role.Admin, 25i64)?
+    assert c_vis_del.visible && c_vis_del.visibleold && c_vis_del.timemodified == 25i64
+
+    // Hide category at t=30: c_vis_del MUST remain untouched (visible=true, visibleold=true, timemodified=25)!
+    let _ = store.set_category_visibility(cat.id, false, lms.ui_model.Role.Admin, 30i64)?
+    let .Some(c_vis_after_hide) = store.get_course(c_vis.id) else {
+        assert false
+        return
+    }
+    assert c_vis_after_hide.visible && c_vis_after_hide.visibleold && c_vis_after_hide.timemodified == 25i64
+
+    // delete_category(..., .Some(dst.id)) MUST fail-closed with DeletionInProgress and NOT mutate cat/courses
+    assert (try store.delete_category(cat.id, .Some(dst.id), lms.ui_model.Role.Admin, 35i64)) == .Err(CourseError.DeletionInProgress)
+    assert store.get_category(cat.id).is_some()
+    let .Some(c_vis_still) = store.get_course(c_vis.id) else {
+        assert false
+        return
+    }
+    assert c_vis_still.category_id == cat.id
+}
+
+test "da low-1 assign_group_to_grouping checks acl and deletioninprogress before cross course mismatch" {
+    let (store, cat) = mk_admin_store_with_cat()?
+    let c1 = store.create_course(NewCourse.basic(cat.id, 10i64, "C1", "LG1"), lms.ui_model.Role.Admin, 10i64)?
+    let c2 = store.create_course(NewCourse.basic(cat.id, 10i64, "C2", "LG2"), lms.ui_model.Role.Admin, 11i64)?
+    let gr1 = store.create_grouping(NewGrouping { course_id: c1.id, name: "GR1", idnumber: "", description: "" }, 10i64, lms.ui_model.Role.Teacher, 12i64)?
+    let g2 = store.create_group(NewGroup { course_id: c2.id, name: "G2", idnumber: "", description: "", visibility: GroupVisibility.All, participation: true }, 10i64, lms.ui_model.Role.Teacher, 13i64)?
+
+    // Student attempting cross-course assign MUST receive AccessDenied (not CrossCourseMismatch)
+    assert (try store.assign_group_to_grouping(gr1.id, g2.id, 50i64, lms.ui_model.Role.Student, 14i64)) == .Err(CourseError.AccessDenied)
+
+    // DeletionPending course attempting cross-course assign MUST receive DeletionInProgress
+    let _ = store.begin_delete_course(c1.id, lms.ui_model.Role.Admin, 15i64)?
+    assert (try store.assign_group_to_grouping(gr1.id, g2.id, 1i64, lms.ui_model.Role.Admin, 16i64)) == .Err(CourseError.DeletionInProgress)
+}
+
+test "da low-2 low-4 customfield area enforcement shared unlock and scoped course delete" {
+    let (store, cat) = mk_admin_store_with_cat()?
+    let c = store.create_course(NewCourse.basic(cat.id, 10i64, "CF Scope", "CFS1"), lms.ui_model.Role.Admin, 10i64)?
+
+    // Non-course shared customfield category (component="core_cohort", area="cohort")
+    let foreign_cat = store.create_cf_category(
+        NewCustomFieldCategory {
+            name: "Foreign Shared",
+            description: "",
+            component: "core_cohort",
+            area: "cohort",
+            item_id: 0i64,
+            context_id: 1i64,
+            shared: true,
+        },
+        lms.ui_model.Role.Admin,
+        11i64,
+    )?
+    let foreign_field = store.create_cf_field(
+        NewCustomFieldDef {
+            category_id: foreign_cat.id,
+            shortname: "cohort_tag",
+            name: "Cohort Tag",
+            field_type: CustomFieldType.Text,
+            description: "",
+            required: false,
+            unique_value: false,
+            locked: false,
+            min_num: .None,
+            max_num: .None,
+            options: [],
+        },
+        lms.ui_model.Role.Admin,
+        12i64,
+    )?
+
+    // Before sharing into core_course/course, set_cf_value MUST fail InvalidInput
+    assert (try store.set_cf_value(c.id, foreign_field.id, "hello", 10i64, lms.ui_model.Role.Teacher, 13i64)) == .Err(CourseError.InvalidInput)
+
+    // After sharing into core_course/course, set_cf_value succeeds
+    let _ = store.share_cf_category(foreign_cat.id, "core_course", "course", 0i64, lms.ui_model.Role.Admin, 14i64)?
+    let saved = store.set_cf_value(c.id, foreign_field.id, "shared-ok", 10i64, lms.ui_model.Role.Teacher, 15i64)?
+    assert saved.value == "shared-ok"
+
+    // Deleting the course cleans up the shared course customfield data
+    let _ = store.begin_delete_course(c.id, lms.ui_model.Role.Admin, 16i64)?
+    store.complete_delete_course(c.id, lms.ui_model.Role.Admin, 17i64)?
+    assert store.cf_data_count() == 0u64
+}
+
+test "da low-3 admin cannot favourite hidden course on behalf of student" {
+    let (store, cat) = mk_admin_store_with_cat()?
+    let c_hid = store.create_course(NewCourse.basic(cat.id, 10i64, "Secret", "SEC1"), lms.ui_model.Role.Admin, 10i64)?
+    let _ = store.set_course_visibility(c_hid.id, false, 10i64, lms.ui_model.Role.Teacher, 11i64)?
+
+    // Admin CAN favourite hidden course for themselves (actor_id == user_id)
+    let self_fav = store.set_course_favourite(c_hid.id, 1i64, true, 1i64, lms.ui_model.Role.Admin, 12i64)?
+    assert self_fav.is_some()
+
+    // Admin CANNOT favourite hidden course on behalf of student (user_id != actor_id)
+    assert (try store.set_course_favourite(c_hid.id, 50i64, true, 1i64, lms.ui_model.Role.Admin, 13i64)) == .Err(CourseError.AccessDenied)
+    assert !store.is_course_favourited(c_hid.id, 50i64)
+}

@@ -1,0 +1,802 @@
+namespace lms.courses
+
+priv fn compare_categories_order(a: CourseCategory, b: CourseCategory) -> Ordering {
+    if a.sortorder < b.sortorder {
+        Ordering.Less
+    } else if a.sortorder > b.sortorder {
+        Ordering.Greater
+    } else if a.id < b.id {
+        Ordering.Less
+    } else if a.id > b.id {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn compare_courses_order(a: Course, b: Course) -> Ordering {
+    if a.sortorder < b.sortorder {
+        Ordering.Less
+    } else if a.sortorder > b.sortorder {
+        Ordering.Greater
+    } else if a.id < b.id {
+        Ordering.Less
+    } else if a.id > b.id {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn is_category_ancestor(store: CourseStore, ancestor_id: i64, node_id: i64) -> bool {
+    if ancestor_id <= 0i64 || node_id <= 0i64 {
+        return false
+    }
+    let visited: Set<i64> = Set.new()
+    let curr = node_id
+    let steps: u64 = 0u64
+    while curr > 0i64 && steps <= MAX_CATEGORY_DEPTH + 2u64 {
+        if curr == ancestor_id {
+            return true
+        }
+        if visited.contains(curr) {
+            return false
+        }
+        let _ = visited.insert(curr)
+        let .Some(cat) = store.categories.lookup(curr) else {
+            return false
+        }
+        curr = cat.parent_id
+        steps += 1u64
+    }
+    false
+}
+
+priv fn max_subtree_offset_inner(store: CourseStore, root_id: i64, depth_guard: u64) -> u64 {
+    if depth_guard > MAX_CATEGORY_DEPTH + 2u64 {
+        return 0u64
+    }
+    let best: u64 = 0u64
+    let keys = store.categories.keys_view().to_vec()
+    for cid in keys {
+        if store.categories.lookup(cid) is .Some(cat) {
+            if cat.parent_id == root_id {
+                let sub = 1u64 + max_subtree_offset_inner(store, cat.id, depth_guard + 1u64)
+                if sub > best {
+                    best = sub
+                }
+            }
+        }
+    }
+    best
+}
+
+pub fn CourseStore.is_category_effectively_visible(store: CourseStore, cat_id: i64) -> bool {
+    if cat_id <= 0i64 {
+        return false
+    }
+    let visited: Set<i64> = Set.new()
+    let curr = cat_id
+    let steps: u64 = 0u64
+    while curr > 0i64 && steps <= MAX_CATEGORY_DEPTH + 2u64 {
+        if visited.contains(curr) {
+            return false
+        }
+        let _ = visited.insert(curr)
+        let .Some(cat) = store.categories.lookup(curr) else {
+            return false
+        }
+        if !cat.visible {
+            return false
+        }
+        curr = cat.parent_id
+        steps += 1u64
+    }
+    curr == 0i64
+}
+
+priv fn all_ancestors_visible(store: CourseStore, parent_id: i64) -> bool {
+    if parent_id == 0i64 {
+        true
+    } else {
+        store.is_category_effectively_visible(parent_id)
+    }
+}
+
+priv fn collect_direct_child_categories(store: CourseStore, parent_id: i64) -> Vec<CourseCategory> {
+    let out: Vec<CourseCategory> = []
+    let keys = store.categories.keys_view().to_vec()
+    for cid in keys {
+        if store.categories.lookup(cid) is .Some(cat) {
+            if cat.parent_id == parent_id {
+                out.push(move cat)
+            }
+        }
+    }
+    out.sort_by(compare_categories_order)
+    out
+}
+
+priv fn collect_direct_courses(store: CourseStore, cat_id: i64) -> Vec<Course> {
+    let out: Vec<Course> = []
+    let keys = store.courses.keys_view().to_vec()
+    for cid in keys {
+        if store.courses.lookup(cid) is .Some(course) {
+            if course.category_id == cat_id {
+                out.push(move course)
+            }
+        }
+    }
+    out.sort_by(compare_courses_order)
+    out
+}
+
+priv fn recompute_subtree(
+    mut store: CourseStore,
+    parent_id: i64,
+    parent_depth: u64,
+    parent_path: str,
+    next_sort: i64,
+    mut visited: Set<i64>,
+) -> i64 {
+    let cur_sort = next_sort
+    let children = collect_direct_child_categories(store, parent_id)
+    for child in children {
+        if visited.contains(child.id) {
+            continue
+        }
+        let _ = visited.insert(child.id)
+        let depth = parent_depth + 1u64
+        let cid = child.id
+        let path = if parent_id == 0i64 { "/$cid" } else { "$parent_path/$cid" }
+        let courses = collect_direct_courses(store, cid)
+        let ccount = courses.len().to_i64()
+        let cat_sort = cur_sort
+        cur_sort = saturating_add_i64(cur_sort, 10000i64)
+
+        let updated_cat = CourseCategory {
+            id: child.id,
+            name: child.name.clone(),
+            idnumber: child.idnumber.clone(),
+            description_sanitized: child.description_sanitized.clone(),
+            parent_id: child.parent_id,
+            sortorder: cat_sort,
+            coursecount: ccount,
+            visible: child.visible,
+            visibleold: child.visibleold,
+            depth,
+            path: path.clone(),
+            theme: child.theme.clone(),
+            timemodified: child.timemodified,
+        }
+        store.categories.insert(cid, move updated_cat)
+
+        for idx in 0u64..courses.len() {
+            if courses.get_cloned(idx) is .Some(c) {
+                let c_sort = saturating_add_i64(cat_sort, (idx + 1u64).to_i64())
+                let updated_course = Course {
+                    id: c.id,
+                    category_id: c.category_id,
+                    owner_id: c.owner_id,
+                    sortorder: c_sort,
+                    fullname: c.fullname,
+                    shortname: c.shortname,
+                    idnumber: c.idnumber,
+                    summary_sanitized: c.summary_sanitized,
+                    format: c.format,
+                    showgrades: c.showgrades,
+                    newsitems: c.newsitems,
+                    startdate: c.startdate,
+                    enddate: c.enddate,
+                    marker: c.marker,
+                    visible: c.visible,
+                    visibleold: c.visibleold,
+                    downloadcontent: c.downloadcontent,
+                    groupmode: c.groupmode,
+                    groupmodeforce: c.groupmodeforce,
+                    defaultgroupingid: c.defaultgroupingid,
+                    lang: c.lang,
+                    theme: c.theme,
+                    timecreated: c.timecreated,
+                    timemodified: c.timemodified,
+                    enablecompletion: c.enablecompletion,
+                    cacherev: c.cacherev,
+                    originalcourseid: c.originalcourseid,
+                    deletioninprogress: c.deletioninprogress,
+                }
+                store.courses.insert(c.id, move updated_course)
+            }
+        }
+
+        cur_sort = recompute_subtree(mut store, cid, depth, path, cur_sort, mut visited)
+    }
+    cur_sort
+}
+
+priv fn recompute_category_tree(mut store: CourseStore) {
+    let visited: Set<i64> = Set.new()
+    let _ = recompute_subtree(mut store, 0i64, 0u64, "", 10000i64, mut visited)
+}
+
+priv fn hide_category_courses_cascade(mut store: CourseStore, cat_id: i64, now: i64) {
+    let courses = collect_direct_courses(store, cat_id)
+    for c in courses {
+        if c.visible && !c.deletioninprogress {
+            let updated = Course {
+                id: c.id,
+                category_id: c.category_id,
+                owner_id: c.owner_id,
+                sortorder: c.sortorder,
+                fullname: c.fullname.clone(),
+                shortname: c.shortname.clone(),
+                idnumber: c.idnumber.clone(),
+                summary_sanitized: c.summary_sanitized.clone(),
+                format: c.format,
+                showgrades: c.showgrades,
+                newsitems: c.newsitems,
+                startdate: c.startdate,
+                enddate: c.enddate,
+                marker: c.marker,
+                visible: false,
+                visibleold: true,
+                downloadcontent: c.downloadcontent,
+                groupmode: c.groupmode,
+                groupmodeforce: c.groupmodeforce,
+                defaultgroupingid: c.defaultgroupingid,
+                lang: c.lang.clone(),
+                theme: c.theme.clone(),
+                timecreated: c.timecreated,
+                timemodified: now,
+                enablecompletion: c.enablecompletion,
+                cacherev: c.cacherev,
+                originalcourseid: c.originalcourseid,
+                deletioninprogress: c.deletioninprogress,
+            }
+            store.courses.insert(c.id, move updated)
+        }
+    }
+}
+
+priv fn hide_descendants_cascade(mut store: CourseStore, parent_id: i64, now: i64) {
+    hide_category_courses_cascade(mut store, parent_id, now)
+    let children = collect_direct_child_categories(store, parent_id)
+    for child in children {
+        if child.visible {
+            let updated = CourseCategory {
+                id: child.id,
+                name: child.name.clone(),
+                idnumber: child.idnumber.clone(),
+                description_sanitized: child.description_sanitized.clone(),
+                parent_id: child.parent_id,
+                sortorder: child.sortorder,
+                coursecount: child.coursecount,
+                visible: false,
+                visibleold: true,
+                depth: child.depth,
+                path: child.path.clone(),
+                theme: child.theme.clone(),
+                timemodified: now,
+            }
+            store.categories.insert(child.id, move updated)
+        }
+        hide_descendants_cascade(mut store, child.id, now)
+    }
+}
+
+priv fn hide_moved_subtree_under_hidden_parent(mut store: CourseStore, root_id: i64, now: i64) {
+    if store.categories.lookup(root_id) is .Some(cat) {
+        if cat.visible {
+            let updated = CourseCategory {
+                id: cat.id,
+                name: cat.name,
+                idnumber: cat.idnumber,
+                description_sanitized: cat.description_sanitized,
+                parent_id: cat.parent_id,
+                sortorder: cat.sortorder,
+                coursecount: cat.coursecount,
+                visible: false,
+                visibleold: true,
+                depth: cat.depth,
+                path: cat.path,
+                theme: cat.theme,
+                timemodified: now,
+            }
+            store.categories.insert(cat.id, move updated)
+        }
+        hide_descendants_cascade(mut store, root_id, now)
+    }
+}
+
+priv fn show_descendants_cascade(mut store: CourseStore, parent_id: i64, now: i64) {
+    let courses = collect_direct_courses(store, parent_id)
+    for c in courses {
+        if c.visibleold && !c.visible && !c.deletioninprogress {
+            let updated = Course {
+                id: c.id,
+                category_id: c.category_id,
+                owner_id: c.owner_id,
+                sortorder: c.sortorder,
+                fullname: c.fullname.clone(),
+                shortname: c.shortname.clone(),
+                idnumber: c.idnumber.clone(),
+                summary_sanitized: c.summary_sanitized.clone(),
+                format: c.format,
+                showgrades: c.showgrades,
+                newsitems: c.newsitems,
+                startdate: c.startdate,
+                enddate: c.enddate,
+                marker: c.marker,
+                visible: true,
+                visibleold: true,
+                downloadcontent: c.downloadcontent,
+                groupmode: c.groupmode,
+                groupmodeforce: c.groupmodeforce,
+                defaultgroupingid: c.defaultgroupingid,
+                lang: c.lang.clone(),
+                theme: c.theme.clone(),
+                timecreated: c.timecreated,
+                timemodified: now,
+                enablecompletion: c.enablecompletion,
+                cacherev: c.cacherev,
+                originalcourseid: c.originalcourseid,
+                deletioninprogress: c.deletioninprogress,
+            }
+            store.courses.insert(c.id, move updated)
+        }
+    }
+
+    let children = collect_direct_child_categories(store, parent_id)
+    for child in children {
+        if child.visibleold {
+            if !child.visible {
+                let updated = CourseCategory {
+                    id: child.id,
+                    name: child.name.clone(),
+                    idnumber: child.idnumber.clone(),
+                    description_sanitized: child.description_sanitized.clone(),
+                    parent_id: child.parent_id,
+                    sortorder: child.sortorder,
+                    coursecount: child.coursecount,
+                    visible: true,
+                    visibleold: true,
+                    depth: child.depth,
+                    path: child.path.clone(),
+                    theme: child.theme.clone(),
+                    timemodified: now,
+                }
+                store.categories.insert(child.id, move updated)
+            }
+            show_descendants_cascade(mut store, child.id, now)
+        }
+    }
+}
+
+priv fn category_idnumber_exists(store: CourseStore, idnumber: str, exclude_id: i64) -> bool {
+    if idnumber.is_empty() {
+        return false
+    }
+    let keys = store.categories.keys_view().to_vec()
+    for cid in keys {
+        if cid != exclude_id {
+            if store.categories.lookup(cid) is .Some(cat) {
+                if cat.idnumber == idnumber {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn CourseStore.create_category(
+    mut store: CourseStore,
+    input: NewCategory,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> CourseCategory fails { CourseError } {
+    require_admin(actor_role)?
+    let name = validate_nonempty_line(input.name)?
+    let idnumber = validate_optional_line(input.idnumber)?
+    let theme = validate_optional_line(input.theme)?
+    if input.parent_id < 0i64 {
+        fail CourseError.InvalidInput
+    }
+    if category_idnumber_exists(store, idnumber, 0i64) {
+        fail CourseError.DuplicateIdnumber
+    }
+
+    let parent_depth: u64 = 0u64
+    let parent_visible = true
+    if input.parent_id > 0i64 {
+        let .Some(parent) = store.categories.lookup(input.parent_id) else {
+            fail CourseError.NotFound
+        }
+        if parent.depth + 1u64 > MAX_CATEGORY_DEPTH {
+            fail CourseError.MaxDepthExceeded
+        }
+        parent_depth = parent.depth
+        parent_visible = store.is_category_effectively_visible(input.parent_id)
+    }
+
+    let description_sanitized = lms.content.sanitize_markup(input.description)
+    let id = store.next_category_id
+    store.next_category_id = saturating_add_i64(store.next_category_id, 1i64)
+
+    let eff_visible = if parent_visible { input.visible } else { false }
+    let eff_visibleold = input.visible
+
+    let cat = CourseCategory {
+        id,
+        name,
+        idnumber,
+        description_sanitized,
+        parent_id: input.parent_id,
+        sortorder: std.i64.MAX,
+        coursecount: 0i64,
+        visible: eff_visible,
+        visibleold: eff_visibleold,
+        depth: parent_depth + 1u64,
+        path: "/$id",
+        theme,
+        timemodified: now,
+    }
+    store.categories.insert(id, move cat)
+    recompute_category_tree(mut store)
+    let .Some(saved) = store.categories.lookup(id) else {
+        fail CourseError.NotFound
+    }
+    saved
+}
+
+pub fn CourseStore.update_category(
+    mut store: CourseStore,
+    cat_id: i64,
+    input: UpdateCategory,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> CourseCategory fails { CourseError } {
+    require_admin(actor_role)?
+    let .Some(existing) = store.categories.lookup(cat_id) else {
+        fail CourseError.NotFound
+    }
+    let name = validate_nonempty_line(input.name)?
+    let idnumber = validate_optional_line(input.idnumber)?
+    let theme = validate_optional_line(input.theme)?
+    if category_idnumber_exists(store, idnumber, cat_id) {
+        fail CourseError.DuplicateIdnumber
+    }
+    let description_sanitized = lms.content.sanitize_markup(input.description)
+    let updated = CourseCategory {
+        id: existing.id,
+        name,
+        idnumber,
+        description_sanitized,
+        parent_id: existing.parent_id,
+        sortorder: existing.sortorder,
+        coursecount: existing.coursecount,
+        visible: existing.visible,
+        visibleold: existing.visibleold,
+        depth: existing.depth,
+        path: existing.path,
+        theme,
+        timemodified: now,
+    }
+    store.categories.insert(cat_id, updated.clone())
+    updated
+}
+
+pub fn CourseStore.move_category(
+    mut store: CourseStore,
+    cat_id: i64,
+    new_parent_id: i64,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> CourseCategory fails { CourseError } {
+    require_admin(actor_role)?
+    let .Some(existing) = store.categories.lookup(cat_id) else {
+        fail CourseError.NotFound
+    }
+    if new_parent_id < 0i64 {
+        fail CourseError.InvalidInput
+    }
+    if new_parent_id == cat_id {
+        fail CourseError.CycleDetected
+    }
+
+    let new_depth: u64 = 1u64
+    if new_parent_id > 0i64 {
+        let .Some(new_parent) = store.categories.lookup(new_parent_id) else {
+            fail CourseError.NotFound
+        }
+        if is_category_ancestor(store, cat_id, new_parent_id) {
+            fail CourseError.CycleDetected
+        }
+        new_depth = new_parent.depth + 1u64
+    }
+
+    let sub_offset = max_subtree_offset_inner(store, cat_id, 0u64)
+    if new_depth + sub_offset > MAX_CATEGORY_DEPTH {
+        fail CourseError.MaxDepthExceeded
+    }
+
+    let new_sort = if existing.parent_id == new_parent_id {
+        existing.sortorder
+    } else {
+        std.i64.MAX
+    }
+    let moved = CourseCategory {
+        id: existing.id,
+        name: existing.name,
+        idnumber: existing.idnumber,
+        description_sanitized: existing.description_sanitized,
+        parent_id: new_parent_id,
+        sortorder: new_sort,
+        coursecount: existing.coursecount,
+        visible: existing.visible,
+        visibleold: existing.visibleold,
+        depth: existing.depth,
+        path: existing.path,
+        theme: existing.theme,
+        timemodified: now,
+    }
+    store.categories.insert(cat_id, move moved)
+
+    if new_parent_id > 0i64 && !store.is_category_effectively_visible(new_parent_id) {
+        hide_moved_subtree_under_hidden_parent(mut store, cat_id, now)
+    }
+
+    recompute_category_tree(mut store)
+    let .Some(saved) = store.categories.lookup(cat_id) else {
+        fail CourseError.NotFound
+    }
+    saved
+}
+
+pub fn CourseStore.set_category_visibility(
+    mut store: CourseStore,
+    cat_id: i64,
+    visible: bool,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> CourseCategory fails { CourseError } {
+    require_admin(actor_role)?
+    let .Some(existing) = store.categories.lookup(cat_id) else {
+        fail CourseError.NotFound
+    }
+
+    if !visible {
+        let hidden = CourseCategory {
+            id: existing.id,
+            name: existing.name,
+            idnumber: existing.idnumber,
+            description_sanitized: existing.description_sanitized,
+            parent_id: existing.parent_id,
+            sortorder: existing.sortorder,
+            coursecount: existing.coursecount,
+            visible: false,
+            visibleold: false,
+            depth: existing.depth,
+            path: existing.path,
+            theme: existing.theme,
+            timemodified: now,
+        }
+        store.categories.insert(cat_id, move hidden)
+        hide_descendants_cascade(mut store, cat_id, now)
+    } else if !all_ancestors_visible(store, existing.parent_id) {
+        let deferred = CourseCategory {
+            id: existing.id,
+            name: existing.name,
+            idnumber: existing.idnumber,
+            description_sanitized: existing.description_sanitized,
+            parent_id: existing.parent_id,
+            sortorder: existing.sortorder,
+            coursecount: existing.coursecount,
+            visible: false,
+            visibleold: true,
+            depth: existing.depth,
+            path: existing.path,
+            theme: existing.theme,
+            timemodified: now,
+        }
+        store.categories.insert(cat_id, move deferred)
+    } else {
+        let shown = CourseCategory {
+            id: existing.id,
+            name: existing.name,
+            idnumber: existing.idnumber,
+            description_sanitized: existing.description_sanitized,
+            parent_id: existing.parent_id,
+            sortorder: existing.sortorder,
+            coursecount: existing.coursecount,
+            visible: true,
+            visibleold: true,
+            depth: existing.depth,
+            path: existing.path,
+            theme: existing.theme,
+            timemodified: now,
+        }
+        store.categories.insert(cat_id, move shown)
+        show_descendants_cascade(mut store, cat_id, now)
+    }
+
+    let .Some(saved) = store.categories.lookup(cat_id) else {
+        fail CourseError.NotFound
+    }
+    saved
+}
+
+priv fn collect_category_cohorts(store: CourseStore, cat_id: i64) -> Vec<Cohort> {
+    let out: Vec<Cohort> = []
+    let keys = store.cohorts.keys_view().to_vec()
+    keys.sort()
+    for cid in keys {
+        if store.cohorts.lookup(cid) is .Some(coh) {
+            if coh.context_level == lms.auth.ContextLevel.Category && coh.context_id == cat_id {
+                out.push(move coh)
+            }
+        }
+    }
+    out
+}
+
+pub fn CourseStore.delete_category(
+    mut store: CourseStore,
+    cat_id: i64,
+    move_to_category_id: Option<i64>,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) fails { CourseError } {
+    require_admin(actor_role)?
+    if store.categories.lookup(cat_id) is .None {
+        fail CourseError.NotFound
+    }
+
+    let direct_children = collect_direct_child_categories(store, cat_id)
+    let direct_courses = collect_direct_courses(store, cat_id)
+    let direct_cohorts = collect_category_cohorts(store, cat_id)
+
+    match move_to_category_id {
+        .None => {
+            if !direct_children.is_empty() || !direct_courses.is_empty() || !direct_cohorts.is_empty() {
+                fail CourseError.CategoryNotEmpty
+            }
+            let _ = store.categories.remove(cat_id)
+            recompute_category_tree(mut store)
+        }
+        .Some(target_id) => {
+            if target_id == cat_id {
+                fail CourseError.CycleDetected
+            }
+            let .Some(target) = store.categories.lookup(target_id) else {
+                fail CourseError.NotFound
+            }
+            if is_category_ancestor(store, cat_id, target_id) {
+                fail CourseError.CycleDetected
+            }
+
+            for child in direct_children {
+                let sub_offset = max_subtree_offset_inner(store, child.id, 0u64)
+                if target.depth + 1u64 + sub_offset > MAX_CATEGORY_DEPTH {
+                    fail CourseError.MaxDepthExceeded
+                }
+            }
+
+            for c in direct_courses {
+                if c.deletioninprogress {
+                    fail CourseError.DeletionInProgress
+                }
+            }
+
+            let target_visible = store.is_category_effectively_visible(target_id)
+
+            for c in direct_courses {
+                let new_vis = if target_visible { c.visible } else { false }
+                let new_visold = if !target_visible && c.visible { true } else { c.visibleold }
+                let moved_course = Course {
+                    id: c.id,
+                    category_id: target_id,
+                    owner_id: c.owner_id,
+                    sortorder: std.i64.MAX,
+                    fullname: c.fullname.clone(),
+                    shortname: c.shortname.clone(),
+                    idnumber: c.idnumber.clone(),
+                    summary_sanitized: c.summary_sanitized.clone(),
+                    format: c.format,
+                    showgrades: c.showgrades,
+                    newsitems: c.newsitems,
+                    startdate: c.startdate,
+                    enddate: c.enddate,
+                    marker: c.marker,
+                    visible: new_vis,
+                    visibleold: new_visold,
+                    downloadcontent: c.downloadcontent,
+                    groupmode: c.groupmode,
+                    groupmodeforce: c.groupmodeforce,
+                    defaultgroupingid: c.defaultgroupingid,
+                    lang: c.lang.clone(),
+                    theme: c.theme.clone(),
+                    timecreated: c.timecreated,
+                    timemodified: now,
+                    enablecompletion: c.enablecompletion,
+                    cacherev: c.cacherev,
+                    originalcourseid: c.originalcourseid,
+                    deletioninprogress: c.deletioninprogress,
+                }
+                store.courses.insert(c.id, move moved_course)
+            }
+
+            for child in direct_children {
+                let moved_child = CourseCategory {
+                    id: child.id,
+                    name: child.name.clone(),
+                    idnumber: child.idnumber.clone(),
+                    description_sanitized: child.description_sanitized.clone(),
+                    parent_id: target_id,
+                    sortorder: std.i64.MAX,
+                    coursecount: child.coursecount,
+                    visible: child.visible,
+                    visibleold: child.visibleold,
+                    depth: child.depth,
+                    path: child.path.clone(),
+                    theme: child.theme.clone(),
+                    timemodified: now,
+                }
+                store.categories.insert(child.id, move moved_child)
+                if !target_visible {
+                    hide_moved_subtree_under_hidden_parent(mut store, child.id, now)
+                }
+            }
+
+            for coh in direct_cohorts {
+                let moved_coh = Cohort {
+                    id: coh.id,
+                    context_level: coh.context_level,
+                    context_id: target_id,
+                    name: coh.name.clone(),
+                    idnumber: coh.idnumber.clone(),
+                    description_sanitized: coh.description_sanitized.clone(),
+                    visible: coh.visible,
+                    timecreated: coh.timecreated,
+                    timemodified: now,
+                }
+                store.cohorts.insert(coh.id, move moved_coh)
+            }
+
+            let _ = store.categories.remove(cat_id)
+            recompute_category_tree(mut store)
+        }
+    }
+}
+
+pub fn CourseStore.get_category(store: CourseStore, cat_id: i64) -> Option<CourseCategory> {
+    store.categories.lookup(cat_id)
+}
+
+pub fn CourseStore.list_all_categories(store: CourseStore) -> Vec<CourseCategory> {
+    let out: Vec<CourseCategory> = []
+    let keys = store.categories.keys_view().to_vec()
+    for cid in keys {
+        if store.categories.lookup(cid) is .Some(cat) {
+            out.push(move cat)
+        }
+    }
+    out.sort_by(compare_categories_order)
+    out
+}
+
+pub fn CourseStore.list_visible_categories(
+    store: CourseStore,
+    actor_role: lms.ui_model.Role,
+) -> Vec<CourseCategory> {
+    let all = store.list_all_categories()
+    if actor_role == lms.ui_model.Role.Admin {
+        return all
+    }
+    let out: Vec<CourseCategory> = []
+    for cat in all {
+        if store.is_category_effectively_visible(cat.id) {
+            out.push(cat.clone())
+        }
+    }
+    out
+}

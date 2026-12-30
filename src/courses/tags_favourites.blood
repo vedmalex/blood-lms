@@ -1,0 +1,363 @@
+namespace lms.courses
+
+priv fn compare_tag_instances_order(a: TagInstance, b: TagInstance) -> Ordering {
+    if a.ordering < b.ordering {
+        Ordering.Less
+    } else if a.ordering > b.ordering {
+        Ordering.Greater
+    } else if a.id < b.id {
+        Ordering.Less
+    } else if a.id > b.id {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn compare_favourites_order(a: Favourite, b: Favourite) -> Ordering {
+    if a.ordering < b.ordering {
+        Ordering.Less
+    } else if a.ordering > b.ordering {
+        Ordering.Greater
+    } else if a.id < b.id {
+        Ordering.Less
+    } else if a.id > b.id {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+pub fn CourseStore.get_tag_area(store: CourseStore, component: str, itemtype: str) -> Option<TagArea> {
+    let keys = store.tag_areas.keys_view().to_vec()
+    for aid in keys {
+        if store.tag_areas.lookup(aid) is .Some(area) {
+            if area.component == component && area.itemtype == itemtype {
+                return .Some(area)
+            }
+        }
+    }
+    .None
+}
+
+pub fn CourseStore.set_tag_area_enabled(
+    mut store: CourseStore,
+    component: str,
+    itemtype: str,
+    enabled: bool,
+    actor_role: lms.ui_model.Role,
+) -> TagArea fails { CourseError } {
+    require_admin(actor_role)?
+    let .Some(area) = store.get_tag_area(component, itemtype) else {
+        fail CourseError.NotFound
+    }
+    let updated = TagArea {
+        id: area.id,
+        component: area.component,
+        itemtype: area.itemtype,
+        enabled,
+        tagcoll_id: area.tagcoll_id,
+    }
+    store.tag_areas.insert(area.id, updated.clone())
+    updated
+}
+
+priv fn find_tag_by_name(store: CourseStore, tagcoll_id: i64, norm_name: str) -> Option<Tag> {
+    let keys = store.tags.keys_view().to_vec()
+    for tid in keys {
+        if store.tags.lookup(tid) is .Some(t) {
+            if t.tagcoll_id == tagcoll_id && t.name == norm_name {
+                return .Some(t)
+            }
+        }
+    }
+    .None
+}
+
+priv fn renumber_course_tag_instances(mut store: CourseStore, course_id: i64, now: i64) {
+    let list = store.list_course_tag_instances(course_id)
+    for idx in 0u64..list.len() {
+        if list.get_cloned(idx) is .Some(ti) {
+            let new_ord = idx.to_i64()
+            if ti.ordering != new_ord {
+                let updated = TagInstance {
+                    id: ti.id,
+                    tag_id: ti.tag_id,
+                    component: ti.component,
+                    itemtype: ti.itemtype,
+                    item_id: ti.item_id,
+                    context_id: ti.context_id,
+                    ti_userid: ti.ti_userid,
+                    ordering: new_ord,
+                    timecreated: ti.timecreated,
+                    timemodified: now,
+                }
+                store.tag_instances.insert(ti.id, move updated)
+            }
+        }
+    }
+}
+
+pub fn CourseStore.tag_course(
+    mut store: CourseStore,
+    course_id: i64,
+    raw_tag: str,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> TagInstance fails { CourseError } {
+    let _ = require_mutable_course(store, course_id, actor_id, actor_role)?
+    let .Some(area) = store.get_tag_area(COURSE_TAG_COMPONENT, COURSE_TAG_ITEMTYPE) else {
+        fail CourseError.TagAreaDisabled
+    }
+    if !area.enabled {
+        fail CourseError.TagAreaDisabled
+    }
+
+    let raw_trimmed = validate_nonempty_line(raw_tag)?
+    let norm_name = std.text.ascii_lower_str(raw_trimmed)
+
+    let tag = match find_tag_by_name(store, area.tagcoll_id, norm_name) {
+        .Some(existing_tag) => existing_tag,
+        .None => {
+            let tid = store.next_tag_id
+            store.next_tag_id = saturating_add_i64(store.next_tag_id, 1i64)
+            let created = Tag {
+                id: tid,
+                user_id: actor_id,
+                tagcoll_id: area.tagcoll_id,
+                name: norm_name,
+                rawname: raw_trimmed,
+                isstandard: false,
+                timemodified: now,
+            }
+            store.tags.insert(tid, created.clone())
+            created
+        }
+    }
+
+    let existing_list = store.list_course_tag_instances(course_id)
+    for ti in existing_list {
+        if ti.tag_id == tag.id && ti.context_id == course_id && ti.ti_userid == 0i64 {
+            return ti.clone()
+        }
+    }
+
+    let next_ord = existing_list.len().to_i64()
+    let id = store.next_tag_instance_id
+    store.next_tag_instance_id = saturating_add_i64(store.next_tag_instance_id, 1i64)
+    let inst = TagInstance {
+        id,
+        tag_id: tag.id,
+        component: COURSE_TAG_COMPONENT,
+        itemtype: COURSE_TAG_ITEMTYPE,
+        item_id: course_id,
+        context_id: course_id,
+        ti_userid: 0i64,
+        ordering: next_ord,
+        timecreated: now,
+        timemodified: now,
+    }
+    store.tag_instances.insert(id, inst.clone())
+    inst
+}
+
+pub fn CourseStore.untag_course(
+    mut store: CourseStore,
+    course_id: i64,
+    raw_tag: str,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> bool fails { CourseError } {
+    let _ = require_mutable_course(store, course_id, actor_id, actor_role)?
+    let raw_trimmed = raw_tag.trim()
+    if raw_trimmed.is_empty() {
+        return false
+    }
+    let norm_name = std.text.ascii_lower_str(raw_trimmed)
+    let coll_id = match store.get_tag_area(COURSE_TAG_COMPONENT, COURSE_TAG_ITEMTYPE) {
+        .Some(a) => a.tagcoll_id,
+        .None => DEFAULT_TAG_COLL_ID,
+    }
+    let .Some(tag) = find_tag_by_name(store, coll_id, norm_name) else {
+        return false
+    }
+
+    let to_remove: Option<i64> = .None
+    let list = store.list_course_tag_instances(course_id)
+    for ti in list {
+        if ti.tag_id == tag.id {
+            to_remove = .Some(ti.id)
+        }
+    }
+    if to_remove is .Some(tiid) {
+        let _ = store.tag_instances.remove(tiid)
+        renumber_course_tag_instances(mut store, course_id, now)
+        true
+    } else {
+        false
+    }
+}
+
+pub fn CourseStore.list_course_tag_instances(store: CourseStore, course_id: i64) -> Vec<TagInstance> {
+    let out: Vec<TagInstance> = []
+    let keys = store.tag_instances.keys_view().to_vec()
+    for tiid in keys {
+        if store.tag_instances.lookup(tiid) is .Some(ti) {
+            if ti.component == COURSE_TAG_COMPONENT && ti.itemtype == COURSE_TAG_ITEMTYPE && ti.item_id == course_id {
+                out.push(move ti)
+            }
+        }
+    }
+    out.sort_by(compare_tag_instances_order)
+    out
+}
+
+pub fn CourseStore.list_course_tags(store: CourseStore, course_id: i64) -> Vec<Tag> {
+    let insts = store.list_course_tag_instances(course_id)
+    let out: Vec<Tag> = []
+    for ti in insts {
+        if store.tags.lookup(ti.tag_id) is .Some(t) {
+            out.push(move t)
+        }
+    }
+    out
+}
+
+priv fn collect_user_favourites_raw(store: CourseStore, user_id: i64) -> Vec<Favourite> {
+    let out: Vec<Favourite> = []
+    let keys = store.favourites.keys_view().to_vec()
+    for fid in keys {
+        if store.favourites.lookup(fid) is .Some(fav) {
+            if fav.user_id == user_id {
+                out.push(move fav)
+            }
+        }
+    }
+    out.sort_by(compare_favourites_order)
+    out
+}
+
+priv fn renumber_user_favourites(mut store: CourseStore, user_id: i64, now: i64) {
+    let favs = collect_user_favourites_raw(store, user_id)
+    for idx in 0u64..favs.len() {
+        if favs.get_cloned(idx) is .Some(fav) {
+            let new_ord = idx.to_i64()
+            if fav.ordering != new_ord {
+                let updated = Favourite {
+                    id: fav.id,
+                    component: fav.component,
+                    itemtype: fav.itemtype,
+                    item_id: fav.item_id,
+                    context_id: fav.context_id,
+                    user_id: fav.user_id,
+                    ordering: new_ord,
+                    timecreated: fav.timecreated,
+                    timemodified: now,
+                }
+                store.favourites.insert(fav.id, move updated)
+            }
+        }
+    }
+}
+
+priv fn check_favourite_actor_access(
+    user_id: i64,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+) fails { CourseError } {
+    if actor_role == lms.ui_model.Role.Guest {
+        fail CourseError.AccessDenied
+    }
+    if user_id <= 0i64 || actor_id <= 0i64 {
+        fail CourseError.InvalidInput
+    }
+    if actor_id != user_id && actor_role != lms.ui_model.Role.Admin {
+        fail CourseError.AccessDenied
+    }
+}
+
+pub fn CourseStore.set_course_favourite(
+    mut store: CourseStore,
+    course_id: i64,
+    user_id: i64,
+    is_favourite: bool,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> Option<Favourite> fails { CourseError } {
+    check_favourite_actor_access(user_id, actor_id, actor_role)?
+    let .Some(course) = store.courses.lookup(course_id) else {
+        fail CourseError.NotFound
+    }
+    if course.deletioninprogress {
+        fail CourseError.DeletionInProgress
+    }
+
+    if is_favourite {
+        let can_see = if user_id != actor_id {
+            store.is_course_visible_to(course_id, user_id, lms.ui_model.Role.Student)
+        } else {
+            store.is_course_visible_to(course_id, actor_id, actor_role)
+        }
+        if !can_see {
+            fail CourseError.AccessDenied
+        }
+        let user_favs = collect_user_favourites_raw(store, user_id)
+        for fav in user_favs {
+            if fav.component == COURSE_FAV_COMPONENT && fav.itemtype == COURSE_FAV_ITEMTYPE && fav.item_id == course_id {
+                return .Some(fav.clone())
+            }
+        }
+        let next_ord = user_favs.len().to_i64()
+        let id = store.next_favourite_id
+        store.next_favourite_id = saturating_add_i64(store.next_favourite_id, 1i64)
+        let created = Favourite {
+            id,
+            component: COURSE_FAV_COMPONENT,
+            itemtype: COURSE_FAV_ITEMTYPE,
+            item_id: course_id,
+            context_id: course_id,
+            user_id,
+            ordering: next_ord,
+            timecreated: now,
+            timemodified: now,
+        }
+        store.favourites.insert(id, created.clone())
+        .Some(created)
+    } else {
+        let user_favs = collect_user_favourites_raw(store, user_id)
+        let to_remove: Option<i64> = .None
+        for fav in user_favs {
+            if fav.component == COURSE_FAV_COMPONENT && fav.itemtype == COURSE_FAV_ITEMTYPE && fav.item_id == course_id {
+                to_remove = .Some(fav.id)
+            }
+        }
+        if to_remove is .Some(fid) {
+            let _ = store.favourites.remove(fid)
+            renumber_user_favourites(mut store, user_id, now)
+        }
+        .None
+    }
+}
+
+pub fn CourseStore.list_user_favourites(
+    store: CourseStore,
+    user_id: i64,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+) -> Vec<Favourite> fails { CourseError } {
+    check_favourite_actor_access(user_id, actor_id, actor_role)?
+    collect_user_favourites_raw(store, user_id)
+}
+
+pub fn CourseStore.is_course_favourited(store: CourseStore, course_id: i64, user_id: i64) -> bool {
+    let favs = collect_user_favourites_raw(store, user_id)
+    for fav in favs {
+        if fav.component == COURSE_FAV_COMPONENT && fav.itemtype == COURSE_FAV_ITEMTYPE && fav.item_id == course_id {
+            return true
+        }
+    }
+    false
+}

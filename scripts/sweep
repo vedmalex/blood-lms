@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p build
+work=$(mktemp -d build/sweep.XXXXXXXX)
+trap 'echo "Failed; traces in $work. Replay: DST_SEED=${seed:-42} ./scripts/dst" >&2' ERR
+printf 'seed\tsha256\n' > "$work/replay.tsv"
+for seed in {1..100}; do
+    export DST_SEED=$seed
+    ./build/dst > "$work/first"
+    ./build/dst > "$work/second"
+    cmp "$work/first" "$work/second"
+    grep -Fxq "seed=$seed" "$work/first"
+    grep -q '^row id=' "$work/first"
+    for marker in 'lock stolen' 'commit stale' 'torn draft discarded' \
+        'interrupted before publication' 'timeout before publication' \
+        'response lost' 'duplicate delivery' 'event reordered'; do
+        grep -Fq "$marker" "$work/first"
+    done
+    tail -1 "$work/first" | grep -q '^PASS '
+    printf '%s\t%s\n' "$seed" "$(sha256sum "$work/first" | cut -d' ' -f1)" >> "$work/replay.tsv"
+    if [[ $seed == 42 ]]; then cp "$work/first" build/seed42.log; fi
+done
+[[ $(cut -f2 "$work/replay.tsv" | sort -u | wc -l) == 101 ]]
+mv "$work/replay.tsv" build/replay.tsv
+rm "$work/first" "$work/second"
+rmdir "$work"
+echo 'PASS: 100 seeds, two byte-identical runs each'

@@ -1,0 +1,211 @@
+namespace lms
+
+@derive(Copy)
+pub struct User {
+    pub id: i64
+    pub deleted: i64
+}
+
+@derive(Copy)
+pub struct Course {
+    pub id: i64
+}
+
+@derive(Copy)
+pub struct Enrol {
+    pub id: i64
+    pub courseid: i64
+    pub status: i64
+}
+
+// The signed integers preserve the values of the Moodle XMLDB enrollment fields.
+@derive(Eq)
+pub struct UserEnrolment {
+    pub id: i64
+    pub enrolid: i64
+    pub userid: i64
+    pub status: i64
+    pub timestart: i64
+    pub timeend: i64
+    pub modifierid: i64
+    pub timecreated: i64
+    pub timemodified: i64
+}
+
+pub struct Store {
+    priv users: Vec<User>
+    priv courses: Vec<Course>
+    priv instances: Vec<Enrol>
+    priv rows: Vec<UserEnrolment>
+    priv modifierid: i64
+    priv next_id: i64
+    priv version: u64
+}
+
+@derive(Copy)
+pub struct Draft {
+    priv enrolid: i64
+    priv userid: i64
+    priv version: u64
+}
+
+@derive(Copy)
+pub enum Prepared {
+    Unknown
+    Existing
+    Pending(Draft)
+}
+
+@derive(Copy, Eq)
+pub enum Outcome {
+    Unknown
+    Existing
+    Created
+    Stale
+}
+
+priv const INSTANCE_ENABLED: i64 = 0
+priv const USER_ACTIVE: i64 = 0
+
+pub fn Store.new(
+    move users: Vec<User>,
+    move courses: Vec<Course>,
+    move instances: Vec<Enrol>,
+    move rows: Vec<UserEnrolment>,
+    modifierid: i64
+) -> Store {
+    let next_id: i64 = 1
+    if !rows.is_empty() {
+        let highest = rows[0].id
+        for row in rows {
+            if row.id > highest {
+                highest = row.id
+            }
+        }
+        next_id = highest + 1
+    }
+    Store {
+        users: move users,
+        courses: move courses,
+        instances: move instances,
+        rows: move rows,
+        modifierid,
+        next_id,
+        version: 0
+    }
+}
+
+pub fn Store.version(store: Store) -> u64 { store.version }
+pub fn Store.next_id(store: Store) -> i64 { store.next_id }
+pub fn Store.row_count(store: Store) -> u64 { store.rows.len() }
+pub fn Store.row_at(store: Store, index: u64) -> UserEnrolment { store.rows[index].clone() }
+
+priv fn find_user(store: Store, userid: i64) -> Option<User> {
+    for user in store.users {
+        if user.id == userid {
+            return .Some(user)
+        }
+    }
+    .None
+}
+
+priv fn find_instance(store: Store, enrolid: i64) -> Option<Enrol> {
+    for instance in store.instances {
+        if instance.id == enrolid {
+            return .Some(instance)
+        }
+    }
+    .None
+}
+
+priv fn has_course(store: Store, courseid: i64) -> bool {
+    for course in store.courses {
+        if course.id == courseid {
+            return true
+        }
+    }
+    false
+}
+
+pub fn find_enrolment(store: Store, enrolid: i64, userid: i64) -> Option<UserEnrolment> {
+    for row in store.rows {
+        if row.enrolid == enrolid && row.userid == userid {
+            return .Some(row.clone())
+        }
+    }
+    .None
+}
+
+pub fn prepare(store: Store, enrolid: i64, userid: i64) -> Prepared {
+    let .Some(instance) = find_instance(store, enrolid) else {
+        return .Unknown
+    }
+    if !has_course(store, instance.courseid) || find_user(store, userid) is .None {
+        return .Unknown
+    }
+    if find_enrolment(store, enrolid, userid) is .Some(_) {
+        return .Existing
+    }
+    if find_user(store, store.modifierid) is .None {
+        return .Unknown
+    }
+    .Pending(Draft { enrolid, userid, version: store.version })
+}
+
+pub fn commit(mut store: Store, draft: Draft, now: i64) -> Outcome {
+    if draft.version != store.version {
+        return .Stale
+    }
+    match prepare(store, draft.enrolid, draft.userid) {
+        .Unknown => return .Unknown
+        .Existing => return .Existing
+        .Pending(_) => ()
+    }
+    let next_id = store.next_id + 1
+    let next_version = store.version + 1
+    let row = UserEnrolment {
+        id: store.next_id,
+        enrolid: draft.enrolid,
+        userid: draft.userid,
+        status: USER_ACTIVE,
+        timestart: 0,
+        timeend: 0,
+        modifierid: store.modifierid,
+        timecreated: now,
+        timemodified: now
+    }
+
+    // The exclusive store borrow covers the complete publication.
+    store.rows.push(move row)
+    store.next_id = next_id
+    store.version = next_version
+    .Created
+}
+
+pub fn ensure_enrolment(mut store: Store, enrolid: i64, userid: i64, now: i64) -> Outcome {
+    match prepare(store, enrolid, userid) {
+        .Unknown => .Unknown
+        .Existing => .Existing
+        .Pending(draft) => commit(mut store, draft, now)
+    }
+}
+
+pub fn active(store: Store, courseid: i64, userid: i64, now: i64) -> bool {
+    let .Some(user) = find_user(store, userid) else {
+        return false
+    }
+    if user.deleted != 0 || !has_course(store, courseid) {
+        return false
+    }
+    for instance in store.instances {
+        if instance.courseid == courseid && instance.status == INSTANCE_ENABLED {
+            if find_enrolment(store, instance.id, userid) is .Some(row) {
+                if row.status == USER_ACTIVE && row.timestart <= now &&
+                    (row.timeend == 0 || now < row.timeend) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}

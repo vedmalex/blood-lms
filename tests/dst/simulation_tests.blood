@@ -1,0 +1,26 @@
+namespace lms
+
+test "enrollment simulation reaches required seams and verifies replay" {
+    let report = simulate(42)
+    assert report.contains("\nPASS ")
+    assert report.contains("lock stolen")
+    assert report.contains("commit stale")
+    assert report.contains("torn draft discarded")
+    assert report.contains("interrupted before publication")
+    assert report.contains("timeout before publication")
+    assert report.contains("response lost")
+    assert report.contains("duplicate delivery")
+    assert report.contains("event reordered")
+    assert report == simulate(42)
+    assert report != simulate(43)
+}
+
+test "enrollment simulation resolves lost responses and exhausts retries without publishing" {
+    let report = simulate(42)
+    assert report.contains("response lost")
+    assert report.contains("duplicate delivery Existing")
+    assert report.contains("torn draft staged")
+    assert report.contains("torn draft discarded")
+    assert report.contains("retries exhausted")
+    assert report.contains("\nPASS ")
+}

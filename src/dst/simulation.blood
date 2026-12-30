@@ -1,0 +1,414 @@
+namespace lms
+
+priv struct Fixture {
+    user: i64,
+    other: i64,
+    deleted: i64,
+    course: i64,
+    control: i64,
+    primary: i64,
+    secondary: i64,
+    enabled: i64,
+    disabled: i64,
+    isolated: i64,
+}
+
+@derive(Copy)
+priv struct Pair {
+    enrolid: i64,
+    userid: i64,
+}
+
+@derive(Copy)
+priv enum Event {
+    Begin,
+    Prepare,
+    Publish,
+    Steal,
+    LostResponse,
+    Duplicate,
+    NewDuplicate,
+    Torn,
+    DiscardTorn,
+    Interrupt,
+    Timeout,
+    Read,
+}
+
+@derive(Copy)
+priv struct Delivery {
+    pair: Pair,
+    draft: Option<Draft>,
+    attempts: u64,
+}
+
+@derive(Copy)
+priv struct Lease {
+    actor: u64,
+    expires: i64,
+}
+
+priv const LEASE_TICKS: i64 = 128
+
+priv struct Simulation {
+    fixture: Fixture,
+    store: Store,
+    expected: Vec<UserEnrolment>,
+    initial_count: u64,
+    next_id: i64,
+    deliveries: Vec<Delivery>,
+    lease: Option<Lease>,
+    partial: Option<UserEnrolment>,
+    now: i64,
+    step: u64,
+    trace: str,
+}
+
+priv fn pair(enrolid: i64, userid: i64) -> Pair {
+    Pair { enrolid: enrolid, userid: userid }
+}
+
+priv fn same_pair(p: Pair, r: UserEnrolment) -> bool {
+    p.enrolid == r.enrolid && p.userid == r.userid
+}
+
+priv fn same_row(a: UserEnrolment, b: UserEnrolment) -> bool {
+    a.id == b.id && a.enrolid == b.enrolid && a.userid == b.userid &&
+        a.status == b.status && a.timestart == b.timestart && a.timeend == b.timeend &&
+        a.modifierid == b.modifierid && a.timecreated == b.timecreated && a.timemodified == b.timemodified
+}
+
+priv fn row(id: i64, p: Pair, status: i64, start: i64, end: i64, operator: i64, created: i64, modified: i64) -> UserEnrolment {
+    UserEnrolment {
+        id: id, enrolid: p.enrolid, userid: p.userid, status: status,
+        timestart: start, timeend: end, modifierid: operator, timecreated: created, timemodified: modified,
+    }
+}
+
+priv fn new_simulation(seed: i64, base: i64) -> Simulation {
+    let f = Fixture {
+        user: base + 1, other: base + 2, deleted: base + 3,
+        course: base + 11, control: base + 12,
+        primary: base + 21, secondary: base + 22, enabled: base + 23,
+        disabled: base + 24, isolated: base + 25,
+    }
+    let users: Vec<User> = [User { id: f.user, deleted: 0 }, User { id: f.other, deleted: 0 }, User { id: f.deleted, deleted: 1 }]
+    let courses: Vec<Course> = [Course { id: f.course }, Course { id: f.control }]
+    let instances: Vec<Enrol> = [
+        Enrol { id: f.primary, courseid: f.course, status: 0 },
+        Enrol { id: f.secondary, courseid: f.course, status: 0 },
+        Enrol { id: f.enabled, courseid: f.course, status: 0 },
+        Enrol { id: f.disabled, courseid: f.course, status: 1 },
+        Enrol { id: f.isolated, courseid: f.control, status: 0 },
+    ]
+    let rows: Vec<UserEnrolment> = [
+        row(base + 31, pair(f.enabled, f.user), 1, 0, 0, f.other, 80, 90),
+        row(base + 33, pair(f.disabled, f.user), 0, 0, 0, f.other, 81, 91),
+        row(base + 35, pair(f.isolated, f.user), 0, 105, 110, f.other, 82, 92),
+        row(base + 37, pair(f.enabled, f.other), 0, 110, 105, f.user, 83, 93),
+        row(base + 39, pair(f.enabled, f.deleted), 0, 0, 0, f.other, 84, 94),
+    ]
+    let expected = rows.view_of().to_vec()
+    let initial_count = rows.len()
+    let empty = Delivery { pair: pair(0, 0), draft: .None, attempts: 0 }
+    let store = Store.new(move users, move courses, move instances, move rows, f.other)
+    Simulation {
+        fixture: f, store: store,
+        expected: expected, initial_count: initial_count, next_id: base + 40,
+        deliveries: Vec.filled(3, empty), lease: .None, partial: .None, now: 100, step: 0, trace: "seed=$seed\n",
+    }
+}
+
+priv fn expected_row(s: Simulation, p: Pair) -> Option<UserEnrolment> {
+    for r in s.expected {
+        if same_pair(p, r) { return .Some(r) }
+    }
+    .None
+}
+
+priv fn known_user(f: Fixture, userid: i64) -> bool {
+    userid == f.user || userid == f.other || userid == f.deleted
+}
+
+priv fn known_instance(f: Fixture, enrolid: i64) -> bool {
+    enrolid == f.primary || enrolid == f.secondary || enrolid == f.enabled || enrolid == f.disabled || enrolid == f.isolated
+}
+
+priv fn expected_active(s: Simulation, courseid: i64, userid: i64, at: i64) -> bool {
+    let f = s.fixture
+    if userid == f.deleted { return false }
+    // The control fixture contributes only during this interval. All simulated inserts are perpetual.
+    if courseid == f.control && userid == f.user && at >= 105 && at < 110 { return true }
+    for i in s.initial_count..s.expected.len() {
+        let r = s.expected[i]
+        if r.userid == userid && r.enrolid != f.disabled {
+            if courseid == f.control && r.enrolid == f.isolated { return true }
+            if courseid == f.course && r.enrolid != f.isolated { return true }
+        }
+    }
+    false
+}
+
+priv fn check_reads(s: Simulation) -> str {
+    let f = s.fixture
+    let users = [f.user, f.other, f.deleted, 0]
+    let instances = [f.primary, f.secondary, f.enabled, f.disabled, f.isolated, 0]
+    let courses = [f.course, f.control, 0]
+    for userid in users {
+        for enrolid in instances {
+            let p = pair(enrolid, userid)
+            let got = find_enrolment(s.store, enrolid, userid)
+            if expected_row(s, p) is .Some(want) {
+                let .Some(actual) = got else { return "pair read missing enrolid=$enrolid userid=$userid" }
+                if !same_row(actual, want) { return "pair read fields enrolid=$enrolid userid=$userid" }
+            } else {
+                if got.is_some() { return "pair read exposed enrolid=$enrolid userid=$userid" }
+            }
+        }
+        for courseid in courses {
+            for at in [0i64, 104, 105, 109, 110, s.now] {
+                if active(s.store, courseid, userid, at) != expected_active(s, courseid, userid, at) {
+                    return "active read courseid=$courseid userid=$userid at=$at"
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn check_state(s: Simulation) -> str {
+    for i in 0..s.store.row_count() {
+        let actual = s.store.row_at(i)
+        if !known_user(s.fixture, actual.userid) || !known_instance(s.fixture, actual.enrolid) {
+            return "dangling reference id=${actual.id}"
+        }
+        for j in 0..i {
+            let prior = s.store.row_at(j)
+            if actual.id == prior.id { return "duplicate row id=${actual.id}" }
+            if same_pair(pair(actual.enrolid, actual.userid), prior) {
+                return "duplicate pair enrolid=${actual.enrolid} userid=${actual.userid}"
+            }
+        }
+    }
+    if s.store.row_count() != s.expected.len() { return "published row count" }
+    for i in 0..s.expected.len() {
+        let actual = s.store.row_at(i)
+        if !same_row(s.expected[i], actual) { return "published row fields index=$i id=${actual.id}" }
+    }
+    if s.store.next_id() != s.next_id { return "next row id" }
+    if s.store.version() != s.expected.len() - s.initial_count { return "published version" }
+    check_reads(s)
+}
+
+priv fn record_created(mut s: Simulation, p: Pair) {
+    let created = row(s.next_id, p, 0, 0, 0, s.fixture.other, s.now, s.now)
+    s.expected.push(created)
+    s.next_id += 1
+}
+
+priv fn handle_event(mut s: Simulation, actor: u64, p: Pair, event: Event) -> str {
+    let d = s.deliveries[actor]
+    match event {
+        .Read => { return "read" }
+        .Steal => {
+            let .Some(held) = s.lease else { return "!lock-steal seam lacks owner" }
+            if held.actor == actor { return "!lock-steal seam reused owner" }
+            s.lease = .Some(Lease { actor: actor, expires: s.now + LEASE_TICKS })
+            return "lock stolen from actor=${held.actor}"
+        }
+        .Torn => {
+            if d.draft.is_none() || s.partial.is_some() { return "!partial-write seam lacks a clean draft" }
+            // Stage only two fields. The next step checks disposal after the read oracle checks visibility.
+            let partial = row(s.store.next_id(), pair(d.pair.enrolid, 0), 0, 0, 0, 0, 0, 0)
+            s.trace.push("draft id=${partial.id} enrolid=${partial.enrolid} userid=${partial.userid}\n")
+            s.partial = .Some(partial)
+            return "torn draft staged"
+        }
+        .DiscardTorn | .Interrupt | .Timeout => {
+            if d.draft.is_none() { return "!discard seam lacks draft" }
+            if event is .DiscardTorn {
+                if s.partial.is_none() { return "!discard seam lacks partial write" }
+                s.partial = .None
+            }
+            if event is .Timeout {
+                let .Some(held) = s.lease else { return "!timeout seam lacks owner" }
+                if held.actor != actor { return "!timeout seam used wrong owner" }
+                s.now = held.expires
+            }
+            s.deliveries[actor] = Delivery { pair: d.pair, draft: .None, attempts: d.attempts }
+            s.lease = .None
+            match event {
+                .DiscardTorn => { return "torn draft discarded" }
+                .Timeout => { return "timeout before publication" }
+                _ => { return "interrupted before publication" }
+            }
+        }
+        .Duplicate | .NewDuplicate => {
+            if d.draft.is_some() || !expected_row(s, p).is_some() { return "!duplicate seam lacks a published row" }
+            let attempts = if event is .NewDuplicate { 0u64 } else { d.attempts }
+            if attempts >= 3 { return "retries exhausted" }
+            if ensure_enrolment(mut s.store, p.enrolid, p.userid, s.now) is .Existing {
+                s.deliveries[actor] = Delivery { pair: p, draft: .None, attempts: attempts + 1 }
+                return "duplicate delivery Existing"
+            }
+            return "!duplicate delivery changed outcome"
+        }
+        .Begin | .Prepare => {
+            if d.draft.is_some() { return "!prepared actor already has a draft" }
+            let attempts = if event is .Begin { 0u64 } else { d.attempts }
+            if attempts >= 3 { return "retries exhausted" }
+            let existed = expected_row(s, p).is_some()
+            let known = known_instance(s.fixture, p.enrolid) && known_user(s.fixture, p.userid)
+            let delivery = Delivery { pair: p, draft: .None, attempts: attempts + 1 }
+            let status = match prepare(s.store, p.enrolid, p.userid) {
+                .Unknown => { if known { return "!unexpected Unknown" }; "Unknown" }
+                .Existing => { if !existed { return "!unexpected Existing" }; "Existing" }
+                .Pending(draft) => {
+                    if !known || existed { return "!unexpected Pending" }
+                    delivery.draft = .Some(draft)
+                    s.lease = .Some(Lease { actor: actor, expires: s.now + LEASE_TICKS })
+                    "Pending"
+                }
+            }
+            s.deliveries[actor] = delivery
+            return "prepare $status"
+        }
+        .Publish | .LostResponse => {
+            let .Some(draft) = d.draft else { return "!publication seam lacks draft" }
+            if s.lease is .Some(held) {
+                if held.actor != actor { return "!publication attempted under another actor's lock" }
+                if held.expires <= s.now { return "!publication attempted under expired lock" }
+            }
+            s.lease = .None
+            s.deliveries[actor] = Delivery { pair: d.pair, draft: .None, attempts: d.attempts }
+            // A prepared delivery whose lease was lost must revalidate its snapshot on publication.
+            let stale = expected_row(s, d.pair).is_some()
+            match commit(mut s.store, draft, s.now) {
+                .Created => {
+                    if stale { return "!stale draft published" }
+                    record_created(mut s, d.pair)
+                    if event is .LostResponse { return "commit Created, response lost" }
+                    return "commit Created"
+                }
+                .Stale => {
+                    if !stale || event is .LostResponse { return "!unexpected Stale" }
+                    return "commit stale"
+                }
+                _ => { return "!unexpected publication outcome" }
+            }
+        }
+    }
+}
+
+priv fn advance(mut s: Simulation, mut rng: std.rand.Rng, actor: u64, p: Pair, event: Event) -> str {
+    s.step += 1
+    let delay = rng.range_i64(1, 4)
+    s.now += delay
+    let status = handle_event(mut s, actor, p, event)
+    s.trace.push("step=${s.step} t=${s.now} delay=$delay actor=$actor enrolid=${p.enrolid} userid=${p.userid} $status\n")
+    if status.starts_with("!") { return status }
+    check_state(s)
+}
+
+@derive(Copy)
+priv struct Scheduled {
+    actor: u64,
+    pair: Pair,
+    event: Event,
+}
+
+priv fn schedule(actor: u64, p: Pair, event: Event) -> Scheduled {
+    Scheduled { actor: actor, pair: p, event: event }
+}
+
+priv fn failure(s: Simulation, seed: i64, reason: str) -> str {
+    "${s.trace}FAIL step=${s.step} $reason\nreplay: DST_SEED=$seed ./scripts/dst\n"
+}
+
+priv fn report_success(s: Simulation) -> str {
+    let report = s.trace.clone()
+    for i in 0..s.store.row_count() {
+        let r = s.store.row_at(i)
+        report.push("row id=${r.id} enrolid=${r.enrolid} userid=${r.userid} status=${r.status} timestart=${r.timestart} timeend=${r.timeend} modifierid=${r.modifierid} timecreated=${r.timecreated} timemodified=${r.timemodified}\n")
+    }
+    report.push("PASS steps=${s.step} t=${s.now} rows=${s.store.row_count()} next_id=${s.store.next_id()} version=${s.store.version()}\n")
+    report
+}
+
+pub fn simulate(seed: i64) -> str {
+    let rng = std.rand.seeded(seed.to_u64())
+    let s = new_simulation(seed, rng.range_i64(1000, 1000000))
+    let f = s.fixture
+    let shared = pair(f.primary, f.user)
+    let alternate = pair(f.secondary, f.user)
+    let independent = pair(f.isolated, f.other)
+    let abandoned = pair(f.disabled, f.other)
+    let first = rng.below(2)
+    let second = 1 - first
+    let prefix = [
+        schedule(first, shared, .Prepare),
+        schedule(second, shared, .Steal),
+        schedule(second, shared, .Prepare),
+        schedule(2, alternate, .Read),
+        schedule(second, shared, .LostResponse),
+        schedule(first, shared, .Publish),
+        schedule(first, shared, .Prepare),
+        schedule(second, shared, .Duplicate),
+        schedule(2, alternate, .Prepare),
+        schedule(2, alternate, .Torn),
+        schedule(2, alternate, .DiscardTorn),
+        schedule(2, alternate, .Prepare),
+        schedule(2, alternate, .Timeout),
+        schedule(2, alternate, .Prepare),
+        schedule(2, alternate, .Publish),
+        schedule(2, alternate, .NewDuplicate),
+        schedule(second, independent, .Begin),
+        schedule(second, independent, .Interrupt),
+        schedule(second, independent, .Prepare),
+        schedule(second, independent, .Publish),
+        schedule(2, abandoned, .Begin),
+        schedule(2, abandoned, .Interrupt),
+        schedule(2, abandoned, .Prepare),
+        schedule(2, abandoned, .Timeout),
+        schedule(2, abandoned, .Prepare),
+        schedule(2, abandoned, .Interrupt),
+        schedule(2, abandoned, .Prepare),
+    ]
+    let initial_problem = check_state(s)
+    if !initial_problem.is_empty() { return failure(s, seed, initial_problem) }
+    for i in 0..prefix.len() {
+        let job = prefix[i]
+        if i == 3 { s.trace.push("event reordered: actor=2 read before either shared draft publishes\n") }
+        let problem = advance(mut s, mut rng, job.actor, job.pair, job.event)
+        if !problem.is_empty() { return failure(s, seed, problem) }
+    }
+    let remaining = Vec.filled<u64>(3, 10)
+    let enrolids = [f.primary, f.secondary, f.enabled, f.disabled, f.isolated, 0]
+    let userids = [f.user, f.other, 0]
+    for _ in 0..1024 {
+        if remaining[0] + remaining[1] + remaining[2] == 0 && s.lease.is_none() &&
+            s.deliveries[0].draft.is_none() && s.deliveries[1].draft.is_none() && s.deliveries[2].draft.is_none() && s.partial.is_none() {
+            let problem = check_state(s)
+            if !problem.is_empty() { return failure(s, seed, problem) }
+            return report_success(s)
+        }
+        let actor = rng.below(3)
+        let d = s.deliveries[actor]
+        let selection = pair(enrolids[rng.below(6)], userids[rng.below(3)])
+        let event: Event = .Read
+        let requested = selection
+        if d.draft.is_some() {
+            requested = d.pair
+            event = .Publish
+        } else {
+            if remaining[actor] == 0 { continue }
+            remaining[actor] -= 1
+            if s.lease.is_none() && rng.below(3) != 0 {
+                event = .Begin
+            }
+        }
+        let problem = advance(mut s, mut rng, actor, requested, event)
+        if !problem.is_empty() { return failure(s, seed, problem) }
+    }
+    failure(s, seed, "pending requests after draining 1024 scheduler turns")
+}

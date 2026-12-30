@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export DST_SEED=${DST_SEED-42}
+if ! [[ "$DST_SEED" =~ ^[0-9]{1,18}$ ]]; then
+    echo 'DST_SEED must contain 1–18 decimal digits' >&2
+    exit 2
+fi
+mkdir -p build
+blood build -o build/dst >&2
+exec ./build/dst

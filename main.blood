@@ -1,0 +1,10 @@
+namespace lms
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, std.NotFound } {
+    provide { std.sys.Host } {
+        let seed = std.num.parse_i64(std.os.env("DST_SEED")?)?
+        let trace = simulate(seed)
+        std.sys.Stdio.write_out(trace)?
+        if trace.contains("FAIL ") { 1 } else { 0 }
+    }
+}

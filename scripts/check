@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+version=$(blood --version)
+echo "$version"
+[[ $version == 'blood 0.0.27 '* ]] || { echo 'Expected Blood 0.0.27' >&2; exit 2; }
+clang --version
+mkdir -p build
+blood check
+blood lint
+blood test --engine native 2>&1 | tee build/tests.log
+grep -Eq 'executed=[1-9][0-9]* passed=[1-9][0-9]* failed=0 skipped=0 refused=0' build/tests.log
+blood build -o build/dst
+./scripts/sweep

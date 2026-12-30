@@ -1,0 +1,329 @@
+namespace lms.auth
+
+priv const MAX_GET_PARAM_LEN: u64 = 128u64
+priv const MAX_SESSKEY_HEADER_LEN: u64 = 256u64
+
+@derive(Copy, Eq, Show)
+pub enum HttpMethod {
+    Get,
+    Head,
+    Post,
+    Put,
+    Patch,
+    Delete,
+}
+
+@derive(Copy, Eq, Show)
+pub enum AuthKind {
+    CookieSession,
+    ApiKeyAuth,
+    OAuth2Auth,
+    Anonymous,
+}
+
+@derive(Eq, Show)
+pub struct RestApiToken {
+    pub id: i64,
+    pub token: str,
+    pub userid: i64,
+    pub service_shortname: str,
+    pub context_id: i64,
+    pub creator_id: i64,
+    pub timecreated: i64,
+    pub validuntil: i64,
+    pub lastaccess: i64,
+    pub timeexpirednotified: i64,
+    pub timeexpirywarned: i64,
+    pub revoked: bool,
+}
+
+pub struct TokenService {
+    priv services: Set<str>,
+    priv tokens: Map<str, RestApiToken>,
+    priv tokens_by_id: Map<i64, str>,
+    priv user_tokens: Map<i64, Vec<str>>,
+    priv next_id: i64,
+    priv token_gen: TokenGen,
+}
+
+pub fn TokenService.new(seed: u64) -> TokenService {
+    TokenService {
+        services: Set.new(),
+        tokens: Map.new(),
+        tokens_by_id: Map.new(),
+        user_tokens: Map.new(),
+        next_id: 1i64,
+        token_gen: TokenGen.new(seed),
+    }
+}
+
+priv fn is_safe_get_param_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) ||
+        (b >= 65u8 && b <= 90u8) ||
+        (b >= 48u8 && b <= 57u8) ||
+        b == 95u8 ||
+        b == 45u8 ||
+        b == 46u8 ||
+        b == 58u8
+}
+
+pub fn sanitize_get_param(raw: str) -> str fails { AuthError } {
+    if raw.is_empty() || raw.len() > MAX_GET_PARAM_LEN {
+        fail AuthError.InvalidGetParam
+    }
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b < 32u8 || b == 127u8 || !is_safe_get_param_byte(b) {
+            fail AuthError.InvalidGetParam
+        }
+    }
+    raw.clone()
+}
+
+pub fn check_appsitecheck_endpoint() fails { AuthError } {
+    fail AuthError.EndpointRemoved
+}
+
+priv fn is_csrf_write_method(method: HttpMethod) -> bool {
+    match method {
+        HttpMethod.Post | HttpMethod.Put | HttpMethod.Patch | HttpMethod.Delete => true,
+        HttpMethod.Get | HttpMethod.Head => false,
+    }
+}
+
+pub fn verify_csrf(
+    auth_kind: AuthKind,
+    method: HttpMethod,
+    sesskey_header: Option<str>,
+    session_sesskey: Option<str>,
+) fails { AuthError } {
+    if auth_kind != AuthKind.CookieSession {
+        return ()
+    }
+    if !is_csrf_write_method(method) {
+        return ()
+    }
+    let .Some(provided) = sesskey_header else {
+        fail AuthError.CsrfForbidden
+    }
+    let .Some(expected) = session_sesskey else {
+        fail AuthError.CsrfForbidden
+    }
+    if provided.is_empty() || expected.is_empty() || provided.len() > MAX_SESSKEY_HEADER_LEN {
+        fail AuthError.CsrfForbidden
+    }
+    let p_bytes = std.bytes.of_str(provided)
+    let e_bytes = std.bytes.of_str(expected)
+    if !std.crypto.ct_eq(p_bytes.view_of(), e_bytes.view_of()) {
+        fail AuthError.CsrfForbidden
+    }
+}
+
+pub fn TokenService.register_service(mut ts: TokenService, shortname: str) fails { AuthError } {
+    let clean = sanitize_get_param(shortname)?
+    let _ = ts.services.insert(move clean)
+}
+
+pub fn TokenService.has_service(ts: TokenService, shortname: str) -> bool {
+    ts.services.contains(shortname)
+}
+
+pub fn TokenService.create_token(
+    mut ts: TokenService,
+    users: UserStore,
+    rbac: RbacStore,
+    userid: i64,
+    raw_service: str,
+    context_id: i64,
+    now: i64,
+    ttl: i64,
+) -> RestApiToken fails { AuthError } {
+    let service = sanitize_get_param(raw_service)?
+    if !ts.services.contains(service) {
+        fail AuthError.ServiceNotFound
+    }
+    let .Some(u) = users.get(userid) else {
+        fail AuthError.UserNotFound
+    }
+    if u.status == UserStatus.Deleted {
+        fail AuthError.UserDeleted
+    }
+    if u.status == UserStatus.Suspended {
+        fail AuthError.UserSuspended
+    }
+    // Strictly require moodle/api:createtoken (never legacy moodle/webservice:createtoken).
+    if !rbac.has_capability(users, userid, CAP_API_CREATE_TOKEN, context_id) {
+        fail AuthError.CapabilityForbidden
+    }
+    if ttl <= 0i64 {
+        fail AuthError.InvalidInput
+    }
+    let id = ts.next_id
+    ts.next_id = saturating_add_i64(ts.next_id, 1i64)
+    let token = ts.token_gen.next_hex("tok_", 16u64)
+    let rec = RestApiToken {
+        id,
+        token: token.clone(),
+        userid,
+        service_shortname: service,
+        context_id,
+        creator_id: userid,
+        timecreated: now,
+        validuntil: saturating_add_i64(now, ttl),
+        lastaccess: 0i64,
+        timeexpirednotified: 0i64,
+        timeexpirywarned: 0i64,
+        revoked: false,
+    }
+    ts.tokens.insert(token.clone(), rec.clone())
+    ts.tokens_by_id.insert(id, token.clone())
+
+    let list = ts.user_tokens.lookup(userid) ?? []
+    list.push(move token)
+    ts.user_tokens.insert(userid, move list)
+    rec
+}
+
+pub fn TokenService.validate_token(
+    ts: TokenService,
+    users: UserStore,
+    token: str,
+    now: i64,
+) -> RestApiToken fails { AuthError } {
+    let .Some(rec) = ts.tokens.lookup(token) else {
+        fail AuthError.TokenInvalid
+    }
+    if rec.revoked {
+        fail AuthError.TokenRevoked
+    }
+    if now < rec.timecreated || now >= rec.validuntil {
+        fail AuthError.TokenExpired
+    }
+    if !users.is_active(rec.userid) {
+        fail AuthError.TokenInvalid
+    }
+    rec
+}
+
+pub fn TokenService.revoke_token(mut ts: TokenService, token: str) -> bool {
+    let .Some(rec) = ts.tokens.lookup(token) else {
+        return false
+    }
+    if rec.revoked {
+        return false
+    }
+    let updated = RestApiToken {
+        id: rec.id,
+        token: rec.token,
+        userid: rec.userid,
+        service_shortname: rec.service_shortname,
+        context_id: rec.context_id,
+        creator_id: rec.creator_id,
+        timecreated: rec.timecreated,
+        validuntil: rec.validuntil,
+        lastaccess: rec.lastaccess,
+        timeexpirednotified: rec.timeexpirednotified,
+        timeexpirywarned: rec.timeexpirywarned,
+        revoked: true,
+    }
+    ts.tokens.insert(token.clone(), move updated)
+    true
+}
+
+pub fn TokenService.revoke_token_by_id(mut ts: TokenService, token_id: i64) -> bool {
+    let .Some(tok) = ts.tokens_by_id.lookup(token_id) else {
+        return false
+    }
+    ts.revoke_token(tok)
+}
+
+pub fn TokenService.revoke_all_user_tokens(mut ts: TokenService, userid: i64) -> u64 {
+    let .Some(toks) = ts.user_tokens.lookup(userid) else {
+        return 0u64
+    }
+    let revoked: u64 = 0u64
+    for tok in toks {
+        if ts.revoke_token(tok) {
+            revoked += 1u64
+        }
+    }
+    revoked
+}
+
+pub fn TokenService.mark_expiry_warned(
+    mut ts: TokenService,
+    token: str,
+    now: i64,
+) fails { AuthError } {
+    let .Some(rec) = ts.tokens.lookup(token) else {
+        fail AuthError.TokenNotFound
+    }
+    let updated = RestApiToken {
+        id: rec.id,
+        token: rec.token,
+        userid: rec.userid,
+        service_shortname: rec.service_shortname,
+        context_id: rec.context_id,
+        creator_id: rec.creator_id,
+        timecreated: rec.timecreated,
+        validuntil: rec.validuntil,
+        lastaccess: rec.lastaccess,
+        timeexpirednotified: rec.timeexpirednotified,
+        timeexpirywarned: now,
+        revoked: rec.revoked,
+    }
+    ts.tokens.insert(token.clone(), move updated)
+}
+
+pub fn TokenService.mark_expired_notified(
+    mut ts: TokenService,
+    token: str,
+    now: i64,
+) fails { AuthError } {
+    let .Some(rec) = ts.tokens.lookup(token) else {
+        fail AuthError.TokenNotFound
+    }
+    let updated = RestApiToken {
+        id: rec.id,
+        token: rec.token,
+        userid: rec.userid,
+        service_shortname: rec.service_shortname,
+        context_id: rec.context_id,
+        creator_id: rec.creator_id,
+        timecreated: rec.timecreated,
+        validuntil: rec.validuntil,
+        lastaccess: rec.lastaccess,
+        timeexpirednotified: now,
+        timeexpirywarned: rec.timeexpirywarned,
+        revoked: rec.revoked,
+    }
+    ts.tokens.insert(token.clone(), move updated)
+}
+
+pub fn TokenService.user_token_list(ts: TokenService, userid: i64) -> Vec<RestApiToken> {
+    let .Some(toks) = ts.user_tokens.lookup(userid) else {
+        return []
+    }
+    let out: Vec<RestApiToken> = []
+    for tok in toks {
+        if ts.tokens.lookup(tok) is .Some(rec) {
+            out.push(move rec)
+        }
+    }
+    out
+}
+
+pub fn TokenService.active_token_count(ts: TokenService, userid: i64, now: i64) -> u64 {
+    let .Some(toks) = ts.user_tokens.lookup(userid) else {
+        return 0u64
+    }
+    let count: u64 = 0u64
+    for tok in toks {
+        if ts.tokens.lookup(tok) is .Some(rec) {
+            if !rec.revoked && now >= rec.timecreated && now < rec.validuntil {
+                count += 1u64
+            }
+        }
+    }
+    count
+}

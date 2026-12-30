@@ -1,0 +1,1863 @@
+namespace lms
+
+pub const DST_W4_FORMAT_VERSION: str = "w4-jsonl-1"
+pub const DST_W4_BLOOD_VERSION: str = "0.0.28"
+pub const DST_W4_MOODLE_VERSION: str = "2026100502.02"
+pub const DST_W4_PROFILE: str = "auth-ui"
+pub const DST_W4_REVISION: str = "1ec69c6"
+pub const DST_W4_SCENARIO: str = "w4-auth-ui-dst"
+pub const DST_W4_FONTS: str = "outline-deterministic-v1"
+pub const DST_W4_ACTOR_BUDGET: u64 = 4u64
+pub const DST_W4_STEP_BUDGET: u64 = 64u64
+pub const DST_W4_SWEEP_COUNT: u64 = 100u64
+pub const DST_W4_MIN_UNIQUE_DIGESTS: u64 = 90u64
+
+priv const W4_ROLE_ADMIN: i64 = 1i64
+priv const W4_ROLE_TEACHER: i64 = 2i64
+priv const W4_ROLE_STUDENT: i64 = 3i64
+priv const W4_ROLE_GUEST: i64 = 4i64
+priv const W4_ROLE_AUDITOR: i64 = 5i64
+
+priv const W4_CTX_CATEGORY: i64 = 10i64
+priv const W4_CTX_SUBCATEGORY: i64 = 15i64
+priv const W4_CTX_COURSE: i64 = 20i64
+priv const W4_CTX_MODULE: i64 = 30i64
+priv const W4_CTX_USER: i64 = 40i64
+
+priv const W4_CAP_MANAGE_ACTIVITIES: str = "moodle/course:manageactivities"
+priv const W4_CAP_USER_UPDATE: str = "moodle/user:update"
+
+pub struct AuthSweepSummary {
+    pub start_seed: i64,
+    pub count: u64,
+    pub passed: u64,
+    pub failed: u64,
+    pub unique_digests: u64,
+    pub deterministic: bool,
+    pub digests: Vec<str>,
+    pub first_error: str,
+}
+
+priv struct AuthDstFixture {
+    base_id: i64,
+    init_now: i64,
+    session_ttl: i64,
+    token_ttl: i64,
+    reset_ttl: i64,
+    viewport_w: u64,
+    viewport_h: u64,
+    viewport_wf: f32,
+    viewport_hf: f32,
+    scale: f64,
+    scale_f32: f32,
+    theme: str,
+    locale: str,
+    motion: str,
+    admin_username: str,
+    admin_password: str,
+    admin_email: str,
+    member_username: str,
+    member_password: str,
+    member_new_password: str,
+    member_email: str,
+    bcrypt_username: str,
+    bulk_username: str,
+    bulk_password: str,
+    service_name: str,
+    policy_id: str,
+    fixture_hash: str,
+}
+
+priv struct AuthDstStepInput {
+    control: str,
+    detail: str,
+    method: str,
+    now: i64,
+    value: str,
+}
+
+@derive(Copy)
+priv struct AuthDstInvariants {
+    csrf_enforced_on_cookie_writes: bool,
+    deleted_user_zero_access: bool,
+    privacy_export_no_secrets: bool,
+    prohibit_unoverridable: bool,
+    reauth_protects_write: bool,
+    reset_token_single_use: bool,
+    revoked_token_rejected: bool,
+}
+
+priv fn AuthDstInvariants.all_ok(inv: AuthDstInvariants) -> bool {
+    inv.csrf_enforced_on_cookie_writes &&
+        inv.deleted_user_zero_access &&
+        inv.privacy_export_no_secrets &&
+        inv.prohibit_unoverridable &&
+        inv.reauth_protects_write &&
+        inv.reset_token_single_use &&
+        inv.revoked_token_rejected
+}
+
+priv struct AuthDstSnapshot {
+    active_sessions: u64,
+    active_tokens: u64,
+    csrf_denied: u64,
+    deleted_users: u64,
+    has_cap_token: bool,
+    profile_saves: u64,
+    role: str,
+    role_changes: u64,
+    role_denied: u64,
+    screen: str,
+    state_digest: str,
+    tokens_created: u64,
+    tokens_revoked: u64,
+    write_blocked: u64,
+}
+
+priv struct AuthDstVerdict {
+    status: str,
+    first_divergence: str,
+    expected: str,
+    observed: str,
+}
+
+priv struct ProhibitProbe {
+    userid: i64,
+    cap: str,
+    context_id: i64,
+}
+
+priv struct AuthDstOracle {
+    admin_id: i64,
+    member_id: i64,
+    bulk_id: i64,
+    expected_profile_saves: u64,
+    expected_role_changes: u64,
+    expected_tokens_created: u64,
+    expected_tokens_revoked: u64,
+    expected_csrf_denied: u64,
+    prohibited_probes: Vec<ProhibitProbe>,
+    revoked_sessions: Vec<str>,
+    revoked_tokens: Vec<str>,
+    expired_tokens: Vec<str>,
+    known_secrets: Vec<str>,
+    deleted_userids: Vec<i64>,
+}
+
+priv struct AuthDstState {
+    seed: i64,
+    revision: str,
+    fixture: AuthDstFixture,
+    ui: lms.ui.auth.AuthUiState,
+    scene: ui.Scene<lms.ui.auth.AuthUiMsg>,
+    shell: ui.FakeShell,
+    oracle: AuthDstOracle,
+    vtime: i64,
+    step: u64,
+    delivery_order: u64,
+    faults_hit: Vec<str>,
+    trace: str,
+}
+
+priv struct AuthDstStepMeta {
+    actor: u64,
+    action: str,
+    control_key: str,
+    input_kind: str,
+    fault: str,
+    focus_before: str,
+    focus_after: str,
+    observed: str,
+}
+
+priv fn auth_dst_blake3_tag(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let digest = std.hash.blake3(bytes.view_of())
+    "blake3:${std.enc.hex_32(digest)}"
+}
+
+priv fn auth_dst_push_unique_str(mut list: Vec<str>, val: str) {
+    if !val.is_empty() && !list.contains(val) {
+        list.push(val.clone())
+    }
+}
+
+priv fn auth_dst_build_fixture(mut rng: std.rand.Rng) -> AuthDstFixture {
+    let base_id = rng.range_i64(1000i64, 99999i64)
+    let init_now = 10_000i64 + rng.range_i64(0i64, 50_000i64)
+    let session_ttl = rng.range_i64(1800i64, 7200i64)
+    let token_ttl = rng.range_i64(900i64, 3600i64)
+    let reset_ttl = rng.range_i64(120i64, 600i64)
+
+    let vp_idx = rng.below(3u64)
+    let (viewport_w, viewport_h, viewport_wf, viewport_hf): (u64, u64, f32, f32) = if vp_idx == 0u64 {
+        (800u64, 600u64, 800.0, 600.0)
+    } else if vp_idx == 1u64 {
+        (960u64, 640u64, 960.0, 640.0)
+    } else {
+        (1024u64, 768u64, 1024.0, 768.0)
+    }
+    let scale_idx = rng.below(2u64)
+    let (scale, scale_f32): (f64, f32) = if scale_idx == 0u64 {
+        (1.0, 1.0)
+    } else {
+        (2.0, 2.0)
+    }
+
+    let themes = ["light", "dark", "high_contrast"]
+    let locales = ["en", "ru", "ar"]
+    let motions = ["full", "reduced", "instant"]
+    let theme = themes[rng.below(themes.len())].clone()
+    let locale = locales[rng.below(locales.len())].clone()
+    let motion = motions[rng.below(motions.len())].clone()
+
+    let admin_username = "admin_$base_id"
+    let admin_password = "AdmPass#${base_id}!"
+    let admin_email = "admin_$base_id@lms.example"
+    let member_username = "member_$base_id"
+    let member_password = "MemPass#${base_id}!"
+    let member_new_password = "MemNewPass#${base_id}!"
+    let member_email = "member_$base_id@lms.example"
+    let bcrypt_username = "legacy_$base_id"
+    let bulk_username = "bulk_$base_id"
+    let bulk_password = "BlkPass#${base_id}!"
+    let service_name = "moodle_api_$base_id"
+    let policy_id = "gdpr_core_$base_id"
+
+    let canonical = "moodle=$DST_W4_MOODLE_VERSION|profile=$DST_W4_PROFILE|base=$base_id|now=$init_now|sttl=$session_ttl|tttl=$token_ttl|rttl=$reset_ttl|vp=${viewport_w}x${viewport_h}|sc=$scale|th=$theme|loc=$locale|mot=$motion|svc=$service_name|pol=$policy_id"
+    let fixture_hash = auth_dst_blake3_tag(canonical)
+
+    AuthDstFixture {
+        base_id,
+        init_now,
+        session_ttl,
+        token_ttl,
+        reset_ttl,
+        viewport_w,
+        viewport_h,
+        viewport_wf,
+        viewport_hf,
+        scale,
+        scale_f32,
+        theme,
+        locale,
+        motion,
+        admin_username,
+        admin_password,
+        admin_email,
+        member_username,
+        member_password,
+        member_new_password,
+        member_email,
+        bcrypt_username,
+        bulk_username,
+        bulk_password,
+        service_name,
+        policy_id,
+        fixture_hash,
+    }
+}
+
+priv fn auth_dst_step_scene(mut s: AuthDstState) {
+    let _ = s.scene.step_with(s.ui, mut s.shell, ui.OutlineText {}, lms.ui.auth.draw)
+}
+
+priv fn auth_dst_current_focus_key(s: AuthDstState) -> str {
+    let k = lms.ui.auth.control_key_from_id(s.scene.focused())
+    if k.is_empty() {
+        s.ui.focus_key.clone()
+    } else {
+        k
+    }
+}
+
+priv fn auth_dst_click_control(mut s: AuthDstState, action_key: str) -> bool needs { crypto.Crypto } {
+    let id = lms.ui.auth.control_id(action_key)
+    let .Some(rect) = s.scene.rect_of(id) else {
+        return false
+    }
+    let cx = rect.x + rect.w * 0.5
+    let cy = rect.y + rect.h * 0.5
+    s.scene.input_with(mut s.ui, .Move { x: cx, y: cy }, lms.ui.auth.draw, lms.ui.auth.on)
+    s.scene.input_with(mut s.ui, .Down { x: cx, y: cy }, lms.ui.auth.draw, lms.ui.auth.on)
+    s.scene.input_with(mut s.ui, .Up { x: cx, y: cy }, lms.ui.auth.draw, lms.ui.auth.on)
+    auth_dst_step_scene(mut s)
+    true
+}
+
+priv fn auth_dst_activate_control(mut s: AuthDstState, action_key: str) needs { crypto.Crypto } {
+    s.scene.input_with(
+        mut s.ui,
+        .Activate { id: lms.ui.auth.control_id(action_key) },
+        lms.ui.auth.draw,
+        lms.ui.auth.on,
+    )
+    auth_dst_step_scene(mut s)
+}
+
+priv fn auth_dst_press_key(mut s: AuthDstState, key: ui.KeyIn, mods: ui.Mods) needs { crypto.Crypto } {
+    s.scene.input_with(mut s.ui, .Key { key, mods }, lms.ui.auth.draw, lms.ui.auth.on)
+    auth_dst_step_scene(mut s)
+}
+
+priv fn auth_dst_dispatch_on(mut s: AuthDstState, move msg: lms.ui.auth.AuthUiMsg) needs { crypto.Crypto } {
+    let _ = lms.ui.auth.on(mut s.ui, move msg, ui.Cmds.new<lms.ui.auth.AuthUiMsg>())
+    s.scene.invalidate()
+    auth_dst_step_scene(mut s)
+}
+
+priv fn auth_dst_record_fault(mut s: AuthDstState, marker: str) {
+    if !s.faults_hit.contains(marker) {
+        s.faults_hit.push(marker.clone())
+        s.faults_hit.sort()
+    }
+}
+
+priv fn auth_dst_advance(mut s: AuthDstState, dt: i64) {
+    s.step += 1u64
+    s.vtime += dt
+    s.ui.now = s.vtime
+    s.delivery_order += 1u64
+}
+
+priv fn auth_dst_step_input(control: str, detail: str, method: str, now: i64, value: str) -> AuthDstStepInput {
+    AuthDstStepInput {
+        control: control.clone(),
+        detail: detail.clone(),
+        method: method.clone(),
+        now,
+        value: value.clone(),
+    }
+}
+
+priv fn auth_dst_record_ui_session_secrets(mut s: AuthDstState) {
+    if s.ui.session_id is .Some(sid) {
+        auth_dst_push_unique_str(mut s.oracle.known_secrets, sid)
+    }
+    if s.ui.sesskey is .Some(sk) {
+        auth_dst_push_unique_str(mut s.oracle.known_secrets, sk)
+    }
+    if s.ui.active_token is .Some(tok) {
+        auth_dst_push_unique_str(mut s.oracle.known_secrets, tok)
+    }
+}
+
+priv fn auth_dst_count_active_sessions(s: AuthDstState) -> u64 {
+    let total: u64 = 0u64
+    let users = s.ui.users.list_users()
+    for u in users {
+        total += s.ui.auth.active_session_count(u.id, s.ui.now)
+    }
+    total
+}
+
+priv fn auth_dst_count_active_tokens(s: AuthDstState) -> u64 {
+    let total: u64 = 0u64
+    let users = s.ui.users.list_users()
+    for u in users {
+        total += s.ui.tokens.active_token_count(u.id, s.ui.now)
+    }
+    total
+}
+
+priv fn auth_dst_count_deleted_users(s: AuthDstState) -> u64 {
+    let total: u64 = 0u64
+    let users = s.ui.users.list_users()
+    for u in users {
+        if u.status == lms.auth.UserStatus.Deleted {
+            total += 1u64
+        }
+    }
+    total
+}
+
+priv fn auth_dst_count_unrevoked_tokens_for(s: AuthDstState, userid: i64) -> u64 {
+    let list = s.ui.tokens.user_token_list(userid)
+    let count: u64 = 0u64
+    for rec in list {
+        if !rec.revoked {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn auth_dst_compute_state_digest(
+    s: AuthDstState,
+    active_sessions: u64,
+    active_tokens: u64,
+    deleted_users: u64,
+) -> str {
+    let cap_s = if s.ui.has_cap_create_token { "1" } else { "0" }
+    let exp_len = s.ui.last_export_json.len()
+    let adm_roles = s.ui.rbac.user_role_ids(s.oracle.admin_id).len()
+    let mem_roles = s.ui.rbac.user_role_ids(s.oracle.member_id).len()
+    let buf = "base=${s.fixture.base_id}|vtime=${s.vtime}|step=${s.step}|deliv=${s.delivery_order}|scr=${lms.ui.auth.screen_state_name(s.ui.screen)}|role=${lms.ui_model.role_name(s.ui.role)}|cap=$cap_s|psav=${s.ui.profile_saved_count}|rchg=${s.ui.role_changes_count}|tcr=${s.ui.tokens_created_count}|trev=${s.ui.tokens_revoked_count}|wblk=${s.ui.write_blocked_count}|rden=${s.ui.role_denied_count}|cden=${s.ui.csrf_denied_count}|asess=$active_sessions|atok=$active_tokens|delu=$deleted_users|ar=$adm_roles|mr=$mem_roles|exp=$exp_len|foc=${auth_dst_current_focus_key(s)}|a11y=${s.scene.a11y_count()}"
+    auth_dst_blake3_tag(buf)
+}
+
+priv fn auth_dst_check_invariants(
+    s: AuthDstState,
+    control_key: str,
+    step_reauth_ok: bool,
+    step_prohibit_ok: bool,
+    step_csrf_ok: bool,
+    step_token_ok: bool,
+    step_reset_ok: bool,
+    step_export_ok: bool,
+    step_deleted_ok: bool,
+) -> (AuthDstInvariants, AuthDstSnapshot, str, str, str) {
+    let reauth_ok = step_reauth_ok
+    let prohibit_ok = step_prohibit_ok
+    let csrf_ok = step_csrf_ok
+    let token_ok = step_token_ok
+    let reset_ok = step_reset_ok
+    let export_ok = step_export_ok
+    let deleted_ok = step_deleted_ok
+
+    // 1. reauth_protects_write: UI_ACTIONS matrix + ReauthRequired isolation + oracle counters + a11y metadata.
+    let req = lms.ui.auth.required_actions(s.ui.screen, s.ui.role, s.ui.has_cap_create_token)
+    for i in 0u64..req.len() {
+        let k = req[i]
+        if !lms.ui.auth.control_visible(s.scene, k) || !lms.ui.auth.control_enabled(s.scene, k) {
+            reauth_ok = false
+        }
+        if lms.ui.auth.a11y_role_for(k).is_empty() || lms.ui.auth.a11y_name_for(k).is_empty() {
+            reauth_ok = false
+        }
+    }
+    let forb = lms.ui.auth.forbidden_actions(s.ui.screen, s.ui.role, s.ui.has_cap_create_token)
+    for i in 0u64..forb.len() {
+        let k = forb[i]
+        if lms.ui.auth.control_visible(s.scene, k) || lms.ui.auth.control_enabled(s.scene, k) {
+            reauth_ok = false
+        }
+    }
+    if s.ui.screen == .ReauthRequired {
+        if s.ui.session_id.is_some() || s.ui.sesskey.is_some() {
+            reauth_ok = false
+        }
+        if lms.ui.auth.control_visible(s.scene, lms.ui.auth.KEY_PROFILE_SAVE) ||
+            lms.ui.auth.control_visible(s.scene, lms.ui.auth.KEY_ROLE_ASSIGN) ||
+            lms.ui.auth.control_visible(s.scene, lms.ui.auth.KEY_TOKEN_CREATE) ||
+            lms.ui.auth.control_visible(s.scene, lms.ui.auth.KEY_PRIVACY_DELETE) {
+            reauth_ok = false
+        }
+    }
+    if s.ui.profile_saved_count != s.oracle.expected_profile_saves ||
+        s.ui.role_changes_count != s.oracle.expected_role_changes ||
+        s.ui.tokens_created_count != s.oracle.expected_tokens_created ||
+        s.ui.tokens_revoked_count != s.oracle.expected_tokens_revoked {
+        reauth_ok = false
+    }
+    if s.scene.a11y_count() == 0u64 ||
+        lms.ui.auth.control_key_path(control_key).is_empty() ||
+        lms.ui.auth.a11y_role_for(control_key).is_empty() ||
+        lms.ui.auth.a11y_name_for(control_key).is_empty() {
+        reauth_ok = false
+    }
+
+    // 2. prohibit_unoverridable: every recorded Prohibit probe must stay false on real RbacStore.
+    for i in 0u64..s.oracle.prohibited_probes.len() {
+        let p = s.oracle.prohibited_probes[i]
+        if s.ui.rbac.has_capability(s.ui.users, p.userid, p.cap, p.context_id) {
+            prohibit_ok = false
+        }
+    }
+
+    // 3. csrf_enforced_on_cookie_writes: live CSRF probe + UI csrf_denied counter parity.
+    if s.ui.csrf_denied_count != s.oracle.expected_csrf_denied {
+        csrf_ok = false
+    }
+    let csrf_probe_missing: Result<(), lms.auth.AuthError> = try {
+        lms.auth.verify_csrf(.CookieSession, .Post, .None, .Some("sk_probe"))?
+    }
+    if csrf_probe_missing != .Err(lms.auth.AuthError.CsrfForbidden) {
+        csrf_ok = false
+    }
+    let csrf_probe_wrong: Result<(), lms.auth.AuthError> = try {
+        lms.auth.verify_csrf(.CookieSession, .Delete, .Some("sk_wrong"), .Some("sk_probe"))?
+    }
+    if csrf_probe_wrong != .Err(lms.auth.AuthError.CsrfForbidden) {
+        csrf_ok = false
+    }
+    let csrf_probe_apikey: Result<(), lms.auth.AuthError> = try {
+        lms.auth.verify_csrf(.ApiKeyAuth, .Post, .None, .None)?
+    }
+    if !csrf_probe_apikey.is_ok() {
+        csrf_ok = false
+    }
+
+    // 4. revoked_token_rejected: all revoked and expired tokens must fail real TokenService.validate_token.
+    for i in 0u64..s.oracle.revoked_tokens.len() {
+        let tok = s.oracle.revoked_tokens[i]
+        let vres: Result<lms.auth.RestApiToken, lms.auth.AuthError> = try {
+            s.ui.tokens.validate_token(s.ui.users, tok, s.ui.now)?
+        }
+        if vres.is_ok() {
+            token_ok = false
+        }
+    }
+    for i in 0u64..s.oracle.expired_tokens.len() {
+        let tok = s.oracle.expired_tokens[i]
+        let vres: Result<lms.auth.RestApiToken, lms.auth.AuthError> = try {
+            s.ui.tokens.validate_token(s.ui.users, tok, s.ui.now)?
+        }
+        if vres.is_ok() {
+            token_ok = false
+        }
+    }
+
+    // 5. reset_token_single_use: all sessions invalidated by reset/logout/delete must stay invalid.
+    for i in 0u64..s.oracle.revoked_sessions.len() {
+        let sid = s.oracle.revoked_sessions[i]
+        if s.ui.auth.is_session_valid(sid, s.ui.now) {
+            reset_ok = false
+        }
+    }
+
+    // 6. privacy_export_no_secrets: last_export_json must never contain secret keys or values.
+    if !s.ui.last_export_json.is_empty() {
+        let ej = s.ui.last_export_json
+        if ej.contains("password_hash") ||
+            ej.contains("argon2id") ||
+            ej.contains("reset_token") ||
+            ej.contains("session_id") ||
+            ej.contains("sesskey") ||
+            ej.contains("rest_api_tokens") {
+            export_ok = false
+        }
+        for i in 0u64..s.oracle.known_secrets.len() {
+            let sec = s.oracle.known_secrets[i]
+            if !sec.is_empty() && ej.contains(sec) {
+                export_ok = false
+            }
+        }
+    }
+
+    // 7. deleted_user_zero_access: every deleted user has zero sessions, tokens, roles, caps, consents, and PII.
+    for i in 0u64..s.oracle.deleted_userids.len() {
+        let duid = s.oracle.deleted_userids[i]
+        if s.ui.users.is_active(duid) {
+            deleted_ok = false
+        }
+        match s.ui.users.get(duid) {
+            .Some(u) => {
+                if u.status != lms.auth.UserStatus.Deleted ||
+                    !u.email.is_empty() ||
+                    !u.firstname.is_empty() ||
+                    !u.lastname.is_empty() ||
+                    !u.password_hash.is_empty() {
+                    deleted_ok = false
+                }
+            }
+            .None => {
+                deleted_ok = false
+            }
+        }
+        if s.ui.auth.active_session_count(duid, s.ui.now) != 0u64 ||
+            s.ui.tokens.active_token_count(duid, s.ui.now) != 0u64 ||
+            !s.ui.rbac.user_role_ids(duid).is_empty() ||
+            s.ui.rbac.has_capability(s.ui.users, duid, lms.auth.CAP_API_CREATE_TOKEN, lms.auth.SYSTEM_CONTEXT_ID) ||
+            s.ui.privacy.has_active_consent(s.ui.users, duid, s.fixture.policy_id) {
+            deleted_ok = false
+        }
+    }
+
+    let inv = AuthDstInvariants {
+        csrf_enforced_on_cookie_writes: csrf_ok,
+        deleted_user_zero_access: deleted_ok,
+        privacy_export_no_secrets: export_ok,
+        prohibit_unoverridable: prohibit_ok,
+        reauth_protects_write: reauth_ok,
+        reset_token_single_use: reset_ok,
+        revoked_token_rejected: token_ok,
+    }
+
+    let active_sessions = auth_dst_count_active_sessions(s)
+    let active_tokens = auth_dst_count_active_tokens(s)
+    let deleted_users = auth_dst_count_deleted_users(s)
+    let digest = auth_dst_compute_state_digest(s, active_sessions, active_tokens, deleted_users)
+
+    let snap = AuthDstSnapshot {
+        active_sessions,
+        active_tokens,
+        csrf_denied: s.ui.csrf_denied_count,
+        deleted_users,
+        has_cap_token: s.ui.has_cap_create_token,
+        profile_saves: s.ui.profile_saved_count,
+        role: lms.ui_model.role_name(s.ui.role),
+        role_changes: s.ui.role_changes_count,
+        role_denied: s.ui.role_denied_count,
+        screen: lms.ui.auth.screen_state_name(s.ui.screen),
+        state_digest: digest,
+        tokens_created: s.ui.tokens_created_count,
+        tokens_revoked: s.ui.tokens_revoked_count,
+        write_blocked: s.ui.write_blocked_count,
+    }
+
+    let first_div = ""
+    let exp_msg = ""
+    let obs_msg = "ok"
+    if !reauth_ok {
+        first_div = "invariant:reauth_protects_write"
+        exp_msg = "reauth blocks writes and UI_ACTIONS gate matches scene"
+        obs_msg = "screen=${snap.screen} saves=${snap.profile_saves} blocked=${snap.write_blocked}"
+    } else if !prohibit_ok {
+        first_div = "invariant:prohibit_unoverridable"
+        exp_msg = "Prohibit override cannot be overridden by Allow at any level"
+        obs_msg = "prohibited capability returned true"
+    } else if !csrf_ok {
+        first_div = "invariant:csrf_enforced_on_cookie_writes"
+        exp_msg = "cookie write methods require matching X-Moodle-Sesskey (403 otherwise)"
+        obs_msg = "csrf_denied=${snap.csrf_denied} expected=${s.oracle.expected_csrf_denied}"
+    } else if !token_ok {
+        first_div = "invariant:revoked_token_rejected"
+        exp_msg = "revoked or expired API tokens are rejected fail-closed"
+        obs_msg = "revoked or expired token accepted"
+    } else if !reset_ok {
+        first_div = "invariant:reset_token_single_use"
+        exp_msg = "reset token single-use and revokes all prior sessions"
+        obs_msg = "reset token replay or stale session remained active"
+    } else if !export_ok {
+        first_div = "invariant:privacy_export_no_secrets"
+        exp_msg = "privacy export excludes password_hash, reset_token, session_id, sesskey, rest_api_tokens"
+        obs_msg = "secret leaked in privacy export"
+    } else if !deleted_ok {
+        first_div = "invariant:deleted_user_zero_access"
+        exp_msg = "deleted user has zero sessions, tokens, roles, consents, and PII"
+        obs_msg = "deleted user retained access or PII"
+    }
+
+    (inv, snap, first_div, exp_msg, obs_msg)
+}
+
+priv fn auth_dst_write_header(s: AuthDstState) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("actor_budget", DST_W4_ACTOR_BUDGET)
+    w.field_str("blood_version", DST_W4_BLOOD_VERSION)
+    w.field_str("fixture_hash", s.fixture.fixture_hash)
+    w.field_str("fonts", DST_W4_FONTS)
+    w.field_str("format_version", DST_W4_FORMAT_VERSION)
+    w.field_str("locale", s.fixture.locale)
+    w.field_str("moodle_version", DST_W4_MOODLE_VERSION)
+    w.field_str("motion", s.fixture.motion)
+    w.field_str("profile", DST_W4_PROFILE)
+    w.field_str("record", "header")
+    w.field_str("revision", s.revision)
+    w.field_f64("scale", s.fixture.scale)
+    w.field_str("scenario", DST_W4_SCENARIO)
+    w.field_i64("seed", s.seed)
+    w.field_u64("step_budget", DST_W4_STEP_BUDGET)
+    w.field_str("theme", s.fixture.theme)
+    w.field_u64("viewport_h", s.fixture.viewport_h)
+    w.field_u64("viewport_w", s.fixture.viewport_w)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn auth_dst_write_step(
+    s: AuthDstState,
+    meta: AuthDstStepMeta,
+    inp: AuthDstStepInput,
+    inv: AuthDstInvariants,
+    snap: AuthDstSnapshot,
+) -> str {
+    let a11y_name = lms.ui.auth.a11y_name_for(meta.control_key)
+    let a11y_role = lms.ui.auth.a11y_role_for(meta.control_key)
+    let action_enabled = lms.ui.auth.control_enabled(s.scene, meta.control_key)
+    let action_visible = lms.ui.auth.control_visible(s.scene, meta.control_key)
+    let key_path = lms.ui.auth.control_key_path(meta.control_key)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("a11y_name", a11y_name)
+    w.field_str("a11y_role", a11y_role)
+    w.field_str("action", meta.action)
+    w.field_bool("action_enabled", action_enabled)
+    w.field_bool("action_visible", action_visible)
+    w.field_u64("actor", meta.actor)
+    w.field_u64("delivery_order", s.delivery_order)
+    w.field_str("fault", meta.fault)
+    w.field_str("focus_after", meta.focus_after)
+    w.field_str("focus_before", meta.focus_before)
+    w.field_object("input") { mut iw =>
+        iw.field_str("control", inp.control)
+        iw.field_str("detail", inp.detail)
+        iw.field_str("method", inp.method)
+        iw.field_i64("now", inp.now)
+        iw.field_str("value", inp.value)
+    }
+    w.field_str("input_kind", meta.input_kind)
+    w.field_object("invariants") { mut ivw =>
+        ivw.field_bool("csrf_enforced_on_cookie_writes", inv.csrf_enforced_on_cookie_writes)
+        ivw.field_bool("deleted_user_zero_access", inv.deleted_user_zero_access)
+        ivw.field_bool("privacy_export_no_secrets", inv.privacy_export_no_secrets)
+        ivw.field_bool("prohibit_unoverridable", inv.prohibit_unoverridable)
+        ivw.field_bool("reauth_protects_write", inv.reauth_protects_write)
+        ivw.field_bool("reset_token_single_use", inv.reset_token_single_use)
+        ivw.field_bool("revoked_token_rejected", inv.revoked_token_rejected)
+    }
+    w.field_str("key_path", key_path)
+    w.field_str("observed", meta.observed)
+    w.field_str("record", "step")
+    w.field_object("state") { mut sw =>
+        sw.field_u64("active_sessions", snap.active_sessions)
+        sw.field_u64("active_tokens", snap.active_tokens)
+        sw.field_u64("csrf_denied", snap.csrf_denied)
+        sw.field_u64("deleted_users", snap.deleted_users)
+        sw.field_bool("has_cap_token", snap.has_cap_token)
+        sw.field_u64("profile_saves", snap.profile_saves)
+        sw.field_str("role", snap.role)
+        sw.field_u64("role_changes", snap.role_changes)
+        sw.field_u64("role_denied", snap.role_denied)
+        sw.field_str("screen", snap.screen)
+        sw.field_str("state_digest", snap.state_digest)
+        sw.field_u64("tokens_created", snap.tokens_created)
+        sw.field_u64("tokens_revoked", snap.tokens_revoked)
+        sw.field_u64("write_blocked", snap.write_blocked)
+    }
+    w.field_u64("step", s.step)
+    w.field_i64("vtime", s.vtime)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn auth_dst_write_summary(
+    s: AuthDstState,
+    state_digest: str,
+    verdict: AuthDstVerdict,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("expected", verdict.expected)
+    w.field_array("faults_hit") { mut fw =>
+        for i in 0u64..s.faults_hit.len() {
+            fw.str(s.faults_hit[i])
+        }
+    }
+    w.field_str("first_divergence", verdict.first_divergence)
+    w.field_str("observed", verdict.observed)
+    w.field_str("record", "summary")
+    w.field_str("replay_cmd", "DST_MODE=w4 DST_SEED=${s.seed} ./scripts/dst")
+    w.field_i64("seed", s.seed)
+    w.field_str("state_digest", state_digest)
+    w.field_str("status", verdict.status)
+    w.field_u64("steps", s.step)
+    w.field_i64("vtime", s.vtime)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn auth_dst_finish_step(
+    mut s: AuthDstState,
+    actor: u64,
+    action: str,
+    control_key: str,
+    input_kind: str,
+    inp: AuthDstStepInput,
+    fault: str,
+    focus_before: str,
+    observed: str,
+    reauth_ok: bool,
+    prohibit_ok: bool,
+    csrf_ok: bool,
+    token_ok: bool,
+    reset_ok: bool,
+    export_ok: bool,
+    deleted_ok: bool,
+) -> (bool, AuthDstSnapshot, str, str, str) {
+    let focus_after = auth_dst_current_focus_key(s)
+    let (inv, snap, div, exp_m, obs_m) = auth_dst_check_invariants(
+        s,
+        control_key,
+        reauth_ok,
+        prohibit_ok,
+        csrf_ok,
+        token_ok,
+        reset_ok,
+        export_ok,
+        deleted_ok,
+    )
+    let meta = AuthDstStepMeta {
+        actor,
+        action: action.clone(),
+        control_key: control_key.clone(),
+        input_kind: input_kind.clone(),
+        fault: fault.clone(),
+        focus_before: focus_before.clone(),
+        focus_after,
+        observed: observed.clone(),
+    }
+    s.trace.push(auth_dst_write_step(s, meta, inp, inv, snap))
+    if !inv.all_ok() {
+        return (false, snap, div, exp_m, obs_m)
+    }
+    (true, snap, "", "", "ok")
+}
+
+priv fn auth_dst_fail_trace(
+    mut s: AuthDstState,
+    snap: AuthDstSnapshot,
+    div: str,
+    exp_m: str,
+    obs_m: str,
+) -> str {
+    let v = AuthDstVerdict {
+        status: "FAIL",
+        first_divergence: div.clone(),
+        expected: exp_m.clone(),
+        observed: obs_m.clone(),
+    }
+    s.trace.push(auth_dst_write_summary(s, snap.state_digest, v))
+    s.trace.clone()
+}
+
+priv fn auth_dst_has_all_mandatory_faults(hits: [str]) -> (bool, str) {
+    let required = [
+        "csrf_missing_403",
+        "privacy_delete_revokes_all",
+        "prohibit_override",
+        "reset_token_replay",
+        "role_revoked_mid_form",
+        "session_revoked_mid_form",
+        "token_revoked_or_expired",
+    ]
+    for i in 0u64..required.len() {
+        let req = required[i]
+        let present = false
+        for j in 0u64..hits.len() {
+            if hits[j] == req {
+                present = true
+            }
+        }
+        if !present {
+            return (false, req.clone())
+        }
+    }
+    (true, "")
+}
+
+priv fn auth_dst_init_state(seed: i64, revision: str) -> Result<(AuthDstState, std.rand.Rng), lms.auth.AuthError> needs { crypto.Crypto } {
+    try {
+        let rng = std.rand.seeded(seed.to_u64())
+        let fixture = auth_dst_build_fixture(mut rng)
+
+        let users = lms.auth.UserStore.new(1i64)
+        let auth = lms.auth.AuthService.new(seed.to_u64() * 31u64 + 7u64)
+        let rbac = lms.auth.RbacStore.new()
+        let tokens = lms.auth.TokenService.new(seed.to_u64() * 37u64 + 13u64)
+        let privacy = lms.auth.PrivacyStore.new()
+
+        tokens.register_service(fixture.service_name)?
+
+        // Context tree: System (1) -> Category (10) -> Subcategory (15), Course (20) -> Module (30), System -> User (40)
+        let _ = rbac.add_context(W4_CTX_CATEGORY, .Category, fixture.base_id, .Some(lms.auth.SYSTEM_CONTEXT_ID))?
+        let _ = rbac.add_context(W4_CTX_SUBCATEGORY, .Category, fixture.base_id + 4i64, .Some(W4_CTX_CATEGORY))?
+        let _ = rbac.add_context(W4_CTX_COURSE, .Course, fixture.base_id + 1i64, .Some(W4_CTX_CATEGORY))?
+        let _ = rbac.add_context(W4_CTX_MODULE, .Module, fixture.base_id + 2i64, .Some(W4_CTX_COURSE))?
+        let _ = rbac.add_context(W4_CTX_USER, .User, fixture.base_id + 3i64, .Some(lms.auth.SYSTEM_CONTEXT_ID))?
+
+        rbac.register_capability(W4_CAP_MANAGE_ACTIVITIES)?
+        rbac.register_capability(W4_CAP_USER_UPDATE)?
+        rbac.register_capability(lms.auth.CAP_LEGACY_WS_CREATE_TOKEN)?
+
+        let _ = rbac.create_role(W4_ROLE_ADMIN, "admin", "Administrator")?
+        let _ = rbac.create_role(W4_ROLE_TEACHER, "teacher", "Teacher")?
+        let _ = rbac.create_role(W4_ROLE_STUDENT, "student", "Student")?
+        let _ = rbac.create_role(W4_ROLE_GUEST, "guest", "Guest")?
+        let _ = rbac.create_role(W4_ROLE_AUDITOR, "auditor", "Auditor")?
+
+        rbac.set_role_permission(W4_ROLE_ADMIN, lms.auth.CAP_API_CREATE_TOKEN, .Allow)?
+        rbac.set_role_permission(W4_ROLE_ADMIN, W4_CAP_MANAGE_ACTIVITIES, .Allow)?
+        rbac.set_role_permission(W4_ROLE_ADMIN, W4_CAP_USER_UPDATE, .Allow)?
+        rbac.set_role_permission(W4_ROLE_TEACHER, W4_CAP_MANAGE_ACTIVITIES, .Allow)?
+        rbac.set_role_permission(W4_ROLE_TEACHER, lms.auth.CAP_LEGACY_WS_CREATE_TOKEN, .Allow)?
+        rbac.set_role_permission(W4_ROLE_AUDITOR, W4_CAP_MANAGE_ACTIVITIES, .Allow)?
+
+        let pw_gen = lms.auth.TokenGen.new(seed.to_u64() * 53u64 + 19u64)
+        let cfg = lms.auth.Argon2Config.dst_fast()
+        let admin_hash = lms.auth.hash_password_with_gen(fixture.admin_password, mut pw_gen, cfg)?
+        let member_hash = lms.auth.hash_password_with_gen(fixture.member_password, mut pw_gen, cfg)?
+        let bulk_hash = lms.auth.hash_password_with_gen(fixture.bulk_password, mut pw_gen, cfg)?
+        // Syntactically valid 60-char bcrypt hash (must fail-closed with BcryptVerifierUnavailable).
+        let bcrypt_hash = r"$2y$10$abcdefghijklmnopqrstuvABCDEFGHIJKLMNOPQRSTUVWXYZ01234"
+
+        let admin_rec = users.create_user(
+            lms.auth.NewUser {
+                username: fixture.admin_username.clone(),
+                email: fixture.admin_email.clone(),
+                firstname: "Admin",
+                lastname: "User",
+                password_hash: admin_hash.clone(),
+                auth_plugin: "manual",
+            },
+            fixture.init_now,
+        )?
+        let member_rec = users.create_user(
+            lms.auth.NewUser {
+                username: fixture.member_username.clone(),
+                email: fixture.member_email.clone(),
+                firstname: "Member",
+                lastname: "User",
+                password_hash: member_hash.clone(),
+                auth_plugin: "manual",
+            },
+            fixture.init_now,
+        )?
+        let _ = users.create_user(
+            lms.auth.NewUser {
+                username: fixture.bcrypt_username.clone(),
+                email: "legacy_${fixture.base_id}@lms.example",
+                firstname: "Legacy",
+                lastname: "Bcrypt",
+                password_hash: bcrypt_hash,
+                auth_plugin: "manual",
+            },
+            fixture.init_now,
+        )?
+        let bulk_rec = users.create_user(
+            lms.auth.NewUser {
+                username: fixture.bulk_username.clone(),
+                email: "bulk_${fixture.base_id}@lms.example",
+                firstname: "Bulk",
+                lastname: "Target",
+                password_hash: bulk_hash.clone(),
+                auth_plugin: "manual",
+            },
+            fixture.init_now,
+        )?
+
+        rbac.assign_role(admin_rec.id, W4_ROLE_ADMIN, lms.auth.SYSTEM_CONTEXT_ID)?
+        rbac.assign_role(member_rec.id, W4_ROLE_TEACHER, W4_CTX_CATEGORY)?
+        rbac.assign_role(bulk_rec.id, W4_ROLE_STUDENT, W4_CTX_COURSE)?
+
+        let _ = privacy.record_consent(users, admin_rec.id, fixture.policy_id, "1.0", fixture.init_now)?
+        let _ = privacy.record_consent(users, member_rec.id, fixture.policy_id, "1.0", fixture.init_now)?
+
+        let ui_state = lms.ui.auth.AuthUiState.with_stores(
+            .Admin,
+            move users,
+            move auth,
+            move rbac,
+            move tokens,
+            move privacy,
+            fixture.init_now,
+        )
+        ui_state.session_ttl = fixture.session_ttl
+        ui_state.token_ttl = fixture.token_ttl
+        ui_state.token_service_name = fixture.service_name.clone()
+        ui_state.set_credentials(fixture.admin_username, fixture.admin_password)
+        ui_state.set_pending_profile(fixture.admin_email, "Admin", "User")
+        ui_state.target_userid = member_rec.id
+        ui_state.target_role_id = W4_ROLE_AUDITOR
+        ui_state.target_context_id = W4_CTX_COURSE
+
+        let scene = ui.Scene.open<lms.ui.auth.AuthUiMsg>(256u64, fixture.viewport_wf, fixture.viewport_hf)
+        scene.set_pixel_scale(fixture.scale_f32)
+        let shell = ui.FakeShell {}
+
+        let secrets: Vec<str> = []
+        auth_dst_push_unique_str(mut secrets, admin_hash)
+        auth_dst_push_unique_str(mut secrets, member_hash)
+        auth_dst_push_unique_str(mut secrets, bulk_hash)
+
+        let oracle = AuthDstOracle {
+            admin_id: admin_rec.id,
+            member_id: member_rec.id,
+            bulk_id: bulk_rec.id,
+            expected_profile_saves: 0u64,
+            expected_role_changes: 0u64,
+            expected_tokens_created: 0u64,
+            expected_tokens_revoked: 0u64,
+            expected_csrf_denied: 0u64,
+            prohibited_probes: [],
+            revoked_sessions: [],
+            revoked_tokens: [],
+            expired_tokens: [],
+            known_secrets: move secrets,
+            deleted_userids: [],
+        }
+
+        let vtime = fixture.init_now
+        let s = AuthDstState {
+            seed,
+            revision: revision.clone(),
+            fixture,
+            ui: move ui_state,
+            scene: move scene,
+            shell: move shell,
+            oracle,
+            vtime,
+            step: 0u64,
+            delivery_order: 0u64,
+            faults_hit: [],
+            trace: "",
+        }
+        auth_dst_step_scene(mut s)
+        (move s, move rng)
+    }
+}
+
+priv fn simulate_auth_inner(seed: i64, revision: str) -> str needs { crypto.Crypto } {
+    let init_res = auth_dst_init_state(seed, revision)
+    let (s, rng) = match init_res {
+        .Ok(pair) => pair,
+        .Err(_) => return "FAIL init auth DST state seed=$seed\n",
+    }
+
+    s.trace.push(auth_dst_write_header(s))
+
+    let last_snap = AuthDstSnapshot {
+        active_sessions: 0u64,
+        active_tokens: 0u64,
+        csrf_denied: 0u64,
+        deleted_users: 0u64,
+        has_cap_token: false,
+        profile_saves: 0u64,
+        role: "admin",
+        role_changes: 0u64,
+        role_denied: 0u64,
+        screen: "LoggedOut",
+        state_digest: "",
+        tokens_created: 0u64,
+        tokens_revoked: 0u64,
+        write_blocked: 0u64,
+    }
+
+    // Step 1: Keyboard login + bcrypt fail-closed + appsitecheck 410 + Argon2 upper cap.
+    auth_dst_advance(mut s, 2i64)
+    let fb1 = auth_dst_current_focus_key(s)
+    let r1_ok = true
+    let bcrypt_res: Result<lms.auth.AuthSession, lms.auth.AuthError> = try {
+        s.ui.auth.login(s.ui.users, s.fixture.bcrypt_username, "anypass", s.ui.now, s.fixture.session_ttl)?
+    }
+    if bcrypt_res != .Err(lms.auth.AuthError.BcryptVerifierUnavailable) {
+        r1_ok = false
+    }
+    let gone_res: Result<(), lms.auth.AuthError> = try {
+        lms.auth.check_appsitecheck_endpoint()?
+    }
+    if gone_res != .Err(lms.auth.AuthError.EndpointRemoved) {
+        r1_ok = false
+    }
+    let cap_res: Result<bool, lms.auth.AuthError> = try {
+        lms.auth.verify_password("x", r"$argon2id$v=19$m=131072,t=3,p=4$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")?
+    }
+    if cap_res != .Err(lms.auth.AuthError.Argon2ParamsExceeded) {
+        r1_ok = false
+    }
+    let no_mods = ui.Mods {}
+    auth_dst_press_key(mut s, .Tab, no_mods)
+    if s.scene.focused() != lms.ui.auth.control_id(lms.ui.auth.KEY_LOGIN_SUBMIT) {
+        r1_ok = false
+    }
+    auth_dst_press_key(mut s, .Enter, no_mods)
+    if s.ui.screen != .Authenticated || !s.ui.has_cap_create_token || s.ui.session_id.is_none() {
+        r1_ok = false
+    }
+    auth_dst_record_ui_session_secrets(mut s)
+    let inp1 = auth_dst_step_input(lms.ui.auth.KEY_LOGIN_SUBMIT, "keyboard_login_and_crypto_guards", "POST", s.vtime, "authenticated")
+    let (ok1, snap1, div1, exp1, obs1) = auth_dst_finish_step(
+        mut s, 0u64, "login_and_crypto_guards", lms.ui.auth.KEY_LOGIN_SUBMIT, "keyboard",
+        inp1, "none", fb1, "authenticated_bcrypt_fail_closed",
+        r1_ok, true, true, true, true, true, true,
+    )
+    last_snap = snap1
+    if !ok1 {
+        return auth_dst_fail_trace(mut s, last_snap, div1, exp1, obs1)
+    }
+
+    // Step 2: Fault session_revoked_mid_form — external session revoke blocks write -> ReauthRequired -> ReauthConfirm -> write succeeds.
+    auth_dst_advance(mut s, 3i64)
+    let fb2 = auth_dst_current_focus_key(s)
+    let r2_ok = true
+    let sid_before = (s.ui.session_id ?? "").clone()
+    s.ui.auth.logout(sid_before)
+    auth_dst_push_unique_str(mut s.oracle.revoked_sessions, sid_before)
+    s.ui.set_pending_profile("blocked_${s.fixture.base_id}@lms.example", "Blocked", "Write")
+    let wb2 = s.ui.write_blocked_count
+    auth_dst_activate_control(mut s, lms.ui.auth.KEY_PROFILE_SAVE)
+    if s.ui.screen != .ReauthRequired ||
+        s.ui.write_blocked_count != wb2 + 1u64 ||
+        s.ui.profile_saved_count != s.oracle.expected_profile_saves {
+        r2_ok = false
+    }
+    // Attempt RoleAssign while in ReauthRequired — must also block with zero mutation.
+    auth_dst_dispatch_on(mut s, .RoleAssign)
+    if s.ui.write_blocked_count != wb2 + 2u64 || s.ui.role_changes_count != s.oracle.expected_role_changes {
+        r2_ok = false
+    }
+    // Verify profile was not mutated in UserStore.
+    if s.ui.users.get(s.oracle.admin_id) is .Some(u_chk) {
+        if u_chk.email != s.fixture.admin_email {
+            r2_ok = false
+        }
+    } else {
+        r2_ok = false
+    }
+    // Re-authenticate via pointer click on ReauthConfirm, then save valid profile.
+    s.vtime += 2i64
+    s.ui.now = s.vtime
+    if !auth_dst_click_control(mut s, lms.ui.auth.KEY_REAUTH_CONFIRM) {
+        r2_ok = false
+    }
+    if s.ui.screen != .Authenticated || s.ui.session_id.is_none() {
+        r2_ok = false
+    }
+    auth_dst_record_ui_session_secrets(mut s)
+    s.ui.set_pending_profile("admin_v2_${s.fixture.base_id}@lms.example", "AdminV2", "User")
+    auth_dst_activate_control(mut s, lms.ui.auth.KEY_PROFILE_SAVE)
+    s.oracle.expected_profile_saves += 1u64
+    if s.ui.profile_saved_count != s.oracle.expected_profile_saves {
+        r2_ok = false
+    }
+    auth_dst_record_fault(mut s, "session_revoked_mid_form")
+    let inp2 = auth_dst_step_input(lms.ui.auth.KEY_REAUTH_CONFIRM, "session_revoked_mid_form_reauth", "PUT", s.vtime, "reauth_then_save")
+    let (ok2, snap2, div2, exp2, obs2) = auth_dst_finish_step(
+        mut s, 0u64, "session_revoked_mid_form_reauth", lms.ui.auth.KEY_REAUTH_CONFIRM, "pointer",
+        inp2, "session_revoked_mid_form", fb2, "write_blocked_then_reauth_ok",
+        r2_ok, true, true, true, true, true, true,
+    )
+    last_snap = snap2
+    if !ok2 {
+        return auth_dst_fail_trace(mut s, last_snap, div2, exp2, obs2)
+    }
+
+    // Step 3: Fault role_revoked_mid_form — role revoke mid-form triggers ReauthRequired, blocks write, then restores.
+    auth_dst_advance(mut s, 3i64)
+    let fb3 = auth_dst_current_focus_key(s)
+    let r3_ok = true
+    let sid3 = (s.ui.session_id ?? "").clone()
+    let _ = s.ui.rbac.revoke_role(s.oracle.admin_id, W4_ROLE_ADMIN, lms.auth.SYSTEM_CONTEXT_ID)
+    auth_dst_dispatch_on(mut s, .SessionOrRoleRevokedMidForm)
+    auth_dst_push_unique_str(mut s.oracle.revoked_sessions, sid3)
+    if s.ui.screen != .ReauthRequired || s.ui.has_cap_create_token || s.ui.auth.is_session_valid(sid3, s.ui.now) {
+        r3_ok = false
+    }
+    let wb3 = s.ui.write_blocked_count
+    auth_dst_dispatch_on(mut s, .ProfileSave)
+    if s.ui.write_blocked_count != wb3 + 1u64 || s.ui.profile_saved_count != s.oracle.expected_profile_saves {
+        r3_ok = false
+    }
+    // Restore admin role and confirm re-authentication.
+    let assign_back: Result<(), lms.auth.AuthError> = try {
+        s.ui.rbac.assign_role(s.oracle.admin_id, W4_ROLE_ADMIN, lms.auth.SYSTEM_CONTEXT_ID)?
+    }
+    if !assign_back.is_ok() {
+        r3_ok = false
+    }
+    if !auth_dst_click_control(mut s, lms.ui.auth.KEY_REAUTH_CONFIRM) {
+        r3_ok = false
+    }
+    if s.ui.screen != .Authenticated || !s.ui.has_cap_create_token {
+        r3_ok = false
+    }
+    auth_dst_record_ui_session_secrets(mut s)
+    auth_dst_record_fault(mut s, "role_revoked_mid_form")
+    let inp3 = auth_dst_step_input(lms.ui.auth.KEY_REAUTH_CONFIRM, "role_revoked_mid_form_reauth", "POST", s.vtime, "role_restored_reauth")
+    let (ok3, snap3, div3, exp3, obs3) = auth_dst_finish_step(
+        mut s, 1u64, "role_revoked_mid_form_reauth", lms.ui.auth.KEY_REAUTH_CONFIRM, "pointer",
+        inp3, "role_revoked_mid_form", fb3, "role_revoked_write_blocked_reauth_ok",
+        r3_ok, true, true, true, true, true, true,
+    )
+    last_snap = snap3
+    if !ok3 {
+        return auth_dst_fail_trace(mut s, last_snap, div3, exp3, obs3)
+    }
+
+    // Step 4: Fault prohibit_override — RBAC cycle guard, Prevent/Allow precedence, unoverridable Prohibit, legacy cap rejected.
+    auth_dst_advance(mut s, 3i64)
+    let fb4 = auth_dst_current_focus_key(s)
+    let p4_ok = true
+    let cyc_res: Result<(), lms.auth.AuthError> = try {
+        s.ui.rbac.reparent_context(W4_CTX_CATEGORY, W4_CTX_SUBCATEGORY)?
+    }
+    if cyc_res != .Err(lms.auth.AuthError.ContextCycleDetected) {
+        p4_ok = false
+    }
+    let bad_parent: Result<lms.auth.ContextNode, lms.auth.AuthError> = try {
+        s.ui.rbac.add_context(999i64, .Module, 1i64, .Some(W4_CTX_CATEGORY))?
+    }
+    if bad_parent != .Err(lms.auth.AuthError.InvalidParentContext) {
+        p4_ok = false
+    }
+    // Assign ROLE_AUDITOR to member_user at CTX_COURSE through real UI RoleAssign.
+    s.ui.target_userid = s.oracle.member_id
+    s.ui.target_role_id = W4_ROLE_AUDITOR
+    s.ui.target_context_id = W4_CTX_COURSE
+    auth_dst_activate_control(mut s, lms.ui.auth.KEY_ROLE_ASSIGN)
+    s.oracle.expected_role_changes += 1u64
+    if !s.ui.rbac.has_capability(s.ui.users, s.oracle.member_id, W4_CAP_MANAGE_ACTIVITIES, W4_CTX_MODULE) {
+        p4_ok = false
+    }
+    // Narrower Prevent overrides parent Allow; same-level Allow beats Prevent.
+    let ov1: Result<(), lms.auth.AuthError> = try {
+        s.ui.rbac.set_context_override(W4_CTX_MODULE, W4_ROLE_TEACHER, W4_CAP_MANAGE_ACTIVITIES, .Prevent)?
+    }
+    if !ov1.is_ok() || s.ui.rbac.has_capability(s.ui.users, s.oracle.member_id, W4_CAP_MANAGE_ACTIVITIES, W4_CTX_MODULE) {
+        p4_ok = false
+    }
+    let ov2: Result<(), lms.auth.AuthError> = try {
+        s.ui.rbac.set_context_override(W4_CTX_MODULE, W4_ROLE_AUDITOR, W4_CAP_MANAGE_ACTIVITIES, .Allow)?
+    }
+    if !ov2.is_ok() || !s.ui.rbac.has_capability(s.ui.users, s.oracle.member_id, W4_CAP_MANAGE_ACTIVITIES, W4_CTX_MODULE) {
+        p4_ok = false
+    }
+    // Now set Prohibit on ROLE_TEACHER at CTX_CATEGORY — must override Allow at Course and Module!
+    let ov3: Result<(), lms.auth.AuthError> = try {
+        s.ui.rbac.set_context_override(W4_CTX_CATEGORY, W4_ROLE_TEACHER, W4_CAP_MANAGE_ACTIVITIES, .Prohibit)?
+    }
+    if !ov3.is_ok() ||
+        s.ui.rbac.has_capability(s.ui.users, s.oracle.member_id, W4_CAP_MANAGE_ACTIVITIES, W4_CTX_MODULE) ||
+        s.ui.rbac.has_capability(s.ui.users, s.oracle.member_id, W4_CAP_MANAGE_ACTIVITIES, W4_CTX_COURSE) {
+        p4_ok = false
+    }
+    s.oracle.prohibited_probes.push(ProhibitProbe {
+        userid: s.oracle.member_id,
+        cap: W4_CAP_MANAGE_ACTIVITIES,
+        context_id: W4_CTX_MODULE,
+    })
+    s.oracle.prohibited_probes.push(ProhibitProbe {
+        userid: s.oracle.member_id,
+        cap: W4_CAP_MANAGE_ACTIVITIES,
+        context_id: W4_CTX_COURSE,
+    })
+    // Legacy moodle/webservice:createtoken must NOT grant token creation.
+    let leg_tok: Result<lms.auth.RestApiToken, lms.auth.AuthError> = try {
+        s.ui.tokens.create_token(
+            s.ui.users,
+            s.ui.rbac,
+            s.oracle.member_id,
+            s.fixture.service_name,
+            W4_CTX_CATEGORY,
+            s.ui.now,
+            s.fixture.token_ttl,
+        )?
+    }
+    if leg_tok != .Err(lms.auth.AuthError.CapabilityForbidden) {
+        p4_ok = false
+    }
+    auth_dst_record_fault(mut s, "prohibit_override")
+    let inp4 = auth_dst_step_input(lms.ui.auth.KEY_ROLE_ASSIGN, "prohibit_unoverridable_and_cycle_guard", "POST", s.vtime, "prohibit_wins")
+    let (ok4, snap4, div4, exp4, obs4) = auth_dst_finish_step(
+        mut s, 1u64, "rbac_prohibit_override_and_cycle", lms.ui.auth.KEY_ROLE_ASSIGN, "activate",
+        inp4, "prohibit_override", fb4, "prohibit_beats_child_allow",
+        true, p4_ok, true, true, true, true, true,
+    )
+    last_snap = snap4
+    if !ok4 {
+        return auth_dst_fail_trace(mut s, last_snap, div4, exp4, obs4)
+    }
+
+    // Step 5: Fault csrf_missing_403 — all 4 write methods x 3 variants + GET/HEAD + non-cookie auth + UI enforcement.
+    auth_dst_advance(mut s, 3i64)
+    let fb5 = auth_dst_current_focus_key(s)
+    let c5_ok = true
+    let sk_valid = (s.ui.sesskey ?? "").clone()
+    let write_methods: Vec<lms.auth.HttpMethod> = [.Post, .Put, .Patch, .Delete]
+    for m in write_methods {
+        let r_none: Result<(), lms.auth.AuthError> = try {
+            lms.auth.verify_csrf(.CookieSession, m, .None, .Some(sk_valid.clone()))?
+        }
+        let r_bad: Result<(), lms.auth.AuthError> = try {
+            lms.auth.verify_csrf(.CookieSession, m, .Some("bad_sesskey"), .Some(sk_valid.clone()))?
+        }
+        let r_ok: Result<(), lms.auth.AuthError> = try {
+            lms.auth.verify_csrf(.CookieSession, m, .Some(sk_valid.clone()), .Some(sk_valid.clone()))?
+        }
+        if r_none != .Err(lms.auth.AuthError.CsrfForbidden) ||
+            r_bad != .Err(lms.auth.AuthError.CsrfForbidden) ||
+            !r_ok.is_ok() {
+            c5_ok = false
+        }
+    }
+    let read_methods: Vec<lms.auth.HttpMethod> = [.Get, .Head]
+    for m in read_methods {
+        let r_read: Result<(), lms.auth.AuthError> = try {
+            lms.auth.verify_csrf(.CookieSession, m, .None, .Some(sk_valid.clone()))?
+        }
+        if !r_read.is_ok() {
+            c5_ok = false
+        }
+    }
+    let exempt_kinds: Vec<lms.auth.AuthKind> = [.ApiKeyAuth, .OAuth2Auth, .Anonymous]
+    for k in exempt_kinds {
+        let r_ex: Result<(), lms.auth.AuthError> = try {
+            lms.auth.verify_csrf(k, .Post, .None, .None)?
+        }
+        if !r_ex.is_ok() {
+            c5_ok = false
+        }
+    }
+    // Live UI CSRF rejection (missing header + mismatched header) with zero state mutation.
+    let saved_hdr = s.ui.csrf_header.clone()
+    s.ui.csrf_header = .None
+    auth_dst_activate_control(mut s, lms.ui.auth.KEY_PROFILE_SAVE)
+    s.oracle.expected_csrf_denied += 1u64
+    s.ui.csrf_header = .Some("wrong_header_${s.fixture.base_id}")
+    auth_dst_activate_control(mut s, lms.ui.auth.KEY_ROLE_REVOKE)
+    s.oracle.expected_csrf_denied += 1u64
+    s.ui.csrf_header = saved_hdr
+    if s.ui.csrf_denied_count != s.oracle.expected_csrf_denied ||
+        s.ui.profile_saved_count != s.oracle.expected_profile_saves ||
+        s.ui.role_changes_count != s.oracle.expected_role_changes {
+        c5_ok = false
+    }
+    auth_dst_record_fault(mut s, "csrf_missing_403")
+    let inp5 = auth_dst_step_input(lms.ui.auth.KEY_PROFILE_SAVE, "csrf_4_methods_3_variants_ui_403", "PUT", s.vtime, "403_no_mutation")
+    let (ok5, snap5, div5, exp5, obs5) = auth_dst_finish_step(
+        mut s, 2u64, "csrf_missing_and_mismatch_403", lms.ui.auth.KEY_PROFILE_SAVE, "activate",
+        inp5, "csrf_missing_403", fb5, "cookie_writes_403_exempt_ok",
+        true, true, c5_ok, true, true, true, true,
+    )
+    last_snap = snap5
+    if !ok5 {
+        return auth_dst_fail_trace(mut s, last_snap, div5, exp5, obs5)
+    }
+
+    // Step 6: Fault token_revoked_or_expired — GET param sanitization, token create/revoke, TTL expiry + 5.3.2+ notification fields.
+    auth_dst_advance(mut s, 3i64)
+    let fb6 = auth_dst_current_focus_key(s)
+    let t6_ok = true
+    let bad_param: Result<str, lms.auth.AuthError> = try {
+        lms.auth.sanitize_get_param("svc\r\ninject")?
+    }
+    if bad_param != .Err(lms.auth.AuthError.InvalidGetParam) {
+        t6_ok = false
+    }
+    let bad_svc: Result<lms.auth.RestApiToken, lms.auth.AuthError> = try {
+        s.ui.tokens.create_token(
+            s.ui.users,
+            s.ui.rbac,
+            s.oracle.admin_id,
+            "missing_service",
+            lms.auth.SYSTEM_CONTEXT_ID,
+            s.ui.now,
+            s.fixture.token_ttl,
+        )?
+    }
+    if bad_svc != .Err(lms.auth.AuthError.ServiceNotFound) {
+        t6_ok = false
+    }
+    // Create and revoke via UI scene.
+    auth_dst_activate_control(mut s, lms.ui.auth.KEY_TOKEN_CREATE)
+    s.oracle.expected_tokens_created += 1u64
+    let tok1 = (s.ui.active_token ?? "").clone()
+    auth_dst_push_unique_str(mut s.oracle.known_secrets, tok1)
+    let v_ok1: Result<lms.auth.RestApiToken, lms.auth.AuthError> = try {
+        s.ui.tokens.validate_token(s.ui.users, tok1, s.ui.now)?
+    }
+    if tok1.is_empty() || !v_ok1.is_ok() {
+        t6_ok = false
+    }
+    auth_dst_activate_control(mut s, lms.ui.auth.KEY_TOKEN_REVOKE)
+    s.oracle.expected_tokens_revoked += 1u64
+    auth_dst_push_unique_str(mut s.oracle.revoked_tokens, tok1)
+    let v_rev1: Result<lms.auth.RestApiToken, lms.auth.AuthError> = try {
+        s.ui.tokens.validate_token(s.ui.users, tok1, s.ui.now)?
+    }
+    if v_rev1 != .Err(lms.auth.AuthError.TokenRevoked) {
+        t6_ok = false
+    }
+    // Short-lived token to exercise TTL expiry + 5.3.2+ notification timestamps.
+    let short_res: Result<lms.auth.RestApiToken, lms.auth.AuthError> = try {
+        s.ui.tokens.create_token(
+            s.ui.users,
+            s.ui.rbac,
+            s.oracle.admin_id,
+            s.fixture.service_name,
+            lms.auth.SYSTEM_CONTEXT_ID,
+            s.ui.now,
+            5i64,
+        )?
+    }
+    match short_res {
+        .Ok(st) => {
+            let st_tok = st.token.clone()
+            auth_dst_push_unique_str(mut s.oracle.known_secrets, st_tok)
+            let w_res: Result<(), lms.auth.AuthError> = try {
+                s.ui.tokens.mark_expiry_warned(st_tok, s.ui.now + 3i64)?
+            }
+            let n_res: Result<(), lms.auth.AuthError> = try {
+                s.ui.tokens.mark_expired_notified(st_tok, s.ui.now + 6i64)?
+            }
+            if !w_res.is_ok() || !n_res.is_ok() {
+                t6_ok = false
+            }
+            s.vtime += 6i64
+            s.ui.now = s.vtime
+            auth_dst_push_unique_str(mut s.oracle.expired_tokens, st_tok)
+            let v_exp: Result<lms.auth.RestApiToken, lms.auth.AuthError> = try {
+                s.ui.tokens.validate_token(s.ui.users, st_tok, s.ui.now)?
+            }
+            if v_exp != .Err(lms.auth.AuthError.TokenExpired) {
+                t6_ok = false
+            }
+        }
+        .Err(_) => {
+            t6_ok = false
+        }
+    }
+    // Create an active token via UI that remains live until privacy delete.
+    auth_dst_activate_control(mut s, lms.ui.auth.KEY_TOKEN_CREATE)
+    s.oracle.expected_tokens_created += 1u64
+    auth_dst_record_ui_session_secrets(mut s)
+    auth_dst_record_fault(mut s, "token_revoked_or_expired")
+    let inp6 = auth_dst_step_input(lms.ui.auth.KEY_TOKEN_REVOKE, "token_revoke_and_ttl_expire", "DELETE", s.vtime, "revoked_and_expired_rejected")
+    let (ok6, snap6, div6, exp6, obs6) = auth_dst_finish_step(
+        mut s, 2u64, "token_create_revoke_and_expire", lms.ui.auth.KEY_TOKEN_REVOKE, "activate",
+        inp6, "token_revoked_or_expired", fb6, "revoked_and_expired_tokens_rejected",
+        true, true, true, t6_ok, true, true, true,
+    )
+    last_snap = snap6
+    if !ok6 {
+        return auth_dst_fail_trace(mut s, last_snap, div6, exp6, obs6)
+    }
+
+    // Step 7: Fault reset_token_replay — password reset revokes prior sessions and rejects token replay.
+    auth_dst_advance(mut s, 3i64)
+    let fb7 = auth_dst_current_focus_key(s)
+    let rs7_ok = true
+    let mem_login1: Result<lms.auth.AuthSession, lms.auth.AuthError> = try {
+        s.ui.auth.login(s.ui.users, s.fixture.member_username, s.fixture.member_password, s.ui.now, s.fixture.session_ttl)?
+    }
+    match mem_login1 {
+        .Ok(msess) => {
+            auth_dst_push_unique_str(mut s.oracle.known_secrets, msess.session.id)
+            auth_dst_push_unique_str(mut s.oracle.known_secrets, msess.sesskey)
+            let rst_req: Result<lms.auth.ResetTokenRecord, lms.auth.AuthError> = try {
+                s.ui.auth.request_reset(s.ui.users, s.oracle.member_id, s.ui.now, s.fixture.reset_ttl)?
+            }
+            match rst_req {
+                .Ok(rrec) => {
+                    let rtok = rrec.token.clone()
+                    auth_dst_push_unique_str(mut s.oracle.known_secrets, rtok)
+                    let cfg = lms.auth.Argon2Config.dst_fast()
+                    let comp1: Result<u64, lms.auth.AuthError> = try {
+                        s.ui.auth.complete_reset(mut s.ui.users, rtok, s.fixture.member_new_password, cfg, s.ui.now + 1i64)?
+                    }
+                    match comp1 {
+                        .Ok(rev_cnt) => {
+                            if rev_cnt == 0u64 {
+                                rs7_ok = false
+                            }
+                            auth_dst_push_unique_str(mut s.oracle.revoked_sessions, msess.session.id)
+                            if s.ui.users.get(s.oracle.member_id) is .Some(mu) {
+                                auth_dst_push_unique_str(mut s.oracle.known_secrets, mu.password_hash)
+                            }
+                        }
+                        .Err(_) => {
+                            rs7_ok = false
+                        }
+                    }
+                    // Replay the same reset token -> must fail with ResetTokenUsed!
+                    let comp_replay: Result<u64, lms.auth.AuthError> = try {
+                        s.ui.auth.complete_reset(mut s.ui.users, rtok, "AnotherPass1!", cfg, s.ui.now + 2i64)?
+                    }
+                    if comp_replay != .Err(lms.auth.AuthError.ResetTokenUsed) {
+                        rs7_ok = false
+                    }
+                    // Old password must fail; new password must succeed.
+                    let old_try: Result<lms.auth.AuthSession, lms.auth.AuthError> = try {
+                        s.ui.auth.login(s.ui.users, s.fixture.member_username, s.fixture.member_password, s.ui.now + 2i64, s.fixture.session_ttl)?
+                    }
+                    if old_try != .Err(lms.auth.AuthError.InvalidCredentials) {
+                        rs7_ok = false
+                    }
+                    let new_try: Result<lms.auth.AuthSession, lms.auth.AuthError> = try {
+                        s.ui.auth.login(s.ui.users, s.fixture.member_username, s.fixture.member_new_password, s.ui.now + 2i64, s.fixture.session_ttl)?
+                    }
+                    match new_try {
+                        .Ok(msess2) => {
+                            auth_dst_push_unique_str(mut s.oracle.known_secrets, msess2.session.id)
+                            auth_dst_push_unique_str(mut s.oracle.known_secrets, msess2.sesskey)
+                            s.ui.auth.logout(msess2.session.id)
+                            auth_dst_push_unique_str(mut s.oracle.revoked_sessions, msess2.session.id)
+                        }
+                        .Err(_) => {
+                            rs7_ok = false
+                        }
+                    }
+                }
+                .Err(_) => {
+                    rs7_ok = false
+                }
+            }
+        }
+        .Err(_) => {
+            rs7_ok = false
+        }
+    }
+    auth_dst_record_fault(mut s, "reset_token_replay")
+    let inp7 = auth_dst_step_input(lms.ui.auth.KEY_ROOT, "reset_single_use_and_replay_reject", "POST", s.vtime, "reset_replay_rejected")
+    let (ok7, snap7, div7, exp7, obs7) = auth_dst_finish_step(
+        mut s, 3u64, "password_reset_single_use_replay", lms.ui.auth.KEY_ROOT, "model",
+        inp7, "reset_token_replay", fb7, "reset_replay_rejected_sessions_revoked",
+        true, true, true, true, rs7_ok, true, true,
+    )
+    last_snap = snap7
+    if !ok7 {
+        return auth_dst_fail_trace(mut s, last_snap, div7, exp7, obs7)
+    }
+
+    // Step 8: Privacy export (zero secrets) + consent grant/revoke + bulk user operations idempotency.
+    auth_dst_advance(mut s, 3i64)
+    let fb8 = auth_dst_current_focus_key(s)
+    let exp8_ok = true
+    let opt_pol = "analytics_${s.fixture.base_id}"
+    let c_rec: Result<lms.auth.ConsentRecord, lms.auth.AuthError> = try {
+        s.ui.privacy.record_consent(s.ui.users, s.oracle.admin_id, opt_pol, "2.0", s.ui.now)?
+    }
+    let c_rev: Result<lms.auth.ConsentRecord, lms.auth.AuthError> = try {
+        s.ui.privacy.revoke_consent(s.oracle.admin_id, opt_pol, s.ui.now + 1i64)?
+    }
+    if !c_rec.is_ok() || !c_rev.is_ok() ||
+        s.ui.privacy.has_active_consent(s.ui.users, s.oracle.admin_id, opt_pol) ||
+        !s.ui.privacy.has_active_consent(s.ui.users, s.oracle.admin_id, s.fixture.policy_id) {
+        exp8_ok = false
+    }
+    if !auth_dst_click_control(mut s, lms.ui.auth.KEY_PRIVACY_EXPORT) {
+        exp8_ok = false
+    }
+    if s.ui.last_export_json.is_empty() ||
+        !s.ui.last_export_json.contains(s.fixture.admin_username) ||
+        !s.ui.last_export_json.contains(s.fixture.policy_id) {
+        exp8_ok = false
+    }
+    // Bulk suspend -> login blocked -> bulk activate -> idempotent second activate.
+    let b_ids = [s.oracle.bulk_id, 999_999i64]
+    let sum_susp = s.ui.users.bulk_apply(b_ids, .Suspend, s.ui.now)
+    let susp_login: Result<lms.auth.AuthSession, lms.auth.AuthError> = try {
+        s.ui.auth.login(s.ui.users, s.fixture.bulk_username, s.fixture.bulk_password, s.ui.now, s.fixture.session_ttl)?
+    }
+    let sum_act1 = s.ui.users.bulk_apply(b_ids, .Activate, s.ui.now)
+    let sum_act2 = s.ui.users.bulk_apply(b_ids, .Activate, s.ui.now)
+    if sum_susp.applied != 1u64 || sum_susp.failed != 1u64 ||
+        susp_login != .Err(lms.auth.AuthError.UserSuspended) ||
+        sum_act1.applied != 1u64 || sum_act2.applied != 0u64 {
+        exp8_ok = false
+    }
+    let inp8 = auth_dst_step_input(lms.ui.auth.KEY_PRIVACY_EXPORT, "export_no_secrets_and_bulk_ops", "GET", s.vtime, "export_ok")
+    let (ok8, snap8, div8, exp8, obs8) = auth_dst_finish_step(
+        mut s, 3u64, "privacy_export_and_bulk_ops", lms.ui.auth.KEY_PRIVACY_EXPORT, "pointer",
+        inp8, "none", fb8, "export_clean_bulk_idempotent",
+        true, true, true, true, true, exp8_ok, true,
+    )
+    last_snap = snap8
+    if !ok8 {
+        return auth_dst_fail_trace(mut s, last_snap, div8, exp8, obs8)
+    }
+
+    // Randomized seed-driven tail (6 steps across actors 0..4 before final privacy delete).
+    for iter in 0u64..6u64 {
+        auth_dst_advance(mut s, 1i64 + rng.below(4u64).to_i64())
+        let actor = rng.below(DST_W4_ACTOR_BUDGET)
+        let op = rng.below(6u64)
+        let fb = auth_dst_current_focus_key(s)
+
+        if op == 0u64 {
+            // Profile update with either valid CSRF or injected missing CSRF fault.
+            let inject_csrf = rng.below(2u64) == 0u64
+            let saved_hdr_r = s.ui.csrf_header.clone()
+            let fault_tag = "none"
+            let obs_tag = "profile_saved"
+            s.ui.set_pending_profile("admin_r${iter}_${s.fixture.base_id}@lms.example", "AdminR$iter", "User")
+            if inject_csrf {
+                s.ui.csrf_header = .None
+                auth_dst_activate_control(mut s, lms.ui.auth.KEY_PROFILE_SAVE)
+                s.oracle.expected_csrf_denied += 1u64
+                s.ui.csrf_header = saved_hdr_r
+                fault_tag = "csrf_missing_403"
+                obs_tag = "csrf_blocked_profile_save"
+            } else {
+                auth_dst_activate_control(mut s, lms.ui.auth.KEY_PROFILE_SAVE)
+                s.oracle.expected_profile_saves += 1u64
+            }
+            let inp = auth_dst_step_input(lms.ui.auth.KEY_PROFILE_SAVE, "rand_profile_$iter", "PUT", s.vtime, obs_tag)
+            let (ok, snap, div, exp_m, obs_m) = auth_dst_finish_step(
+                mut s, actor, "rand_profile_save", lms.ui.auth.KEY_PROFILE_SAVE, "activate",
+                inp, fault_tag, fb, obs_tag,
+                true, true, true, true, true, true, true,
+            )
+            last_snap = snap
+            if !ok {
+                return auth_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        } else if op == 1u64 {
+            // Assign or revoke ROLE_STUDENT on bulk_user at CTX_CATEGORY via UI.
+            s.ui.target_userid = s.oracle.bulk_id
+            s.ui.target_role_id = W4_ROLE_STUDENT
+            s.ui.target_context_id = W4_CTX_CATEGORY
+            let do_assign = rng.below(2u64) == 0u64
+            let ctrl = if do_assign { lms.ui.auth.KEY_ROLE_ASSIGN } else { lms.ui.auth.KEY_ROLE_REVOKE }
+            let m_str = if do_assign { "POST" } else { "DELETE" }
+            let before_ch = s.ui.role_changes_count
+            if do_assign {
+                auth_dst_activate_control(mut s, lms.ui.auth.KEY_ROLE_ASSIGN)
+                s.oracle.expected_role_changes += 1u64
+            } else {
+                auth_dst_activate_control(mut s, lms.ui.auth.KEY_ROLE_REVOKE)
+                if s.ui.role_changes_count > before_ch {
+                    s.oracle.expected_role_changes += 1u64
+                }
+            }
+            let inp = auth_dst_step_input(ctrl, "rand_role_$iter", m_str, s.vtime, "role_changes=${s.ui.role_changes_count}")
+            let (ok, snap, div, exp_m, obs_m) = auth_dst_finish_step(
+                mut s, actor, "rand_role_mutation", ctrl, "activate",
+                inp, "none", fb, "role_op_done",
+                true, true, true, true, true, true, true,
+            )
+            last_snap = snap
+            if !ok {
+                return auth_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        } else if op == 2u64 {
+            // Token create + immediate revoke cycle via UI.
+            auth_dst_activate_control(mut s, lms.ui.auth.KEY_TOKEN_CREATE)
+            s.oracle.expected_tokens_created += 1u64
+            let t_new = (s.ui.active_token ?? "").clone()
+            auth_dst_push_unique_str(mut s.oracle.known_secrets, t_new)
+            auth_dst_activate_control(mut s, lms.ui.auth.KEY_TOKEN_REVOKE)
+            s.oracle.expected_tokens_revoked += 1u64
+            auth_dst_push_unique_str(mut s.oracle.revoked_tokens, t_new)
+            let inp = auth_dst_step_input(lms.ui.auth.KEY_TOKEN_REVOKE, "rand_token_cycle_$iter", "DELETE", s.vtime, "revoked=${s.ui.tokens_revoked_count}")
+            let (ok, snap, div, exp_m, obs_m) = auth_dst_finish_step(
+                mut s, actor, "rand_token_create_revoke", lms.ui.auth.KEY_TOKEN_REVOKE, "activate",
+                inp, "token_revoked_or_expired", fb, "token_created_and_revoked",
+                true, true, true, true, true, true, true,
+            )
+            last_snap = snap
+            if !ok {
+                return auth_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        } else if op == 3u64 {
+            // Mid-form session revocation + reauth cycle via UI.
+            let sid_r = (s.ui.session_id ?? "").clone()
+            s.ui.auth.logout(sid_r)
+            auth_dst_push_unique_str(mut s.oracle.revoked_sessions, sid_r)
+            auth_dst_activate_control(mut s, lms.ui.auth.KEY_PROFILE_SAVE)
+            let ok_ra = s.ui.screen == .ReauthRequired
+            if !auth_dst_click_control(mut s, lms.ui.auth.KEY_REAUTH_CONFIRM) {
+                ok_ra = false
+            }
+            if s.ui.screen != .Authenticated {
+                ok_ra = false
+            }
+            auth_dst_record_ui_session_secrets(mut s)
+            let inp = auth_dst_step_input(lms.ui.auth.KEY_REAUTH_CONFIRM, "rand_reauth_$iter", "POST", s.vtime, "reauth_cycle_ok")
+            let (ok, snap, div, exp_m, obs_m) = auth_dst_finish_step(
+                mut s, actor, "rand_session_reauth", lms.ui.auth.KEY_REAUTH_CONFIRM, "pointer",
+                inp, "session_revoked_mid_form", fb, "reauth_recovered",
+                ok_ra, true, true, true, true, true, true,
+            )
+            last_snap = snap
+            if !ok {
+                return auth_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        } else if op == 4u64 {
+            // Privacy export via UI + verify zero secrets leaked.
+            let ok_e = auth_dst_click_control(mut s, lms.ui.auth.KEY_PRIVACY_EXPORT)
+            let inp = auth_dst_step_input(lms.ui.auth.KEY_PRIVACY_EXPORT, "rand_export_$iter", "GET", s.vtime, "len=${s.ui.last_export_json.len()}")
+            let (ok, snap, div, exp_m, obs_m) = auth_dst_finish_step(
+                mut s, actor, "rand_privacy_export", lms.ui.auth.KEY_PRIVACY_EXPORT, "pointer",
+                inp, "none", fb, "export_no_secrets_ok",
+                true, true, true, true, true, ok_e, true,
+            )
+            last_snap = snap
+            if !ok {
+                return auth_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        } else {
+            // Keyboard Tab/Shift+Tab focus traversal + non-admin Guest/Student deny check.
+            let shift_mods = ui.Mods { shift: true }
+            s.scene.input_with(
+                mut s.ui,
+                .Focus { id: lms.ui.auth.control_id(lms.ui.auth.KEY_LOGOUT) },
+                lms.ui.auth.draw,
+                lms.ui.auth.on,
+            )
+            auth_dst_step_scene(mut s)
+            auth_dst_press_key(mut s, .Tab, no_mods)
+            let ok_k = s.scene.focused() == lms.ui.auth.control_id(lms.ui.auth.KEY_PROFILE_SAVE)
+            auth_dst_press_key(mut s, .Tab, shift_mods)
+            if s.scene.focused() != lms.ui.auth.control_id(lms.ui.auth.KEY_LOGOUT) {
+                ok_k = false
+            }
+            let inp = auth_dst_step_input(lms.ui.auth.KEY_LOGOUT, "rand_kbd_focus_$iter", "GET", s.vtime, "tab_shift_tab")
+            let (ok, snap, div, exp_m, obs_m) = auth_dst_finish_step(
+                mut s, actor, "rand_keyboard_focus", lms.ui.auth.KEY_LOGOUT, "keyboard",
+                inp, "none", fb, "focus_traversal_ok",
+                ok_k, true, true, true, true, true, true,
+            )
+            last_snap = snap
+            if !ok {
+                return auth_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        }
+    }
+
+    // Final Step: Fault privacy_delete_revokes_all — PrivacyDelete revokes sessions, tokens, consents, roles & blocks all access.
+    auth_dst_advance(mut s, 3i64)
+    let fb_del = auth_dst_current_focus_key(s)
+    let del_ok = true
+    // Ensure at least one active token exists for admin_user right before delete.
+    if s.ui.tokens.active_token_count(s.oracle.admin_id, s.ui.now) == 0u64 {
+        auth_dst_activate_control(mut s, lms.ui.auth.KEY_TOKEN_CREATE)
+        s.oracle.expected_tokens_created += 1u64
+        auth_dst_record_ui_session_secrets(mut s)
+    }
+    let pre_sid = (s.ui.session_id ?? "").clone()
+    let pre_tokens = s.ui.tokens.user_token_list(s.oracle.admin_id)
+    let unrevoked_before = auth_dst_count_unrevoked_tokens_for(s, s.oracle.admin_id)
+    auth_dst_push_unique_str(mut s.oracle.revoked_sessions, pre_sid)
+    for rec in pre_tokens {
+        auth_dst_push_unique_str(mut s.oracle.revoked_tokens, rec.token)
+    }
+
+    auth_dst_activate_control(mut s, lms.ui.auth.KEY_PRIVACY_DELETE)
+    s.oracle.expected_tokens_revoked += unrevoked_before
+    s.oracle.deleted_userids.push(s.oracle.admin_id)
+
+    if s.ui.screen != .LoggedOut || s.ui.session_id.is_some() || s.ui.userid.is_some() {
+        del_ok = false
+    }
+    // Deleted user cannot update profile, cannot be bulk-reactivated, and cannot log in.
+    let upd_del: Result<lms.auth.UserRecord, lms.auth.AuthError> = try {
+        s.ui.users.update_profile(
+            s.oracle.admin_id,
+            lms.auth.ProfilePatch { email: "x@lms.example", firstname: "X", lastname: "Y" },
+            s.ui.now,
+        )?
+    }
+    if upd_del != .Err(lms.auth.AuthError.UserDeleted) {
+        del_ok = false
+    }
+    let bulk_del = s.ui.users.bulk_apply([s.oracle.admin_id], .Activate, s.ui.now)
+    if bulk_del.skipped_deleted != 1u64 || bulk_del.applied != 0u64 {
+        del_ok = false
+    }
+    // Attempting UI login with deleted user's old credentials must fail and remain LoggedOut.
+    auth_dst_activate_control(mut s, lms.ui.auth.KEY_LOGIN_SUBMIT)
+    if s.ui.screen != .LoggedOut || s.ui.session_id.is_some() {
+        del_ok = false
+    }
+
+    auth_dst_record_fault(mut s, "privacy_delete_revokes_all")
+    let inp_del = auth_dst_step_input(lms.ui.auth.KEY_PRIVACY_DELETE, "privacy_delete_revokes_all_access", "DELETE", s.vtime, "deleted_logged_out")
+    let (ok_del, snap_del, div_del, exp_del, obs_del) = auth_dst_finish_step(
+        mut s, 0u64, "privacy_delete_revokes_all", lms.ui.auth.KEY_PRIVACY_DELETE, "activate",
+        inp_del, "privacy_delete_revokes_all", fb_del, "user_deleted_zero_access",
+        true, true, true, true, true, true, del_ok,
+    )
+    last_snap = snap_del
+    if !ok_del {
+        return auth_dst_fail_trace(mut s, last_snap, div_del, exp_del, obs_del)
+    }
+
+    // Post-run checks: all 7 mandatory fault markers hit and step budget respected.
+    let (all_faults, missing_fault) = auth_dst_has_all_mandatory_faults(s.faults_hit.view_of())
+    if !all_faults {
+        return auth_dst_fail_trace(mut s, last_snap, "post:mandatory_fault_missing", missing_fault, "missing")
+    }
+    if s.step == 0u64 || s.step > DST_W4_STEP_BUDGET {
+        return auth_dst_fail_trace(mut s, last_snap, "post:step_budget", "1..=$DST_W4_STEP_BUDGET", "${s.step}")
+    }
+
+    let ok_v = AuthDstVerdict {
+        status: "PASS",
+        first_divergence: "",
+        expected: "",
+        observed: "ok",
+    }
+    s.trace.push(auth_dst_write_summary(s, last_snap.state_digest, ok_v))
+    s.trace
+}
+
+/// Run the W4 Auth/UI DST simulation for `seed`, returning a canonical JSONL trace
+/// conforming to `docs/DST_PROTOCOL.md` and `docs/WAVE4_PLAN.md` (`w4-jsonl-1`).
+pub fn simulate_auth_jsonl(seed: i64) -> str needs { crypto.Crypto } {
+    simulate_auth_jsonl_with_rev(seed, DST_W4_REVISION)
+}
+
+/// Run the W4 Auth/UI DST simulation with an explicit revision tag.
+pub fn simulate_auth_jsonl_with_rev(seed: i64, revision: str) -> str needs { crypto.Crypto } {
+    simulate_auth_inner(seed, revision)
+}
+
+/// Run a multi-seed sweep (`start_seed .. start_seed + count`), executing each seed twice
+/// and verifying byte-identical JSONL determinism, PASS status, and unique digest count.
+pub fn sweep_auth_dst(start_seed: i64, count: u64) -> AuthSweepSummary needs { crypto.Crypto } {
+    let digests: Vec<str> = Vec.with_capacity<str>(count)
+    let seen_digests: Set<str> = Set.new()
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+    let deterministic = true
+    let first_error = ""
+
+    for offset in 0u64..count {
+        let seed = start_seed + offset.to_i64()
+        let first = simulate_auth_jsonl(seed)
+        let second = simulate_auth_jsonl(seed)
+        if first != second {
+            deterministic = false
+            failed += 1u64
+            if first_error.is_empty() {
+                first_error = "nondeterminism profile=auth-ui seed=$seed"
+            }
+        } else if !first.contains("\"status\":\"PASS\"") || first.contains("\"status\":\"FAIL\"") {
+            failed += 1u64
+            if first_error.is_empty() {
+                first_error = "failed profile=auth-ui seed=$seed"
+            }
+        } else {
+            passed += 1u64
+            let tag = auth_dst_blake3_tag(first)
+            let _ = seen_digests.insert(tag.clone())
+            digests.push(move tag)
+        }
+    }
+
+    AuthSweepSummary {
+        start_seed,
+        count,
+        passed,
+        failed,
+        unique_digests: seen_digests.len(),
+        deterministic,
+        digests: move digests,
+        first_error,
+    }
+}
+
+/// Public dispatcher for `main.blood` CLI integration (call inside `provide { crypto.awslc.Sys, crypto.awslc.Live }`):
+/// - `mode == "w4-sweep"`: runs 100 seeds (`seed .. seed + 100`) x 2 runs, checks byte-identical
+///   determinism and >= 90 unique digests, and emits TSV `seed\tdigest` + `PASS ...` (or `FAIL ...`).
+/// - `mode == "w4"`: emits canonical `w4-jsonl-1` JSONL trace for `seed`.
+/// - any other mode: fail-closed `FAIL unknown auth DST mode '...'`.
+pub fn dst_run_auth_mode(mode: str, seed: i64) -> str needs { crypto.Crypto } {
+    if mode == "w4-sweep" {
+        let sum = sweep_auth_dst(seed, DST_W4_SWEEP_COUNT)
+        let out = "seed\tdigest\n"
+        for i in 0u64..sum.digests.len() {
+            let s = seed + i.to_i64()
+            out.push("$s\t${sum.digests[i]}\n")
+        }
+        if !sum.deterministic || sum.failed > 0u64 {
+            out.push("FAIL ${sum.first_error}\n")
+        } else if sum.unique_digests < DST_W4_MIN_UNIQUE_DIGESTS {
+            out.push("FAIL unique_digests=${sum.unique_digests} < $DST_W4_MIN_UNIQUE_DIGESTS\n")
+        } else {
+            out.push("PASS profile=auth-ui passed=${sum.passed} unique=${sum.unique_digests} deterministic=true\n")
+        }
+        return out
+    }
+    if mode == "w4" {
+        return simulate_auth_jsonl(seed)
+    }
+    "FAIL unknown auth DST mode '$mode'\n"
+}

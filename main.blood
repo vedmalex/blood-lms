@@ -1,6 +1,6 @@
 namespace lms
 
-priv fn run_storage_smoke() -> u8 needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, sql.Error, lms.storage.StorageError } {
+priv fn run_storage_smoke() -> u8 needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, sql.Error, lms.storage.StorageError, lms.auth.AuthError } {
     provide { sql.sqlite.Memory() } {
         let passport = lms.storage.Passport.moodle_5_3_2(lms.storage.Engine.Sqlite, "ref_")
         lms.storage.init_sqlite_schema("ref_")?
@@ -12,7 +12,20 @@ priv fn run_storage_smoke() -> u8 needs { std.sys.Clock, std.sys.Random, std.sys
         let active = lms.storage.enrolment_active("ref_", 10i64, 2i64, 1700000000i64)?
         let found = lms.storage.find_enrolment("ref_", 100i64, 2i64)?
         let mem_journal = lms.core.BatchJournal.in_memory()
-        if out == Outcome.Created && active && found.is_some() && mem_journal.len() == 0u64 {
+        let auth_cfg = lms.auth.Argon2Config.rfc9106()
+        let auth_ui = lms.ui.auth.AuthUiState.new(lms.ui_model.Role.Admin, 1u64, 1700000000i64)
+        auth_ui.sync_capabilities()
+        let _ = auth_ui.auth.get_sesskey("none", 1700000000i64)
+        let _ = auth_ui.rbac.get_context(lms.auth.SYSTEM_CONTEXT_ID)
+        let _ = auth_ui.users.count()
+        let _ = try {
+            let _ = auth_ui.users.set_status(999i64, lms.auth.UserStatus.Suspended, 1700000000i64)?
+            true
+        } catch {
+            lms.auth.AuthError.UserNotFound => true
+            _ => ?
+        }
+        if out == Outcome.Created && active && found.is_some() && mem_journal.len() == 0u64 && auth_cfg.mem_kib > 0u32 {
             std.sys.Stdio.write_out("PASS storage-smoke sqlite\n")?
             return 0u8
         }
@@ -21,14 +34,20 @@ priv fn run_storage_smoke() -> u8 needs { std.sys.Clock, std.sys.Random, std.sys
     }
 }
 
-pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, std.NotFound, sql.Error, lms.storage.StorageError } {
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, std.NotFound, sql.Error, lms.storage.StorageError, lms.auth.AuthError } {
     provide { std.sys.Host } {
         let mode = try { std.os.env("DST_MODE")? } catch { std.NotFound => "w1" }
         if mode == "storage-smoke" {
             return run_storage_smoke()?
         }
         let seed = std.num.parse_i64(std.os.env("DST_SEED")?)?
-        if mode == "w3" || mode == "w3-sweep" {
+        if mode == "w4" || mode == "w4-sweep" {
+            let out = provide { crypto.awslc.Sys, crypto.awslc.Live } {
+                dst_run_auth_mode(mode, seed)
+            }
+            std.sys.Stdio.write_out(out)?
+            if out.contains("FAIL ") || out.contains("\"status\":\"FAIL\"") { 1u8 } else { 0u8 }
+        } else if mode == "w3" || mode == "w3-sweep" {
             let out = dst_run_ui_mode(mode, seed)
             std.sys.Stdio.write_out(out)?
             if out.contains("FAIL ") || out.contains("\"status\":\"FAIL\"") { 1u8 } else { 0u8 }

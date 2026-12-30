@@ -1,0 +1,467 @@
+namespace lms.auth
+
+pub const SYSTEM_CONTEXT_ID: i64 = 1i64
+priv const MAX_CONTEXT_DEPTH: u64 = 64u64
+
+@derive(Copy, Eq, Show)
+pub enum ContextLevel {
+    System,
+    Category,
+    Course,
+    Module,
+    User,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ContextNode {
+    pub id: i64,
+    pub level: ContextLevel,
+    pub instance_id: i64,
+    pub parent_id: Option<i64>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Permission {
+    Inherit,
+    Allow,
+    Prevent,
+    Prohibit,
+}
+
+@derive(Eq, Show)
+pub struct Role {
+    pub id: i64,
+    pub shortname: str,
+    pub name: str,
+}
+
+@derive(Eq, Hash, Show)
+priv struct RoleCapKey {
+    role_id: i64,
+    cap: str,
+}
+
+@derive(Eq, Hash, Show)
+priv struct OverrideKey {
+    context_id: i64,
+    role_id: i64,
+    cap: str,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct AssignmentKey {
+    userid: i64,
+    role_id: i64,
+    context_id: i64,
+}
+
+pub struct RbacStore {
+    priv contexts: Map<i64, ContextNode>,
+    priv roles: Map<i64, Role>,
+    priv known_capabilities: Set<str>,
+    priv role_perms: Map<RoleCapKey, Permission>,
+    priv overrides: Map<OverrideKey, Permission>,
+    priv assignments: Set<AssignmentKey>,
+}
+
+priv fn parent_level_allowed(parent: ContextLevel, child: ContextLevel) -> bool {
+    match child {
+        ContextLevel.System => false,
+        ContextLevel.Category => parent == ContextLevel.System || parent == ContextLevel.Category,
+        ContextLevel.Course => parent == ContextLevel.System || parent == ContextLevel.Category,
+        ContextLevel.Module => parent == ContextLevel.Course,
+        ContextLevel.User => parent == ContextLevel.System,
+    }
+}
+
+priv fn build_context_chain(rbac: RbacStore, context_id: i64) -> Option<Vec<i64>> {
+    let rev: Vec<i64> = []
+    let visited: Set<i64> = Set.new()
+    let curr: Option<i64> = .Some(context_id)
+    let depth: u64 = 0u64
+
+    while curr is .Some(cid) {
+        if depth >= MAX_CONTEXT_DEPTH {
+            return .None
+        }
+        if visited.contains(cid) {
+            return .None
+        }
+        let .Some(node) = rbac.contexts.lookup(cid) else {
+            return .None
+        }
+        let _ = visited.insert(cid)
+        rev.push(cid)
+        depth += 1u64
+        match node.parent_id {
+            .None => {
+                if node.level != ContextLevel.System {
+                    return .None
+                }
+                curr = .None
+            }
+            .Some(pid) => {
+                curr = .Some(pid)
+            }
+        }
+    }
+
+    if rev.is_empty() {
+        return .None
+    }
+    let chain: Vec<i64> = []
+    let n = rev.len()
+    for i in 0u64..n {
+        chain.push(rev[n - 1u64 - i])
+    }
+    .Some(chain)
+}
+
+pub fn RbacStore.new() -> RbacStore {
+    let contexts: Map<i64, ContextNode> = Map.new()
+    contexts.insert(
+        SYSTEM_CONTEXT_ID,
+        ContextNode {
+            id: SYSTEM_CONTEXT_ID,
+            level: ContextLevel.System,
+            instance_id: 0i64,
+            parent_id: .None,
+        },
+    )
+    let caps: Set<str> = Set.new()
+    let _ = caps.insert(CAP_API_CREATE_TOKEN.clone())
+    RbacStore {
+        contexts,
+        roles: Map.new(),
+        known_capabilities: caps,
+        role_perms: Map.new(),
+        overrides: Map.new(),
+        assignments: Set.new(),
+    }
+}
+
+pub fn RbacStore.register_capability(mut rbac: RbacStore, cap: str) fails { AuthError } {
+    let trimmed = cap.trim()
+    if trimmed.is_empty() || has_control_char(trimmed) {
+        fail AuthError.InvalidInput
+    }
+    let _ = rbac.known_capabilities.insert(move trimmed)
+}
+
+pub fn RbacStore.add_context(
+    mut rbac: RbacStore,
+    id: i64,
+    level: ContextLevel,
+    instance_id: i64,
+    parent_id: Option<i64>,
+) -> ContextNode fails { AuthError } {
+    if id <= 0i64 {
+        fail AuthError.InvalidInput
+    }
+    if rbac.contexts.contains(id) {
+        fail AuthError.ContextAlreadyExists
+    }
+    match level {
+        ContextLevel.System => {
+            if parent_id is .Some(_) {
+                fail AuthError.InvalidParentContext
+            }
+        }
+        _ => {
+            let .Some(pid) = parent_id else {
+                fail AuthError.InvalidParentContext
+            }
+            if pid == id {
+                fail AuthError.ContextCycleDetected
+            }
+            let .Some(parent) = rbac.contexts.lookup(pid) else {
+                fail AuthError.InvalidParentContext
+            }
+            if !parent_level_allowed(parent.level, level) {
+                fail AuthError.InvalidParentContext
+            }
+            if build_context_chain(rbac, pid) is .None {
+                fail AuthError.ContextCycleDetected
+            }
+        }
+    }
+    let node = ContextNode {
+        id,
+        level,
+        instance_id,
+        parent_id,
+    }
+    rbac.contexts.insert(id, node)
+    node
+}
+
+pub fn RbacStore.reparent_context(
+    mut rbac: RbacStore,
+    context_id: i64,
+    new_parent_id: i64,
+) fails { AuthError } {
+    let .Some(node) = rbac.contexts.lookup(context_id) else {
+        fail AuthError.ContextNotFound
+    }
+    if node.level == ContextLevel.System {
+        fail AuthError.InvalidParentContext
+    }
+    if context_id == new_parent_id {
+        fail AuthError.ContextCycleDetected
+    }
+    let .Some(new_parent) = rbac.contexts.lookup(new_parent_id) else {
+        fail AuthError.InvalidParentContext
+    }
+    if !parent_level_allowed(new_parent.level, node.level) {
+        fail AuthError.InvalidParentContext
+    }
+    // Walk ancestors of new_parent_id: if context_id is an ancestor, reparenting creates a cycle.
+    let .Some(parent_chain) = build_context_chain(rbac, new_parent_id) else {
+        fail AuthError.ContextCycleDetected
+    }
+    for anc in parent_chain {
+        if anc == context_id {
+            fail AuthError.ContextCycleDetected
+        }
+    }
+    let updated = ContextNode {
+        id: node.id,
+        level: node.level,
+        instance_id: node.instance_id,
+        parent_id: .Some(new_parent_id),
+    }
+    rbac.contexts.insert(context_id, move updated)
+}
+
+pub fn RbacStore.get_context(rbac: RbacStore, context_id: i64) -> Option<ContextNode> {
+    rbac.contexts.lookup(context_id)
+}
+
+pub fn RbacStore.create_role(
+    mut rbac: RbacStore,
+    id: i64,
+    shortname: str,
+    name: str,
+) -> Role fails { AuthError } {
+    if id <= 0i64 {
+        fail AuthError.InvalidInput
+    }
+    let sn = shortname.trim()
+    let nm = name.trim()
+    if sn.is_empty() || nm.is_empty() || has_control_char(sn) || has_control_char(nm) {
+        fail AuthError.InvalidInput
+    }
+    if rbac.roles.contains(id) {
+        fail AuthError.RoleAlreadyExists
+    }
+    let role = Role {
+        id,
+        shortname: sn,
+        name: nm,
+    }
+    rbac.roles.insert(id, role.clone())
+    role
+}
+
+pub fn RbacStore.set_role_permission(
+    mut rbac: RbacStore,
+    role_id: i64,
+    cap: str,
+    perm: Permission,
+) fails { AuthError } {
+    if !rbac.roles.contains(role_id) {
+        fail AuthError.RoleNotFound
+    }
+    let trimmed = cap.trim()
+    if trimmed.is_empty() || has_control_char(trimmed) {
+        fail AuthError.InvalidInput
+    }
+    let _ = rbac.known_capabilities.insert(trimmed.clone())
+    rbac.role_perms.insert(RoleCapKey { role_id, cap: move trimmed }, perm)
+}
+
+pub fn RbacStore.set_context_override(
+    mut rbac: RbacStore,
+    context_id: i64,
+    role_id: i64,
+    cap: str,
+    perm: Permission,
+) fails { AuthError } {
+    if !rbac.contexts.contains(context_id) {
+        fail AuthError.ContextNotFound
+    }
+    if !rbac.roles.contains(role_id) {
+        fail AuthError.RoleNotFound
+    }
+    let trimmed = cap.trim()
+    if trimmed.is_empty() || has_control_char(trimmed) {
+        fail AuthError.InvalidInput
+    }
+    let _ = rbac.known_capabilities.insert(trimmed.clone())
+    rbac.overrides.insert(OverrideKey { context_id, role_id, cap: move trimmed }, perm)
+}
+
+pub fn RbacStore.assign_role(
+    mut rbac: RbacStore,
+    userid: i64,
+    role_id: i64,
+    context_id: i64,
+) fails { AuthError } {
+    if userid <= 0i64 {
+        fail AuthError.InvalidInput
+    }
+    if !rbac.roles.contains(role_id) {
+        fail AuthError.RoleNotFound
+    }
+    if !rbac.contexts.contains(context_id) {
+        fail AuthError.ContextNotFound
+    }
+    let _ = rbac.assignments.insert(AssignmentKey { userid, role_id, context_id })
+}
+
+pub fn RbacStore.revoke_role(
+    mut rbac: RbacStore,
+    userid: i64,
+    role_id: i64,
+    context_id: i64,
+) -> bool {
+    rbac.assignments.remove(AssignmentKey { userid, role_id, context_id })
+}
+
+pub fn RbacStore.revoke_all_user_roles(mut rbac: RbacStore, userid: i64) -> u64 {
+    let to_remove: Vec<AssignmentKey> = []
+    let items = rbac.assignments.items_view()
+    for i in 0u64..items.len {
+        let a = items[i]
+        if a.userid == userid {
+            to_remove.push(a)
+        }
+    }
+    let count: u64 = 0u64
+    for a in to_remove {
+        if rbac.assignments.remove(a) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+pub fn RbacStore.user_role_ids(rbac: RbacStore, userid: i64) -> Vec<i64> {
+    let seen: Set<i64> = Set.new()
+    let items = rbac.assignments.items_view()
+    for i in 0u64..items.len {
+        let a = items[i]
+        if a.userid == userid && rbac.roles.contains(a.role_id) {
+            let _ = seen.insert(a.role_id)
+        }
+    }
+    let out = seen.items_view().to_vec()
+    out.sort()
+    out
+}
+
+pub fn RbacStore.has_capability(
+    rbac: RbacStore,
+    users: UserStore,
+    userid: i64,
+    cap: str,
+    context_id: i64,
+) -> bool {
+    if !users.is_active(userid) {
+        return false
+    }
+    if cap.is_empty() || !rbac.known_capabilities.contains(cap) {
+        return false
+    }
+    let .Some(chain) = build_context_chain(rbac, context_id) else {
+        return false
+    }
+
+    // Collect all valid roles assigned to userid anywhere along chain,
+    // and track the shallowest depth where each role is assigned.
+    let active_roles: Vec<i64> = []
+    let active_role_set: Set<i64> = Set.new()
+    let role_first_depth: Map<i64, u64> = Map.new()
+
+    let items = rbac.assignments.items_view()
+    for d in 0u64..chain.len() {
+        let cid = chain[d]
+        for i in 0u64..items.len {
+            let a = items[i]
+            if a.userid == userid && a.context_id == cid && rbac.roles.contains(a.role_id) {
+                if !active_role_set.contains(a.role_id) {
+                    let _ = active_role_set.insert(a.role_id)
+                    active_roles.push(a.role_id)
+                    role_first_depth.insert(a.role_id, d)
+                }
+            }
+        }
+    }
+
+    if active_roles.is_empty() {
+        return false
+    }
+
+    // Prohibit on any active role at base or any context along chain is unoverridable.
+    for role_id in active_roles {
+        if rbac.role_perms.lookup(RoleCapKey { role_id, cap: cap.clone() }) == .Some(Permission.Prohibit) {
+            return false
+        }
+        for cid in chain {
+            if rbac.overrides.lookup(OverrideKey { context_id: cid, role_id, cap: cap.clone() }) == .Some(Permission.Prohibit) {
+                return false
+            }
+        }
+    }
+
+    // Resolve from root (System) down to target context:
+    // - Narrower context Prevent overrides parent Allow.
+    // - At the same context depth, Allow beats Prevent (Prohibit already handled above).
+    let effective = Permission.Inherit
+    for d in 0u64..chain.len() {
+        let cid = chain[d]
+        let has_allow = false
+        let has_prevent = false
+
+        for role_id in active_roles {
+            let first_d = role_first_depth.lookup(role_id) ?? chain.len()
+            if first_d <= d {
+                let direct_here = rbac.assignments.contains(AssignmentKey {
+                    userid,
+                    role_id,
+                    context_id: cid,
+                })
+                let ov = rbac.overrides.lookup(OverrideKey {
+                    context_id: cid,
+                    role_id,
+                    cap: cap.clone(),
+                }) ?? Permission.Inherit
+                let perm_here = if ov != Permission.Inherit {
+                    ov
+                } else if direct_here {
+                    rbac.role_perms.lookup(RoleCapKey { role_id, cap: cap.clone() }) ?? Permission.Inherit
+                } else {
+                    Permission.Inherit
+                }
+                match perm_here {
+                    Permission.Prohibit => return false,
+                    Permission.Allow => {
+                        has_allow = true
+                    }
+                    Permission.Prevent => {
+                        has_prevent = true
+                    }
+                    Permission.Inherit => {}
+                }
+            }
+        }
+
+        if has_allow {
+            effective = Permission.Allow
+        } else if has_prevent {
+            effective = Permission.Prevent
+        }
+    }
+
+    effective == Permission.Allow
+}

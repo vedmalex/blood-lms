@@ -1,0 +1,512 @@
+namespace lms.ui.auth
+
+priv const ROLE_ID_ADMIN: i64 = 1i64
+priv const ROLE_ID_TEACHER: i64 = 2i64
+priv const ROLE_ID_STUDENT: i64 = 3i64
+priv const ROLE_ID_GUEST: i64 = 4i64
+
+priv fn step_scene(
+    mut w: ui.Scene<AuthUiMsg>,
+    s: AuthUiState,
+    mut sh: ui.FakeShell,
+) {
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+}
+
+priv fn click_control(
+    mut w: ui.Scene<AuthUiMsg>,
+    mut s: AuthUiState,
+    mut sh: ui.FakeShell,
+    action_key: str,
+) needs { crypto.Crypto } {
+    let id = control_id(action_key)
+    let .Some(rect) = w.rect_of(id) else {
+        assert false
+        return
+    }
+    let cx = rect.x + rect.w * 0.5
+    let cy = rect.y + rect.h * 0.5
+    w.input_with(mut s, .Move { x: cx, y: cy }, draw, on)
+    w.input_with(mut s, .Down { x: cx, y: cy }, draw, on)
+    w.input_with(mut s, .Up { x: cx, y: cy }, draw, on)
+    step_scene(mut w, s, mut sh)
+}
+
+priv fn activate_control(
+    mut w: ui.Scene<AuthUiMsg>,
+    mut s: AuthUiState,
+    mut sh: ui.FakeShell,
+    action_key: str,
+) needs { crypto.Crypto } {
+    w.input_with(mut s, .Activate { id: control_id(action_key) }, draw, on)
+    step_scene(mut w, s, mut sh)
+}
+
+priv fn press_key(
+    mut w: ui.Scene<AuthUiMsg>,
+    mut s: AuthUiState,
+    mut sh: ui.FakeShell,
+    key: ui.KeyIn,
+    mods: ui.Mods,
+) needs { crypto.Crypto } {
+    w.input_with(mut s, .Key { key, mods }, draw, on)
+    step_scene(mut w, s, mut sh)
+}
+
+priv fn assert_ui_actions_gate(w: ui.Scene<AuthUiMsg>, s: AuthUiState) {
+    let req = required_actions(s.screen, s.role, s.has_cap_create_token)
+    for key in req {
+        assert control_visible(w, key)
+        assert control_enabled(w, key)
+        assert !a11y_role_for(key).is_empty()
+        assert !a11y_name_for(key).is_empty()
+    }
+    let forb = forbidden_actions(s.screen, s.role, s.has_cap_create_token)
+    for key in forb {
+        assert !control_visible(w, key)
+        assert !control_enabled(w, key)
+    }
+}
+
+priv fn build_fixture_state(
+    role: lms.ui_model.Role,
+    grant_api_token_cap: bool,
+    seed: u64,
+    now: i64,
+) -> (AuthUiState, i64, i64) needs { crypto.Crypto } fails { lms.auth.AuthError } {
+    let users = lms.auth.UserStore.new()
+    let auth = lms.auth.AuthService.new(seed)
+    let rbac = lms.auth.RbacStore.new()
+    let tokens = lms.auth.TokenService.new(seed + 10u64)
+    let privacy = lms.auth.PrivacyStore.new()
+
+    tokens.register_service("moodle_mobile_app")?
+    let _ = rbac.create_role(ROLE_ID_ADMIN, "admin", "Administrator")?
+    let _ = rbac.create_role(ROLE_ID_TEACHER, "teacher", "Teacher")?
+    let _ = rbac.create_role(ROLE_ID_STUDENT, "student", "Student")?
+    let _ = rbac.create_role(ROLE_ID_GUEST, "guest", "Guest")?
+
+    let role_id = match role {
+        .Admin => ROLE_ID_ADMIN,
+        .Teacher => ROLE_ID_TEACHER,
+        .Student => ROLE_ID_STUDENT,
+        .Guest => ROLE_ID_GUEST,
+    }
+    if grant_api_token_cap {
+        rbac.set_role_permission(role_id, lms.auth.CAP_API_CREATE_TOKEN, lms.auth.Permission.Allow)?
+    }
+
+    let gen = lms.auth.TokenGen.new(seed + 100u64)
+    let hash_actor = lms.auth.hash_password_with_gen("CorrectHorse1!", mut gen, lms.auth.Argon2Config.dst_fast())?
+    let actor = users.create_user(
+        lms.auth.NewUser {
+            username: "actor",
+            email: "actor@lms.org",
+            firstname: "Actor",
+            lastname: "One",
+            password_hash: hash_actor,
+            auth_plugin: "manual",
+        },
+        now,
+    )?
+    let target = users.create_user(
+        lms.auth.NewUser {
+            username: "target",
+            email: "target@lms.org",
+            firstname: "Target",
+            lastname: "User",
+            password_hash: "placeholder",
+            auth_plugin: "manual",
+        },
+        now,
+    )?
+    rbac.assign_role(actor.id, role_id, lms.auth.SYSTEM_CONTEXT_ID)?
+    let _ = privacy.record_consent(users, actor.id, "gdpr_core", "1.0", now)?
+
+    let s = AuthUiState.with_stores(
+        role,
+        move users,
+        move auth,
+        move rbac,
+        move tokens,
+        move privacy,
+        now,
+    )
+    s.set_credentials("actor", "CorrectHorse1!")
+    s.set_pending_profile("actor.updated@lms.org", "ActorNew", "Surname")
+    s.target_userid = target.id
+    s.target_role_id = ROLE_ID_TEACHER
+    s.target_context_id = lms.auth.SYSTEM_CONTEXT_ID
+    (s, actor.id, target.id)
+}
+
+test "w4 ui login flow and ui actions matrix across admin teacher student guest" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+    // Admin with api:createtoken: LoggedOut -> Authenticated via keyboard Tab+Enter
+    let (s_admin, admin_id, _) = build_fixture_state(.Admin, true, 401u64, 1000i64)?
+    let w_admin = ui.Scene.open<AuthUiMsg>(256u64, 960.0, 640.0)
+    let sh_admin = ui.FakeShell {}
+    step_scene(mut w_admin, s_admin, mut sh_admin)
+
+    assert s_admin.screen == .LoggedOut
+    assert_ui_actions_gate(w_admin, s_admin)
+    assert control_visible(w_admin, KEY_LOGIN_SUBMIT)
+    assert !control_visible(w_admin, KEY_PROFILE_SAVE)
+    assert !control_visible(w_admin, KEY_ROLE_ASSIGN)
+    assert !control_visible(w_admin, KEY_REAUTH_CONFIRM)
+
+    let no_mods = ui.Mods {}
+    press_key(mut w_admin, mut s_admin, mut sh_admin, .Tab, no_mods)
+    assert w_admin.focused() == control_id(KEY_LOGIN_SUBMIT)
+    press_key(mut w_admin, mut s_admin, mut sh_admin, .Enter, no_mods)
+
+    assert s_admin.screen == .Authenticated
+    assert s_admin.userid == .Some(admin_id)
+    assert s_admin.session_id.is_some()
+    assert s_admin.sesskey.is_some()
+    assert s_admin.has_cap_create_token
+    assert_ui_actions_gate(w_admin, s_admin)
+    assert !control_visible(w_admin, KEY_LOGIN_SUBMIT)
+    assert control_visible(w_admin, KEY_LOGOUT)
+    assert control_visible(w_admin, KEY_PROFILE_SAVE)
+    assert control_visible(w_admin, KEY_ROLE_ASSIGN)
+    assert control_visible(w_admin, KEY_ROLE_REVOKE)
+    assert control_visible(w_admin, KEY_TOKEN_CREATE)
+    assert control_visible(w_admin, KEY_TOKEN_REVOKE)
+    assert control_visible(w_admin, KEY_PRIVACY_EXPORT)
+    assert control_visible(w_admin, KEY_PRIVACY_DELETE)
+    assert !control_visible(w_admin, KEY_REAUTH_CONFIRM)
+
+    // Logout returns to LoggedOut and revokes session immediately
+    let old_sid = (s_admin.session_id ?? "").clone()
+    click_control(mut w_admin, mut s_admin, mut sh_admin, KEY_LOGOUT)
+    assert s_admin.screen == .LoggedOut
+    assert s_admin.session_id.is_none()
+    assert s_admin.sesskey.is_none()
+    assert !s_admin.auth.is_session_valid(old_sid, s_admin.now)
+    assert_ui_actions_gate(w_admin, s_admin)
+
+    // Wrong password stays LoggedOut
+    s_admin.set_credentials("actor", "WrongPass999!")
+    activate_control(mut w_admin, mut s_admin, mut sh_admin, KEY_LOGIN_SUBMIT)
+    assert s_admin.screen == .LoggedOut
+    assert !s_admin.last_error.is_empty()
+    assert s_admin.session_id.is_none()
+
+    // Teacher WITH api:createtoken
+    let (s_teacher, _, _) = build_fixture_state(.Teacher, true, 402u64, 1000i64)?
+    let w_teacher = ui.Scene.open<AuthUiMsg>(256u64, 960.0, 640.0)
+    let sh_teacher = ui.FakeShell {}
+    step_scene(mut w_teacher, s_teacher, mut sh_teacher)
+    click_control(mut w_teacher, mut s_teacher, mut sh_teacher, KEY_LOGIN_SUBMIT)
+    assert s_teacher.screen == .Authenticated
+    assert s_teacher.has_cap_create_token
+    assert_ui_actions_gate(w_teacher, s_teacher)
+    assert control_visible(w_teacher, KEY_TOKEN_CREATE)
+    assert !control_visible(w_teacher, KEY_ROLE_ASSIGN)
+    assert !control_visible(w_teacher, KEY_ROLE_REVOKE)
+
+    // Student WITHOUT api:createtoken
+    let (s_student, _, _) = build_fixture_state(.Student, false, 403u64, 1000i64)?
+    let w_student = ui.Scene.open<AuthUiMsg>(256u64, 960.0, 640.0)
+    let sh_student = ui.FakeShell {}
+    step_scene(mut w_student, s_student, mut sh_student)
+    activate_control(mut w_student, mut s_student, mut sh_student, KEY_LOGIN_SUBMIT)
+    assert s_student.screen == .Authenticated
+    assert !s_student.has_cap_create_token
+    assert_ui_actions_gate(w_student, s_student)
+    assert !control_visible(w_student, KEY_TOKEN_CREATE)
+    assert !control_visible(w_student, KEY_ROLE_ASSIGN)
+    assert !control_visible(w_student, KEY_ROLE_REVOKE)
+    assert control_visible(w_student, KEY_PROFILE_SAVE)
+    assert control_visible(w_student, KEY_PRIVACY_EXPORT)
+
+    // Guest: ZERO mutating controls even when Authenticated
+    let (s_guest, _, _) = build_fixture_state(.Guest, true, 404u64, 1000i64)?
+    let w_guest = ui.Scene.open<AuthUiMsg>(256u64, 960.0, 640.0)
+    let sh_guest = ui.FakeShell {}
+    step_scene(mut w_guest, s_guest, mut sh_guest)
+    activate_control(mut w_guest, mut s_guest, mut sh_guest, KEY_LOGIN_SUBMIT)
+    assert s_guest.screen == .Authenticated
+    assert_ui_actions_gate(w_guest, s_guest)
+    assert required_actions(.Authenticated, .Guest, true).is_empty()
+    for k in all_action_keys() {
+        assert !control_visible(w_guest, k)
+        assert !control_enabled(w_guest, k)
+    }
+    let _ = on(mut s_guest, .ProfileSave, ui.Cmds.new<AuthUiMsg>())
+    let _ = on(mut s_guest, .RoleAssign, ui.Cmds.new<AuthUiMsg>())
+    let _ = on(mut s_guest, .TokenCreate, ui.Cmds.new<AuthUiMsg>())
+    let _ = on(mut s_guest, .PrivacyDelete, ui.Cmds.new<AuthUiMsg>())
+    assert s_guest.profile_saved_count == 0u64
+    assert s_guest.role_changes_count == 0u64
+    assert s_guest.tokens_created_count == 0u64
+    assert s_guest.write_blocked_count == 4u64
+    }
+}
+
+test "w4 ui mid form session or role revocation triggers reauth and blocks writes" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+    let (s, actor_id, target_id) = build_fixture_state(.Admin, true, 405u64, 2000i64)?
+    let w = ui.Scene.open<AuthUiMsg>(256u64, 960.0, 640.0)
+    let sh = ui.FakeShell {}
+    step_scene(mut w, s, mut sh)
+
+    // Authenticate first
+    activate_control(mut w, mut s, mut sh, KEY_LOGIN_SUBMIT)
+    assert s.screen == .Authenticated
+    let first_sid = (s.session_id ?? "").clone()
+    assert s.auth.is_session_valid(first_sid, s.now)
+
+    // Simulate revocation mid-form
+    let _ = on(mut s, .SessionOrRoleRevokedMidForm, ui.Cmds.new<AuthUiMsg>())
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+
+    assert s.screen == .ReauthRequired
+    assert s.session_id.is_none()
+    assert s.sesskey.is_none()
+    assert !s.auth.is_session_valid(first_sid, s.now)
+    assert_ui_actions_gate(w, s)
+    assert control_visible(w, KEY_REAUTH_CONFIRM)
+    assert control_visible(w, KEY_LOGOUT)
+    assert !control_visible(w, KEY_PROFILE_SAVE)
+    assert !control_visible(w, KEY_ROLE_ASSIGN)
+
+    // Attempting ProfileSave and RoleAssign in ReauthRequired must be blocked with zero mutation
+    let _ = on(mut s, .ProfileSave, ui.Cmds.new<AuthUiMsg>())
+    let _ = on(mut s, .RoleAssign, ui.Cmds.new<AuthUiMsg>())
+    assert s.write_blocked_count == 2u64
+    assert s.profile_saved_count == 0u64
+    assert s.role_changes_count == 0u64
+    let u_before = s.users.require(actor_id)?
+    assert u_before.email == "actor@lms.org"
+    assert s.rbac.user_role_ids(target_id).is_empty()
+
+    // ReauthConfirm restores Authenticated with fresh session + sesskey
+    s.now = 2010i64
+    click_control(mut w, mut s, mut sh, KEY_REAUTH_CONFIRM)
+    assert s.screen == .Authenticated
+    assert s.session_id.is_some()
+    let second_sid = (s.session_id ?? "").clone()
+    assert second_sid != first_sid
+    assert_ui_actions_gate(w, s)
+
+    // Now ProfileSave succeeds and updates real UserStore
+    activate_control(mut w, mut s, mut sh, KEY_PROFILE_SAVE)
+    assert s.profile_saved_count == 1u64
+    let u_after = s.users.require(actor_id)?
+    assert u_after.email == "actor.updated@lms.org"
+    assert u_after.firstname == "ActorNew"
+
+    // External session revocation behind UI's back also blocks next write and transitions to ReauthRequired
+    s.auth.logout(second_sid)
+    s.set_pending_profile("should.not.save@lms.org", "Blocked", "Write")
+    let blocked_before = s.write_blocked_count
+    activate_control(mut w, mut s, mut sh, KEY_PROFILE_SAVE)
+    assert s.screen == .ReauthRequired
+    assert s.write_blocked_count == blocked_before + 1u64
+    assert s.profile_saved_count == 1u64
+    let u_still = s.users.require(actor_id)?
+    assert u_still.email == "actor.updated@lms.org"
+    }
+}
+
+test "w4 ui role denial for student teacher and csrf enforcement" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+    // Student and Teacher cannot see or execute role assign/revoke
+    let non_admins: Vec<lms.ui_model.Role> = [.Student, .Teacher]
+    let seed_idx: u64 = 410u64
+    for r in non_admins {
+        let (s, _, target_id) = build_fixture_state(r, true, seed_idx, 3000i64)?
+        seed_idx += 1u64
+        let w = ui.Scene.open<AuthUiMsg>(256u64, 960.0, 640.0)
+        let sh = ui.FakeShell {}
+        step_scene(mut w, s, mut sh)
+        activate_control(mut w, mut s, mut sh, KEY_LOGIN_SUBMIT)
+        assert s.screen == .Authenticated
+
+        assert !control_visible(w, KEY_ROLE_ASSIGN)
+        assert !control_enabled(w, KEY_ROLE_ASSIGN)
+        assert !control_visible(w, KEY_ROLE_REVOKE)
+        assert !control_enabled(w, KEY_ROLE_REVOKE)
+
+        // Scene Activate on hidden control does not mutate
+        activate_control(mut w, mut s, mut sh, KEY_ROLE_ASSIGN)
+        activate_control(mut w, mut s, mut sh, KEY_ROLE_REVOKE)
+        assert s.role_changes_count == 0u64
+
+        // Direct on() dispatch also denies fail-closed without mutating RbacStore
+        let _ = on(mut s, .RoleAssign, ui.Cmds.new<AuthUiMsg>())
+        let _ = on(mut s, .RoleRevoke, ui.Cmds.new<AuthUiMsg>())
+        assert s.role_changes_count == 0u64
+        assert s.write_blocked_count == 2u64
+        assert s.role_denied_count == 2u64
+        assert s.rbac.user_role_ids(target_id).is_empty()
+    }
+
+    // Admin can assign and revoke role, and CSRF header mismatch blocks write without mutation
+    let (s_adm, _, target_id) = build_fixture_state(.Admin, true, 415u64, 3000i64)?
+    let w_adm = ui.Scene.open<AuthUiMsg>(256u64, 960.0, 640.0)
+    let sh_adm = ui.FakeShell {}
+    step_scene(mut w_adm, s_adm, mut sh_adm)
+    activate_control(mut w_adm, mut s_adm, mut sh_adm, KEY_LOGIN_SUBMIT)
+
+    // Missing CSRF header blocks RoleAssign
+    let saved_csrf = s_adm.csrf_header.clone()
+    s_adm.csrf_header = .None
+    activate_control(mut w_adm, mut s_adm, mut sh_adm, KEY_ROLE_ASSIGN)
+    assert s_adm.role_changes_count == 0u64
+    assert s_adm.csrf_denied_count == 1u64
+    assert s_adm.write_blocked_count == 1u64
+    assert s_adm.rbac.user_role_ids(target_id).is_empty()
+
+    // Valid CSRF restores RoleAssign and RoleRevoke
+    s_adm.csrf_header = saved_csrf
+    activate_control(mut w_adm, mut s_adm, mut sh_adm, KEY_ROLE_ASSIGN)
+    assert s_adm.role_changes_count == 1u64
+    assert s_adm.rbac.user_role_ids(target_id).contains(ROLE_ID_TEACHER)
+
+    activate_control(mut w_adm, mut s_adm, mut sh_adm, KEY_ROLE_REVOKE)
+    assert s_adm.role_changes_count == 2u64
+    assert s_adm.rbac.user_role_ids(target_id).is_empty()
+    }
+}
+
+test "w4 ui tokens privacy export without secrets and privacy delete to logged out" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+    let (s, actor_id, _) = build_fixture_state(.Teacher, true, 420u64, 4000i64)?
+    let w = ui.Scene.open<AuthUiMsg>(256u64, 960.0, 640.0)
+    let sh = ui.FakeShell {}
+    step_scene(mut w, s, mut sh)
+    activate_control(mut w, mut s, mut sh, KEY_LOGIN_SUBMIT)
+    assert s.screen == .Authenticated
+
+    // Create and revoke API token via UI scene
+    activate_control(mut w, mut s, mut sh, KEY_TOKEN_CREATE)
+    assert s.tokens_created_count == 1u64
+    let tok1 = (s.active_token ?? "").clone()
+    assert tok1.starts_with("tok_")
+    let _ = s.tokens.validate_token(s.users, tok1, s.now)?
+
+    activate_control(mut w, mut s, mut sh, KEY_TOKEN_REVOKE)
+    assert s.tokens_revoked_count == 1u64
+    assert s.active_token.is_none()
+
+    // Create a second token so PrivacyDelete must revoke it too
+    activate_control(mut w, mut s, mut sh, KEY_TOKEN_CREATE)
+    assert s.tokens_created_count == 2u64
+    let tok2 = (s.active_token ?? "").clone()
+    assert !tok2.is_empty()
+
+    // PrivacyExport produces structured JSON with zero secrets
+    let active_sid = (s.session_id ?? "").clone()
+    let active_sk = (s.sesskey ?? "").clone()
+    click_control(mut w, mut s, mut sh, KEY_PRIVACY_EXPORT)
+    assert !s.last_export_json.is_empty()
+    assert s.last_export_json.contains("\"username\":\"actor\"")
+    assert s.last_export_json.contains("\"email\":\"actor@lms.org\"")
+    assert s.last_export_json.contains("\"policy_id\":\"gdpr_core\"")
+    assert !s.last_export_json.contains("password_hash")
+    assert !s.last_export_json.contains("argon2id")
+    assert !s.last_export_json.contains(active_sid)
+    assert !s.last_export_json.contains(active_sk)
+    assert !s.last_export_json.contains(tok2)
+
+    // PrivacyDelete anonymizes user, revokes sessions/tokens/consents, transitions to LoggedOut
+    activate_control(mut w, mut s, mut sh, KEY_PRIVACY_DELETE)
+    assert s.screen == .LoggedOut
+    assert s.session_id.is_none()
+    assert s.sesskey.is_none()
+    assert s.userid.is_none()
+    assert !s.auth.is_session_valid(active_sid, s.now)
+    assert s.tokens.active_token_count(actor_id, s.now) == 0u64
+    assert !s.privacy.has_active_consent(s.users, actor_id, "gdpr_core")
+    let deleted_user = s.users.require(actor_id)?
+    assert deleted_user.status == lms.auth.UserStatus.Deleted
+    assert deleted_user.email.is_empty()
+    assert_ui_actions_gate(w, s)
+    }
+}
+
+test "w4 ui key paths a11y metadata keyboard traversal and redraw stability" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+    let (s, _, _) = build_fixture_state(.Admin, true, 430u64, 5000i64)?
+    let w = ui.Scene.open<AuthUiMsg>(256u64, 960.0, 640.0)
+    let sh = ui.FakeShell {}
+    step_scene(mut w, s, mut sh)
+    activate_control(mut w, mut s, mut sh, KEY_LOGIN_SUBMIT)
+
+    // Check all canonical keys, key_path, reverse lookup, and a11y metadata
+    assert control_id(KEY_ROOT) != ui.Id.none()
+    assert control_key_from_id(control_id(KEY_ROOT)) == KEY_ROOT
+    assert control_key_path(KEY_ROOT) == KEY_ROOT
+    assert a11y_role_for(KEY_ROOT) == "region"
+    assert !a11y_name_for(KEY_ROOT).is_empty()
+
+    for key in all_action_keys() {
+        let id = control_id(key)
+        assert id != ui.Id.none()
+        assert control_key_from_id(id) == key
+        let kp = control_key_path(key)
+        assert kp.starts_with(KEY_ROOT)
+        assert kp.ends_with(key)
+        assert a11y_role_for(key) == "button"
+        assert !a11y_name_for(key).is_empty()
+    }
+    assert control_id("unknown_w4_key") == ui.Id.none()
+    assert control_key_from_id(ui.Id.none()) == ""
+    assert control_key_path("unknown_w4_key") == ""
+    assert a11y_role_for("unknown_w4_key") == ""
+    assert a11y_name_for("unknown_w4_key") == ""
+
+    // Keyboard Tab / Shift+Tab traversal in Authenticated Admin view
+    let no_mods = ui.Mods {}
+    let shift_mods = ui.Mods { shift: true }
+    w.input_with(mut s, .Focus { id: control_id(KEY_LOGOUT) }, draw, on)
+    step_scene(mut w, s, mut sh)
+    assert w.focused() == control_id(KEY_LOGOUT)
+    press_key(mut w, mut s, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(KEY_PROFILE_SAVE)
+    press_key(mut w, mut s, mut sh, .Tab, shift_mods)
+    assert w.focused() == control_id(KEY_LOGOUT)
+
+    // Redraw stability + AuthUiState.new & sync_capabilities (Prohibit hides token_create even for Admin)
+    let fresh = AuthUiState.new(.Guest, 431u64, 5000i64)
+    assert fresh.screen == .LoggedOut
+    assert !fresh.has_cap_create_token
+    fresh.sync_capabilities()
+    assert !fresh.has_cap_create_token
+
+    s.rbac.set_context_override(
+        lms.auth.SYSTEM_CONTEXT_ID,
+        ROLE_ID_ADMIN,
+        lms.auth.CAP_API_CREATE_TOKEN,
+        lms.auth.Permission.Prohibit,
+    )?
+    s.sync_capabilities()
+    assert !s.has_cap_create_token
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    assert !control_visible(w, KEY_TOKEN_CREATE)
+    assert !control_enabled(w, KEY_TOKEN_CREATE)
+    assert_ui_actions_gate(w, s)
+
+    // Warm 2 frames and verify identical redraw allocation deltas
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+
+    let presented_before = sh.presented
+    let a0 = std.perf.heap_allocs()
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    let a1 = std.perf.heap_allocs()
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    let a2 = std.perf.heap_allocs()
+    assert sh.presented == presented_before + 2u64
+    assert (a2 - a1) == (a1 - a0)
+    }
+}

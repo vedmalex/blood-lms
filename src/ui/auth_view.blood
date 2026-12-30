@@ -1,0 +1,910 @@
+namespace lms.ui.auth
+
+pub const KEY_ROOT: str = "wf_w4_root"
+pub const KEY_LOGIN_SUBMIT: str = "wf_w4_login_submit"
+pub const KEY_LOGOUT: str = "wf_w4_logout"
+pub const KEY_PROFILE_SAVE: str = "wf_w4_profile_save"
+pub const KEY_ROLE_ASSIGN: str = "wf_w4_role_assign"
+pub const KEY_ROLE_REVOKE: str = "wf_w4_role_revoke"
+pub const KEY_TOKEN_CREATE: str = "wf_w4_token_create"
+pub const KEY_TOKEN_REVOKE: str = "wf_w4_token_revoke"
+pub const KEY_PRIVACY_EXPORT: str = "wf_w4_privacy_export"
+pub const KEY_PRIVACY_DELETE: str = "wf_w4_privacy_delete"
+pub const KEY_REAUTH_CONFIRM: str = "wf_w4_reauth_confirm"
+
+@derive(Copy, Eq, Show)
+pub enum AuthScreenState {
+    LoggedOut,
+    Authenticated,
+    ReauthRequired,
+}
+
+@derive(Copy, Eq, Show)
+pub enum AuthUiMsg {
+    LoginSubmit,
+    Logout,
+    ProfileSave,
+    RoleAssign,
+    RoleRevoke,
+    TokenCreate,
+    TokenRevoke,
+    PrivacyExport,
+    PrivacyDelete,
+    ReauthConfirm,
+    SessionOrRoleRevokedMidForm,
+}
+
+pub struct AuthUiState {
+    pub screen: AuthScreenState,
+    pub role: lms.ui_model.Role,
+    pub session_id: Option<str>,
+    pub sesskey: Option<str>,
+    pub userid: Option<i64>,
+    pub has_cap_create_token: bool,
+    pub pending_email: str,
+    pub pending_firstname: str,
+    pub pending_lastname: str,
+    pub last_export_json: str,
+    pub last_error: str,
+    pub write_blocked_count: u64,
+    pub profile_saved_count: u64,
+    pub role_changes_count: u64,
+    pub tokens_created_count: u64,
+    pub tokens_revoked_count: u64,
+    pub focus_key: str,
+    pub role_denied_count: u64,
+    pub csrf_denied_count: u64,
+    pub now: i64,
+    pub session_ttl: i64,
+    pub token_ttl: i64,
+    pub pending_username: str,
+    pub pending_password: str,
+    pub csrf_header: Option<str>,
+    pub auth_kind: lms.auth.AuthKind,
+    pub context_id: i64,
+    pub target_userid: i64,
+    pub target_role_id: i64,
+    pub target_context_id: i64,
+    pub token_service_name: str,
+    pub active_token: Option<str>,
+    pub users: lms.auth.UserStore,
+    pub auth: lms.auth.AuthService,
+    pub rbac: lms.auth.RbacStore,
+    pub tokens: lms.auth.TokenService,
+    pub privacy: lms.auth.PrivacyStore,
+}
+
+pub fn screen_state_name(screen: AuthScreenState) -> str {
+    match screen {
+        .LoggedOut => "LoggedOut",
+        .Authenticated => "Authenticated",
+        .ReauthRequired => "ReauthRequired",
+    }
+}
+
+pub fn all_action_keys() -> Vec<str> {
+    [
+        KEY_LOGIN_SUBMIT,
+        KEY_LOGOUT,
+        KEY_PROFILE_SAVE,
+        KEY_ROLE_ASSIGN,
+        KEY_ROLE_REVOKE,
+        KEY_TOKEN_CREATE,
+        KEY_TOKEN_REVOKE,
+        KEY_PRIVACY_EXPORT,
+        KEY_PRIVACY_DELETE,
+        KEY_REAUTH_CONFIRM,
+    ]
+}
+
+pub fn AuthUiState.with_stores(
+    role: lms.ui_model.Role,
+    move users: lms.auth.UserStore,
+    move auth: lms.auth.AuthService,
+    move rbac: lms.auth.RbacStore,
+    move tokens: lms.auth.TokenService,
+    move privacy: lms.auth.PrivacyStore,
+    now: i64,
+) -> AuthUiState {
+    AuthUiState {
+        screen: .LoggedOut,
+        role,
+        session_id: .None,
+        sesskey: .None,
+        userid: .None,
+        has_cap_create_token: false,
+        pending_email: "",
+        pending_firstname: "",
+        pending_lastname: "",
+        last_export_json: "",
+        last_error: "",
+        write_blocked_count: 0u64,
+        profile_saved_count: 0u64,
+        role_changes_count: 0u64,
+        tokens_created_count: 0u64,
+        tokens_revoked_count: 0u64,
+        focus_key: KEY_LOGIN_SUBMIT,
+        role_denied_count: 0u64,
+        csrf_denied_count: 0u64,
+        now,
+        session_ttl: 3600i64,
+        token_ttl: 3600i64,
+        pending_username: "",
+        pending_password: "",
+        csrf_header: .None,
+        auth_kind: lms.auth.AuthKind.CookieSession,
+        context_id: lms.auth.SYSTEM_CONTEXT_ID,
+        target_userid: 0i64,
+        target_role_id: 0i64,
+        target_context_id: lms.auth.SYSTEM_CONTEXT_ID,
+        token_service_name: "moodle_mobile_app",
+        active_token: .None,
+        users,
+        auth,
+        rbac,
+        tokens,
+        privacy,
+    }
+}
+
+pub fn AuthUiState.new(role: lms.ui_model.Role, seed: u64, now: i64) -> AuthUiState {
+    AuthUiState.with_stores(
+        role,
+        lms.auth.UserStore.new(),
+        lms.auth.AuthService.new(seed),
+        lms.auth.RbacStore.new(),
+        lms.auth.TokenService.new(seed + 1u64),
+        lms.auth.PrivacyStore.new(),
+        now,
+    )
+}
+
+pub fn AuthUiState.set_credentials(mut s: AuthUiState, username: str, password: str) {
+    s.pending_username = username.clone()
+    s.pending_password = password.clone()
+}
+
+pub fn AuthUiState.set_pending_profile(
+    mut s: AuthUiState,
+    email: str,
+    firstname: str,
+    lastname: str,
+) {
+    s.pending_email = email.clone()
+    s.pending_firstname = firstname.clone()
+    s.pending_lastname = lastname.clone()
+}
+
+pub fn AuthUiState.sync_capabilities(mut s: AuthUiState) {
+    if s.screen != .Authenticated {
+        s.has_cap_create_token = false
+        return
+    }
+    match s.userid {
+        .Some(uid) => {
+            s.has_cap_create_token = s.rbac.has_capability(
+                s.users,
+                uid,
+                lms.auth.CAP_API_CREATE_TOKEN,
+                s.context_id,
+            )
+        }
+        .None => {
+            s.has_cap_create_token = false
+        }
+    }
+}
+
+pub fn action_allowed(
+    screen: AuthScreenState,
+    role: lms.ui_model.Role,
+    has_cap_create_token: bool,
+    action_key: str,
+) -> bool {
+    match screen {
+        .LoggedOut => action_key == KEY_LOGIN_SUBMIT,
+        .ReauthRequired => action_key == KEY_REAUTH_CONFIRM || action_key == KEY_LOGOUT,
+        .Authenticated => {
+            if role == .Guest {
+                return false
+            }
+            match action_key {
+                "wf_w4_logout"
+                | "wf_w4_profile_save"
+                | "wf_w4_token_revoke"
+                | "wf_w4_privacy_export"
+                | "wf_w4_privacy_delete" => true,
+                "wf_w4_role_assign" | "wf_w4_role_revoke" => role == .Admin,
+                "wf_w4_token_create" => has_cap_create_token,
+                _ => false,
+            }
+        }
+    }
+}
+
+pub fn required_actions(
+    screen: AuthScreenState,
+    role: lms.ui_model.Role,
+    has_cap_create_token: bool,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in all_action_keys() {
+        if action_allowed(screen, role, has_cap_create_token, k) {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+pub fn forbidden_actions(
+    screen: AuthScreenState,
+    role: lms.ui_model.Role,
+    has_cap_create_token: bool,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in all_action_keys() {
+        if !action_allowed(screen, role, has_cap_create_token, k) {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+pub fn control_id(action_key: str) -> ui.Id {
+    let root = ui.key(KEY_ROOT)
+    let scroll = root.child("auth_scroll")
+    match action_key {
+        "wf_w4_root" => root,
+        "wf_w4_login_submit" => scroll.child("session_bar").child(KEY_LOGIN_SUBMIT),
+        "wf_w4_reauth_confirm" => scroll.child("session_bar").child(KEY_REAUTH_CONFIRM),
+        "wf_w4_logout" => scroll.child("session_bar").child(KEY_LOGOUT),
+        "wf_w4_profile_save" => scroll.child("profile_section").child(KEY_PROFILE_SAVE),
+        "wf_w4_role_assign" => scroll.child("rbac_section").child(KEY_ROLE_ASSIGN),
+        "wf_w4_role_revoke" => scroll.child("rbac_section").child(KEY_ROLE_REVOKE),
+        "wf_w4_token_create" => scroll.child("token_section").child(KEY_TOKEN_CREATE),
+        "wf_w4_token_revoke" => scroll.child("token_section").child(KEY_TOKEN_REVOKE),
+        "wf_w4_privacy_export" => scroll.child("privacy_section").child(KEY_PRIVACY_EXPORT),
+        "wf_w4_privacy_delete" => scroll.child("privacy_section").child(KEY_PRIVACY_DELETE),
+        _ => ui.Id.none(),
+    }
+}
+
+pub fn control_key_path(action_key: str) -> str {
+    match action_key {
+        "wf_w4_root" => "wf_w4_root",
+        "wf_w4_login_submit" => "wf_w4_root/auth_scroll/session_bar/wf_w4_login_submit",
+        "wf_w4_reauth_confirm" => "wf_w4_root/auth_scroll/session_bar/wf_w4_reauth_confirm",
+        "wf_w4_logout" => "wf_w4_root/auth_scroll/session_bar/wf_w4_logout",
+        "wf_w4_profile_save" => "wf_w4_root/auth_scroll/profile_section/wf_w4_profile_save",
+        "wf_w4_role_assign" => "wf_w4_root/auth_scroll/rbac_section/wf_w4_role_assign",
+        "wf_w4_role_revoke" => "wf_w4_root/auth_scroll/rbac_section/wf_w4_role_revoke",
+        "wf_w4_token_create" => "wf_w4_root/auth_scroll/token_section/wf_w4_token_create",
+        "wf_w4_token_revoke" => "wf_w4_root/auth_scroll/token_section/wf_w4_token_revoke",
+        "wf_w4_privacy_export" => "wf_w4_root/auth_scroll/privacy_section/wf_w4_privacy_export",
+        "wf_w4_privacy_delete" => "wf_w4_root/auth_scroll/privacy_section/wf_w4_privacy_delete",
+        _ => "",
+    }
+}
+
+pub fn control_key_from_id(id: ui.Id) -> str {
+    if id == ui.Id.none() {
+        return ""
+    }
+    if control_id(KEY_ROOT) == id {
+        return KEY_ROOT
+    }
+    for k in all_action_keys() {
+        if control_id(k) == id {
+            return k.clone()
+        }
+    }
+    ""
+}
+
+pub fn a11y_role_for(action_key: str) -> str {
+    match action_key {
+        "wf_w4_root" => "region",
+        "wf_w4_login_submit"
+        | "wf_w4_logout"
+        | "wf_w4_profile_save"
+        | "wf_w4_role_assign"
+        | "wf_w4_role_revoke"
+        | "wf_w4_token_create"
+        | "wf_w4_token_revoke"
+        | "wf_w4_privacy_export"
+        | "wf_w4_privacy_delete"
+        | "wf_w4_reauth_confirm" => "button",
+        _ => "",
+    }
+}
+
+pub fn a11y_name_for(action_key: str) -> str {
+    match action_key {
+        "wf_w4_root" => "Authentication, roles, tokens and privacy",
+        "wf_w4_login_submit" => "Sign in",
+        "wf_w4_logout" => "Sign out",
+        "wf_w4_profile_save" => "Save profile",
+        "wf_w4_role_assign" => "Assign role",
+        "wf_w4_role_revoke" => "Revoke role",
+        "wf_w4_token_create" => "Create API token",
+        "wf_w4_token_revoke" => "Revoke API token",
+        "wf_w4_privacy_export" => "Export personal data",
+        "wf_w4_privacy_delete" => "Delete personal data",
+        "wf_w4_reauth_confirm" => "Confirm re-authentication",
+        _ => "",
+    }
+}
+
+pub fn control_visible(w: ui.Scene<AuthUiMsg>, action_key: str) -> bool {
+    let id = control_id(action_key)
+    if id == ui.Id.none() {
+        return false
+    }
+    w.rect_of(id).is_some()
+}
+
+pub fn control_enabled(w: ui.Scene<AuthUiMsg>, action_key: str) -> bool {
+    let id = control_id(action_key)
+    if id == ui.Id.none() {
+        return false
+    }
+    w.control(id).is_some()
+}
+
+priv fn auth_error_code(err: lms.auth.AuthError) -> str {
+    match err {
+        .UserNotFound => "user_not_found",
+        .UserAlreadyExists => "user_already_exists",
+        .UserSuspended => "user_suspended",
+        .UserDeleted => "user_deleted",
+        .InvalidCredentials => "invalid_credentials",
+        .BcryptVerifierUnavailable => "bcrypt_verifier_unavailable",
+        .InvalidPasswordHash => "invalid_password_hash",
+        .Argon2ParamsExceeded => "argon2_params_exceeded",
+        .CryptoFailed => "crypto_failed",
+        .SessionInvalid => "session_invalid",
+        .ResetTokenInvalid => "reset_token_invalid",
+        .ResetTokenExpired => "reset_token_expired",
+        .ResetTokenUsed => "reset_token_used",
+        .ContextNotFound => "context_not_found",
+        .ContextAlreadyExists => "context_already_exists",
+        .ContextCycleDetected => "context_cycle_detected",
+        .InvalidParentContext => "invalid_parent_context",
+        .RoleNotFound => "role_not_found",
+        .RoleAlreadyExists => "role_already_exists",
+        .CapabilityForbidden => "capability_forbidden",
+        .ServiceNotFound => "service_not_found",
+        .InvalidGetParam => "invalid_get_param",
+        .EndpointRemoved => "endpoint_removed",
+        .TokenNotFound => "token_not_found",
+        .TokenInvalid => "token_invalid",
+        .TokenExpired => "token_expired",
+        .TokenRevoked => "token_revoked",
+        .CsrfForbidden => "csrf_forbidden",
+        .ConsentNotFound => "consent_not_found",
+        .InvalidInput => "invalid_input",
+    }
+}
+
+priv fn default_focus_key(screen: AuthScreenState, role: lms.ui_model.Role) -> str {
+    match screen {
+        .LoggedOut => KEY_LOGIN_SUBMIT,
+        .ReauthRequired => KEY_REAUTH_CONFIRM,
+        .Authenticated => {
+            if role == .Guest {
+                KEY_ROOT
+            } else {
+                KEY_LOGOUT
+            }
+        }
+    }
+}
+
+priv fn transition_to_reauth(mut s: AuthUiState, reason: str) {
+    if s.session_id is .Some(sid) {
+        let sid_owned = sid.clone()
+        s.auth.logout(sid_owned)
+    }
+    s.screen = .ReauthRequired
+    s.session_id = .None
+    s.sesskey = .None
+    s.csrf_header = .None
+    s.has_cap_create_token = false
+    s.last_error = reason.clone()
+    s.focus_key = KEY_REAUTH_CONFIRM
+}
+
+priv fn clear_to_logged_out(mut s: AuthUiState) {
+    s.screen = .LoggedOut
+    s.session_id = .None
+    s.sesskey = .None
+    s.csrf_header = .None
+    s.userid = .None
+    s.has_cap_create_token = false
+    s.active_token = .None
+    s.pending_username = ""
+    s.pending_password = ""
+    s.pending_email = ""
+    s.pending_firstname = ""
+    s.pending_lastname = ""
+    s.last_export_json = ""
+    s.last_error = ""
+    s.focus_key = KEY_LOGIN_SUBMIT
+}
+
+priv fn guard_authenticated_action(
+    mut s: AuthUiState,
+    action_key: str,
+    method: lms.auth.HttpMethod,
+    require_csrf: bool,
+) -> Option<i64> {
+    if s.screen != .Authenticated {
+        s.write_blocked_count += 1u64
+        s.last_error = if s.screen == .ReauthRequired {
+            "reauth_required"
+        } else {
+            "unauthenticated"
+        }
+        return .None
+    }
+    if !action_allowed(s.screen, s.role, s.has_cap_create_token, action_key) {
+        s.write_blocked_count += 1u64
+        s.role_denied_count += 1u64
+        s.last_error = "role_forbidden"
+        return .None
+    }
+    let .Some(sid_ref) = s.session_id else {
+        s.write_blocked_count += 1u64
+        transition_to_reauth(mut s, "session_invalid")
+        return .None
+    }
+    let sid = sid_ref.clone()
+    let active_sess: Result<lms.auth.AuthSession, lms.auth.AuthError> = try {
+        s.auth.require_session(sid, s.now)?
+    }
+    let sess = match active_sess {
+        .Ok(v) => v,
+        .Err(err) => {
+            s.write_blocked_count += 1u64
+            transition_to_reauth(mut s, auth_error_code(err))
+            return .None
+        }
+    }
+    if require_csrf {
+        let expected_sk: Option<str> = .Some(sess.sesskey.clone())
+        let csrf_res: Result<(), lms.auth.AuthError> = try {
+            lms.auth.verify_csrf(s.auth_kind, method, s.csrf_header, expected_sk)?
+        }
+        match csrf_res {
+            .Ok(_) => {}
+            .Err(err) => {
+                s.write_blocked_count += 1u64
+                s.csrf_denied_count += 1u64
+                s.last_error = auth_error_code(err)
+                return .None
+            }
+        }
+    }
+    .Some(sess.session.userid)
+}
+
+priv fn attempt_authenticate(mut s: AuthUiState, target_fail_screen: AuthScreenState) -> bool needs { crypto.Crypto } {
+    let uname = s.pending_username.clone()
+    let pass = s.pending_password.clone()
+    let res: Result<lms.auth.AuthSession, lms.auth.AuthError> = try {
+        s.auth.login(s.users, uname, pass, s.now, s.session_ttl)?
+    }
+    match res {
+        .Ok(sess) => {
+            s.screen = .Authenticated
+            s.session_id = .Some(sess.session.id.clone())
+            s.sesskey = .Some(sess.sesskey.clone())
+            s.csrf_header = .Some(sess.sesskey.clone())
+            s.userid = .Some(sess.session.userid)
+            s.has_cap_create_token = s.rbac.has_capability(
+                s.users,
+                sess.session.userid,
+                lms.auth.CAP_API_CREATE_TOKEN,
+                s.context_id,
+            )
+            if s.pending_email.is_empty() && s.pending_firstname.is_empty() && s.pending_lastname.is_empty() {
+                if s.users.get(sess.session.userid) is .Some(u) {
+                    s.pending_email = u.email
+                    s.pending_firstname = u.firstname
+                    s.pending_lastname = u.lastname
+                }
+            }
+            s.last_error = ""
+            s.focus_key = default_focus_key(s.screen, s.role)
+            true
+        }
+        .Err(err) => {
+            s.screen = target_fail_screen
+            s.session_id = .None
+            s.sesskey = .None
+            s.csrf_header = .None
+            s.has_cap_create_token = false
+            s.last_error = auth_error_code(err)
+            s.focus_key = default_focus_key(target_fail_screen, s.role)
+            false
+        }
+    }
+}
+
+pub fn draw(s: AuthUiState, mut v: ui.View<AuthUiMsg>) {
+    let bg = ui.Color.srgb(248u8, 250u8, 252u8, 1.0)
+    let panel_bg = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let fg = ui.Color.srgb(15u8, 23u8, 42u8, 1.0)
+    let muted = ui.Color.srgb(71u8, 85u8, 105u8, 1.0)
+    let err_color = ui.Color.srgb(185u8, 28u8, 28u8, 1.0)
+    let border = ui.Color.srgb(203u8, 213u8, 225u8, 1.0)
+    let btn_bg = ui.Color.srgb(226u8, 232u8, 240u8, 1.0)
+    let btn_hover = ui.Color.srgb(203u8, 213u8, 225u8, 1.0)
+    let btn_pressed = ui.Color.srgb(148u8, 163u8, 184u8, 1.0)
+    let primary_bg = ui.Color.srgb(37u8, 99u8, 235u8, 1.0)
+    let primary_hover = ui.Color.srgb(29u8, 78u8, 216u8, 1.0)
+    let primary_pressed = ui.Color.srgb(30u8, 64u8, 175u8, 1.0)
+    let primary_fg = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+
+    let root_style = v.style(ui.Style {
+        pad: ui.Insets { left: 12.0, top: 12.0, right: 12.0, bottom: 12.0, specified: true },
+        bg: .Some(bg),
+        color: .Some(fg),
+    })
+    let section_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0, specified: true },
+        radius: 6.0,
+        border_w: 1.0,
+        bg: .Some(panel_bg),
+        border: .Some(border),
+        color: .Some(fg),
+    })
+    let text_style = v.style(ui.Style { color: .Some(fg) })
+    let muted_style = v.style(ui.Style { color: .Some(muted) })
+    let error_style = v.style(ui.Style { color: .Some(err_color) })
+    let btn_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true },
+        radius: 4.0,
+        border_w: 1.0,
+        bg: .Some(btn_bg),
+        hover_bg: .Some(btn_hover),
+        pressed_bg: .Some(btn_pressed),
+        border: .Some(border),
+        color: .Some(fg),
+    })
+    let primary_btn_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true },
+        radius: 4.0,
+        border_w: 1.0,
+        bg: .Some(primary_bg),
+        hover_bg: .Some(primary_hover),
+        pressed_bg: .Some(primary_pressed),
+        border: .Some(border),
+        color: .Some(primary_fg),
+    })
+
+    let can_login = action_allowed(s.screen, s.role, s.has_cap_create_token, KEY_LOGIN_SUBMIT)
+    let can_reauth = action_allowed(s.screen, s.role, s.has_cap_create_token, KEY_REAUTH_CONFIRM)
+    let can_logout = action_allowed(s.screen, s.role, s.has_cap_create_token, KEY_LOGOUT)
+    let can_profile = action_allowed(s.screen, s.role, s.has_cap_create_token, KEY_PROFILE_SAVE)
+    let can_role_assign = action_allowed(s.screen, s.role, s.has_cap_create_token, KEY_ROLE_ASSIGN)
+    let can_role_revoke = action_allowed(s.screen, s.role, s.has_cap_create_token, KEY_ROLE_REVOKE)
+    let can_token_create = action_allowed(s.screen, s.role, s.has_cap_create_token, KEY_TOKEN_CREATE)
+    let can_token_revoke = action_allowed(s.screen, s.role, s.has_cap_create_token, KEY_TOKEN_REVOKE)
+    let can_privacy_export = action_allowed(s.screen, s.role, s.has_cap_create_token, KEY_PRIVACY_EXPORT)
+    let can_privacy_delete = action_allowed(s.screen, s.role, s.has_cap_create_token, KEY_PRIVACY_DELETE)
+
+    v.col(KEY_ROOT, ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: root_style }) { mut v =>
+        v.describe_label(a11y_name_for(KEY_ROOT))
+
+        v.scroll("auth_scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+            v.col("status_section", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: section_style }) { mut v =>
+                v.text("auth_heading", "Auth State: ${screen_state_name(s.screen)}", text_style)
+                v.describe_heading()
+                v.describe_live_polite()
+
+                let uid_str = match s.userid {
+                    .Some(id) => "$id",
+                    .None => "none",
+                }
+                v.text(
+                    "auth_meta",
+                    "Role: ${lms.ui_model.role_name(s.role)} | User: $uid_str | Blocked: ${s.write_blocked_count}",
+                    muted_style,
+                )
+                if !s.last_error.is_empty() {
+                    v.text("auth_error", "Error: ${s.last_error}", error_style)
+                    v.describe_live_polite()
+                }
+            }
+
+            if can_login || can_reauth || can_logout {
+                v.row("session_bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: section_style }) { mut v =>
+                    if can_login {
+                        v.button_styled(KEY_LOGIN_SUBMIT, a11y_name_for(KEY_LOGIN_SUBMIT), primary_btn_style, .LoginSubmit)
+                    }
+                    if can_reauth {
+                        v.button_styled(KEY_REAUTH_CONFIRM, a11y_name_for(KEY_REAUTH_CONFIRM), primary_btn_style, .ReauthConfirm)
+                    }
+                    if can_logout {
+                        v.button_styled(KEY_LOGOUT, a11y_name_for(KEY_LOGOUT), btn_style, .Logout)
+                    }
+                }
+            }
+
+            if can_profile {
+                v.col("profile_section", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: section_style }) { mut v =>
+                    v.text(
+                        "profile_summary",
+                        "Profile: ${s.pending_firstname} ${s.pending_lastname} <${s.pending_email}> (saved: ${s.profile_saved_count})",
+                        muted_style,
+                    )
+                    v.button_styled(KEY_PROFILE_SAVE, a11y_name_for(KEY_PROFILE_SAVE), primary_btn_style, .ProfileSave)
+                }
+            }
+
+            if can_role_assign || can_role_revoke {
+                v.row("rbac_section", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: section_style }) { mut v =>
+                    if can_role_assign {
+                        v.button_styled(KEY_ROLE_ASSIGN, a11y_name_for(KEY_ROLE_ASSIGN), primary_btn_style, .RoleAssign)
+                    }
+                    if can_role_revoke {
+                        v.button_styled(KEY_ROLE_REVOKE, a11y_name_for(KEY_ROLE_REVOKE), btn_style, .RoleRevoke)
+                    }
+                    v.text("rbac_changes", "Role changes: ${s.role_changes_count}", muted_style)
+                }
+            }
+
+            if can_token_create || can_token_revoke {
+                v.row("token_section", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: section_style }) { mut v =>
+                    if can_token_create {
+                        v.button_styled(KEY_TOKEN_CREATE, a11y_name_for(KEY_TOKEN_CREATE), primary_btn_style, .TokenCreate)
+                    }
+                    if can_token_revoke {
+                        v.button_styled(KEY_TOKEN_REVOKE, a11y_name_for(KEY_TOKEN_REVOKE), btn_style, .TokenRevoke)
+                    }
+                    v.text(
+                        "token_counts",
+                        "Tokens created: ${s.tokens_created_count} | revoked: ${s.tokens_revoked_count}",
+                        muted_style,
+                    )
+                }
+            }
+
+            if can_privacy_export || can_privacy_delete {
+                v.row("privacy_section", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: section_style }) { mut v =>
+                    if can_privacy_export {
+                        v.button_styled(KEY_PRIVACY_EXPORT, a11y_name_for(KEY_PRIVACY_EXPORT), btn_style, .PrivacyExport)
+                    }
+                    if can_privacy_delete {
+                        v.button_styled(KEY_PRIVACY_DELETE, a11y_name_for(KEY_PRIVACY_DELETE), btn_style, .PrivacyDelete)
+                    }
+                }
+            }
+
+            if s.screen == .Authenticated && s.role == .Guest {
+                v.col("guest_readonly_section", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: section_style }) { mut v =>
+                    v.text(
+                        "guest_readonly_notice",
+                        "Guest session is read-only; no mutating actions are available.",
+                        muted_style,
+                    )
+                }
+            }
+        }
+    }
+}
+
+pub fn on(
+    mut s: AuthUiState,
+    move msg: AuthUiMsg,
+    move cmds: ui.Cmds<AuthUiMsg>,
+) -> ui.Cmds<AuthUiMsg> needs { crypto.Crypto } {
+    let prev_screen = s.screen
+    match msg {
+        .LoginSubmit => {
+            if s.screen != .LoggedOut {
+                s.write_blocked_count += 1u64
+                s.last_error = "already_authenticated"
+            } else {
+                let _ = attempt_authenticate(mut s, .LoggedOut)
+            }
+        }
+        .Logout => {
+            if !action_allowed(s.screen, s.role, s.has_cap_create_token, KEY_LOGOUT) {
+                s.write_blocked_count += 1u64
+                s.role_denied_count += 1u64
+                s.last_error = "role_forbidden"
+            } else {
+                if s.session_id is .Some(sid) {
+                    let sid_owned = sid.clone()
+                    s.auth.logout(sid_owned)
+                }
+                clear_to_logged_out(mut s)
+            }
+        }
+        .SessionOrRoleRevokedMidForm => {
+            if s.screen == .Authenticated {
+                transition_to_reauth(mut s, "reauth_required")
+            }
+        }
+        .ReauthConfirm => {
+            if s.screen != .ReauthRequired {
+                s.write_blocked_count += 1u64
+                s.last_error = "reauth_not_required"
+            } else {
+                let _ = attempt_authenticate(mut s, .ReauthRequired)
+            }
+        }
+        .ProfileSave => {
+            if guard_authenticated_action(mut s, KEY_PROFILE_SAVE, .Put, true) is .Some(uid) {
+                let patch = lms.auth.ProfilePatch {
+                    email: s.pending_email.clone(),
+                    firstname: s.pending_firstname.clone(),
+                    lastname: s.pending_lastname.clone(),
+                }
+                let res: Result<lms.auth.UserRecord, lms.auth.AuthError> = try {
+                    s.users.update_profile(uid, patch, s.now)?
+                }
+                match res {
+                    .Ok(_) => {
+                        s.profile_saved_count += 1u64
+                        s.last_error = ""
+                    }
+                    .Err(err) => {
+                        s.write_blocked_count += 1u64
+                        s.last_error = auth_error_code(err)
+                    }
+                }
+            }
+        }
+        .RoleAssign => {
+            if guard_authenticated_action(mut s, KEY_ROLE_ASSIGN, .Post, true) is .Some(uid) {
+                let res: Result<(), lms.auth.AuthError> = try {
+                    s.rbac.assign_role(s.target_userid, s.target_role_id, s.target_context_id)?
+                }
+                match res {
+                    .Ok(_) => {
+                        s.role_changes_count += 1u64
+                        s.has_cap_create_token = s.rbac.has_capability(
+                            s.users,
+                            uid,
+                            lms.auth.CAP_API_CREATE_TOKEN,
+                            s.context_id,
+                        )
+                        s.last_error = ""
+                    }
+                    .Err(err) => {
+                        s.write_blocked_count += 1u64
+                        s.last_error = auth_error_code(err)
+                    }
+                }
+            }
+        }
+        .RoleRevoke => {
+            if guard_authenticated_action(mut s, KEY_ROLE_REVOKE, .Delete, true) is .Some(uid) {
+                let removed = s.rbac.revoke_role(s.target_userid, s.target_role_id, s.target_context_id)
+                s.has_cap_create_token = s.rbac.has_capability(
+                    s.users,
+                    uid,
+                    lms.auth.CAP_API_CREATE_TOKEN,
+                    s.context_id,
+                )
+                if removed {
+                    s.role_changes_count += 1u64
+                    s.last_error = ""
+                } else {
+                    s.write_blocked_count += 1u64
+                    s.last_error = "role_not_assigned"
+                }
+            }
+        }
+        .TokenCreate => {
+            if guard_authenticated_action(mut s, KEY_TOKEN_CREATE, .Post, true) is .Some(uid) {
+                let svc = s.token_service_name.clone()
+                let res: Result<lms.auth.RestApiToken, lms.auth.AuthError> = try {
+                    s.tokens.create_token(s.users, s.rbac, uid, svc, s.context_id, s.now, s.token_ttl)?
+                }
+                match res {
+                    .Ok(tok) => {
+                        s.active_token = .Some(tok.token)
+                        s.tokens_created_count += 1u64
+                        s.last_error = ""
+                    }
+                    .Err(err) => {
+                        s.write_blocked_count += 1u64
+                        s.last_error = auth_error_code(err)
+                    }
+                }
+                s.has_cap_create_token = s.rbac.has_capability(
+                    s.users,
+                    uid,
+                    lms.auth.CAP_API_CREATE_TOKEN,
+                    s.context_id,
+                )
+            }
+        }
+        .TokenRevoke => {
+            if guard_authenticated_action(mut s, KEY_TOKEN_REVOKE, .Delete, true) is .Some(uid) {
+                let tok_to_revoke: Option<str> = match s.active_token {
+                    .Some(t) => .Some(t.clone()),
+                    .None => {
+                        let list = s.tokens.user_token_list(uid)
+                        let found: Option<str> = .None
+                        for rec in list {
+                            if !rec.revoked {
+                                found = .Some(rec.token.clone())
+                            }
+                        }
+                        found
+                    }
+                }
+                match tok_to_revoke {
+                    .Some(tok) => {
+                        if s.tokens.revoke_token(tok) {
+                            s.tokens_revoked_count += 1u64
+                            s.active_token = .None
+                            s.last_error = ""
+                        } else {
+                            s.write_blocked_count += 1u64
+                            s.last_error = "token_not_found"
+                        }
+                    }
+                    .None => {
+                        s.write_blocked_count += 1u64
+                        s.last_error = "token_not_found"
+                    }
+                }
+            }
+        }
+        .PrivacyExport => {
+            if guard_authenticated_action(mut s, KEY_PRIVACY_EXPORT, .Get, false) is .Some(uid) {
+                let res: Result<str, lms.auth.AuthError> = try {
+                    lms.auth.export_user_data(s.users, s.rbac, s.privacy, uid, s.now)?
+                }
+                match res {
+                    .Ok(json) => {
+                        s.last_export_json = json
+                        s.last_error = ""
+                    }
+                    .Err(err) => {
+                        s.last_error = auth_error_code(err)
+                    }
+                }
+            }
+        }
+        .PrivacyDelete => {
+            if guard_authenticated_action(mut s, KEY_PRIVACY_DELETE, .Delete, true) is .Some(uid) {
+                let res: Result<lms.auth.PrivacyDeleteSummary, lms.auth.AuthError> = try {
+                    lms.auth.delete_user_data(
+                        mut s.users,
+                        mut s.auth,
+                        mut s.rbac,
+                        mut s.tokens,
+                        mut s.privacy,
+                        uid,
+                        s.now,
+                    )?
+                }
+                match res {
+                    .Ok(summary) => {
+                        s.tokens_revoked_count += summary.tokens_revoked
+                        clear_to_logged_out(mut s)
+                    }
+                    .Err(err) => {
+                        s.write_blocked_count += 1u64
+                        s.last_error = auth_error_code(err)
+                    }
+                }
+            }
+        }
+    }
+
+    if s.screen != prev_screen {
+        let target = control_id(s.focus_key)
+        if target != ui.Id.none() {
+            cmds.focus(target)
+        }
+    }
+    cmds
+}

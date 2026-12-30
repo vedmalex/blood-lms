@@ -1,0 +1,375 @@
+namespace lms.auth
+
+@derive(Copy, Eq, Show)
+pub enum UserStatus {
+    Active,
+    Suspended,
+    Deleted,
+}
+
+@derive(Eq, Show)
+pub struct UserRecord {
+    pub id: i64,
+    pub username: str,
+    pub email: str,
+    pub firstname: str,
+    pub lastname: str,
+    pub status: UserStatus,
+    pub password_hash: str,
+    pub auth_plugin: str,
+    pub timecreated: i64,
+    pub timemodified: i64,
+}
+
+@derive(Eq, Show)
+pub struct NewUser {
+    pub username: str,
+    pub email: str,
+    pub firstname: str,
+    pub lastname: str,
+    pub password_hash: str,
+    pub auth_plugin: str,
+}
+
+@derive(Eq, Show)
+pub struct ProfilePatch {
+    pub email: str,
+    pub firstname: str,
+    pub lastname: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum BulkOp {
+    Suspend,
+    Activate,
+    Delete,
+}
+
+@derive(Copy, Eq, Show)
+pub struct BulkSummary {
+    pub applied: u64,
+    pub skipped_deleted: u64,
+    pub failed: u64,
+}
+
+pub struct UserStore {
+    priv users: Map<i64, UserRecord>,
+    priv username_index: Map<str, i64>,
+    priv next_id: i64,
+}
+
+priv fn is_valid_user_email(email: str) -> bool {
+    let em = email.trim()
+    if em.is_empty() || has_control_char(em) || em.contains(" ") || em.contains("..") {
+        return false
+    }
+    let at_pos: u64 = em.find("@") catch {
+        NotFound => return false
+    }
+    if at_pos == 0u64 {
+        return false
+    }
+    let dom_start = at_pos + 1u64
+    if dom_start >= em.len() {
+        return false
+    }
+    let has_second_at: bool = try {
+        let _ = em.find_from("@", dom_start)?
+        true
+    } catch {
+        NotFound => false
+    }
+    if has_second_at {
+        return false
+    }
+    let dot_pos: u64 = em.find_from(".", dom_start) catch {
+        NotFound => return false
+    }
+    if dot_pos <= dom_start {
+        return false
+    }
+    em.byte(em.len() - 1u64) != 46u8
+}
+
+priv fn is_valid_username(username: str) -> bool {
+    let u = username.trim()
+    if u.is_empty() || has_control_char(u) || u.contains(" ") {
+        return false
+    }
+    true
+}
+
+pub fn UserStore.new(start_id: i64 = 1i64) -> UserStore {
+    let init_id = if start_id > 0i64 { start_id } else { 1i64 }
+    UserStore {
+        users: Map.new(),
+        username_index: Map.new(),
+        next_id: init_id,
+    }
+}
+
+pub fn UserStore.create_user(
+    mut store: UserStore,
+    input: NewUser,
+    now: i64,
+) -> UserRecord fails { AuthError } {
+    if !is_valid_username(input.username) || !is_valid_user_email(input.email) {
+        fail AuthError.InvalidInput
+    }
+    if has_control_char(input.firstname) ||
+        has_control_char(input.lastname) ||
+        has_control_char(input.password_hash) {
+        fail AuthError.InvalidInput
+    }
+    let plugin_trimmed = input.auth_plugin.trim()
+    if plugin_trimmed.is_empty() || has_control_char(plugin_trimmed) {
+        fail AuthError.InvalidInput
+    }
+    let uname_trimmed = input.username.trim()
+    let norm = std.text.ascii_lower_str(uname_trimmed)
+    if store.username_index.contains(norm) {
+        fail AuthError.UserAlreadyExists
+    }
+    let id = store.next_id
+    store.next_id = saturating_add_i64(store.next_id, 1i64)
+    let rec = UserRecord {
+        id,
+        username: uname_trimmed,
+        email: input.email.trim(),
+        firstname: input.firstname.trim(),
+        lastname: input.lastname.trim(),
+        status: UserStatus.Active,
+        password_hash: input.password_hash.clone(),
+        auth_plugin: plugin_trimmed,
+        timecreated: now,
+        timemodified: now,
+    }
+    store.users.insert(id, rec.clone())
+    store.username_index.insert(move norm, id)
+    rec
+}
+
+pub fn UserStore.get(store: UserStore, userid: i64) -> Option<UserRecord> {
+    store.users.lookup(userid)
+}
+
+pub fn UserStore.require(store: UserStore, userid: i64) -> UserRecord fails { AuthError } {
+    let .Some(u) = store.users.lookup(userid) else {
+        fail AuthError.UserNotFound
+    }
+    u
+}
+
+pub fn UserStore.find_by_username(store: UserStore, username: str) -> Option<UserRecord> {
+    let norm = std.text.ascii_lower_str(username.trim())
+    let .Some(uid) = store.username_index.lookup(norm) else {
+        return .None
+    }
+    store.users.lookup(uid)
+}
+
+pub fn UserStore.is_active(store: UserStore, userid: i64) -> bool {
+    match store.users.lookup(userid) {
+        .Some(u) => u.status == UserStatus.Active,
+        .None => false,
+    }
+}
+
+pub fn UserStore.update_profile(
+    mut store: UserStore,
+    userid: i64,
+    patch: ProfilePatch,
+    now: i64,
+) -> UserRecord fails { AuthError } {
+    let .Some(existing) = store.users.lookup(userid) else {
+        fail AuthError.UserNotFound
+    }
+    if existing.status == UserStatus.Deleted {
+        fail AuthError.UserDeleted
+    }
+    if !is_valid_user_email(patch.email) ||
+        has_control_char(patch.firstname) ||
+        has_control_char(patch.lastname) {
+        fail AuthError.InvalidInput
+    }
+    let updated = UserRecord {
+        id: existing.id,
+        username: existing.username,
+        email: patch.email.trim(),
+        firstname: patch.firstname.trim(),
+        lastname: patch.lastname.trim(),
+        status: existing.status,
+        password_hash: existing.password_hash,
+        auth_plugin: existing.auth_plugin,
+        timecreated: existing.timecreated,
+        timemodified: now,
+    }
+    store.users.insert(userid, updated.clone())
+    updated
+}
+
+pub fn UserStore.set_password_hash(
+    mut store: UserStore,
+    userid: i64,
+    new_hash: str,
+    now: i64,
+) -> UserRecord fails { AuthError } {
+    let .Some(existing) = store.users.lookup(userid) else {
+        fail AuthError.UserNotFound
+    }
+    if existing.status == UserStatus.Deleted {
+        fail AuthError.UserDeleted
+    }
+    if new_hash.is_empty() || has_control_char(new_hash) {
+        fail AuthError.InvalidInput
+    }
+    let updated = UserRecord {
+        id: existing.id,
+        username: existing.username,
+        email: existing.email,
+        firstname: existing.firstname,
+        lastname: existing.lastname,
+        status: existing.status,
+        password_hash: new_hash.clone(),
+        auth_plugin: existing.auth_plugin,
+        timecreated: existing.timecreated,
+        timemodified: now,
+    }
+    store.users.insert(userid, updated.clone())
+    updated
+}
+
+pub fn UserStore.set_status(
+    mut store: UserStore,
+    userid: i64,
+    status: UserStatus,
+    now: i64,
+) -> UserRecord fails { AuthError } {
+    let .Some(existing) = store.users.lookup(userid) else {
+        fail AuthError.UserNotFound
+    }
+    if existing.status == UserStatus.Deleted {
+        fail AuthError.UserDeleted
+    }
+    if existing.status == status {
+        return existing
+    }
+    let updated = UserRecord {
+        id: existing.id,
+        username: existing.username,
+        email: existing.email,
+        firstname: existing.firstname,
+        lastname: existing.lastname,
+        status,
+        password_hash: existing.password_hash,
+        auth_plugin: existing.auth_plugin,
+        timecreated: existing.timecreated,
+        timemodified: now,
+    }
+    store.users.insert(userid, updated.clone())
+    updated
+}
+
+pub fn UserStore.anonymize_and_delete(
+    mut store: UserStore,
+    userid: i64,
+    now: i64,
+) -> UserRecord fails { AuthError } {
+    let .Some(existing) = store.users.lookup(userid) else {
+        fail AuthError.UserNotFound
+    }
+    let anon_name = "deleted_$userid"
+    let already_anon = existing.status == UserStatus.Deleted &&
+        existing.username == anon_name &&
+        existing.email.is_empty() &&
+        existing.firstname.is_empty() &&
+        existing.lastname.is_empty() &&
+        existing.password_hash.is_empty()
+    if already_anon {
+        return existing
+    }
+    let old_norm = std.text.ascii_lower_str(existing.username)
+    let _ = store.username_index.remove(old_norm)
+    let erased = UserRecord {
+        id: existing.id,
+        username: anon_name,
+        email: "",
+        firstname: "",
+        lastname: "",
+        status: UserStatus.Deleted,
+        password_hash: "",
+        auth_plugin: existing.auth_plugin,
+        timecreated: existing.timecreated,
+        timemodified: now,
+    }
+    store.users.insert(userid, erased.clone())
+    erased
+}
+
+pub fn UserStore.bulk_apply(
+    mut store: UserStore,
+    userids: [i64],
+    op: BulkOp,
+    now: i64,
+) -> BulkSummary {
+    let applied: u64 = 0u64
+    let skipped_deleted: u64 = 0u64
+    let failed: u64 = 0u64
+
+    let target = match op {
+        BulkOp.Suspend => UserStatus.Suspended,
+        BulkOp.Activate => UserStatus.Active,
+        BulkOp.Delete => UserStatus.Deleted,
+    }
+
+    for i in 0u64..userids.len {
+        let uid = userids[i]
+        match store.users.lookup(uid) {
+            .None => {
+                failed += 1u64
+            }
+            .Some(existing) => {
+                if existing.status == UserStatus.Deleted {
+                    skipped_deleted += 1u64
+                } else if existing.status != target {
+                    let updated = UserRecord {
+                        id: existing.id,
+                        username: existing.username,
+                        email: existing.email,
+                        firstname: existing.firstname,
+                        lastname: existing.lastname,
+                        status: target,
+                        password_hash: existing.password_hash,
+                        auth_plugin: existing.auth_plugin,
+                        timecreated: existing.timecreated,
+                        timemodified: now,
+                    }
+                    store.users.insert(uid, move updated)
+                    applied += 1u64
+                }
+            }
+        }
+    }
+
+    BulkSummary {
+        applied,
+        skipped_deleted,
+        failed,
+    }
+}
+
+pub fn UserStore.list_users(store: UserStore) -> Vec<UserRecord> {
+    let keys = store.users.keys_view().to_vec()
+    keys.sort()
+    let out: Vec<UserRecord> = []
+    for uid in keys {
+        if store.users.lookup(uid) is .Some(u) {
+            out.push(move u)
+        }
+    }
+    out
+}
+
+pub fn UserStore.count(store: UserStore) -> u64 {
+    store.users.len()
+}

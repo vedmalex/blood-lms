@@ -1,0 +1,443 @@
+namespace lms.auth
+
+@derive(Copy, Eq, Show)
+pub struct Argon2Config {
+    pub mem_kib: u32,
+    pub iterations: u32,
+    pub parallelism: u32,
+    pub tag_len: u64,
+}
+
+pub fn Argon2Config.rfc9106() -> Argon2Config {
+    Argon2Config {
+        mem_kib: ARGON2_RFC9106_MEM_KIB,
+        iterations: ARGON2_RFC9106_ITERATIONS,
+        parallelism: ARGON2_RFC9106_PARALLELISM,
+        tag_len: 32u64,
+    }
+}
+
+pub fn Argon2Config.dst_fast() -> Argon2Config {
+    Argon2Config {
+        mem_kib: ARGON2_DST_MEM_KIB,
+        iterations: ARGON2_DST_ITERATIONS,
+        parallelism: ARGON2_DST_PARALLELISM,
+        tag_len: 32u64,
+    }
+}
+
+@derive(Eq, Show)
+pub struct AuthSession {
+    pub session: lms.core.Session,
+    pub sesskey: str,
+}
+
+@derive(Eq, Show)
+pub struct ResetTokenRecord {
+    pub token: str,
+    pub userid: i64,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub used: bool,
+}
+
+pub struct AuthService {
+    priv sessions: lms.core.SessionContract,
+    priv sesskeys: Map<str, str>,
+    priv user_sessions: Map<i64, Vec<str>>,
+    priv reset_tokens: Map<str, ResetTokenRecord>,
+    priv user_reset_tokens: Map<i64, Vec<str>>,
+    priv token_gen: TokenGen,
+}
+
+pub fn AuthService.new(seed: u64) -> AuthService {
+    AuthService {
+        sessions: lms.core.SessionContract.new(),
+        sesskeys: Map.new(),
+        user_sessions: Map.new(),
+        reset_tokens: Map.new(),
+        user_reset_tokens: Map.new(),
+        token_gen: TokenGen.new(seed),
+    }
+}
+
+pub fn validate_argon2_config(cfg: Argon2Config) fails { AuthError } {
+    if cfg.mem_kib > ARGON2_MAX_MEM_KIB ||
+        cfg.iterations > ARGON2_MAX_ITERATIONS ||
+        cfg.parallelism > ARGON2_MAX_PARALLELISM ||
+        cfg.tag_len > ARGON2_MAX_TAG_LEN_BYTES {
+        fail AuthError.Argon2ParamsExceeded
+    }
+    if cfg.iterations < std.crypto.ARGON2_MIN_ITERATIONS ||
+        cfg.parallelism < std.crypto.ARGON2_MIN_PARALLELISM ||
+        cfg.tag_len < std.crypto.ARGON2_MIN_TAG_LEN {
+        fail AuthError.InvalidPasswordHash
+    }
+    if cfg.mem_kib < 8u32 * cfg.parallelism {
+        fail AuthError.InvalidPasswordHash
+    }
+}
+
+priv fn is_bcrypt_b64_byte(b: u8) -> bool {
+    (b == 46u8) ||
+        (b == 47u8) ||
+        (b >= 48u8 && b <= 57u8) ||
+        (b >= 65u8 && b <= 90u8) ||
+        (b >= 97u8 && b <= 122u8)
+}
+
+pub fn is_valid_bcrypt_format(encoded: str) -> bool {
+    if encoded.len() != 60u64 {
+        return false
+    }
+    // Must start with "$2y$" or "$2a$".
+    if encoded.byte(0u64) != 36u8 || encoded.byte(1u64) != 50u8 || encoded.byte(3u64) != 36u8 {
+        return false
+    }
+    let ver = encoded.byte(2u64)
+    if ver != 121u8 && ver != 97u8 {
+        return false
+    }
+    let d0 = encoded.byte(4u64)
+    let d1 = encoded.byte(5u64)
+    if d0 < 48u8 || d0 > 57u8 || d1 < 48u8 || d1 > 57u8 {
+        return false
+    }
+    let cost = (d0 - 48u8).to_u64() * 10u64 + (d1 - 48u8).to_u64()
+    if cost < 4u64 || cost > 31u64 {
+        return false
+    }
+    if encoded.byte(6u64) != 36u8 {
+        return false
+    }
+    for i in 7u64..60u64 {
+        if !is_bcrypt_b64_byte(encoded.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_phc_u32_param(part: str, prefix: str, max_cap: u32) -> u32 fails { AuthError } {
+    if !part.starts_with(prefix) {
+        fail AuthError.InvalidPasswordHash
+    }
+    let raw = part[prefix.len()..part.len()]
+    if raw.is_empty() {
+        fail AuthError.InvalidPasswordHash
+    }
+    let acc: u64 = 0u64
+    let max_u64 = max_cap.to_u64()
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b < 48u8 || b > 57u8 {
+            fail AuthError.InvalidPasswordHash
+        }
+        let digit = (b - 48u8).to_u64()
+        if acc > max_u64 {
+            fail AuthError.Argon2ParamsExceeded
+        }
+        acc = acc * 10u64 + digit
+        if acc > max_u64 {
+            fail AuthError.Argon2ParamsExceeded
+        }
+    }
+    acc.to_u32()
+}
+
+pub fn hash_password_argon2id(
+    password: str,
+    salt: [u8],
+    cfg: Argon2Config,
+) -> str needs { crypto.Crypto } fails { AuthError } {
+    validate_argon2_config(cfg)?
+    if salt.len < std.crypto.ARGON2_MIN_SALT_LEN || salt.len > ARGON2_MAX_SALT_LEN_BYTES {
+        fail AuthError.InvalidInput
+    }
+    let params = crypto.argon2.Params {
+        mem_kib: cfg.mem_kib,
+        iterations: cfg.iterations,
+        parallelism: cfg.parallelism,
+        variant: crypto.argon2.Variant.Argon2id,
+    }
+    let pw_bytes = std.bytes.of_str(password)
+    let digest = crypto.argon2.hash(pw_bytes.view_of(), salt, params, cfg.tag_len) catch {
+        _ => fail AuthError.CryptoFailed
+    }
+    let salt_b64 = std.enc.base64_str(salt, std.enc.Base64.StandardNoPad)
+    let hash_b64 = std.enc.base64_str(digest.view_of(), std.enc.Base64.StandardNoPad)
+    "$$argon2id$$v=19$$m=${cfg.mem_kib},t=${cfg.iterations},p=${cfg.parallelism}$$${salt_b64}$$${hash_b64}"
+}
+
+pub fn hash_password_with_gen(
+    password: str,
+    mut gen: TokenGen,
+    cfg: Argon2Config,
+) -> str needs { crypto.Crypto } fails { AuthError } {
+    let salt = gen.next_salt()
+    hash_password_argon2id(password, salt.view_of(), cfg)?
+}
+
+pub fn verify_password(
+    password: str,
+    encoded_hash: str,
+) -> bool needs { crypto.Crypto } fails { AuthError } {
+    if encoded_hash.starts_with(r"$2y$") || encoded_hash.starts_with(r"$2a$") {
+        if is_valid_bcrypt_format(encoded_hash) {
+            fail AuthError.BcryptVerifierUnavailable
+        }
+        fail AuthError.InvalidPasswordHash
+    }
+    if !encoded_hash.starts_with(r"$argon2id$") {
+        fail AuthError.InvalidPasswordHash
+    }
+    let parts = encoded_hash.split("$")
+    if parts.len() != 6u64 {
+        fail AuthError.InvalidPasswordHash
+    }
+    if !parts[0u64].is_empty() || parts[1u64] != "argon2id" || parts[2u64] != "v=19" {
+        fail AuthError.InvalidPasswordHash
+    }
+    let param_parts = parts[3u64].split(",")
+    if param_parts.len() != 3u64 {
+        fail AuthError.InvalidPasswordHash
+    }
+    let mem_kib = parse_phc_u32_param(param_parts[0u64], "m=", ARGON2_MAX_MEM_KIB)?
+    let iterations = parse_phc_u32_param(param_parts[1u64], "t=", ARGON2_MAX_ITERATIONS)?
+    let parallelism = parse_phc_u32_param(param_parts[2u64], "p=", ARGON2_MAX_PARALLELISM)?
+
+    if parts[4u64].len() > 128u64 || parts[5u64].len() > 128u64 {
+        fail AuthError.Argon2ParamsExceeded
+    }
+    let salt_raw = std.bytes.of_str(parts[4u64])
+    let tag_raw = std.bytes.of_str(parts[5u64])
+    let salt = std.enc.base64_decode_vec_with(
+        salt_raw.view_of(),
+        std.enc.Base64.StandardNoPad,
+        std.enc.Base64Mode.Strict,
+    ) catch {
+        _ => fail AuthError.InvalidPasswordHash
+    }
+    let expected_tag = std.enc.base64_decode_vec_with(
+        tag_raw.view_of(),
+        std.enc.Base64.StandardNoPad,
+        std.enc.Base64Mode.Strict,
+    ) catch {
+        _ => fail AuthError.InvalidPasswordHash
+    }
+    if salt.len() < std.crypto.ARGON2_MIN_SALT_LEN || salt.len() > ARGON2_MAX_SALT_LEN_BYTES {
+        fail AuthError.InvalidPasswordHash
+    }
+    let cfg = Argon2Config {
+        mem_kib,
+        iterations,
+        parallelism,
+        tag_len: expected_tag.len(),
+    }
+    validate_argon2_config(cfg)?
+
+    let params = crypto.argon2.Params {
+        mem_kib,
+        iterations,
+        parallelism,
+        variant: crypto.argon2.Variant.Argon2id,
+    }
+    let pw_bytes = std.bytes.of_str(password)
+    let derived = crypto.argon2.hash(pw_bytes.view_of(), salt.view_of(), params, expected_tag.len()) catch {
+        _ => fail AuthError.CryptoFailed
+    }
+    std.crypto.ct_eq(derived.view_of(), expected_tag.view_of())
+}
+
+pub fn AuthService.login(
+    mut svc: AuthService,
+    users: UserStore,
+    username: str,
+    password: str,
+    now: i64,
+    ttl: i64,
+) -> AuthSession needs { crypto.Crypto } fails { AuthError } {
+    let .Some(u) = users.find_by_username(username) else {
+        fail AuthError.InvalidCredentials
+    }
+    if u.status == UserStatus.Deleted {
+        fail AuthError.UserDeleted
+    }
+    if u.status == UserStatus.Suspended {
+        fail AuthError.UserSuspended
+    }
+    let verified = verify_password(password, u.password_hash)?
+    if !verified {
+        fail AuthError.InvalidCredentials
+    }
+    if ttl <= 0i64 {
+        fail AuthError.InvalidInput
+    }
+    let session = svc.sessions.create(u.id, now, ttl)
+    let sesskey = svc.token_gen.next_hex("sk_", 16u64)
+    svc.sesskeys.insert(session.id.clone(), sesskey.clone())
+
+    let list = svc.user_sessions.lookup(u.id) ?? []
+    list.push(session.id.clone())
+    svc.user_sessions.insert(u.id, move list)
+
+    AuthSession {
+        session,
+        sesskey,
+    }
+}
+
+pub fn AuthService.logout(mut svc: AuthService, session_id: str) {
+    svc.sessions.revoke(session_id)
+    let _ = svc.sesskeys.remove(session_id)
+}
+
+pub fn AuthService.is_session_valid(svc: AuthService, session_id: str, now: i64) -> bool {
+    svc.sessions.is_valid(session_id, now) && svc.sesskeys.contains(session_id)
+}
+
+pub fn AuthService.require_session(
+    svc: AuthService,
+    session_id: str,
+    now: i64,
+) -> AuthSession fails { AuthError } {
+    let session = svc.sessions.require_valid(session_id, now) catch {
+        _ => fail AuthError.SessionInvalid
+    }
+    let .Some(sesskey) = svc.sesskeys.lookup(session_id) else {
+        fail AuthError.SessionInvalid
+    }
+    AuthSession {
+        session,
+        sesskey,
+    }
+}
+
+pub fn AuthService.get_sesskey(svc: AuthService, session_id: str, now: i64) -> Option<str> {
+    if !svc.is_session_valid(session_id, now) {
+        return .None
+    }
+    svc.sesskeys.lookup(session_id)
+}
+
+pub fn AuthService.revoke_all_user_sessions(mut svc: AuthService, userid: i64) -> u64 {
+    let .Some(sids) = svc.user_sessions.lookup(userid) else {
+        return 0u64
+    }
+    let revoked: u64 = 0u64
+    for sid in sids {
+        if svc.sesskeys.contains(sid) {
+            revoked += 1u64
+        }
+        svc.sessions.revoke(sid)
+        let _ = svc.sesskeys.remove(sid)
+    }
+    revoked
+}
+
+pub fn AuthService.active_session_count(svc: AuthService, userid: i64, now: i64) -> u64 {
+    let .Some(sids) = svc.user_sessions.lookup(userid) else {
+        return 0u64
+    }
+    let count: u64 = 0u64
+    for sid in sids {
+        if svc.is_session_valid(sid, now) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+pub fn AuthService.request_reset(
+    mut svc: AuthService,
+    users: UserStore,
+    userid: i64,
+    now: i64,
+    ttl: i64,
+) -> ResetTokenRecord fails { AuthError } {
+    let .Some(u) = users.get(userid) else {
+        fail AuthError.UserNotFound
+    }
+    if u.status == UserStatus.Deleted {
+        fail AuthError.UserDeleted
+    }
+    if u.status == UserStatus.Suspended {
+        fail AuthError.UserSuspended
+    }
+    if ttl <= 0i64 {
+        fail AuthError.InvalidInput
+    }
+    let token = svc.token_gen.next_hex("rst_", 16u64)
+    let rec = ResetTokenRecord {
+        token: token.clone(),
+        userid,
+        created_at: now,
+        expires_at: saturating_add_i64(now, ttl),
+        used: false,
+    }
+    svc.reset_tokens.insert(token.clone(), rec.clone())
+
+    let list = svc.user_reset_tokens.lookup(userid) ?? []
+    list.push(move token)
+    svc.user_reset_tokens.insert(userid, move list)
+    rec
+}
+
+pub fn AuthService.complete_reset(
+    mut svc: AuthService,
+    mut users: UserStore,
+    token: str,
+    new_password: str,
+    cfg: Argon2Config,
+    now: i64,
+) -> u64 needs { crypto.Crypto } fails { AuthError } {
+    let .Some(rec) = svc.reset_tokens.lookup(token) else {
+        fail AuthError.ResetTokenInvalid
+    }
+    if rec.used {
+        fail AuthError.ResetTokenUsed
+    }
+    if now < rec.created_at || now >= rec.expires_at {
+        fail AuthError.ResetTokenExpired
+    }
+    let .Some(u) = users.get(rec.userid) else {
+        fail AuthError.UserNotFound
+    }
+    if u.status == UserStatus.Deleted {
+        fail AuthError.UserDeleted
+    }
+    if u.status == UserStatus.Suspended {
+        fail AuthError.UserSuspended
+    }
+    if new_password.is_empty() {
+        fail AuthError.InvalidInput
+    }
+    let new_hash = hash_password_with_gen(new_password, mut svc.token_gen, cfg)?
+    let _ = users.set_password_hash(rec.userid, new_hash, now)?
+
+    let _ = svc.revoke_all_user_reset_tokens(rec.userid)
+    svc.revoke_all_user_sessions(rec.userid)
+}
+
+pub fn AuthService.revoke_all_user_reset_tokens(mut svc: AuthService, userid: i64) -> u64 {
+    let .Some(toks) = svc.user_reset_tokens.lookup(userid) else {
+        return 0u64
+    }
+    let revoked: u64 = 0u64
+    for tok in toks {
+        if svc.reset_tokens.lookup(tok) is .Some(rec) {
+            if !rec.used {
+                revoked += 1u64
+                let used_rec = ResetTokenRecord {
+                    token: rec.token,
+                    userid: rec.userid,
+                    created_at: rec.created_at,
+                    expires_at: rec.expires_at,
+                    used: true,
+                }
+                svc.reset_tokens.insert(tok.clone(), move used_rec)
+            }
+        }
+    }
+    revoked
+}

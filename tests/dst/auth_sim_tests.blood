@@ -1,0 +1,295 @@
+namespace lms
+
+priv fn auth_test_assert_keys_in_order(json_line: str, keys: [str]) fails { std.NotFound } {
+    let prev: u64 = 0u64
+    for i in 0u64..keys.len() {
+        let pos = json_line.find(keys[i])?
+        if i > 0u64 {
+            assert pos > prev
+        }
+        prev = pos
+    }
+}
+
+priv fn auth_test_assert_valid_jsonl(trace: str, seed: i64) fails { std.json.Bad, std.NotFound } {
+    let lines = trace.trim().split("\n")
+    assert lines.len() >= 15u64
+
+    // Validate header fields and strict alphabetical key ordering.
+    let header = lines[0]
+    let hc = std.json.Cursor.new(std.bytes.of_str(header).view_of())
+    assert hc.field("record")?.as_str()? == "header"
+    assert hc.field("format_version")?.as_str()? == "w4-jsonl-1"
+    assert hc.field("blood_version")?.as_str()? == "0.0.28"
+    assert hc.field("moodle_version")?.as_str()? == "2026100502.02"
+    assert hc.field("profile")?.as_str()? == "auth-ui"
+    assert hc.field("scenario")?.as_str()? == "w4-auth-ui-dst"
+    assert hc.field("seed")?.as_i64()? == seed
+    assert hc.field("actor_budget")?.as_u64()? == DST_W4_ACTOR_BUDGET
+    assert hc.field("step_budget")?.as_u64()? == DST_W4_STEP_BUDGET
+    assert hc.field("fonts")?.as_str()? == DST_W4_FONTS
+    let sc_val = hc.field("scale")?.as_f64()?
+    assert sc_val == 1.0 || sc_val == 2.0
+    assert hc.field("viewport_w")?.as_u64()? >= 800u64
+    assert hc.field("viewport_h")?.as_u64()? >= 600u64
+    assert header.contains("\"fixture_hash\":\"blake3:")
+
+    let header_keys = [
+        "\"actor_budget\":",
+        "\"blood_version\":",
+        "\"fixture_hash\":",
+        "\"fonts\":",
+        "\"format_version\":",
+        "\"locale\":",
+        "\"moodle_version\":",
+        "\"motion\":",
+        "\"profile\":",
+        "\"record\":",
+        "\"revision\":",
+        "\"scale\":",
+        "\"scenario\":",
+        "\"seed\":",
+        "\"step_budget\":",
+        "\"theme\":",
+        "\"viewport_h\":",
+        "\"viewport_w\":",
+    ]
+    auth_test_assert_keys_in_order(header, header_keys)?
+
+    // Validate every JSONL line parses cleanly and contains no memory addresses, secrets, or wall-clock timestamps.
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        assert !line.is_empty()
+        assert !line.contains("0x")
+        assert !line.contains("T00:")
+        assert !line.contains("Z\"")
+        assert !line.contains("argon2id")
+        assert !line.contains(r"$2y$")
+        assert !line.contains("\"sk_")
+        assert !line.contains("\"rst_")
+        assert !line.contains("\"tok_")
+        let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+        let rec = cur.field("record")?.as_str()?
+        assert rec == "header" || rec == "step" || rec == "summary"
+    }
+
+    // Validate step key ordering (top-level + nested input/invariants/state) and all 7 invariants on every step.
+    let step_keys = [
+        "\"a11y_name\":",
+        "\"a11y_role\":",
+        "\"action\":",
+        "\"action_enabled\":",
+        "\"action_visible\":",
+        "\"actor\":",
+        "\"delivery_order\":",
+        "\"fault\":",
+        "\"focus_after\":",
+        "\"focus_before\":",
+        "\"input\":",
+        "\"input_kind\":",
+        "\"invariants\":",
+        "\"key_path\":",
+        "\"observed\":",
+        "\"record\":",
+        "\"state\":",
+        "\"step\":",
+        "\"vtime\":",
+    ]
+    let input_keys = ["\"control\":", "\"detail\":", "\"method\":", "\"now\":", "\"value\":"]
+    let inv_keys = [
+        "\"csrf_enforced_on_cookie_writes\":",
+        "\"deleted_user_zero_access\":",
+        "\"privacy_export_no_secrets\":",
+        "\"prohibit_unoverridable\":",
+        "\"reauth_protects_write\":",
+        "\"reset_token_single_use\":",
+        "\"revoked_token_rejected\":",
+    ]
+    let state_keys = [
+        "\"active_sessions\":",
+        "\"active_tokens\":",
+        "\"csrf_denied\":",
+        "\"deleted_users\":",
+        "\"has_cap_token\":",
+        "\"profile_saves\":",
+        "\"role\":",
+        "\"role_changes\":",
+        "\"role_denied\":",
+        "\"screen\":",
+        "\"state_digest\":",
+        "\"tokens_created\":",
+        "\"tokens_revoked\":",
+        "\"write_blocked\":",
+    ]
+    for si in 1u64..(lines.len() - 1u64) {
+        let sline = lines[si]
+        auth_test_assert_keys_in_order(sline, step_keys)?
+        auth_test_assert_keys_in_order(sline, input_keys)?
+        auth_test_assert_keys_in_order(sline, inv_keys)?
+        auth_test_assert_keys_in_order(sline, state_keys)?
+        assert sline.contains("\"csrf_enforced_on_cookie_writes\":true")
+        assert sline.contains("\"deleted_user_zero_access\":true")
+        assert sline.contains("\"privacy_export_no_secrets\":true")
+        assert sline.contains("\"prohibit_unoverridable\":true")
+        assert sline.contains("\"reauth_protects_write\":true")
+        assert sline.contains("\"reset_token_single_use\":true")
+        assert sline.contains("\"revoked_token_rejected\":true")
+    }
+
+    // Validate summary fields, sorted keys, replay_cmd, and all 7 mandatory fault markers.
+    let summary = lines[lines.len() - 1u64]
+    let sc = std.json.Cursor.new(std.bytes.of_str(summary).view_of())
+    assert sc.field("record")?.as_str()? == "summary"
+    assert sc.field("status")?.as_str()? == "PASS"
+    assert sc.field("seed")?.as_i64()? == seed
+    assert sc.field("replay_cmd")?.as_str()? == "DST_MODE=w4 DST_SEED=$seed ./scripts/dst"
+    assert summary.contains("\"state_digest\":\"blake3:")
+
+    let summary_keys = [
+        "\"expected\":",
+        "\"faults_hit\":",
+        "\"first_divergence\":",
+        "\"observed\":",
+        "\"record\":",
+        "\"replay_cmd\":",
+        "\"seed\":",
+        "\"state_digest\":",
+        "\"status\":",
+        "\"steps\":",
+        "\"vtime\":",
+    ]
+    auth_test_assert_keys_in_order(summary, summary_keys)?
+
+    let required_faults = [
+        "session_revoked_mid_form",
+        "role_revoked_mid_form",
+        "prohibit_override",
+        "csrf_missing_403",
+        "token_revoked_or_expired",
+        "reset_token_replay",
+        "privacy_delete_revokes_all",
+    ]
+    for i in 0u64..required_faults.len() {
+        let marker = required_faults[i]
+        assert summary.contains("\"$marker\"")
+        assert trace.contains("\"fault\":\"$marker\"")
+    }
+}
+
+test "w4 auth dst determinism, all 7 fault markers, all 7 invariants, sorted jsonl and protocol" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let first = simulate_auth_jsonl(42i64)
+        let second = simulate_auth_jsonl(42i64)
+        assert first == second
+        assert first != simulate_auth_jsonl(43i64)
+
+        auth_test_assert_valid_jsonl(first, 42i64)?
+
+        // Verify all core W4 auth/UI DST actions are present.
+        assert first.contains("\"action\":\"login_and_crypto_guards\"")
+        assert first.contains("\"action\":\"session_revoked_mid_form_reauth\"")
+        assert first.contains("\"action\":\"role_revoked_mid_form_reauth\"")
+        assert first.contains("\"action\":\"rbac_prohibit_override_and_cycle\"")
+        assert first.contains("\"action\":\"csrf_missing_and_mismatch_403\"")
+        assert first.contains("\"action\":\"token_create_revoke_and_expire\"")
+        assert first.contains("\"action\":\"password_reset_single_use_replay\"")
+        assert first.contains("\"action\":\"privacy_export_and_bulk_ops\"")
+        assert first.contains("\"action\":\"privacy_delete_revokes_all\"")
+
+        // Public dispatcher w4 mode matches simulate_auth_jsonl byte-for-byte; unknown mode fails closed.
+        assert dst_run_auth_mode("w4", 42i64) == first
+        assert dst_run_auth_mode("unknown-mode", 42i64).starts_with("FAIL ")
+    }
+}
+
+test "w4 auth dst seeded property holds deterministically across seeds" (seed: u64) {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let sim_seed = (seed % 1000u64).to_i64() + 1i64
+        let first = simulate_auth_jsonl(sim_seed)
+        let second = simulate_auth_jsonl(sim_seed)
+        assert first == second
+        auth_test_assert_valid_jsonl(first, sim_seed)?
+    }
+}
+
+test "w4 auth dst 100-seed sweep is deterministic with at least 90 unique digests" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let sum = sweep_auth_dst(1i64, 100u64)
+        assert sum.deterministic
+        assert sum.failed == 0u64
+        assert sum.passed == 100u64
+        assert sum.digests.len() == 100u64
+        assert sum.unique_digests >= 90u64
+        assert sum.unique_digests == 100u64
+        assert sum.digests[0] != sum.digests[1]
+
+        // Verify public w4-sweep dispatcher TSV output format and PASS trailer.
+        let tsv = dst_run_auth_mode("w4-sweep", 1i64)
+        let tsv_lines = tsv.trim().split("\n")
+        assert tsv_lines.len() == 102u64
+        assert tsv_lines[0] == "seed\tdigest"
+        assert tsv.contains("1\tblake3:")
+        assert tsv.contains("100\tblake3:")
+        assert tsv_lines[101] == "PASS profile=auth-ui passed=100 unique=100 deterministic=true"
+        assert !tsv.contains("FAIL ")
+    }
+}
+
+test "w4 auth dst invariant checker detects corrupted state on export secrets, prohibit, and deleted access" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let init_res = auth_dst_init_state(42i64, DST_W4_REVISION)
+        let (s, _) = init_res?
+
+        // Baseline passes all 7 invariants.
+        let (inv_ok, _, div_ok, _, _) = auth_dst_check_invariants(
+            s, lms.ui.auth.KEY_ROOT, true, true, true, true, true, true, true,
+        )
+        assert inv_ok.csrf_enforced_on_cookie_writes &&
+            inv_ok.deleted_user_zero_access &&
+            inv_ok.privacy_export_no_secrets &&
+            inv_ok.prohibit_unoverridable &&
+            inv_ok.reauth_protects_write &&
+            inv_ok.reset_token_single_use &&
+            inv_ok.revoked_token_rejected
+        assert div_ok == ""
+
+        // 1. Corrupt last_export_json with a leaked secret -> privacy_export_no_secrets must fail.
+        s.ui.last_export_json = "{\"sesskey\":\"leaked_sk\"}"
+        let (inv_exp, _, div_exp, _, _) = auth_dst_check_invariants(
+            s, lms.ui.auth.KEY_ROOT, true, true, true, true, true, true, true,
+        )
+        assert !inv_exp.privacy_export_no_secrets
+        assert div_exp == "invariant:privacy_export_no_secrets"
+        s.ui.last_export_json = ""
+
+        // 2. Corrupt csrf_denied oracle mismatch -> csrf_enforced_on_cookie_writes must fail.
+        s.oracle.expected_csrf_denied = 5u64
+        let (inv_csrf, _, div_csrf, _, _) = auth_dst_check_invariants(
+            s, lms.ui.auth.KEY_ROOT, true, true, true, true, true, true, true,
+        )
+        assert !inv_csrf.csrf_enforced_on_cookie_writes
+        assert div_csrf == "invariant:csrf_enforced_on_cookie_writes"
+        s.oracle.expected_csrf_denied = 0u64
+
+        // 3. Register an active user in deleted_userids -> deleted_user_zero_access must fail.
+        s.oracle.deleted_userids.push(s.oracle.admin_id)
+        let (inv_del, _, div_del, _, _) = auth_dst_check_invariants(
+            s, lms.ui.auth.KEY_ROOT, true, true, true, true, true, true, true,
+        )
+        assert !inv_del.deleted_user_zero_access
+        assert div_del == "invariant:deleted_user_zero_access"
+        let _ = s.oracle.deleted_userids.pop()?
+
+        // 4. Register an allowed capability in prohibited_probes -> prohibit_unoverridable must fail.
+        s.oracle.prohibited_probes.push(ProhibitProbe {
+            userid: s.oracle.admin_id,
+            cap: lms.auth.CAP_API_CREATE_TOKEN,
+            context_id: lms.auth.SYSTEM_CONTEXT_ID,
+        })
+        let (inv_proh, _, div_proh, _, _) = auth_dst_check_invariants(
+            s, lms.ui.auth.KEY_ROOT, true, true, true, true, true, true, true,
+        )
+        assert !inv_proh.prohibit_unoverridable
+        assert div_proh == "invariant:prohibit_unoverridable"
+    }
+}

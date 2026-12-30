@@ -1,0 +1,248 @@
+namespace lms.auth
+
+@derive(Eq, Show)
+pub struct ConsentRecord {
+    pub userid: i64,
+    pub policy_id: str,
+    pub version: str,
+    pub granted_at: i64,
+    pub revoked_at: Option<i64>,
+    pub active: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub struct PrivacyDeleteSummary {
+    pub userid: i64,
+    pub sessions_revoked: u64,
+    pub tokens_revoked: u64,
+    pub consents_revoked: u64,
+    pub roles_revoked: u64,
+}
+
+pub struct PrivacyStore {
+    priv consents: Map<str, ConsentRecord>,
+    priv user_consent_keys: Map<i64, Vec<str>>,
+}
+
+priv fn consent_key(userid: i64, policy_id: str) -> str {
+    "$userid:$policy_id"
+}
+
+priv fn status_str(status: UserStatus) -> str {
+    match status {
+        UserStatus.Active => "Active",
+        UserStatus.Suspended => "Suspended",
+        UserStatus.Deleted => "Deleted",
+    }
+}
+
+pub fn PrivacyStore.new() -> PrivacyStore {
+    PrivacyStore {
+        consents: Map.new(),
+        user_consent_keys: Map.new(),
+    }
+}
+
+pub fn PrivacyStore.record_consent(
+    mut ps: PrivacyStore,
+    users: UserStore,
+    userid: i64,
+    policy_id: str,
+    version: str,
+    now: i64,
+) -> ConsentRecord fails { AuthError } {
+    let .Some(u) = users.get(userid) else {
+        fail AuthError.UserNotFound
+    }
+    if u.status == UserStatus.Deleted {
+        fail AuthError.UserDeleted
+    }
+    if u.status == UserStatus.Suspended {
+        fail AuthError.UserSuspended
+    }
+    let pid = policy_id.trim()
+    let ver = version.trim()
+    if pid.is_empty() || ver.is_empty() || has_control_char(pid) || has_control_char(ver) {
+        fail AuthError.InvalidInput
+    }
+    let key = consent_key(userid, pid)
+    let rec = ConsentRecord {
+        userid,
+        policy_id: pid,
+        version: ver,
+        granted_at: now,
+        revoked_at: .None,
+        active: true,
+    }
+    let is_new_key = !ps.consents.contains(key)
+    ps.consents.insert(key.clone(), rec.clone())
+    if is_new_key {
+        let keys = ps.user_consent_keys.lookup(userid) ?? []
+        keys.push(move key)
+        ps.user_consent_keys.insert(userid, move keys)
+    }
+    rec
+}
+
+pub fn PrivacyStore.revoke_consent(
+    mut ps: PrivacyStore,
+    userid: i64,
+    policy_id: str,
+    now: i64,
+) -> ConsentRecord fails { AuthError } {
+    let key = consent_key(userid, policy_id.trim())
+    let .Some(existing) = ps.consents.lookup(key) else {
+        fail AuthError.ConsentNotFound
+    }
+    if !existing.active {
+        return existing
+    }
+    let revoked = ConsentRecord {
+        userid: existing.userid,
+        policy_id: existing.policy_id,
+        version: existing.version,
+        granted_at: existing.granted_at,
+        revoked_at: .Some(now),
+        active: false,
+    }
+    ps.consents.insert(move key, revoked.clone())
+    revoked
+}
+
+pub fn PrivacyStore.has_active_consent(
+    ps: PrivacyStore,
+    users: UserStore,
+    userid: i64,
+    policy_id: str,
+) -> bool {
+    if !users.is_active(userid) {
+        return false
+    }
+    let key = consent_key(userid, policy_id.trim())
+    match ps.consents.lookup(key) {
+        .Some(rec) => rec.active,
+        .None => false,
+    }
+}
+
+pub fn PrivacyStore.revoke_all_user_consents(
+    mut ps: PrivacyStore,
+    userid: i64,
+    now: i64,
+) -> u64 {
+    let .Some(keys) = ps.user_consent_keys.lookup(userid) else {
+        return 0u64
+    }
+    let revoked: u64 = 0u64
+    for key in keys {
+        if ps.consents.lookup(key) is .Some(existing) {
+            if existing.active {
+                revoked += 1u64
+                let updated = ConsentRecord {
+                    userid: existing.userid,
+                    policy_id: existing.policy_id,
+                    version: existing.version,
+                    granted_at: existing.granted_at,
+                    revoked_at: .Some(now),
+                    active: false,
+                }
+                ps.consents.insert(key.clone(), move updated)
+            }
+        }
+    }
+    revoked
+}
+
+pub fn PrivacyStore.list_user_consents(ps: PrivacyStore, userid: i64) -> Vec<ConsentRecord> {
+    let .Some(keys) = ps.user_consent_keys.lookup(userid) else {
+        return []
+    }
+    let sorted_keys = keys.clone()
+    sorted_keys.sort()
+    let out: Vec<ConsentRecord> = []
+    for key in sorted_keys {
+        if ps.consents.lookup(key) is .Some(rec) {
+            out.push(move rec)
+        }
+    }
+    out
+}
+
+pub fn export_user_data(
+    users: UserStore,
+    rbac: RbacStore,
+    privacy: PrivacyStore,
+    userid: i64,
+    exported_at: i64,
+) -> str fails { AuthError } {
+    let user = users.require(userid)?
+    let consents = privacy.list_user_consents(userid)
+    let role_ids = rbac.user_role_ids(userid)
+
+    // Strictly excludes password_hash, reset_token, session_id, sesskey, and rest_api_tokens.
+    let w = std.json.Writer.new()
+    w.begin_object()
+
+    w.key("consents")
+    w.begin_array()
+    for c in consents {
+        w.begin_object()
+        w.field_bool("active", c.active)
+        w.field_i64("granted_at", c.granted_at)
+        w.field_str("policy_id", c.policy_id)
+        match c.revoked_at {
+            .Some(ts) => w.field_i64("revoked_at", ts),
+            .None => w.field_null("revoked_at"),
+        }
+        w.field_str("version", c.version)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.field_str("email", user.email)
+    w.field_i64("exported_at", exported_at)
+    w.field_str("firstname", user.firstname)
+    w.field_str("lastname", user.lastname)
+
+    w.key("role_ids")
+    w.begin_array()
+    for rid in role_ids {
+        w.i64(rid)
+    }
+    w.end_array()
+
+    w.field_str("status", status_str(user.status))
+    w.field_i64("timecreated", user.timecreated)
+    w.field_i64("timemodified", user.timemodified)
+    w.field_i64("userid", user.id)
+    w.field_str("username", user.username)
+
+    w.end_object()
+    w.finish()
+}
+
+pub fn delete_user_data(
+    mut users: UserStore,
+    mut auth: AuthService,
+    mut rbac: RbacStore,
+    mut tokens: TokenService,
+    mut privacy: PrivacyStore,
+    userid: i64,
+    now: i64,
+) -> PrivacyDeleteSummary fails { AuthError } {
+    let _ = users.require(userid)?
+    let sessions_revoked = auth.revoke_all_user_sessions(userid)
+    let _ = auth.revoke_all_user_reset_tokens(userid)
+    let tokens_revoked = tokens.revoke_all_user_tokens(userid)
+    let consents_revoked = privacy.revoke_all_user_consents(userid, now)
+    let roles_revoked = rbac.revoke_all_user_roles(userid)
+    let _ = users.anonymize_and_delete(userid, now)?
+
+    PrivacyDeleteSummary {
+        userid,
+        sessions_revoked,
+        tokens_revoked,
+        consents_revoked,
+        roles_revoked,
+    }
+}

@@ -1,0 +1,110 @@
+namespace lms.auth
+
+pub const ARGON2_MAX_MEM_KIB: u32 = 65_536u32
+pub const ARGON2_MAX_ITERATIONS: u32 = 4u32
+pub const ARGON2_MAX_PARALLELISM: u32 = 8u32
+pub const ARGON2_MAX_TAG_LEN_BYTES: u64 = 64u64
+pub const ARGON2_MAX_SALT_LEN_BYTES: u64 = 64u64
+
+pub const ARGON2_RFC9106_MEM_KIB: u32 = 65_536u32
+pub const ARGON2_RFC9106_ITERATIONS: u32 = 3u32
+pub const ARGON2_RFC9106_PARALLELISM: u32 = 4u32
+
+pub const ARGON2_DST_MEM_KIB: u32 = 64u32
+pub const ARGON2_DST_ITERATIONS: u32 = 1u32
+pub const ARGON2_DST_PARALLELISM: u32 = 1u32
+
+pub const CAP_API_CREATE_TOKEN: str = "moodle/api:createtoken"
+pub const CAP_LEGACY_WS_CREATE_TOKEN: str = "moodle/webservice:createtoken"
+
+pub const HTTP_STATUS_FORBIDDEN: u16 = 403u16
+pub const HTTP_STATUS_GONE: u16 = 410u16
+
+@derive(Copy, Eq, Show)
+pub enum AuthError {
+    UserNotFound,
+    UserAlreadyExists,
+    UserSuspended,
+    UserDeleted,
+    InvalidCredentials,
+    BcryptVerifierUnavailable,
+    InvalidPasswordHash,
+    Argon2ParamsExceeded,
+    CryptoFailed,
+    SessionInvalid,
+    ResetTokenInvalid,
+    ResetTokenExpired,
+    ResetTokenUsed,
+    ContextNotFound,
+    ContextAlreadyExists,
+    ContextCycleDetected,
+    InvalidParentContext,
+    RoleNotFound,
+    RoleAlreadyExists,
+    CapabilityForbidden,
+    ServiceNotFound,
+    InvalidGetParam,
+    EndpointRemoved,
+    TokenNotFound,
+    TokenInvalid,
+    TokenExpired,
+    TokenRevoked,
+    CsrfForbidden,
+    ConsentNotFound,
+    InvalidInput,
+}
+
+@derive(Copy, Eq, Show)
+pub struct TokenGen {
+    pub seed: u64,
+    pub counter: u64,
+}
+
+pub fn TokenGen.new(seed: u64) -> TokenGen {
+    TokenGen {
+        seed,
+        counter: 1u64,
+    }
+}
+
+pub fn TokenGen.next_u64(mut gen: TokenGen) -> u64 {
+    let w = std.rand.splitmix_word(gen.seed, gen.counter)
+    gen.counter += 1u64
+    w
+}
+
+pub fn TokenGen.next_bytes(mut gen: TokenGen, len: u64) -> Vec<u8> {
+    let word_seed = gen.next_u64()
+    std.rand.stream_bytes(word_seed, len)
+}
+
+pub fn TokenGen.next_hex(mut gen: TokenGen, prefix: str, byte_len: u64) -> str {
+    let bytes = gen.next_bytes(byte_len)
+    let hex = std.enc.hex_str(bytes.view_of())
+    "$prefix$hex"
+}
+
+pub fn TokenGen.next_salt(mut gen: TokenGen) -> Vec<u8> {
+    gen.next_bytes(16u64)
+}
+
+priv fn saturating_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a > std.i64.MAX - b {
+        std.i64.MAX
+    } else if b < 0i64 && a < std.i64.MIN - b {
+        std.i64.MIN
+    } else {
+        a + b
+    }
+}
+
+priv fn has_control_char(s: str) -> bool {
+    let n = s.len()
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    false
+}

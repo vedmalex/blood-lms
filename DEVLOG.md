@@ -107,5 +107,16 @@ DA/LV Luna первоначально отметил неполный охват
 - Независимый `DA_GATE` (`Gemini Helium High`): код, тесты и `w3-replay.tsv` получили **`PASS`** (0 CRITICAL/HIGH/MEDIUM); финальное `LOW` замечание по copy-paste в `docs/domain/workflows/UI_ACTIONS.md` исправлено. Advisory follow-up на W4+: strict zero-alloc redraw (`d1 == 0`), связь `Scene.Wheel` → `UiMsg.WheelScroll`, корреляция `ApplyResponse` по ключу.
 - Финальная регрессия: `./scripts/check` (`64/64` тестов passed, 0 lint warnings, W1 + W2.1 + W2.2 + W3 100-seed baseline match), `git diff --check` OK. Волна **W3** переведена в `ARCHIVED`.
 
+## 2026-12-30 · Интеграция и архивация W4 (пользователи, аутентификация, RBAC, токены/CSRF, приватность и Auth/UI DST)
+
+- База `1ec69c6`. `PLAN_GATE` W4 (`docs/WAVE4_PLAN.md`) пройден с вердиктом `PASS` (`Gemini Helium High`, `revise_count: 1`).
+- Создана декларативная спецификация `docs/domain/workflows/02-auth-roles-privacy.md` (`LoggedOut → Authenticated → ReauthRequired`, `form_spec`, `element_dependencies`).
+- Реализованы и интегрированы 3 трека (`W4-A → W4-B → W4-C`):
+  - **W4-A** (`src/auth/{types,users,auth,rbac,security,privacy}.blood`, `tests/auth/auth_tests.blood`): детерминированные швы (`TokenGen`, `now`), CRUD/bulk пользователей, `Argon2id` через `crypto.awslc` (RFC 9106 + upper cap) и fail-closed `bcrypt` (`BcryptVerifierUnavailable`, `R16`), иерархия контекстов (`System→Category→Course→Module`, `User`, защита от циклов, непереопределимый `Prohibit`), `moodle/api:createtoken` + `rest_api_tokens` (`5.3.2+` поля `timeexpirednotified`/`timeexpirywarned`) + санитизация GET + `appsitecheck` (`410 Gone`), CSRF `X-Moodle-Sesskey` (все 4 write-метода × 3 варианта + освобождения), согласия и приватность (`export_user_data` без 5 секретов, `delete_user_data` отзывает всё), 12/12 тестов RED → GREEN.
+  - **W4-B** (`src/ui/auth_view.blood`, `tests/ui/auth_ui_tests.blood`, `namespace lms.ui.auth`): чистый нативный `pkg/ui` MVU-экран со стабильными ключами `wf_w4_*`, `Guest` = 0 мутаций, отзыв сессии/роли при открытой форме → `ReauthRequired` без записи, 5/5 headless Level 1 тестов RED → GREEN.
+  - **W4-C** (`src/dst/auth_sim.blood`, `tests/dst/auth_sim_tests.blood`): нативный Auth/UI DST поверх реальных `lms.auth.*` + `lms.ui.auth.*` и `ui.Scene.open`, 7 fault-маркеров, 7 шаговых инвариантов, канонический JSONL `w4-jsonl-1` (`std.json.Writer`), RED → GREEN с `blood test --replay 'bt1_68_...'`, 100 seeds × 2 прогона (`100` уникальных дайджестов, `docs/evidence/w4-replay.tsv`).
+- Независимый `DA_GATE` (`Gemini Helium High`) выдал **`PASS`** (0 CRITICAL, 0 HIGH). При интеграции закрыты `M1` (очистка `pending_*` в `clear_to_logged_out`) и `L4` (`TOKEN_REVOKE`/`PRIVACY_EXPORT` в `02-auth-roles-privacy.md`); `R16` (`bcrypt`) и advisory `L1–L3, L5–L6` зафиксированы как follow-up.
+- Финальная регрессия: `./scripts/check` (`85/85` тестов passed, 0 lint warnings, W1 + W2.1 + W2.2 + W3 + W4 100-seed baseline match), `git diff --check` OK. Волна **W4** переведена в `ARCHIVED`.
+
 ## 2026-12-30 — Workflow Update (`v1.3.0`)
 - Обновлён workflow до `v1.3.0` (`WORKFLOW_TEMPLATE.md`, `workflows/`, 16 upstream `skills/` включая `actor-workflow-da`, `ui-workflow-qa` и `GENERAL_SPEED_CHECKLIST.md`, `AGENTS.md`).

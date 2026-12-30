@@ -1,0 +1,746 @@
+namespace lms.auth
+
+priv fn mk_user(
+    username: str,
+    email: str,
+    firstname: str,
+    lastname: str,
+    password_hash: str,
+) -> NewUser {
+    NewUser {
+        username: username.clone(),
+        email: email.clone(),
+        firstname: firstname.clone(),
+        lastname: lastname.clone(),
+        password_hash: password_hash.clone(),
+        auth_plugin: "manual",
+    }
+}
+
+test "users crud profile update and duplicate rejection" {
+    let store = UserStore.new()
+    assert store.count() == 0u64
+
+    let alice = store.create_user(
+        mk_user("Alice", "alice@example.org", "Alice", "Doe", "placeholder-hash"),
+        100i64,
+    )?
+    assert alice.id == 1i64
+    assert alice.status == UserStatus.Active
+    assert alice.timecreated == 100i64
+    assert alice.timemodified == 100i64
+    assert store.count() == 1u64
+    assert store.is_active(alice.id)
+    assert store.find_by_username("alice") == .Some(alice.clone())
+
+    // Duplicate username (case-insensitive) must fail.
+    let dup_err: Option<AuthError> = try {
+        let _ = store.create_user(mk_user("ALICE", "a2@example.org", "A", "B", "h"), 105i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert dup_err == .Some(AuthError.UserAlreadyExists)
+
+    // Invalid email must fail.
+    let bad_email: Option<AuthError> = try {
+        let _ = store.create_user(mk_user("bob", "not-an-email", "Bob", "X", "h"), 106i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert bad_email == .Some(AuthError.InvalidInput)
+
+    // Profile update succeeds for active user.
+    let updated = store.update_profile(
+        alice.id,
+        ProfilePatch {
+            email: "alice.new@example.org",
+            firstname: "Alicia",
+            lastname: "Roe",
+        },
+        150i64,
+    )?
+    assert updated.email == "alice.new@example.org"
+    assert updated.firstname == "Alicia"
+    assert updated.lastname == "Roe"
+    assert updated.timemodified == 150i64
+
+    // Unknown user fails with UserNotFound.
+    let missing_err: Option<AuthError> = try {
+        let _ = store.require(999i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert missing_err == .Some(AuthError.UserNotFound)
+}
+
+test "users bulk operations idempotent and forbid mutating deleted" {
+    let store = UserStore.new()
+    let u1 = store.create_user(mk_user("u1", "u1@example.org", "U", "One", "h1"), 100i64)?
+    let u2 = store.create_user(mk_user("u2", "u2@example.org", "U", "Two", "h2"), 100i64)?
+    let u3 = store.create_user(mk_user("u3", "u3@example.org", "U", "Three", "h3"), 100i64)?
+
+    let s1 = store.bulk_apply([u1.id, u2.id, 999i64], BulkOp.Suspend, 200i64)
+    assert s1 == BulkSummary { applied: 2u64, skipped_deleted: 0u64, failed: 1u64 }
+    assert store.require(u1.id)?.status == UserStatus.Suspended
+    assert store.require(u2.id)?.status == UserStatus.Suspended
+    assert store.require(u3.id)?.status == UserStatus.Active
+
+    // Repeated suspend is idempotent and does not bump timemodified.
+    let s1_repeat = store.bulk_apply([u1.id, u2.id], BulkOp.Suspend, 250i64)
+    assert s1_repeat == BulkSummary { applied: 0u64, skipped_deleted: 0u64, failed: 0u64 }
+    assert store.require(u1.id)?.timemodified == 200i64
+
+    // Delete u2.
+    let s2 = store.bulk_apply([u2.id], BulkOp.Delete, 300i64)
+    assert s2 == BulkSummary { applied: 1u64, skipped_deleted: 0u64, failed: 0u64 }
+    assert store.require(u2.id)?.status == UserStatus.Deleted
+
+    // Repeated delete / activate / suspend on Deleted user are skipped without mutation.
+    let s2_repeat = store.bulk_apply([u2.id], BulkOp.Delete, 350i64)
+    assert s2_repeat == BulkSummary { applied: 0u64, skipped_deleted: 1u64, failed: 0u64 }
+    assert store.require(u2.id)?.timemodified == 300i64
+
+    let s3 = store.bulk_apply([u1.id, u2.id], BulkOp.Activate, 400i64)
+    assert s3 == BulkSummary { applied: 1u64, skipped_deleted: 1u64, failed: 0u64 }
+    assert store.require(u1.id)?.status == UserStatus.Active
+    assert store.require(u2.id)?.status == UserStatus.Deleted
+    assert store.require(u2.id)?.timemodified == 300i64
+
+    let s4 = store.bulk_apply([u2.id], BulkOp.Suspend, 450i64)
+    assert s4 == BulkSummary { applied: 0u64, skipped_deleted: 1u64, failed: 0u64 }
+    assert store.require(u2.id)?.status == UserStatus.Deleted
+
+    // Direct mutations on Deleted user fail with UserDeleted.
+    let prof_del: Option<AuthError> = try {
+        let _ = store.update_profile(
+            u2.id,
+            ProfilePatch { email: "new@example.org", firstname: "N", lastname: "N" },
+            500i64,
+        )?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert prof_del == .Some(AuthError.UserDeleted)
+
+    let stat_del: Option<AuthError> = try {
+        let _ = store.set_status(u2.id, UserStatus.Active, 500i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert stat_del == .Some(AuthError.UserDeleted)
+}
+
+test "argon2id rfc9106 hashing and verification via crypto awslc" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let gen = TokenGen.new(1001u64)
+        let cfg = Argon2Config.rfc9106()
+        assert cfg.mem_kib == 65_536u32
+        assert cfg.iterations == 3u32
+        assert cfg.parallelism == 4u32
+
+        let encoded = hash_password_with_gen("CorrectHorseBatteryStaple!", mut gen, cfg)?
+        assert encoded.starts_with(r"$argon2id$v=19$m=65536,t=3,p=4$")
+        assert verify_password("CorrectHorseBatteryStaple!", encoded)?
+        assert !verify_password("WrongPassword!", encoded)?
+    }
+}
+
+test "argon2id bounded dst params and upper cap dos protection" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let gen = TokenGen.new(2002u64)
+        let fast = Argon2Config.dst_fast()
+        assert fast.mem_kib == 64u32
+        assert fast.iterations == 1u32
+        assert fast.parallelism == 1u32
+
+        let encoded = hash_password_with_gen("dst-pass-42", mut gen, fast)?
+        assert encoded.starts_with(r"$argon2id$v=19$m=64,t=1,p=1$")
+        assert verify_password("dst-pass-42", encoded)?
+        assert !verify_password("dst-pass-43", encoded)?
+
+        // Upper cap DoS checks on untrusted PHC hashes.
+        let high_mem_hash = r"$argon2id$v=19$m=131072,t=1,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        let err_mem: Option<AuthError> = try {
+            let _ = verify_password("x", high_mem_hash)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert err_mem == .Some(AuthError.Argon2ParamsExceeded)
+
+        let high_iter_hash = r"$argon2id$v=19$m=64,t=5,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        let err_iter: Option<AuthError> = try {
+            let _ = verify_password("x", high_iter_hash)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert err_iter == .Some(AuthError.Argon2ParamsExceeded)
+
+        // Upper cap on hash_password_argon2id config too.
+        let bad_cfg_err: Option<AuthError> = try {
+            let _ = hash_password_with_gen(
+                "pass",
+                mut gen,
+                Argon2Config { mem_kib: 65_537u32, iterations: 1u32, parallelism: 1u32, tag_len: 32u64 },
+            )?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert bad_cfg_err == .Some(AuthError.Argon2ParamsExceeded)
+
+        // Malformed hashes fail closed with InvalidPasswordHash.
+        let bad_hashes: Vec<str> = [
+            "",
+            "plaintext",
+            r"$argon2i$v=19$m=64,t=1,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            r"$argon2id$v=18$m=64,t=1,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            r"$argon2id$v=19$m=4,t=1,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            r"$argon2id$v=19$m=64,t=1,p=1$!!!$!!!",
+        ]
+        for h in bad_hashes {
+            let err: Option<AuthError> = try {
+                let _ = verify_password("x", h)?
+                .None
+            } catch {
+                e => .Some(e)
+            }
+            assert err == .Some(AuthError.InvalidPasswordHash)
+        }
+    }
+}
+
+test "bcrypt format validation and strict fail closed rejection" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let valid_2y = r"$2y$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
+        let valid_2a = r"$2a$12$R9h/cIPz0gi.URNNX3kh2OPST9/PgBkqquzi.Ss7KIUgO2t0jWMUW"
+        assert is_valid_bcrypt_format(valid_2y)
+        assert is_valid_bcrypt_format(valid_2a)
+
+        // Malformed bcrypt strings must return false without panicking.
+        assert !is_valid_bcrypt_format(r"$2y$10$short")
+        assert !is_valid_bcrypt_format(r"$2y$03$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy")
+        assert !is_valid_bcrypt_format(r"$2y$32$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy")
+        assert !is_valid_bcrypt_format(r"$2y$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhW!")
+        assert !is_valid_bcrypt_format(r"$2b$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy")
+
+        // verify_password must strictly fail closed with BcryptVerifierUnavailable (never true).
+        let v2y: Option<AuthError> = try {
+            let _ = verify_password("secret", valid_2y)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert v2y == .Some(AuthError.BcryptVerifierUnavailable)
+
+        let v2a: Option<AuthError> = try {
+            let _ = verify_password("secret", valid_2a)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert v2a == .Some(AuthError.BcryptVerifierUnavailable)
+
+        // Login with legacy bcrypt user fails closed and issues no session.
+        let users = UserStore.new()
+        let legacy = users.create_user(
+            mk_user("legacy", "legacy@example.org", "Leg", "Acy", valid_2y),
+            100i64,
+        )?
+        let auth = AuthService.new(77u64)
+        let login_err: Option<AuthError> = try {
+            let _ = auth.login(users, "legacy", "secret", 200i64, 3600i64)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert login_err == .Some(AuthError.BcryptVerifierUnavailable)
+        assert auth.active_session_count(legacy.id, 200i64) == 0u64
+    }
+}
+
+test "login logout session wrapper determinism and status enforcement" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let gen = TokenGen.new(3003u64)
+        let fast = Argon2Config.dst_fast()
+        let pw_hash = hash_password_with_gen("s3cr3t!", mut gen, fast)?
+
+        let users = UserStore.new()
+        let active = users.create_user(mk_user("alice", "alice@example.org", "Alice", "A", pw_hash), 100i64)?
+        let susp = users.create_user(mk_user("bob", "bob@example.org", "Bob", "B", pw_hash), 100i64)?
+        let del = users.create_user(mk_user("carol", "carol@example.org", "Carol", "C", pw_hash), 100i64)?
+        let _ = users.set_status(susp.id, UserStatus.Suspended, 110i64)?
+        let _ = users.set_status(del.id, UserStatus.Deleted, 110i64)?
+
+        let auth1 = AuthService.new(42u64)
+        let auth2 = AuthService.new(42u64)
+
+        let s1 = auth1.login(users, "alice", "s3cr3t!", 200i64, 600i64)?
+        let s2 = auth2.login(users, "alice", "s3cr3t!", 200i64, 600i64)?
+        assert s1 == s2
+        assert s1.session.userid == active.id
+        assert s1.session.expires_at == 800i64
+        assert s1.sesskey.starts_with("sk_")
+        assert auth1.is_session_valid(s1.session.id, 200i64)
+        assert auth1.is_session_valid(s1.session.id, 799i64)
+        assert !auth1.is_session_valid(s1.session.id, 800i64)
+        assert auth1.require_session(s1.session.id, 500i64)? == s1
+        assert auth1.get_sesskey(s1.session.id, 500i64) == .Some(s1.sesskey.clone())
+
+        // Logout immediately revokes session and clears sesskey.
+        auth1.logout(s1.session.id)
+        assert !auth1.is_session_valid(s1.session.id, 201i64)
+        assert auth1.get_sesskey(s1.session.id, 201i64) is .None
+
+        // Wrong password / Suspended / Deleted rejected.
+        let wrong_pw: Option<AuthError> = try {
+            let _ = auth1.login(users, "alice", "nope", 210i64, 600i64)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert wrong_pw == .Some(AuthError.InvalidCredentials)
+
+        let susp_err: Option<AuthError> = try {
+            let _ = auth1.login(users, "bob", "s3cr3t!", 210i64, 600i64)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert susp_err == .Some(AuthError.UserSuspended)
+
+        let del_err: Option<AuthError> = try {
+            let _ = auth1.login(users, "carol", "s3cr3t!", 210i64, 600i64)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert del_err == .Some(AuthError.UserDeleted)
+    }
+}
+
+test "password reset single use ttl and revokes all active sessions" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let gen = TokenGen.new(4004u64)
+        let fast = Argon2Config.dst_fast()
+        let pw_hash = hash_password_with_gen("old-password", mut gen, fast)?
+
+        let users = UserStore.new()
+        let u = users.create_user(mk_user("dana", "dana@example.org", "Dana", "D", pw_hash), 100i64)?
+        let auth = AuthService.new(99u64)
+
+        let sess1 = auth.login(users, "dana", "old-password", 150i64, 1000i64)?
+        let sess2 = auth.login(users, "dana", "old-password", 160i64, 1000i64)?
+        assert auth.active_session_count(u.id, 170i64) == 2u64
+
+        let reset = auth.request_reset(users, u.id, 200i64, 300i64)?
+        assert reset.token.starts_with("rst_")
+        assert reset.expires_at == 500i64
+
+        // Expired token rejected without revoking sessions.
+        let exp_err: Option<AuthError> = try {
+            let _ = auth.complete_reset(mut users, reset.token, "new-password", fast, 500i64)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert exp_err == .Some(AuthError.ResetTokenExpired)
+        assert auth.active_session_count(u.id, 250i64) == 2u64
+
+        // Valid completion updates password and revokes ALL active sessions.
+        let revoked = auth.complete_reset(mut users, reset.token, "new-password", fast, 250i64)?
+        assert revoked == 2u64
+        assert !auth.is_session_valid(sess1.session.id, 260i64)
+        assert !auth.is_session_valid(sess2.session.id, 260i64)
+        assert auth.active_session_count(u.id, 260i64) == 0u64
+
+        // Replay must fail with ResetTokenUsed.
+        let replay_err: Option<AuthError> = try {
+            let _ = auth.complete_reset(mut users, reset.token, "hijack-pass", fast, 265i64)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert replay_err == .Some(AuthError.ResetTokenUsed)
+
+        // Old password rejected, new password works.
+        let old_err: Option<AuthError> = try {
+            let _ = auth.login(users, "dana", "old-password", 270i64, 600i64)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert old_err == .Some(AuthError.InvalidCredentials)
+
+        let sess3 = auth.login(users, "dana", "new-password", 270i64, 600i64)?
+        assert auth.is_session_valid(sess3.session.id, 275i64)
+    }
+}
+
+test "rbac context tree cycle and invalid parent protection" {
+    let rbac = RbacStore.new()
+    assert rbac.get_context(SYSTEM_CONTEXT_ID) is .Some(_)
+
+    let _ = rbac.add_context(10i64, ContextLevel.Category, 1i64, .Some(SYSTEM_CONTEXT_ID))?
+    let _ = rbac.add_context(11i64, ContextLevel.Category, 2i64, .Some(10i64))?
+    let _ = rbac.add_context(100i64, ContextLevel.Course, 10i64, .Some(11i64))?
+    let _ = rbac.add_context(1000i64, ContextLevel.Module, 50i64, .Some(100i64))?
+    let _ = rbac.add_context(50i64, ContextLevel.User, 1i64, .Some(SYSTEM_CONTEXT_ID))?
+
+    // Missing parent fails closed.
+    let missing_parent: Option<AuthError> = try {
+        let _ = rbac.add_context(20i64, ContextLevel.Category, 3i64, .Some(999i64))?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert missing_parent == .Some(AuthError.InvalidParentContext)
+
+    // Invalid hierarchy parent (Module under Category) fails closed.
+    let bad_level: Option<AuthError> = try {
+        let _ = rbac.add_context(1001i64, ContextLevel.Module, 51i64, .Some(10i64))?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert bad_level == .Some(AuthError.InvalidParentContext)
+
+    // Self-parent detected as cycle.
+    let self_cycle: Option<AuthError> = try {
+        let _ = rbac.add_context(30i64, ContextLevel.Category, 4i64, .Some(30i64))?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert self_cycle == .Some(AuthError.ContextCycleDetected)
+
+    // Reparenting parent category 10 under its child 11 detected as cycle.
+    let reparent_cycle: Option<AuthError> = try {
+        rbac.reparent_context(10i64, 11i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert reparent_cycle == .Some(AuthError.ContextCycleDetected)
+}
+
+test "rbac capability resolution fail closed prevent prohibit and same level tie" {
+    let users = UserStore.new()
+    let alice = users.create_user(mk_user("alice", "alice@example.org", "Alice", "A", "h"), 100i64)?
+    let bob = users.create_user(mk_user("bob", "bob@example.org", "Bob", "B", "h"), 100i64)?
+    let _ = users.set_status(bob.id, UserStatus.Suspended, 110i64)?
+
+    let rbac = RbacStore.new()
+    let _ = rbac.add_context(10i64, ContextLevel.Category, 1i64, .Some(SYSTEM_CONTEXT_ID))?
+    let _ = rbac.add_context(100i64, ContextLevel.Course, 10i64, .Some(10i64))?
+    let _ = rbac.add_context(1000i64, ContextLevel.Module, 50i64, .Some(100i64))?
+
+    let _ = rbac.create_role(1i64, "teacher", "Teacher")?
+    let _ = rbac.create_role(2i64, "restricted", "Restricted")?
+    let _ = rbac.create_role(3i64, "banned", "Banned")?
+
+    let cap = "moodle/course:manageactivities"
+    rbac.set_role_permission(1i64, cap, Permission.Allow)?
+    rbac.set_role_permission(2i64, cap, Permission.Prevent)?
+    rbac.set_role_permission(3i64, cap, Permission.Prohibit)?
+
+    // Fail-closed: no assignments, unknown user/context/cap, suspended user.
+    assert !rbac.has_capability(users, alice.id, cap, 1000i64)
+    assert !rbac.has_capability(users, 999i64, cap, SYSTEM_CONTEXT_ID)
+    assert !rbac.has_capability(users, alice.id, "unknown/cap:x", SYSTEM_CONTEXT_ID)
+    assert !rbac.has_capability(users, alice.id, cap, 8888i64)
+
+    // Assign Teacher at Category -> inherited at Course & Module.
+    rbac.assign_role(alice.id, 1i64, 10i64)?
+    rbac.assign_role(bob.id, 1i64, 10i64)?
+    assert rbac.has_capability(users, alice.id, cap, 10i64)
+    assert rbac.has_capability(users, alice.id, cap, 100i64)
+    assert rbac.has_capability(users, alice.id, cap, 1000i64)
+    assert !rbac.has_capability(users, alice.id, cap, SYSTEM_CONTEXT_ID)
+    // Suspended user fails closed.
+    assert !rbac.has_capability(users, bob.id, cap, 100i64)
+
+    // Prevent on narrower context (Course) overrides parent Allow (Category).
+    rbac.set_context_override(100i64, 1i64, cap, Permission.Prevent)?
+    assert rbac.has_capability(users, alice.id, cap, 10i64)
+    assert !rbac.has_capability(users, alice.id, cap, 100i64)
+    assert !rbac.has_capability(users, alice.id, cap, 1000i64)
+
+    // Same level tie: at Module, role 1 has Allow override and role 2 has Prevent -> Allow wins!
+    rbac.set_context_override(1000i64, 1i64, cap, Permission.Allow)?
+    rbac.assign_role(alice.id, 2i64, 1000i64)?
+    assert rbac.has_capability(users, alice.id, cap, 1000i64)
+
+    // Prohibit at ANY level (e.g. System) is unoverridable even by Allow at Module!
+    rbac.assign_role(alice.id, 3i64, SYSTEM_CONTEXT_ID)?
+    assert !rbac.has_capability(users, alice.id, cap, 10i64)
+    assert !rbac.has_capability(users, alice.id, cap, 1000i64)
+
+    // Revoking Prohibit role restores Allow at Module.
+    assert rbac.revoke_role(alice.id, 3i64, SYSTEM_CONTEXT_ID)
+    assert rbac.has_capability(users, alice.id, cap, 1000i64)
+
+    // Separate Prevent role assigned at narrower context (Course) overrides parent Allow (Category).
+    let carol = users.create_user(mk_user("carol", "carol@example.org", "Carol", "C", "h"), 100i64)?
+    rbac.assign_role(carol.id, 1i64, 10i64)?
+    rbac.assign_role(carol.id, 2i64, 100i64)?
+    assert rbac.has_capability(users, carol.id, cap, 10i64)
+    assert !rbac.has_capability(users, carol.id, cap, 100i64)
+}
+
+test "security sanitize get param appsitecheck removed and rest api tokens" {
+    // Sanitize GET param.
+    assert sanitize_get_param("moodle_mobile_app")? == "moodle_mobile_app"
+    assert sanitize_get_param("core-api.v1:read")? == "core-api.v1:read"
+
+    let bad_params: Vec<str> = [
+        "",
+        "svc\r\nX-Inject: 1",
+        "svc\n",
+        "svc\r",
+        "svc\t",
+        "svc space",
+        "../etc/passwd",
+        "svc<script>",
+        "svc;drop",
+    ]
+    for p in bad_params {
+        let err: Option<AuthError> = try {
+            let _ = sanitize_get_param(p)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert err == .Some(AuthError.InvalidGetParam)
+    }
+
+    // appsitecheck removed -> EndpointRemoved (410 Gone).
+    let app_err: Option<AuthError> = try {
+        check_appsitecheck_endpoint()?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert app_err == .Some(AuthError.EndpointRemoved)
+
+    // Setup users, RBAC, TokenService.
+    let users = UserStore.new()
+    let legacy_u = users.create_user(mk_user("legacy_ws", "lws@example.org", "L", "W", "h"), 100i64)?
+    let api_u = users.create_user(mk_user("api_user", "api@example.org", "A", "P", "h"), 100i64)?
+
+    let rbac = RbacStore.new()
+    let _ = rbac.create_role(10i64, "legacy_ws_role", "Legacy WS")?
+    let _ = rbac.create_role(11i64, "api_role", "API Role")?
+    rbac.set_role_permission(10i64, CAP_LEGACY_WS_CREATE_TOKEN, Permission.Allow)?
+    rbac.set_role_permission(11i64, CAP_API_CREATE_TOKEN, Permission.Allow)?
+    rbac.assign_role(legacy_u.id, 10i64, SYSTEM_CONTEXT_ID)?
+    rbac.assign_role(api_u.id, 11i64, SYSTEM_CONTEXT_ID)?
+
+    let ts = TokenService.new(555u64)
+    ts.register_service("moodle_mobile_app")?
+
+    // Early service existence check.
+    let no_svc: Option<AuthError> = try {
+        let _ = ts.create_token(users, rbac, api_u.id, "nonexistent_svc", SYSTEM_CONTEXT_ID, 200i64, 3600i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert no_svc == .Some(AuthError.ServiceNotFound)
+
+    // Legacy moodle/webservice:createtoken MUST NOT grant token creation.
+    let legacy_denied: Option<AuthError> = try {
+        let _ = ts.create_token(users, rbac, legacy_u.id, "moodle_mobile_app", SYSTEM_CONTEXT_ID, 200i64, 3600i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert legacy_denied == .Some(AuthError.CapabilityForbidden)
+
+    // Valid moodle/api:createtoken issues token with 5.3.2+ notification fields.
+    let tok = ts.create_token(users, rbac, api_u.id, "moodle_mobile_app", SYSTEM_CONTEXT_ID, 200i64, 600i64)?
+    assert tok.token.starts_with("tok_")
+    assert tok.timeexpirednotified == 0i64
+    assert tok.timeexpirywarned == 0i64
+    assert tok.validuntil == 800i64
+    assert !tok.revoked
+
+    ts.mark_expiry_warned(tok.token, 700i64)?
+    let valid_tok = ts.validate_token(users, tok.token, 750i64)?
+    assert valid_tok.timeexpirywarned == 700i64
+
+    // Expired at validuntil.
+    let exp_tok: Option<AuthError> = try {
+        let _ = ts.validate_token(users, tok.token, 800i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert exp_tok == .Some(AuthError.TokenExpired)
+
+    ts.mark_expired_notified(tok.token, 805i64)?
+
+    // Revocation rejects even before TTL.
+    assert ts.revoke_token(tok.token)
+    let rev_tok: Option<AuthError> = try {
+        let _ = ts.validate_token(users, tok.token, 300i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert rev_tok == .Some(AuthError.TokenRevoked)
+}
+
+test "security csrf matrix 4 write methods x 3 variants plus exemptions" {
+    let write_methods: Vec<HttpMethod> = [
+        HttpMethod.Post,
+        HttpMethod.Put,
+        HttpMethod.Patch,
+        HttpMethod.Delete,
+    ]
+    for m in write_methods {
+        // 1) Missing sesskey header -> CsrfForbidden (403).
+        let miss: Option<AuthError> = try {
+            verify_csrf(AuthKind.CookieSession, m, .None, .Some("sk_expected"))?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert miss == .Some(AuthError.CsrfForbidden)
+
+        // 2) Wrong sesskey header -> CsrfForbidden (403).
+        let wrong: Option<AuthError> = try {
+            verify_csrf(AuthKind.CookieSession, m, .Some("sk_wrong"), .Some("sk_expected"))?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert wrong == .Some(AuthError.CsrfForbidden)
+
+        // 3) Valid sesskey header -> Ok.
+        verify_csrf(AuthKind.CookieSession, m, .Some("sk_expected"), .Some("sk_expected"))?
+
+        // Exempt auth kinds succeed without sesskey.
+        verify_csrf(AuthKind.ApiKeyAuth, m, .None, .None)?
+        verify_csrf(AuthKind.OAuth2Auth, m, .None, .None)?
+        verify_csrf(AuthKind.Anonymous, m, .None, .None)?
+    }
+
+    // GET and HEAD are exempt even under CookieSession.
+    verify_csrf(AuthKind.CookieSession, HttpMethod.Get, .None, .Some("sk_expected"))?
+    verify_csrf(AuthKind.CookieSession, HttpMethod.Head, .Some("sk_wrong"), .Some("sk_expected"))?
+}
+
+test "privacy consent export without 5 secrets and full deletion" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let gen = TokenGen.new(6006u64)
+        let fast = Argon2Config.dst_fast()
+        let pw_hash = hash_password_with_gen("priv-pass-1", mut gen, fast)?
+
+        let users = UserStore.new()
+        let u = users.create_user(mk_user("eva", "eva@example.org", "Eva", "Privacy", pw_hash), 100i64)?
+
+        let auth = AuthService.new(6007u64)
+        let s1 = auth.login(users, "eva", "priv-pass-1", 150i64, 1000i64)?
+        let s2 = auth.login(users, "eva", "priv-pass-1", 160i64, 1000i64)?
+        let rst = auth.request_reset(users, u.id, 170i64, 1000i64)?
+
+        let rbac = RbacStore.new()
+        let _ = rbac.create_role(1i64, "api_user", "API User")?
+        rbac.set_role_permission(1i64, CAP_API_CREATE_TOKEN, Permission.Allow)?
+        rbac.assign_role(u.id, 1i64, SYSTEM_CONTEXT_ID)?
+
+        let ts = TokenService.new(6008u64)
+        ts.register_service("mobile")?
+        let t1 = ts.create_token(users, rbac, u.id, "mobile", SYSTEM_CONTEXT_ID, 180i64, 1000i64)?
+        let t2 = ts.create_token(users, rbac, u.id, "mobile", SYSTEM_CONTEXT_ID, 185i64, 1000i64)?
+
+        let privacy = PrivacyStore.new()
+        let _ = privacy.record_consent(users, u.id, "site_policy", "1.0", 190i64)?
+        let _ = privacy.record_consent(users, u.id, "analytics", "2.0", 195i64)?
+        assert privacy.has_active_consent(users, u.id, "site_policy")
+        assert privacy.has_active_consent(users, u.id, "analytics")
+
+        // Revoke one consent and verify.
+        let rev_c = privacy.revoke_consent(u.id, "analytics", 200i64)?
+        assert !rev_c.active
+        assert rev_c.revoked_at == .Some(200i64)
+        assert !privacy.has_active_consent(users, u.id, "analytics")
+
+        // Re-record analytics so delete_user_data revokes 2 active consents.
+        let _ = privacy.record_consent(users, u.id, "analytics", "2.1", 210i64)?
+
+        // Export JSON must parse validly and strictly exclude all 5 secret keys AND values.
+        let exported = export_user_data(users, rbac, privacy, u.id, 250i64)?
+        let parsed = std.json.Value.parse(exported)?
+        assert parsed.is_object()
+        assert exported.contains("eva@example.org")
+        assert exported.contains("site_policy")
+
+        // Strict exclusion of all 5 secret field names and actual secret values.
+        assert !exported.contains("password_hash")
+        assert !exported.contains("reset_token")
+        assert !exported.contains("session_id")
+        assert !exported.contains("sesskey")
+        assert !exported.contains("rest_api_tokens")
+        assert !exported.contains(pw_hash)
+        assert !exported.contains(rst.token)
+        assert !exported.contains(s1.session.id)
+        assert !exported.contains(s1.sesskey)
+        assert !exported.contains(t1.token)
+        assert !exported.contains(t2.token)
+
+        // Delete user data clears PII and revokes all sessions, tokens, consents, roles.
+        let del_summary = delete_user_data(
+            mut users,
+            mut auth,
+            mut rbac,
+            mut ts,
+            mut privacy,
+            u.id,
+            300i64,
+        )?
+        assert del_summary == PrivacyDeleteSummary {
+            userid: u.id,
+            sessions_revoked: 2u64,
+            tokens_revoked: 2u64,
+            consents_revoked: 2u64,
+            roles_revoked: 1u64,
+        }
+
+        let deleted_u = users.require(u.id)?
+        assert deleted_u.status == UserStatus.Deleted
+        assert deleted_u.email.is_empty()
+        assert deleted_u.firstname.is_empty()
+        assert deleted_u.lastname.is_empty()
+        assert deleted_u.password_hash.is_empty()
+
+        assert !auth.is_session_valid(s1.session.id, 310i64)
+        assert !auth.is_session_valid(s2.session.id, 310i64)
+        assert !privacy.has_active_consent(users, u.id, "site_policy")
+        assert !privacy.has_active_consent(users, u.id, "analytics")
+        assert !rbac.has_capability(users, u.id, CAP_API_CREATE_TOKEN, SYSTEM_CONTEXT_ID)
+
+        let tok_err: Option<AuthError> = try {
+            let _ = ts.validate_token(users, t1.token, 310i64)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert tok_err == .Some(AuthError.TokenRevoked)
+
+        let reset_err: Option<AuthError> = try {
+            let _ = auth.complete_reset(mut users, rst.token, "new-p", fast, 310i64)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert reset_err == .Some(AuthError.ResetTokenUsed)
+    }
+}

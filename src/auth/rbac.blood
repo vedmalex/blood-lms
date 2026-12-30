@@ -346,6 +346,28 @@ pub fn RbacStore.revoke_all_user_roles(mut rbac: RbacStore, userid: i64) -> u64 
     count
 }
 
+pub fn RbacStore.revoke_user_roles_in_context(
+    mut rbac: RbacStore,
+    userid: i64,
+    context_id: i64,
+) -> u64 {
+    let to_remove: Vec<AssignmentKey> = []
+    let items = rbac.assignments.items_view()
+    for i in 0u64..items.len {
+        let a = items[i]
+        if a.userid == userid && a.context_id == context_id {
+            to_remove.push(a)
+        }
+    }
+    let count: u64 = 0u64
+    for a in to_remove {
+        if rbac.assignments.remove(a) {
+            count += 1u64
+        }
+    }
+    count
+}
+
 pub fn RbacStore.user_role_ids(rbac: RbacStore, userid: i64) -> Vec<i64> {
     let seen: Set<i64> = Set.new()
     let items = rbac.assignments.items_view()

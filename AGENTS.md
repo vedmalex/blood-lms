@@ -15,12 +15,12 @@ Workflow: https://github.com/vedmalex/workflow | version: 1.3.0
 | Роль | Модель |
 |---|---|
 | Координатор, архитектура, планирование волн и исправлений | текущая сессия (координатор) |
-| Исследование | Gemini Neon (High) |
-| Документация | Gemini Neon (High) |
+| Исследование | Gemini Helium (High) |
+| Документация | Gemini Helium (High) |
 | DA/LV и аудит | Gemini Helium (High) |
-| Реализация | Gemini Neon (High) |
+| Реализация | Gemini Helium (High) |
 
-Приоритет task → wave → repo. Матрица обновлена и согласована для W2+ (закрывает R4). Активных временных переопределений нет.
+Приоритет task → wave → repo. Матрица обновлена и согласована для W8+ (работа на `Gemini Helium (High)`, закрывает R4). Активных временных переопределений нет.
 
 ## Quality Gates
 

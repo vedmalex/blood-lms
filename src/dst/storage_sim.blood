@@ -772,11 +772,11 @@ priv fn dst_expected_active(f: DstFixture, rows: [UserEnrolment], courseid: i64,
 priv fn dst_init_schema(f: DstFixture) needs { sql.Db, DstDbCtrl } fails { sql.Error } {
     let p = f.prefix
     let ddl = "PRAGMA foreign_keys = ON;\n"
-    ddl.push("CREATE TABLE IF NOT EXISTS ${p}config (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, value TEXT NOT NULL);\n")
+    ddl.push("CREATE TABLE IF NOT EXISTS ${p}config (id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT '' UNIQUE, value TEXT NOT NULL);\n")
     ddl.push("CREATE TABLE IF NOT EXISTS ${p}user (id INTEGER PRIMARY KEY, deleted INTEGER NOT NULL DEFAULT 0);\n")
     ddl.push("CREATE TABLE IF NOT EXISTS ${p}course (id INTEGER PRIMARY KEY);\n")
     ddl.push("CREATE TABLE IF NOT EXISTS ${p}enrol (id INTEGER PRIMARY KEY, courseid INTEGER NOT NULL REFERENCES ${p}course(id), status INTEGER NOT NULL DEFAULT 0);\n")
-    ddl.push("CREATE TABLE IF NOT EXISTS ${p}user_enrolments (id INTEGER PRIMARY KEY, status INTEGER NOT NULL DEFAULT 0, enrolid INTEGER NOT NULL REFERENCES ${p}enrol(id), userid INTEGER NOT NULL REFERENCES ${p}user(id), timestart INTEGER NOT NULL DEFAULT 0, timeend INTEGER NOT NULL DEFAULT 2147483647, modifierid INTEGER NOT NULL REFERENCES ${p}user(id), timecreated INTEGER NOT NULL DEFAULT 0, timemodified INTEGER NOT NULL DEFAULT 0, UNIQUE(enrolid, userid));\n")
+    ddl.push("CREATE TABLE IF NOT EXISTS ${p}user_enrolments (id INTEGER PRIMARY KEY, status INTEGER NOT NULL DEFAULT 0, enrolid INTEGER NOT NULL REFERENCES ${p}enrol(id), userid INTEGER NOT NULL REFERENCES ${p}user(id), timestart INTEGER NOT NULL DEFAULT 0, timeend INTEGER NOT NULL DEFAULT 2147483647, modifierid INTEGER NOT NULL DEFAULT 0 REFERENCES ${p}user(id), timecreated INTEGER NOT NULL DEFAULT 0, timemodified INTEGER NOT NULL DEFAULT 0, UNIQUE(enrolid, userid));\n")
     ddl.push("DELETE FROM ${p}user_enrolments;\n")
     ddl.push("DELETE FROM ${p}enrol;\n")
     ddl.push("DELETE FROM ${p}course;\n")

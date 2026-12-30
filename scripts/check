@@ -12,3 +12,16 @@ blood test --engine native 2>&1 | tee build/tests.log
 grep -Eq 'executed=[1-9][0-9]* passed=[1-9][0-9]* failed=0 skipped=0 refused=0' build/tests.log
 blood build -o build/dst
 ./scripts/sweep
+if [[ -f docs/evidence/w2.1-replay.tsv ]]; then
+    DST_MODE=sweep DST_PROFILE=pgsql DST_SEED=1 ./build/dst > build/w21-pg.tsv
+    DST_MODE=sweep DST_PROFILE=sqlite DST_SEED=1 ./build/dst > build/w21-sq.tsv
+    { printf "profile\tseed\tdigest\n"; awk -F'\t' 'NR>1 && NF==2 {print "pgsql\t"$1"\t"$2}' build/w21-pg.tsv; awk -F'\t' 'NR>1 && NF==2 {print "sqlite\t"$1"\t"$2}' build/w21-sq.tsv; } > build/w21-replay.tsv
+    cmp docs/evidence/w2.1-replay.tsv build/w21-replay.tsv
+    echo "PASS: W2.1 100 seeds x 2 profiles baseline match"
+fi
+if [[ -f docs/evidence/w2.2-replay.tsv ]]; then
+    DST_MODE=w2.2-sweep DST_SEED=1 ./build/dst > build/w22-raw.tsv
+    { printf "seed\tdigest\n"; awk -F'\t' 'NR>1 && NF==2 {print $1"\t"$2}' build/w22-raw.tsv; } > build/w22-replay.tsv
+    cmp docs/evidence/w2.2-replay.tsv build/w22-replay.tsv
+    echo "PASS: W2.2 100 seeds core DST baseline match"
+fi

@@ -1,0 +1,84 @@
+namespace lms.core
+
+pub struct PluginRegistry {
+    priv plugins: std.OrderedMap<str, PluginInfo>,
+    priv data: Map<str, Map<str, str>>,
+}
+
+pub fn PluginRegistry.new() -> PluginRegistry {
+    PluginRegistry {
+        plugins: std.OrderedMap.new(),
+        data: Map.new(),
+    }
+}
+
+pub fn PluginRegistry.register(mut reg: PluginRegistry, component: str, plugin_type: str) fails { CoreError } {
+    if component.is_empty() || plugin_type.is_empty() {
+        fail CoreError.UnknownPlugin
+    }
+    if reg.plugins.contains(component) {
+        fail CoreError.DuplicatePlugin
+    }
+    reg.plugins.insert(component.clone(), PluginInfo {
+        component: component.clone(),
+        plugin_type: plugin_type.clone(),
+        enabled: false,
+    })
+    reg.data.insert(component.clone(), Map.new())
+}
+
+pub fn PluginRegistry.enable(mut reg: PluginRegistry, component: str) fails { CoreError } {
+    let .Some(info) = reg.plugins.get_cloned(component) else {
+        fail CoreError.UnknownPlugin
+    }
+    reg.plugins.insert(component.clone(), PluginInfo {
+        component: info.component,
+        plugin_type: info.plugin_type,
+        enabled: true,
+    })
+}
+
+pub fn PluginRegistry.disable(mut reg: PluginRegistry, component: str) fails { CoreError } {
+    let .Some(info) = reg.plugins.get_cloned(component) else {
+        fail CoreError.UnknownPlugin
+    }
+    reg.plugins.insert(component.clone(), PluginInfo {
+        component: info.component,
+        plugin_type: info.plugin_type,
+        enabled: false,
+    })
+}
+
+pub fn PluginRegistry.is_enabled(reg: PluginRegistry, component: str) -> bool {
+    match reg.plugins.get_view(component) {
+        .Some(info) => info.enabled,
+        .None => false,
+    }
+}
+
+pub fn PluginRegistry.discover(reg: PluginRegistry) -> Vec<PluginInfo> {
+    reg.plugins.values()
+}
+
+pub fn PluginRegistry.put_data(mut reg: PluginRegistry, component: str, key: str, value: str) fails { CoreError } {
+    if !reg.plugins.contains(component) {
+        fail CoreError.UnknownPlugin
+    }
+    let store: Map<str, str> = match reg.data.lookup(component) {
+        .Some(existing) => existing,
+        .None => Map.new(),
+    }
+    store.insert(key.clone(), value.clone())
+    reg.data.insert(component.clone(), move store)
+}
+
+pub fn PluginRegistry.get_data(reg: PluginRegistry, component: str, key: str) -> Option<str> {
+    let .Some(store) = reg.data.lookup(component) else {
+        return .None
+    }
+    store.lookup(key)
+}
+
+pub fn register_local_blood_probe(mut reg: PluginRegistry) fails { CoreError } {
+    reg.register(PROBE_PLUGIN_COMPONENT, PROBE_PLUGIN_TYPE)?
+}

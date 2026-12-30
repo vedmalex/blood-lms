@@ -1,0 +1,64 @@
+namespace lms.core
+
+pub struct SessionContract {
+    priv sessions: Map<str, Session>,
+    priv next_seq: u64,
+}
+
+pub fn SessionContract.new() -> SessionContract {
+    SessionContract {
+        sessions: Map.new(),
+        next_seq: 1u64,
+    }
+}
+
+pub fn SessionContract.create(mut sc: SessionContract, userid: i64, now: i64, ttl: i64) -> Session {
+    let seq = sc.next_seq
+    sc.next_seq += 1u64
+    let id = "sess-$seq"
+    let effective_ttl = if ttl > 0i64 { ttl } else { 0i64 }
+    let expires_at = saturating_add_i64(now, effective_ttl)
+    let session = Session {
+        id: id.clone(),
+        userid,
+        created_at: now,
+        expires_at,
+        revoked: false,
+    }
+    sc.sessions.insert(move id, session.clone())
+    session
+}
+
+priv fn session_active_at(s: Session, now: i64) -> bool {
+    s.userid > 0i64 && !s.revoked && now >= s.created_at && now < s.expires_at
+}
+
+pub fn SessionContract.is_valid(sc: SessionContract, session_id: str, now: i64) -> bool {
+    match sc.sessions.lookup(session_id) {
+        .Some(s) => session_active_at(s, now),
+        .None => false,
+    }
+}
+
+pub fn SessionContract.require_valid(sc: SessionContract, session_id: str, now: i64) -> Session fails { CoreError } {
+    let .Some(s) = sc.sessions.lookup(session_id) else {
+        fail CoreError.SessionInvalid
+    }
+    if !session_active_at(s, now) {
+        fail CoreError.SessionInvalid
+    }
+    s
+}
+
+pub fn SessionContract.revoke(mut sc: SessionContract, session_id: str) {
+    if sc.sessions.lookup(session_id) is .Some(s) {
+        let revoked = Session {
+            id: s.id.clone(),
+            userid: s.userid,
+            created_at: s.created_at,
+            expires_at: s.expires_at,
+            revoked: true,
+        }
+        sc.sessions.insert(s.id.clone(), move revoked)
+    }
+}

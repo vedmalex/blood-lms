@@ -73,5 +73,16 @@ DA/LV Luna первоначально отметил неполный охват
 - Независимый `DA_GATE` (`Gemini Helium High`) после устранения замечаний `REVISE` выдал **`PASS`** (0 CRITICAL/HIGH/MEDIUM). Follow-up на W2.2: проверка `DEFAULT` и `PRAGMA foreign_key_list` в `verify_profile`, `LENGTH/DECIMALS/DEFAULT/SEQUENCE` в `check-xmldb` live-проверке, прямой прогон `src/storage/` против живого PG17.
 - Полная регрессия: `./scripts/check` (`19/19` тестов passed, `failed=0 skipped=0 refused=0`), `cmp docs/evidence/w1-replay.tsv build/replay.tsv` OK, `git diff --check` OK. W2.1 переведён в `ARCHIVED`, продолжаем к **W2.2**.
 
+## 2026-12-30 · Интеграция и архивация W2.2
+
+- База `9909e88`. `PLAN_GATE` W2.2 (`docs/WAVE2_2_PLAN.md`) пройден с вердиктом `PASS` (`Gemini Helium High`, `revise_count: 1`).
+- Реализованы и интегрированы 3 трека:
+  - **W2.2-A** (`src/core/{types,cache,lock,events,hooks,tasks,session,logstore,plugins,journal}.blood`, `tests/core/core_tests.blood`): все 9 служб ядра (`Cache` anti-resurrection, `LockManager` с `fencing_token`/TTL, `EventBus` с `(kind, name, source)` + dedup, `HookDispatcher` с приоритетами и `stop_on_match`, `TaskQueue` с `dedup_key` и `max_retries -> Failed`, `SessionContract`, `LogstoreContract`, `PluginRegistry` + фикстура пустого типа `local_blood_probe`, `BatchJournal` с файловой долговечностью `write_atomic`/`reload` и `PublishedRollbackForbidden`), 12/12 тестов RED → GREEN.
+  - **W2.2-B** (`src/dst/core_sim.blood`, `tests/dst/core_sim_tests.blood`): нативный DST W2.2 поверх реального `lms.core.*` (без копирования SUT), все 8 fault-маркеров, `w2.2-jsonl-1` через `std.json.Writer`, RED → GREEN с `blood test --replay 'bt1_70_...'`, 100 seeds × 2 прогона (`100` уникальных дайджестов, `docs/evidence/w2.2-replay.tsv`).
+  - **W2.2-C** (`src/storage/schema.blood`, `tests/storage/storage_tests.blood`): проверка всех 9 `DEFAULT` (с нормализацией `dflt_value` SQLite) и всех 4 `FOREIGN KEY` (`PRAGMA foreign_key_list`) в `verify_profile`, 8/8 тестов RED → GREEN; усиленная проверка сразу выявила и помогла исправить 2 пропущенных `DEFAULT` в `src/dst/storage_sim.blood`.
+- В `scripts/check` добавлена автоматическая сверка `docs/evidence/w2.1-replay.tsv` и `docs/evidence/w2.2-replay.tsv`.
+- Независимый `DA_GATE` (`Gemini Helium High`) выдал **`PASS`** (0 CRITICAL/HIGH/MEDIUM, 6 LOW/advisory зафиксированы как follow-up на W2.3: проверка `blocked_batches` на `disk_j`, масштабирование `BatchJournal` append, проверка `passed == executed` в `scripts/check`, а также перенесённые пункты W2.3 из `WAVE2_2_PLAN.md`).
+- Финальная регрессия: `./scripts/check` (`36/36` тестов passed, W1/W2.1/W2.2 baseline match), `git diff --check` OK. W2.2 переведён в `ARCHIVED`.
+
 ## 2026-12-30 — Workflow Update (`v1.3.0`)
 - Обновлён workflow до `v1.3.0` (`WORKFLOW_TEMPLATE.md`, `workflows/`, 16 upstream `skills/` включая `actor-workflow-da`, `ui-workflow-qa` и `GENERAL_SPEED_CHECKLIST.md`, `AGENTS.md`).

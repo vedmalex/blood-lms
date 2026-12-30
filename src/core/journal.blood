@@ -1,0 +1,237 @@
+namespace lms.core
+
+@derive(std.Json)
+priv struct JournalEntryWire {
+    batch_id: str,
+    op: str,
+    reason: str,
+}
+
+pub struct BatchJournal {
+    priv path: Option<str>,
+    priv records: std.OrderedMap<str, BatchRecord>,
+    priv log_lines: Vec<str>,
+}
+
+priv fn encode_journal_line(batch_id: str, op: str, reason: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("batch_id", batch_id)
+    w.field_str("op", op)
+    w.field_str("reason", reason)
+    w.end_object()
+    w.finish()
+}
+
+priv fn compute_transition(existing: Option<BatchRecord>, batch_id: str, op: str, reason: str) -> BatchRecord fails { CoreError } {
+    if batch_id.is_empty() {
+        fail CoreError.InvalidTransition
+    }
+    match op {
+        "plan" => {
+            if existing is .Some(_) {
+                fail CoreError.InvalidTransition
+            }
+            BatchRecord {
+                batch_id: batch_id.clone(),
+                state: BatchState.Planned,
+                reason: "",
+                attempts: 0u64,
+                rolled_back: false,
+            }
+        },
+        "start" => {
+            let .Some(cur) = existing else {
+                fail CoreError.InvalidTransition
+            }
+            if cur.state != BatchState.Planned {
+                fail CoreError.InvalidTransition
+            }
+            BatchRecord {
+                batch_id: cur.batch_id.clone(),
+                state: BatchState.Running,
+                reason: "",
+                attempts: cur.attempts + 1u64,
+                rolled_back: cur.rolled_back,
+            }
+        },
+        "verify" => {
+            let .Some(cur) = existing else {
+                fail CoreError.InvalidTransition
+            }
+            if cur.state != BatchState.Running {
+                fail CoreError.InvalidTransition
+            }
+            BatchRecord {
+                batch_id: cur.batch_id.clone(),
+                state: BatchState.Verified,
+                reason: cur.reason.clone(),
+                attempts: cur.attempts,
+                rolled_back: cur.rolled_back,
+            }
+        },
+        "publish" => {
+            let .Some(cur) = existing else {
+                fail CoreError.InvalidTransition
+            }
+            if cur.state != BatchState.Verified {
+                fail CoreError.InvalidTransition
+            }
+            BatchRecord {
+                batch_id: cur.batch_id.clone(),
+                state: BatchState.Published,
+                reason: cur.reason.clone(),
+                attempts: cur.attempts,
+                rolled_back: cur.rolled_back,
+            }
+        },
+        "block" => {
+            let .Some(cur) = existing else {
+                fail CoreError.InvalidTransition
+            }
+            match cur.state {
+                .Planned | .Running | .Verified => BatchRecord {
+                    batch_id: cur.batch_id.clone(),
+                    state: BatchState.Blocked,
+                    reason: reason.clone(),
+                    attempts: cur.attempts,
+                    rolled_back: cur.rolled_back,
+                },
+                _ => fail CoreError.InvalidTransition,
+            }
+        },
+        "rollback" => {
+            let .Some(cur) = existing else {
+                fail CoreError.InvalidTransition
+            }
+            match cur.state {
+                .Published => fail CoreError.PublishedRollbackForbidden,
+                .Running | .Verified => BatchRecord {
+                    batch_id: cur.batch_id.clone(),
+                    state: BatchState.Planned,
+                    reason: "rolled_back",
+                    attempts: cur.attempts,
+                    rolled_back: true,
+                },
+                _ => fail CoreError.InvalidTransition,
+            }
+        },
+        _ => fail CoreError.IoFailed,
+    }
+}
+
+priv fn persist_journal_lines(path: str, lines: [str]) needs { std.sys.Fs } fails { CoreError } {
+    let out = std.bytes.Bytes.new()
+    for line in lines {
+        out.push_str(line)
+        out.push_byte(10u8)
+    }
+    try {
+        std.sys.Fs.write_atomic(path, out.view_of())?
+    } catch {
+        _ => fail CoreError.IoFailed
+    }
+}
+
+priv fn apply_and_persist(mut j: BatchJournal, batch_id: str, op: str, reason: str) needs { std.sys.Fs } fails { CoreError } {
+    let next_rec = compute_transition(j.records.get_cloned(batch_id), batch_id, op, reason)?
+    let encoded = encode_journal_line(batch_id, op, reason)
+    if j.path is .Some(p) {
+        let candidate_lines = j.log_lines.clone()
+        candidate_lines.push(encoded.clone())
+        persist_journal_lines(p, candidate_lines.view_of())?
+    }
+    j.records.insert(batch_id.clone(), move next_rec)
+    j.log_lines.push(move encoded)
+}
+
+pub fn BatchJournal.in_memory() -> BatchJournal {
+    BatchJournal {
+        path: .None,
+        records: std.OrderedMap.new(),
+        log_lines: [],
+    }
+}
+
+pub fn BatchJournal.open(path: str) -> BatchJournal needs { std.sys.Fs } fails { CoreError } {
+    if path.is_empty() {
+        fail CoreError.IoFailed
+    }
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => fail CoreError.IoFailed }
+    if exists {
+        return BatchJournal.reload(path)?
+    }
+    persist_journal_lines(path, [])?
+    BatchJournal {
+        path: .Some(path.clone()),
+        records: std.OrderedMap.new(),
+        log_lines: [],
+    }
+}
+
+pub fn BatchJournal.reload(path: str) -> BatchJournal needs { std.sys.Fs } fails { CoreError } {
+    if path.is_empty() {
+        fail CoreError.IoFailed
+    }
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => fail CoreError.IoFailed }
+    if !exists {
+        fail CoreError.IoFailed
+    }
+    let content = try { std.sys.Fs.read_text(path)? } catch { _ => fail CoreError.IoFailed }
+    let records: std.OrderedMap<str, BatchRecord> = std.OrderedMap.new()
+    let log_lines: Vec<str> = []
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let parsed = try { std.json.decode<JournalEntryWire>(trimmed)? } catch { _ => fail CoreError.IoFailed }
+        let next_rec = compute_transition(records.get_cloned(parsed.batch_id), parsed.batch_id, parsed.op, parsed.reason)?
+        records.insert(parsed.batch_id.clone(), move next_rec)
+        log_lines.push(trimmed)
+    }
+    BatchJournal {
+        path: .Some(path.clone()),
+        records: move records,
+        log_lines: move log_lines,
+    }
+}
+
+pub fn BatchJournal.plan(mut j: BatchJournal, batch_id: str) needs { std.sys.Fs } fails { CoreError } {
+    apply_and_persist(mut j, batch_id, "plan", "")?
+}
+
+pub fn BatchJournal.start(mut j: BatchJournal, batch_id: str) needs { std.sys.Fs } fails { CoreError } {
+    apply_and_persist(mut j, batch_id, "start", "")?
+}
+
+pub fn BatchJournal.verify(mut j: BatchJournal, batch_id: str) needs { std.sys.Fs } fails { CoreError } {
+    apply_and_persist(mut j, batch_id, "verify", "")?
+}
+
+pub fn BatchJournal.publish(mut j: BatchJournal, batch_id: str) needs { std.sys.Fs } fails { CoreError } {
+    apply_and_persist(mut j, batch_id, "publish", "")?
+}
+
+pub fn BatchJournal.block(mut j: BatchJournal, batch_id: str, reason: str) needs { std.sys.Fs } fails { CoreError } {
+    apply_and_persist(mut j, batch_id, "block", reason)?
+}
+
+pub fn BatchJournal.rollback(mut j: BatchJournal, batch_id: str) needs { std.sys.Fs } fails { CoreError } {
+    apply_and_persist(mut j, batch_id, "rollback", "")?
+}
+
+pub fn BatchJournal.state(j: BatchJournal, batch_id: str) -> Option<BatchState> {
+    match j.records.get_view(batch_id) {
+        .Some(rec) => .Some(rec.state),
+        .None => .None,
+    }
+}
+
+pub fn BatchJournal.get(j: BatchJournal, batch_id: str) -> Option<BatchRecord> {
+    j.records.get_cloned(batch_id)
+}
+
+pub fn BatchJournal.len(j: BatchJournal) -> u64 {
+    j.records.len()
+}

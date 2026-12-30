@@ -1,0 +1,127 @@
+namespace lms.core
+
+pub const PROBE_PLUGIN_COMPONENT: str = "local_blood_probe"
+pub const PROBE_PLUGIN_TYPE: str = "local"
+
+@derive(Copy, Eq, Show)
+pub enum CoreError {
+    LockLost,
+    LockExpired,
+    InvalidTransition,
+    PublishedRollbackForbidden,
+    DuplicatePlugin,
+    UnknownPlugin,
+    SessionInvalid,
+    IoFailed,
+    MaxRetriesExceeded,
+}
+
+@derive(Eq, Show)
+pub struct LockLease {
+    pub key: str,
+    pub owner: str,
+    pub fencing_token: u64,
+    pub expires_at: i64,
+}
+
+@derive(Eq, Hash, Show)
+pub struct EventKey {
+    pub kind: str,
+    pub name: str,
+    pub source: str,
+}
+
+@derive(Eq, Show)
+pub struct DeliveredEvent {
+    pub event_id: str,
+    pub key: EventKey,
+    pub handler_id: str,
+    pub payload: str,
+}
+
+@derive(Eq, Show)
+pub struct DispatchResult {
+    pub event_id: str,
+    pub deduplicated: bool,
+    pub handlers_invoked: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct HookEntry {
+    pub priority: i64,
+    pub seq: u64,
+    pub handler_id: str,
+    pub stop_on_match: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub enum TaskState {
+    Pending,
+    Running,
+    Completed,
+    Failed,
+}
+
+@derive(Eq, Show)
+pub struct Task {
+    pub id: u64,
+    pub dedup_key: str,
+    pub payload: str,
+    pub state: TaskState,
+    pub attempts: u64,
+    pub max_retries: u64,
+    pub last_claimed_at: i64,
+}
+
+@derive(Eq, Show)
+pub struct Session {
+    pub id: str,
+    pub userid: i64,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub revoked: bool,
+}
+
+@derive(Eq, Show)
+pub struct LogEntry {
+    pub seq: u64,
+    pub actor: str,
+    pub action: str,
+    pub target: str,
+    pub vtime: i64,
+}
+
+@derive(Eq, Show)
+pub struct PluginInfo {
+    pub component: str,
+    pub plugin_type: str,
+    pub enabled: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub enum BatchState {
+    Planned,
+    Running,
+    Verified,
+    Published,
+    Blocked,
+}
+
+@derive(Eq, Show)
+pub struct BatchRecord {
+    pub batch_id: str,
+    pub state: BatchState,
+    pub reason: str,
+    pub attempts: u64,
+    pub rolled_back: bool,
+}
+
+priv fn saturating_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a > std.i64.MAX - b {
+        std.i64.MAX
+    } else if b < 0i64 && a < std.i64.MIN - b {
+        std.i64.MIN
+    } else {
+        a + b
+    }
+}

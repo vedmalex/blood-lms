@@ -1,0 +1,59 @@
+namespace lms.core
+
+pub struct Cache {
+    priv entries: Map<str, str>,
+    priv versions: Map<str, u64>,
+    priv min_version: u64,
+    priv next_version: u64,
+}
+
+pub fn Cache.new() -> Cache {
+    Cache {
+        entries: Map.new(),
+        versions: Map.new(),
+        min_version: 0u64,
+        next_version: 1u64,
+    }
+}
+
+pub fn Cache.version(cache: Cache, key: str) -> u64 {
+    match cache.versions.lookup(key) {
+        .Some(v) => if v > cache.min_version { v } else { cache.min_version },
+        .None => cache.min_version,
+    }
+}
+
+pub fn Cache.get(cache: Cache, key: str) -> Option<str> {
+    cache.entries.lookup(key)
+}
+
+pub fn Cache.set_if_version(mut cache: Cache, key: str, value: str, expected_version: u64) -> bool {
+    let current = cache.version(key)
+    if expected_version != current {
+        return false
+    }
+    let new_ver = cache.next_version
+    cache.next_version += 1u64
+    cache.versions.insert(key.clone(), new_ver)
+    cache.entries.insert(key.clone(), value.clone())
+    true
+}
+
+pub fn Cache.invalidate(mut cache: Cache, key: str) {
+    let _ = cache.entries.remove(key)
+    let new_ver = cache.next_version
+    cache.next_version += 1u64
+    cache.versions.insert(key.clone(), new_ver)
+}
+
+pub fn Cache.invalidate_all(mut cache: Cache) {
+    cache.entries.clear()
+    let new_epoch = cache.next_version
+    cache.next_version += 1u64
+    cache.min_version = new_epoch
+    cache.versions.clear()
+}
+
+pub fn Cache.len(cache: Cache) -> u64 {
+    cache.entries.len()
+}

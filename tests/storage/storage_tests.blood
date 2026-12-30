@@ -715,3 +715,296 @@ test "contract suite, reopen persistence, rollback isolation, and two-connection
         }?
     }
 }
+
+priv fn valid_ue_ddl(prefix: str) -> str {
+    let t_ue = "\"${prefix}user_enrolments\""
+    let t_enrol = "\"${prefix}enrol\""
+    let t_user = "\"${prefix}user\""
+    let ddl = "CREATE TABLE $t_ue (\n"
+    ddl.push("    id INTEGER PRIMARY KEY AUTOINCREMENT,\n")
+    ddl.push("    status INTEGER NOT NULL DEFAULT 0,\n")
+    ddl.push("    enrolid INTEGER NOT NULL,\n")
+    ddl.push("    userid INTEGER NOT NULL,\n")
+    ddl.push("    timestart INTEGER NOT NULL DEFAULT 0,\n")
+    ddl.push("    timeend INTEGER NOT NULL DEFAULT 2147483647,\n")
+    ddl.push("    modifierid INTEGER NOT NULL DEFAULT 0,\n")
+    ddl.push("    timecreated INTEGER NOT NULL DEFAULT 0,\n")
+    ddl.push("    timemodified INTEGER NOT NULL DEFAULT 0,\n")
+    ddl.push("    FOREIGN KEY (enrolid) REFERENCES $t_enrol (id),\n")
+    ddl.push("    FOREIGN KEY (userid) REFERENCES $t_user (id),\n")
+    ddl.push("    FOREIGN KEY (modifierid) REFERENCES $t_user (id),\n")
+    ddl.push("    UNIQUE (enrolid, userid)\n")
+    ddl.push(")")
+    ddl
+}
+
+test "verify_profile checks all 9 SQLite DEFAULT values and normalizes string dflt_value" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Positive normalization: string-quoted SQLite DEFAULT ('0', '2147483647', '') and parenthesized (0), ('') pass.
+        provide { sql.sqlite.Memory } {
+            enable_sqlite_foreign_keys()?
+            let ddl = "CREATE TABLE \"ref_config\" (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL DEFAULT (''), value TEXT NOT NULL);\n"
+            ddl.push("CREATE UNIQUE INDEX \"ref_conf_nam_uix\" ON \"ref_config\" (name);\n")
+            ddl.push("CREATE TABLE \"ref_user\" (id INTEGER PRIMARY KEY AUTOINCREMENT, deleted INTEGER NOT NULL DEFAULT '0');\n")
+            ddl.push("CREATE TABLE \"ref_course\" (id INTEGER PRIMARY KEY AUTOINCREMENT);\n")
+            ddl.push("CREATE TABLE \"ref_enrol\" (id INTEGER PRIMARY KEY AUTOINCREMENT, status INTEGER NOT NULL DEFAULT (0), courseid INTEGER NOT NULL, FOREIGN KEY (courseid) REFERENCES \"ref_course\" (id));\n")
+            ddl.push("CREATE TABLE \"ref_user_enrolments\" (\n")
+            ddl.push("    id INTEGER PRIMARY KEY AUTOINCREMENT,\n")
+            ddl.push("    status INTEGER NOT NULL DEFAULT '0',\n")
+            ddl.push("    enrolid INTEGER NOT NULL,\n")
+            ddl.push("    userid INTEGER NOT NULL,\n")
+            ddl.push("    timestart INTEGER NOT NULL DEFAULT '0',\n")
+            ddl.push("    timeend INTEGER NOT NULL DEFAULT '2147483647',\n")
+            ddl.push("    modifierid INTEGER NOT NULL DEFAULT '0',\n")
+            ddl.push("    timecreated INTEGER NOT NULL DEFAULT '0',\n")
+            ddl.push("    timemodified INTEGER NOT NULL DEFAULT '0',\n")
+            ddl.push("    FOREIGN KEY (enrolid) REFERENCES \"ref_enrol\" (id),\n")
+            ddl.push("    FOREIGN KEY (userid) REFERENCES \"ref_user\" (id),\n")
+            ddl.push("    FOREIGN KEY (modifierid) REFERENCES \"ref_user\" (id),\n")
+            ddl.push("    UNIQUE (enrolid, userid)\n")
+            ddl.push(");\n")
+            sql.exec_script(ddl)?
+            let _ = sql.exec("INSERT INTO \"ref_config\" (name, value) VALUES ('version', ?)", [sql.text(MOODLE_VERSION)])?
+            let prof = verify_profile(Passport.moodle_5_3_2(.Sqlite, "ref_"))?
+            assert prof.dialect == .Sqlite
+        }
+
+        // Wrong DEFAULT on user_enrolments.timeend (0 instead of 2147483647).
+        provide { sql.sqlite.Memory } {
+            init_sqlite_schema("ref_")?
+            let _ = sql.exec("DROP TABLE \"ref_user_enrolments\"", [])?
+            let bad_ddl = valid_ue_ddl("ref_").replace("timeend INTEGER NOT NULL DEFAULT 2147483647", "timeend INTEGER NOT NULL DEFAULT 0")
+            let _ = sql.exec(bad_ddl, [])?
+            let res = try verify_profile(Passport.moodle_5_3_2(.Sqlite, "ref_"))
+            assert res.err() == .Some(StorageError.SchemaMismatch {
+                table: "ref_user_enrolments",
+                detail: "column timeend has unexpected DEFAULT 0 (expected 2147483647)",
+            })
+        }
+
+        // Wrong DEFAULT on config.name ('''' inserts a literal apostrophe in SQLite, not empty string).
+        provide { sql.sqlite.Memory } {
+            init_sqlite_schema("ref_")?
+            let _ = sql.exec("DROP TABLE \"ref_config\"", [])?
+            let _ = sql.exec("CREATE TABLE \"ref_config\" (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL DEFAULT '''', value TEXT NOT NULL)", [])?
+            let _ = sql.exec("CREATE UNIQUE INDEX \"ref_conf_nam_uix\" ON \"ref_config\" (name)", [])?
+            let _ = sql.exec("INSERT INTO \"ref_config\" (name, value) VALUES ('version', ?)", [sql.text(MOODLE_VERSION)])?
+            let res = try verify_profile(Passport.moodle_5_3_2(.Sqlite, "ref_"))
+            assert res.err() == .Some(StorageError.SchemaMismatch {
+                table: "ref_config",
+                detail: "column name has unexpected DEFAULT '''' (expected '')",
+            })
+        }
+
+        // Wrong DEFAULT on user.deleted (1 instead of 0).
+        provide { sql.sqlite.Memory } {
+            init_sqlite_schema("ref_")?
+            let _ = sql.exec("DROP TABLE \"ref_user_enrolments\"", [])?
+            let _ = sql.exec("DROP TABLE \"ref_user\"", [])?
+            let _ = sql.exec("CREATE TABLE \"ref_user\" (id INTEGER PRIMARY KEY AUTOINCREMENT, deleted INTEGER NOT NULL DEFAULT 1)", [])?
+            let _ = sql.exec(valid_ue_ddl("ref_"), [])?
+            let res = try verify_profile(Passport.moodle_5_3_2(.Sqlite, "ref_"))
+            assert res.err() == .Some(StorageError.SchemaMismatch {
+                table: "ref_user",
+                detail: "column deleted has unexpected DEFAULT 1 (expected 0)",
+            })
+        }
+
+        // Wrong DEFAULT on enrol.status (1 instead of 0).
+        provide { sql.sqlite.Memory } {
+            init_sqlite_schema("ref_")?
+            let _ = sql.exec("DROP TABLE \"ref_user_enrolments\"", [])?
+            let _ = sql.exec("DROP TABLE \"ref_enrol\"", [])?
+            let _ = sql.exec("CREATE TABLE \"ref_enrol\" (id INTEGER PRIMARY KEY AUTOINCREMENT, status INTEGER NOT NULL DEFAULT 1, courseid INTEGER NOT NULL, FOREIGN KEY (courseid) REFERENCES \"ref_course\" (id))", [])?
+            let _ = sql.exec(valid_ue_ddl("ref_"), [])?
+            let res = try verify_profile(Passport.moodle_5_3_2(.Sqlite, "ref_"))
+            assert res.err() == .Some(StorageError.SchemaMismatch {
+                table: "ref_enrol",
+                detail: "column status has unexpected DEFAULT 1 (expected 0)",
+            })
+        }
+
+        // Missing DEFAULT on config.name.
+        provide { sql.sqlite.Memory } {
+            init_sqlite_schema("ref_")?
+            let _ = sql.exec("DROP TABLE \"ref_config\"", [])?
+            let _ = sql.exec("CREATE TABLE \"ref_config\" (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, value TEXT NOT NULL)", [])?
+            let _ = sql.exec("CREATE UNIQUE INDEX \"ref_conf_nam_uix\" ON \"ref_config\" (name)", [])?
+            let _ = sql.exec("INSERT INTO \"ref_config\" (name, value) VALUES ('version', ?)", [sql.text(MOODLE_VERSION)])?
+            let res = try verify_profile(Passport.moodle_5_3_2(.Sqlite, "ref_"))
+            assert res.err() == .Some(StorageError.SchemaMismatch {
+                table: "ref_config",
+                detail: "column name missing DEFAULT ''",
+            })
+        }
+
+        // Missing DEFAULT on user.deleted.
+        provide { sql.sqlite.Memory } {
+            init_sqlite_schema("ref_")?
+            let _ = sql.exec("DROP TABLE \"ref_user_enrolments\"", [])?
+            let _ = sql.exec("DROP TABLE \"ref_user\"", [])?
+            let _ = sql.exec("CREATE TABLE \"ref_user\" (id INTEGER PRIMARY KEY AUTOINCREMENT, deleted INTEGER NOT NULL)", [])?
+            let _ = sql.exec(valid_ue_ddl("ref_"), [])?
+            let res = try verify_profile(Passport.moodle_5_3_2(.Sqlite, "ref_"))
+            assert res.err() == .Some(StorageError.SchemaMismatch {
+                table: "ref_user",
+                detail: "column deleted missing DEFAULT 0",
+            })
+        }
+
+        // Missing DEFAULT on enrol.status.
+        provide { sql.sqlite.Memory } {
+            init_sqlite_schema("ref_")?
+            let _ = sql.exec("DROP TABLE \"ref_user_enrolments\"", [])?
+            let _ = sql.exec("DROP TABLE \"ref_enrol\"", [])?
+            let _ = sql.exec("CREATE TABLE \"ref_enrol\" (id INTEGER PRIMARY KEY AUTOINCREMENT, status INTEGER NOT NULL, courseid INTEGER NOT NULL, FOREIGN KEY (courseid) REFERENCES \"ref_course\" (id))", [])?
+            let _ = sql.exec(valid_ue_ddl("ref_"), [])?
+            let res = try verify_profile(Passport.moodle_5_3_2(.Sqlite, "ref_"))
+            assert res.err() == .Some(StorageError.SchemaMismatch {
+                table: "ref_enrol",
+                detail: "column status missing DEFAULT 0",
+            })
+        }
+
+        // Missing DEFAULT on each of the 6 defaulted columns in user_enrolments.
+        let ue_cases: Vec<(str, str, str)> = [
+            ("status INTEGER NOT NULL DEFAULT 0", "status INTEGER NOT NULL", "column status missing DEFAULT 0"),
+            ("timestart INTEGER NOT NULL DEFAULT 0", "timestart INTEGER NOT NULL", "column timestart missing DEFAULT 0"),
+            ("timeend INTEGER NOT NULL DEFAULT 2147483647", "timeend INTEGER NOT NULL", "column timeend missing DEFAULT 2147483647"),
+            ("modifierid INTEGER NOT NULL DEFAULT 0", "modifierid INTEGER NOT NULL", "column modifierid missing DEFAULT 0"),
+            ("timecreated INTEGER NOT NULL DEFAULT 0", "timecreated INTEGER NOT NULL", "column timecreated missing DEFAULT 0"),
+            ("timemodified INTEGER NOT NULL DEFAULT 0", "timemodified INTEGER NOT NULL", "column timemodified missing DEFAULT 0"),
+        ]
+        for (old_col, new_col, exp_detail) in ue_cases {
+            provide { sql.sqlite.Memory } {
+                init_sqlite_schema("ref_")?
+                let _ = sql.exec("DROP TABLE \"ref_user_enrolments\"", [])?
+                let bad_ddl = valid_ue_ddl("ref_").replace(old_col, new_col)
+                let _ = sql.exec(bad_ddl, [])?
+                let res = try verify_profile(Passport.moodle_5_3_2(.Sqlite, "ref_"))
+                assert res.err() == .Some(StorageError.SchemaMismatch {
+                    table: "ref_user_enrolments",
+                    detail: exp_detail.clone(),
+                })
+            }
+        }
+    }
+}
+
+test "verify_profile checks all 4 SQLite FOREIGN KEY constraints via PRAGMA foreign_key_list" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Missing FK on enrol.courseid (also checked with empty and mdl_ prefixes).
+        for prefix in ["ref_", "mdl_", ""] {
+            provide { sql.sqlite.Memory } {
+                init_sqlite_schema(prefix)?
+                let t_ue = "\"${prefix}user_enrolments\""
+                let t_enrol = "\"${prefix}enrol\""
+                let _ = sql.exec("DROP TABLE $t_ue", [])?
+                let _ = sql.exec("DROP TABLE $t_enrol", [])?
+                let _ = sql.exec("CREATE TABLE $t_enrol (id INTEGER PRIMARY KEY AUTOINCREMENT, status INTEGER NOT NULL DEFAULT 0, courseid INTEGER NOT NULL)", [])?
+                let _ = sql.exec(valid_ue_ddl(prefix), [])?
+                let res = try verify_profile(Passport.moodle_5_3_2(.Sqlite, prefix))
+                assert res.err() == .Some(StorageError.SchemaMismatch {
+                    table: "${prefix}enrol",
+                    detail: "missing FOREIGN KEY (courseid) REFERENCES ${prefix}course(id)",
+                })
+            }
+        }
+
+        // Missing FK on each of the 3 FK columns in user_enrolments.
+        let missing_fk_cases: Vec<(str, str)> = [
+            ("    FOREIGN KEY (enrolid) REFERENCES \"ref_enrol\" (id),\n", "missing FOREIGN KEY (enrolid) REFERENCES ref_enrol(id)"),
+            ("    FOREIGN KEY (userid) REFERENCES \"ref_user\" (id),\n", "missing FOREIGN KEY (userid) REFERENCES ref_user(id)"),
+            ("    FOREIGN KEY (modifierid) REFERENCES \"ref_user\" (id),\n", "missing FOREIGN KEY (modifierid) REFERENCES ref_user(id)"),
+        ]
+        for (fk_line, exp_detail) in missing_fk_cases {
+            provide { sql.sqlite.Memory } {
+                init_sqlite_schema("ref_")?
+                let _ = sql.exec("DROP TABLE \"ref_user_enrolments\"", [])?
+                let bad_ddl = valid_ue_ddl("ref_").replace(fk_line, "")
+                let _ = sql.exec(bad_ddl, [])?
+                let res = try verify_profile(Passport.moodle_5_3_2(.Sqlite, "ref_"))
+                assert res.err() == .Some(StorageError.SchemaMismatch {
+                    table: "ref_user_enrolments",
+                    detail: exp_detail.clone(),
+                })
+            }
+        }
+
+        // FK pointing to wrong table on enrol.courseid (ref_user instead of ref_course).
+        provide { sql.sqlite.Memory } {
+            init_sqlite_schema("ref_")?
+            let _ = sql.exec("DROP TABLE \"ref_user_enrolments\"", [])?
+            let _ = sql.exec("DROP TABLE \"ref_enrol\"", [])?
+            let _ = sql.exec("CREATE TABLE \"ref_enrol\" (id INTEGER PRIMARY KEY AUTOINCREMENT, status INTEGER NOT NULL DEFAULT 0, courseid INTEGER NOT NULL, FOREIGN KEY (courseid) REFERENCES \"ref_user\" (id))", [])?
+            let _ = sql.exec(valid_ue_ddl("ref_"), [])?
+            let res = try verify_profile(Passport.moodle_5_3_2(.Sqlite, "ref_"))
+            assert res.err() == .Some(StorageError.SchemaMismatch {
+                table: "ref_enrol",
+                detail: "missing FOREIGN KEY (courseid) REFERENCES ref_course(id)",
+            })
+        }
+
+        // FK pointing to wrong table on user_enrolments.modifierid (ref_course instead of ref_user).
+        provide { sql.sqlite.Memory } {
+            init_sqlite_schema("ref_")?
+            let _ = sql.exec("DROP TABLE \"ref_user_enrolments\"", [])?
+            let bad_ddl = valid_ue_ddl("ref_").replace(
+                "FOREIGN KEY (modifierid) REFERENCES \"ref_user\" (id)",
+                "FOREIGN KEY (modifierid) REFERENCES \"ref_course\" (id)",
+            )
+            let _ = sql.exec(bad_ddl, [])?
+            let res = try verify_profile(Passport.moodle_5_3_2(.Sqlite, "ref_"))
+            assert res.err() == .Some(StorageError.SchemaMismatch {
+                table: "ref_user_enrolments",
+                detail: "missing FOREIGN KEY (modifierid) REFERENCES ref_user(id)",
+            })
+        }
+
+        // FK pointing to wrong column on user_enrolments.userid (deleted instead of id).
+        provide { sql.sqlite.Memory } {
+            init_sqlite_schema("ref_")?
+            let _ = sql.exec("DROP TABLE \"ref_user_enrolments\"", [])?
+            let bad_ddl = valid_ue_ddl("ref_").replace(
+                "FOREIGN KEY (userid) REFERENCES \"ref_user\" (id)",
+                "FOREIGN KEY (userid) REFERENCES \"ref_user\" (deleted)",
+            )
+            let _ = sql.exec(bad_ddl, [])?
+            let res = try verify_profile(Passport.moodle_5_3_2(.Sqlite, "ref_"))
+            assert res.err() == .Some(StorageError.SchemaMismatch {
+                table: "ref_user_enrolments",
+                detail: "missing FOREIGN KEY (userid) REFERENCES ref_user(id)",
+            })
+        }
+
+        // FK with omitted parent column (PRAGMA foreign_key_list returns NULL for `to`) fails closed without Decode error.
+        provide { sql.sqlite.Memory } {
+            init_sqlite_schema("ref_")?
+            let _ = sql.exec("DROP TABLE \"ref_user_enrolments\"", [])?
+            let _ = sql.exec("DROP TABLE \"ref_enrol\"", [])?
+            let _ = sql.exec("CREATE TABLE \"ref_enrol\" (id INTEGER PRIMARY KEY AUTOINCREMENT, status INTEGER NOT NULL DEFAULT 0, courseid INTEGER NOT NULL, FOREIGN KEY (courseid) REFERENCES \"ref_course\")", [])?
+            let _ = sql.exec(valid_ue_ddl("ref_"), [])?
+            let res = try verify_profile(Passport.moodle_5_3_2(.Sqlite, "ref_"))
+            assert res.err() == .Some(StorageError.SchemaMismatch {
+                table: "ref_enrol",
+                detail: "missing FOREIGN KEY (courseid) REFERENCES ref_course(id)",
+            })
+        }
+
+        // Composite FK (enrolid, userid) REFERENCES ref_enrol(id, status) must not satisfy single-column FK on enrolid.
+        provide { sql.sqlite.Memory } {
+            init_sqlite_schema("ref_")?
+            let _ = sql.exec("DROP TABLE \"ref_user_enrolments\"", [])?
+            let bad_ddl = valid_ue_ddl("ref_").replace(
+                "FOREIGN KEY (enrolid) REFERENCES \"ref_enrol\" (id)",
+                "FOREIGN KEY (enrolid, userid) REFERENCES \"ref_enrol\" (id, status)",
+            )
+            let _ = sql.exec(bad_ddl, [])?
+            let res = try verify_profile(Passport.moodle_5_3_2(.Sqlite, "ref_"))
+            assert res.err() == .Some(StorageError.SchemaMismatch {
+                table: "ref_user_enrolments",
+                detail: "missing FOREIGN KEY (enrolid) REFERENCES ref_enrol(id)",
+            })
+        }
+    }
+}

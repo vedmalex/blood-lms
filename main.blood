@@ -11,7 +11,8 @@ priv fn run_storage_smoke() -> u8 needs { std.sys.Clock, std.sys.Random, std.sys
         let out = lms.storage.ensure_enrolment("ref_", 100i64, 2i64, 1i64, 1700000000i64)?
         let active = lms.storage.enrolment_active("ref_", 10i64, 2i64, 1700000000i64)?
         let found = lms.storage.find_enrolment("ref_", 100i64, 2i64)?
-        if out == Outcome.Created && active && found.is_some() {
+        let mem_journal = lms.core.BatchJournal.in_memory()
+        if out == Outcome.Created && active && found.is_some() && mem_journal.len() == 0u64 {
             std.sys.Stdio.write_out("PASS storage-smoke sqlite\n")?
             return 0u8
         }
@@ -27,7 +28,11 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, std.No
             return run_storage_smoke()?
         }
         let seed = std.num.parse_i64(std.os.env("DST_SEED")?)?
-        if mode == "w2.1" || mode == "sweep" {
+        if mode == "w2.2" || mode == "w2.2-sweep" {
+            let out = dst_run_core_mode(mode, seed)
+            std.sys.Stdio.write_out(out)?
+            if out.contains("FAIL ") || out.contains("\"status\":\"FAIL\"") { 1u8 } else { 0u8 }
+        } else if mode == "w2.1" || mode == "sweep" {
             let profile_str = try { std.os.env("DST_PROFILE")? } catch { std.NotFound => "pgsql" }
             let profile = if profile_str == "sqlite" {
                 DstProfile.Sqlite

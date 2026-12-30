@@ -1,0 +1,135 @@
+namespace lms.core
+
+pub struct TaskQueue {
+    priv tasks: Vec<Task>,
+    priv dedup_index: Map<str, u64>,
+    priv next_id: u64,
+}
+
+pub fn TaskQueue.new() -> TaskQueue {
+    TaskQueue {
+        tasks: [],
+        dedup_index: Map.new(),
+        next_id: 1u64,
+    }
+}
+
+priv fn find_task_index(tasks: [Task], task_id: u64) -> Option<u64> {
+    for i in 0u64..tasks.len() {
+        if tasks[i].id == task_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn TaskQueue.enqueue(mut q: TaskQueue, dedup_key: str, payload: str, max_retries: u64) -> u64 {
+    if q.dedup_index.lookup(dedup_key) is .Some(existing_id) {
+        return existing_id
+    }
+    let id = q.next_id
+    q.next_id += 1u64
+    q.tasks.push(Task {
+        id,
+        dedup_key: dedup_key.clone(),
+        payload: payload.clone(),
+        state: TaskState.Pending,
+        attempts: 0u64,
+        max_retries,
+        last_claimed_at: 0i64,
+    })
+    q.dedup_index.insert(dedup_key.clone(), id)
+    id
+}
+
+pub fn TaskQueue.claim(mut q: TaskQueue, now: i64) -> Option<Task> {
+    for i in 0u64..q.tasks.len() {
+        if q.tasks[i].state == TaskState.Pending {
+            let cur = q.tasks[i].clone()
+            let updated = Task {
+                id: cur.id,
+                dedup_key: cur.dedup_key,
+                payload: cur.payload,
+                state: TaskState.Running,
+                attempts: cur.attempts + 1u64,
+                max_retries: cur.max_retries,
+                last_claimed_at: now,
+            }
+            try {
+                let _ = q.tasks.replace(i, updated.clone())?
+            } catch {
+                std.NotFound => return .None
+            }
+            return .Some(updated)
+        }
+    }
+    .None
+}
+
+pub fn TaskQueue.complete(mut q: TaskQueue, task_id: u64) fails { CoreError } {
+    let .Some(idx) = find_task_index(q.tasks.view_of(), task_id) else {
+        fail CoreError.InvalidTransition
+    }
+    let cur = q.tasks[idx].clone()
+    if cur.state != TaskState.Running {
+        fail CoreError.InvalidTransition
+    }
+    let updated = Task {
+        id: cur.id,
+        dedup_key: cur.dedup_key,
+        payload: cur.payload,
+        state: TaskState.Completed,
+        attempts: cur.attempts,
+        max_retries: cur.max_retries,
+        last_claimed_at: cur.last_claimed_at,
+    }
+    try {
+        let _ = q.tasks.replace(idx, move updated)?
+    } catch {
+        std.NotFound => fail CoreError.InvalidTransition
+    }
+}
+
+pub fn TaskQueue.fail_or_retry(mut q: TaskQueue, task_id: u64) -> TaskState fails { CoreError } {
+    let .Some(idx) = find_task_index(q.tasks.view_of(), task_id) else {
+        fail CoreError.InvalidTransition
+    }
+    let cur = q.tasks[idx].clone()
+    if cur.state == TaskState.Failed {
+        fail CoreError.MaxRetriesExceeded
+    }
+    if cur.state != TaskState.Running {
+        fail CoreError.InvalidTransition
+    }
+    let next_state = if cur.attempts <= cur.max_retries {
+        TaskState.Pending
+    } else {
+        TaskState.Failed
+    }
+    let updated = Task {
+        id: cur.id,
+        dedup_key: cur.dedup_key,
+        payload: cur.payload,
+        state: next_state,
+        attempts: cur.attempts,
+        max_retries: cur.max_retries,
+        last_claimed_at: cur.last_claimed_at,
+    }
+    try {
+        let _ = q.tasks.replace(idx, move updated)?
+    } catch {
+        std.NotFound => fail CoreError.InvalidTransition
+    }
+    next_state
+}
+
+pub fn TaskQueue.get(q: TaskQueue, task_id: u64) -> Option<Task> {
+    let .Some(idx) = find_task_index(q.tasks.view_of(), task_id) else {
+        return .None
+    }
+    .Some(q.tasks[idx].clone())
+}
+
+pub fn TaskQueue.len(q: TaskQueue) -> u64 {
+    q.tasks.len()
+}

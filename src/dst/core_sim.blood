@@ -1,0 +1,1640 @@
+namespace lms
+
+pub const DST_W22_FORMAT_VERSION: str = "w2.2-jsonl-1"
+pub const DST_W22_BLOOD_VERSION: str = "0.0.28"
+pub const DST_W22_MOODLE_VERSION: str = "2026100502.02"
+pub const DST_W22_PROFILE: str = "core"
+pub const DST_W22_REVISION: str = "9909e88"
+pub const DST_W22_SCENARIO: str = "w2.2-core-services"
+pub const DST_W22_ACTOR_BUDGET: u64 = 4
+pub const DST_W22_STEP_BUDGET: u64 = 64
+pub const DST_W22_SWEEP_COUNT: u64 = 100
+pub const DST_W22_MIN_UNIQUE_DIGESTS: u64 = 90
+
+pub struct CoreSweepSummary {
+    pub start_seed: i64,
+    pub count: u64,
+    pub passed: u64,
+    pub failed: u64,
+    pub unique_digests: u64,
+    pub deterministic: bool,
+    pub digests: Vec<str>,
+    pub first_error: str,
+}
+
+priv struct CoreDstFixture {
+    base_id: i64,
+    userid_a: i64,
+    userid_b: i64,
+    cache_key: str,
+    cache_key_aux: str,
+    lock_key: str,
+    batch_pub: str,
+    batch_crash: str,
+    batch_blk: str,
+    probe_key: str,
+    probe_val: str,
+    journal_path: str,
+    lock_ttl: i64,
+    session_ttl: i64,
+    fixture_hash: str,
+}
+
+priv struct CoreDstStepInput {
+    key: str,
+    now: i64,
+    source: str,
+    target: str,
+    value: str,
+}
+
+@derive(Copy)
+priv struct CoreDstInvariants {
+    cache_no_resurrection: bool,
+    event_class_isolation: bool,
+    hook_order_and_stop: bool,
+    journal_durable_and_monotonic: bool,
+    lock_fencing_safe: bool,
+    logstore_consistent: bool,
+    plugin_data_preserved: bool,
+    session_ttl_and_revoke: bool,
+    task_idempotent_and_bounded: bool,
+}
+
+priv fn CoreDstInvariants.all_ok(inv: CoreDstInvariants) -> bool {
+    inv.cache_no_resurrection &&
+        inv.event_class_isolation &&
+        inv.hook_order_and_stop &&
+        inv.journal_durable_and_monotonic &&
+        inv.lock_fencing_safe &&
+        inv.logstore_consistent &&
+        inv.plugin_data_preserved &&
+        inv.session_ttl_and_revoke &&
+        inv.task_idempotent_and_bounded
+}
+
+priv struct CoreDstSnapshot {
+    cache_len: u64,
+    event_deliveries: u64,
+    journal_len: u64,
+    log_count: u64,
+    probe_enabled: bool,
+    state_digest: str,
+    task_len: u64,
+}
+
+priv struct CoreDstVerdict {
+    status: str,
+    first_divergence: str,
+    expected: str,
+    observed: str,
+}
+
+priv struct CoreDstEnv {
+    cache: lms.core.Cache,
+    locks: lms.core.LockManager,
+    events: lms.core.EventBus,
+    hooks: lms.core.HookDispatcher,
+    tasks: lms.core.TaskQueue,
+    sessions: lms.core.SessionContract,
+    logs: lms.core.LogstoreContract,
+    plugins: lms.core.PluginRegistry,
+    journal: lms.core.BatchJournal,
+}
+
+priv struct CoreDstOracle {
+    expected_cache: std.OrderedMap<str, str>,
+    last_cache_versions: std.OrderedMap<str, u64>,
+    last_lock_token: u64,
+    expected_event_deliveries: u64,
+    expected_log_count: u64,
+    expected_probe_data: Option<str>,
+    probe_registered: bool,
+    published_batches: Vec<str>,
+    blocked_batches: Vec<str>,
+    all_batches: Vec<str>,
+    completed_tasks: Vec<u64>,
+    failed_tasks: Vec<u64>,
+    inactive_sessions: Vec<str>,
+    tracked_cache_keys: Vec<str>,
+}
+
+priv struct CoreDstState {
+    seed: i64,
+    revision: str,
+    fixture: CoreDstFixture,
+    env: CoreDstEnv,
+    oracle: CoreDstOracle,
+    vtime: i64,
+    step: u64,
+    delivery_order: u64,
+    faults_hit: Vec<str>,
+    trace: str,
+}
+
+priv fn core_dst_blake3_tag(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let digest = std.hash.blake3(bytes.view_of())
+    "blake3:${std.enc.hex_32(digest)}"
+}
+
+priv fn core_dst_batch_state_str(st: lms.core.BatchState) -> str {
+    match st {
+        .Planned => "Planned"
+        .Running => "Running"
+        .Verified => "Verified"
+        .Published => "Published"
+        .Blocked => "Blocked"
+    }
+}
+
+priv fn core_dst_task_state_str(st: lms.core.TaskState) -> str {
+    match st {
+        .Pending => "Pending"
+        .Running => "Running"
+        .Completed => "Completed"
+        .Failed => "Failed"
+    }
+}
+
+priv fn core_dst_build_fixture(mut rng: std.rand.Rng) -> CoreDstFixture {
+    let base_id = rng.range_i64(1000i64, 99999i64)
+    let userid_a = base_id + 1i64
+    let userid_b = base_id + 2i64
+    let cache_key = "course_meta_${base_id}"
+    let cache_key_aux = "enrol_cfg_${base_id + 1i64}"
+    let lock_key = "batch_lock_${base_id}"
+    let batch_pub = "batch_${base_id}_pub"
+    let batch_crash = "batch_${base_id}_crash"
+    let batch_blk = "batch_${base_id}_blk"
+    let probe_key = "probe_cfg_${base_id}"
+    let probe_val = "probe_val_${rng.range_i64(100i64, 9999i64)}"
+    let journal_path = "/dst/w2_2_journal_${base_id}.jsonl"
+    let lock_ttl = rng.range_i64(5i64, 15i64)
+    let session_ttl = rng.range_i64(10i64, 25i64)
+
+    let canonical = "moodle=$DST_W22_MOODLE_VERSION|profile=$DST_W22_PROFILE|base=$base_id|ua=$userid_a|ub=$userid_b|ck=$cache_key|ck2=$cache_key_aux|lk=$lock_key|bp=$batch_pub|bc=$batch_crash|bb=$batch_blk|pk=$probe_key|pv=$probe_val|lt=$lock_ttl|st=$session_ttl"
+    let fixture_hash = core_dst_blake3_tag(canonical)
+
+    CoreDstFixture {
+        base_id,
+        userid_a,
+        userid_b,
+        cache_key,
+        cache_key_aux,
+        lock_key,
+        batch_pub,
+        batch_crash,
+        batch_blk,
+        probe_key,
+        probe_val,
+        journal_path,
+        lock_ttl,
+        session_ttl,
+        fixture_hash,
+    }
+}
+
+priv fn core_dst_record_fault(mut s: CoreDstState, marker: str) {
+    if !s.faults_hit.contains(marker) {
+        s.faults_hit.push(marker.clone())
+        s.faults_hit.sort()
+    }
+}
+
+priv fn core_dst_track_cache_key(mut s: CoreDstState, key: str) {
+    if !s.oracle.tracked_cache_keys.contains(key) {
+        s.oracle.tracked_cache_keys.push(key.clone())
+        s.oracle.tracked_cache_keys.sort()
+    }
+}
+
+priv fn core_dst_track_batch(mut s: CoreDstState, batch_id: str) {
+    if !s.oracle.all_batches.contains(batch_id) {
+        s.oracle.all_batches.push(batch_id.clone())
+        s.oracle.all_batches.sort()
+    }
+}
+
+priv fn core_dst_append_audit(mut s: CoreDstState, actor: u64, action: str, target: str) {
+    s.env.logs.append("actor-$actor", action, target, s.vtime)
+    s.oracle.expected_log_count += 1u64
+}
+
+priv fn core_dst_compute_state_digest(s: CoreDstState) -> str {
+    let buf = "vtime=${s.vtime}|step=${s.step}|deliv=${s.delivery_order}|"
+    buf.push("cache_len=${s.env.cache.len()}|")
+    for i in 0u64..s.oracle.tracked_cache_keys.len() {
+        let k = s.oracle.tracked_cache_keys[i]
+        let ver = s.env.cache.version(k)
+        let val = match s.env.cache.get(k) {
+            .Some(v) => v
+            .None => "<none>"
+        }
+        buf.push("c:$k@$ver=$val;")
+    }
+    buf.push("|ev=${s.env.events.delivery_count()}|tasks=${s.env.tasks.len()}|")
+    for tid in 1u64..=s.env.tasks.len() {
+        if s.env.tasks.get(tid) is .Some(t) {
+            buf.push("t:${t.id}:${core_dst_task_state_str(t.state)}:${t.attempts};")
+        }
+    }
+    buf.push("|logs=${s.env.logs.count()}|")
+    let plugins = s.env.plugins.discover()
+    buf.push("plugins=${plugins.len()}:")
+    for i in 0u64..plugins.len() {
+        let p = plugins[i]
+        let en = if p.enabled { "1" } else { "0" }
+        buf.push("${p.component}:${p.plugin_type}:$en;")
+    }
+    let pval = match s.env.plugins.get_data(lms.core.PROBE_PLUGIN_COMPONENT, s.fixture.probe_key) {
+        .Some(v) => v
+        .None => "<none>"
+    }
+    buf.push("pdata=$pval|journal=${s.env.journal.len()}:")
+    for i in 0u64..s.oracle.all_batches.len() {
+        let bid = s.oracle.all_batches[i]
+        if s.env.journal.get(bid) is .Some(rec) {
+            let rb = if rec.rolled_back { "1" } else { "0" }
+            buf.push("${rec.batch_id}:${core_dst_batch_state_str(rec.state)}:${rec.attempts}:$rb;")
+        }
+    }
+    let hk_pub = s.env.hooks.run("before_batch_publish")
+    buf.push("|hk_pub=${std.text.join(hk_pub, ",")}")
+    core_dst_blake3_tag(buf)
+}
+
+priv fn core_dst_check_invariants(
+    mut s: CoreDstState,
+    step_cache_ok: bool,
+    step_event_ok: bool,
+    step_hook_ok: bool,
+    step_journal_ok: bool,
+    step_lock_ok: bool,
+    step_log_ok: bool,
+    step_plugin_ok: bool,
+    step_session_ok: bool,
+    step_task_ok: bool,
+) -> (CoreDstInvariants, CoreDstSnapshot, str, str, str) needs { std.sys.Fs } {
+    let cache_ok = step_cache_ok
+    let event_ok = step_event_ok
+    let hook_ok = step_hook_ok
+    let journal_ok = step_journal_ok
+    let lock_ok = step_lock_ok
+    let log_ok = step_log_ok
+    let plugin_ok = step_plugin_ok
+    let session_ok = step_session_ok
+    let task_ok = step_task_ok
+
+    // Cache invariants: monotonic version per tracked key & exact match with expected non-stale map.
+    for i in 0u64..s.oracle.tracked_cache_keys.len() {
+        let k = s.oracle.tracked_cache_keys[i]
+        let cur_ver = s.env.cache.version(k)
+        if s.oracle.last_cache_versions.get_cloned(k) is .Some(prev_ver) {
+            if cur_ver < prev_ver {
+                cache_ok = false
+            }
+        }
+        s.oracle.last_cache_versions.insert(k.clone(), cur_ver)
+        let got_val = s.env.cache.get(k)
+        let want_val = s.oracle.expected_cache.get_cloned(k)
+        if got_val != want_val {
+            cache_ok = false
+        }
+    }
+
+    // EventBus invariant: delivery_count matches exact non-duplicate dispatches.
+    if s.env.events.delivery_count() != s.oracle.expected_event_deliveries {
+        event_ok = false
+    }
+
+    // Logstore invariant: count matches exact appends & filter does not mutate count.
+    let before_count = s.env.logs.count()
+    let _ = s.env.logs.filter(.Some("actor-0"), .None, .None)
+    let after_count = s.env.logs.count()
+    if before_count != s.oracle.expected_log_count || after_count != before_count {
+        log_ok = false
+    }
+
+    // PluginRegistry invariant: local_blood_probe stays discoverable and preserves data across disable.
+    if s.oracle.probe_registered {
+        let found_probe = false
+        let discovered = s.env.plugins.discover()
+        for i in 0u64..discovered.len() {
+            if discovered[i].component == lms.core.PROBE_PLUGIN_COMPONENT {
+                found_probe = true
+            }
+        }
+        if !found_probe {
+            plugin_ok = false
+        }
+        let got_pdata = s.env.plugins.get_data(lms.core.PROBE_PLUGIN_COMPONENT, s.fixture.probe_key)
+        if got_pdata != s.oracle.expected_probe_data {
+            plugin_ok = false
+        }
+    }
+
+    // Session invariant: all revoked/expired sessions fail both is_valid and require_valid.
+    for i in 0u64..s.oracle.inactive_sessions.len() {
+        let sid = s.oracle.inactive_sessions[i]
+        if s.env.sessions.is_valid(sid, s.vtime) {
+            session_ok = false
+        }
+        let req_err: Option<lms.core.CoreError> = try {
+            let _ = s.env.sessions.require_valid(sid, s.vtime)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        if req_err != .Some(lms.core.CoreError.SessionInvalid) {
+            session_ok = false
+        }
+    }
+
+    // TaskQueue invariant: terminal Completed and Failed tasks stay terminal.
+    for i in 0u64..s.oracle.completed_tasks.len() {
+        let tid = s.oracle.completed_tasks[i]
+        match s.env.tasks.get(tid) {
+            .Some(t) => if t.state != lms.core.TaskState.Completed { task_ok = false }
+            .None => task_ok = false
+        }
+    }
+    for i in 0u64..s.oracle.failed_tasks.len() {
+        let tid = s.oracle.failed_tasks[i]
+        match s.env.tasks.get(tid) {
+            .Some(t) => if t.state != lms.core.TaskState.Failed { task_ok = false }
+            .None => task_ok = false
+        }
+    }
+
+    // BatchJournal invariant: all Published and Blocked batches stay intact in memory AND on MemFs reload.
+    for i in 0u64..s.oracle.published_batches.len() {
+        let bid = s.oracle.published_batches[i]
+        if s.env.journal.state(bid) != .Some(lms.core.BatchState.Published) {
+            journal_ok = false
+        }
+    }
+    for i in 0u64..s.oracle.blocked_batches.len() {
+        let bid = s.oracle.blocked_batches[i]
+        if s.env.journal.state(bid) != .Some(lms.core.BatchState.Blocked) {
+            journal_ok = false
+        }
+    }
+    let reload_res: Result<bool, lms.core.CoreError> = try {
+        let disk_j = lms.core.BatchJournal.reload(s.fixture.journal_path)?
+        let ok = disk_j.len() == s.env.journal.len()
+        for i in 0u64..s.oracle.published_batches.len() {
+            let bid = s.oracle.published_batches[i]
+            if disk_j.state(bid) != .Some(lms.core.BatchState.Published) {
+                ok = false
+            }
+        }
+        .Ok(ok)
+    } catch {
+        e => .Err(e)
+    }
+    let reloaded_ok = match reload_res {
+        .Ok(ok) => ok
+        .Err(_) => false
+    }
+    if !reloaded_ok {
+        journal_ok = false
+    }
+
+    let inv = CoreDstInvariants {
+        cache_no_resurrection: cache_ok,
+        event_class_isolation: event_ok,
+        hook_order_and_stop: hook_ok,
+        journal_durable_and_monotonic: journal_ok,
+        lock_fencing_safe: lock_ok,
+        logstore_consistent: log_ok,
+        plugin_data_preserved: plugin_ok,
+        session_ttl_and_revoke: session_ok,
+        task_idempotent_and_bounded: task_ok,
+    }
+
+    let snap = CoreDstSnapshot {
+        cache_len: s.env.cache.len(),
+        event_deliveries: s.env.events.delivery_count(),
+        journal_len: s.env.journal.len(),
+        log_count: s.env.logs.count(),
+        probe_enabled: s.env.plugins.is_enabled(lms.core.PROBE_PLUGIN_COMPONENT),
+        state_digest: core_dst_compute_state_digest(s),
+        task_len: s.env.tasks.len(),
+    }
+
+    let first_div = ""
+    let exp_msg = ""
+    let obs_msg = "ok"
+    if !cache_ok {
+        first_div = "invariant:cache_no_resurrection"
+        exp_msg = "monotonic version and no stale cache resurrection"
+        obs_msg = "cache diverged from expected state"
+    } else if !lock_ok {
+        first_div = "invariant:lock_fencing_safe"
+        exp_msg = "strictly monotonic fencing token and stale lease rejected"
+        obs_msg = "lock fencing violation"
+    } else if !event_ok {
+        first_div = "invariant:event_class_isolation"
+        exp_msg = "isolated (kind,name,source) dispatch and exact deduplication"
+        obs_msg = "event dispatch or delivery_count mismatch"
+    } else if !hook_ok {
+        first_div = "invariant:hook_order_and_stop"
+        exp_msg = "descending priority, FIFO tie-break, stop_on_match honored"
+        obs_msg = "hook dispatch order mismatch"
+    } else if !task_ok {
+        first_div = "invariant:task_idempotent_and_bounded"
+        exp_msg = "dedup_key idempotency, bounded retries to Failed, single completion"
+        obs_msg = "task queue invariant violation"
+    } else if !session_ok {
+        first_div = "invariant:session_ttl_and_revoke"
+        exp_msg = "revoked or expired session rejected"
+        obs_msg = "invalid session accepted"
+    } else if !log_ok {
+        first_div = "invariant:logstore_consistent"
+        exp_msg = "logstore count=${s.oracle.expected_log_count} and non-mutating filter"
+        obs_msg = "logstore count=${s.env.logs.count()}"
+    } else if !plugin_ok {
+        first_div = "invariant:plugin_data_preserved"
+        exp_msg = "local_blood_probe discoverable and data preserved on disable"
+        obs_msg = "plugin registry or data mismatch"
+    } else if !journal_ok {
+        first_div = "invariant:journal_durable_and_monotonic"
+        exp_msg = "BatchJournal durable on MemFs and Published rollback blocked"
+        obs_msg = "BatchJournal state or durability mismatch"
+    }
+
+    (inv, snap, first_div, exp_msg, obs_msg)
+}
+
+priv fn core_dst_write_header(s: CoreDstState) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("actor_budget", DST_W22_ACTOR_BUDGET)
+    w.field_str("blood_version", DST_W22_BLOOD_VERSION)
+    w.field_str("fixture_hash", s.fixture.fixture_hash)
+    w.field_str("format_version", DST_W22_FORMAT_VERSION)
+    w.field_str("moodle_version", DST_W22_MOODLE_VERSION)
+    w.field_str("profile", DST_W22_PROFILE)
+    w.field_str("record", "header")
+    w.field_str("revision", s.revision)
+    w.field_str("scenario", DST_W22_SCENARIO)
+    w.field_i64("seed", s.seed)
+    w.field_u64("step_budget", DST_W22_STEP_BUDGET)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn core_dst_write_step(
+    s: CoreDstState,
+    actor: u64,
+    action: str,
+    inp: CoreDstStepInput,
+    fault: str,
+    observed: str,
+    inv: CoreDstInvariants,
+    snap: CoreDstSnapshot,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("action", action)
+    w.field_u64("actor", actor)
+    w.field_u64("delivery_order", s.delivery_order)
+    w.field_str("fault", fault)
+    w.field_object("input") { mut iw =>
+        iw.field_str("key", inp.key)
+        iw.field_i64("now", inp.now)
+        iw.field_str("source", inp.source)
+        iw.field_str("target", inp.target)
+        iw.field_str("value", inp.value)
+    }
+    w.field_object("invariants") { mut ivw =>
+        ivw.field_bool("cache_no_resurrection", inv.cache_no_resurrection)
+        ivw.field_bool("event_class_isolation", inv.event_class_isolation)
+        ivw.field_bool("hook_order_and_stop", inv.hook_order_and_stop)
+        ivw.field_bool("journal_durable_and_monotonic", inv.journal_durable_and_monotonic)
+        ivw.field_bool("lock_fencing_safe", inv.lock_fencing_safe)
+        ivw.field_bool("logstore_consistent", inv.logstore_consistent)
+        ivw.field_bool("plugin_data_preserved", inv.plugin_data_preserved)
+        ivw.field_bool("session_ttl_and_revoke", inv.session_ttl_and_revoke)
+        ivw.field_bool("task_idempotent_and_bounded", inv.task_idempotent_and_bounded)
+    }
+    w.field_str("observed", observed)
+    w.field_str("record", "step")
+    w.field_object("state") { mut sw =>
+        sw.field_u64("cache_len", snap.cache_len)
+        sw.field_u64("event_deliveries", snap.event_deliveries)
+        sw.field_u64("journal_len", snap.journal_len)
+        sw.field_u64("log_count", snap.log_count)
+        sw.field_bool("probe_enabled", snap.probe_enabled)
+        sw.field_str("state_digest", snap.state_digest)
+        sw.field_u64("task_len", snap.task_len)
+    }
+    w.field_u64("step", s.step)
+    w.field_i64("vtime", s.vtime)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn core_dst_write_summary(
+    s: CoreDstState,
+    state_digest: str,
+    verdict: CoreDstVerdict,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("expected", verdict.expected)
+    w.field_array("faults_hit") { mut fw =>
+        for i in 0u64..s.faults_hit.len() {
+            fw.str(s.faults_hit[i])
+        }
+    }
+    w.field_str("first_divergence", verdict.first_divergence)
+    w.field_str("observed", verdict.observed)
+    w.field_str("record", "summary")
+    w.field_str("replay_cmd", "DST_MODE=w2.2 DST_SEED=${s.seed} ./scripts/dst")
+    w.field_i64("seed", s.seed)
+    w.field_str("state_digest", state_digest)
+    w.field_str("status", verdict.status)
+    w.field_u64("steps", s.step)
+    w.field_i64("vtime", s.vtime)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn core_dst_write_error_summary(seed: i64, err_msg: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("expected", "core_dst_ok")
+    w.field_array("faults_hit") { _ => }
+    w.field_str("first_divergence", "runtime_error")
+    w.field_str("observed", err_msg)
+    w.field_str("record", "summary")
+    w.field_str("replay_cmd", "DST_MODE=w2.2 DST_SEED=$seed ./scripts/dst")
+    w.field_i64("seed", seed)
+    w.field_str("state_digest", core_dst_blake3_tag("err:$seed:$err_msg"))
+    w.field_str("status", "FAIL")
+    w.field_u64("steps", 0u64)
+    w.field_i64("vtime", 0i64)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn core_dst_finish_step(
+    mut s: CoreDstState,
+    actor: u64,
+    action: str,
+    inp: CoreDstStepInput,
+    fault: str,
+    observed: str,
+    cache_ok: bool,
+    event_ok: bool,
+    hook_ok: bool,
+    journal_ok: bool,
+    lock_ok: bool,
+    log_ok: bool,
+    plugin_ok: bool,
+    session_ok: bool,
+    task_ok: bool,
+) -> (bool, CoreDstSnapshot, str, str, str) needs { std.sys.Fs } {
+    let (inv, snap, div, exp_m, obs_m) = core_dst_check_invariants(
+        mut s,
+        cache_ok,
+        event_ok,
+        hook_ok,
+        journal_ok,
+        lock_ok,
+        log_ok,
+        plugin_ok,
+        session_ok,
+        task_ok,
+    )
+    s.trace.push(core_dst_write_step(s, actor, action, inp, fault, observed, inv, snap))
+    if !inv.all_ok() {
+        return (false, snap, div, exp_m, obs_m)
+    }
+    (true, snap, "", "", "ok")
+}
+
+priv fn core_dst_advance(mut s: CoreDstState, dt: i64) {
+    s.step += 1u64
+    s.vtime += dt
+    s.delivery_order += 1u64
+}
+
+priv fn core_dst_step_input(key: str, now: i64, source: str, target: str, value: str) -> CoreDstStepInput {
+    CoreDstStepInput {
+        key: key.clone(),
+        now,
+        source: source.clone(),
+        target: target.clone(),
+        value: value.clone(),
+    }
+}
+
+priv fn core_dst_fail_trace(mut s: CoreDstState, snap: CoreDstSnapshot, div: str, exp_m: str, obs_m: str) -> str {
+    let v = CoreDstVerdict {
+        status: "FAIL",
+        first_divergence: div.clone(),
+        expected: exp_m.clone(),
+        observed: obs_m.clone(),
+    }
+    s.trace.push(core_dst_write_summary(s, snap.state_digest, v))
+    s.trace.clone()
+}
+
+priv fn core_dst_has_all_mandatory_faults(hits: [str]) -> (bool, str) {
+    let required = [
+        "delivery_reorder",
+        "event_duplicate",
+        "journal_crash_before_verify",
+        "lock_lost",
+        "plugin_disabled_data_kept",
+        "published_rollback_blocked",
+        "stale_cache_fill",
+        "task_retry",
+    ]
+    for i in 0u64..required.len() {
+        let req = required[i]
+        let present = false
+        for j in 0u64..hits.len() {
+            if hits[j] == req {
+                present = true
+            }
+        }
+        if !present {
+            return (false, req.clone())
+        }
+    }
+    (true, "")
+}
+
+priv fn simulate_core_inner(seed: i64, revision: str) -> str needs { std.sys.Fs } fails { lms.core.CoreError } {
+    let rng = std.rand.seeded(seed.to_u64())
+    let fixture = core_dst_build_fixture(mut rng)
+
+    try {
+        std.sys.Fs.make_dir_all("/dst")?
+    } catch {
+        _ => fail lms.core.CoreError.IoFailed
+    }
+
+    let journal = lms.core.BatchJournal.open(fixture.journal_path)?
+    let env = CoreDstEnv {
+        cache: lms.core.Cache.new(),
+        locks: lms.core.LockManager.new(),
+        events: lms.core.EventBus.new(),
+        hooks: lms.core.HookDispatcher.new(),
+        tasks: lms.core.TaskQueue.new(),
+        sessions: lms.core.SessionContract.new(),
+        logs: lms.core.LogstoreContract.new(),
+        plugins: lms.core.PluginRegistry.new(),
+        journal: move journal,
+    }
+    let oracle = CoreDstOracle {
+        expected_cache: std.OrderedMap.new(),
+        last_cache_versions: std.OrderedMap.new(),
+        last_lock_token: 0u64,
+        expected_event_deliveries: 0u64,
+        expected_log_count: 0u64,
+        expected_probe_data: .None,
+        probe_registered: false,
+        published_batches: [],
+        blocked_batches: [],
+        all_batches: [],
+        completed_tasks: [],
+        failed_tasks: [],
+        inactive_sessions: [],
+        tracked_cache_keys: [],
+    }
+    let s = CoreDstState {
+        seed,
+        revision: revision.clone(),
+        fixture,
+        env: move env,
+        oracle: move oracle,
+        vtime: 100i64,
+        step: 0u64,
+        delivery_order: 0u64,
+        faults_hit: [],
+        trace: "",
+    }
+    s.trace.push(core_dst_write_header(s))
+
+    let last_snap = CoreDstSnapshot {
+        cache_len: 0u64,
+        event_deliveries: 0u64,
+        journal_len: 0u64,
+        log_count: 0u64,
+        probe_enabled: false,
+        state_digest: "",
+        task_len: 0u64,
+    }
+
+    // Step 1: PluginRegistry register_local_blood_probe + duplicate guard + enable + put_data + discover.
+    core_dst_advance(mut s, 1i64)
+    let p1_ok = true
+    lms.core.register_local_blood_probe(mut s.env.plugins)?
+    s.oracle.probe_registered = true
+    let dup_err: Option<lms.core.CoreError> = try {
+        lms.core.register_local_blood_probe(mut s.env.plugins)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if dup_err != .Some(lms.core.CoreError.DuplicatePlugin) {
+        p1_ok = false
+    }
+    s.env.plugins.enable(lms.core.PROBE_PLUGIN_COMPONENT)?
+    s.env.plugins.put_data(lms.core.PROBE_PLUGIN_COMPONENT, s.fixture.probe_key, s.fixture.probe_val)?
+    s.oracle.expected_probe_data = .Some(s.fixture.probe_val.clone())
+    if !s.env.plugins.is_enabled(lms.core.PROBE_PLUGIN_COMPONENT) {
+        p1_ok = false
+    }
+    core_dst_append_audit(mut s, 0u64, "plugin_enable", lms.core.PROBE_PLUGIN_COMPONENT)
+    let inp1 = core_dst_step_input(s.fixture.probe_key, s.vtime, "registry", lms.core.PROBE_PLUGIN_COMPONENT, s.fixture.probe_val)
+    let (ok1, snap1, div1, exp1, obs1) = core_dst_finish_step(
+        mut s, 0u64, "plugin_register_enable", inp1, "none", "probe_enabled_with_data",
+        true, true, true, true, true, true, p1_ok, true, true,
+    )
+    last_snap = snap1
+    if !ok1 {
+        return core_dst_fail_trace(mut s, last_snap, div1, exp1, obs1)
+    }
+
+    // Step 2: Fault plugin_disabled_data_kept -> disable local_blood_probe and verify data + discover preserved.
+    core_dst_advance(mut s, 1i64)
+    let p2_ok = true
+    s.env.plugins.disable(lms.core.PROBE_PLUGIN_COMPONENT)?
+    if s.env.plugins.is_enabled(lms.core.PROBE_PLUGIN_COMPONENT) {
+        p2_ok = false
+    }
+    let kept = s.env.plugins.get_data(lms.core.PROBE_PLUGIN_COMPONENT, s.fixture.probe_key)
+    if kept != .Some(s.fixture.probe_val.clone()) {
+        p2_ok = false
+    }
+    let disc = s.env.plugins.discover()
+    if disc.len() != 1u64 || disc[0].component != lms.core.PROBE_PLUGIN_COMPONENT || disc[0].enabled {
+        p2_ok = false
+    }
+    core_dst_record_fault(mut s, "plugin_disabled_data_kept")
+    core_dst_append_audit(mut s, 0u64, "plugin_disable", lms.core.PROBE_PLUGIN_COMPONENT)
+    let inp2 = core_dst_step_input(s.fixture.probe_key, s.vtime, "registry", lms.core.PROBE_PLUGIN_COMPONENT, s.fixture.probe_val)
+    let (ok2, snap2, div2, exp2, obs2) = core_dst_finish_step(
+        mut s, 0u64, "plugin_disable_keep_data", inp2, "plugin_disabled_data_kept", "disabled_data_kept",
+        true, true, true, true, true, true, p2_ok, true, true,
+    )
+    last_snap = snap2
+    if !ok2 {
+        return core_dst_fail_trace(mut s, last_snap, div2, exp2, obs2)
+    }
+
+    // Step 3: LockManager acquire + renew before expiry + verify_token.
+    core_dst_advance(mut s, 1i64)
+    let l3_ok = true
+    let lease1_opt = s.env.locks.acquire(s.fixture.lock_key, "actor-0", s.vtime, s.fixture.lock_ttl)
+    let .Some(lease1_init) = lease1_opt else {
+        return core_dst_fail_trace(mut s, last_snap, "lock:acquire_none", "Some(LockLease)", "None")
+    }
+    if lease1_init.fencing_token <= s.oracle.last_lock_token {
+        l3_ok = false
+    }
+    s.oracle.last_lock_token = lease1_init.fencing_token
+    if s.env.locks.acquire(s.fixture.lock_key, "actor-1", s.vtime, s.fixture.lock_ttl).is_some() {
+        l3_ok = false
+    }
+    let lease1 = s.env.locks.renew(lease1_init, s.vtime + 1i64, s.fixture.lock_ttl)?
+    if !s.env.locks.verify_token(s.fixture.lock_key, lease1.fencing_token, s.vtime + 1i64) {
+        l3_ok = false
+    }
+    core_dst_append_audit(mut s, 0u64, "lock_acquire_renew", s.fixture.lock_key)
+    let inp3 = core_dst_step_input(s.fixture.lock_key, s.vtime, "actor-0", "lock_manager", "tok=${lease1.fencing_token}")
+    let (ok3, snap3, div3, exp3, obs3) = core_dst_finish_step(
+        mut s, 0u64, "lock_acquire_renew", inp3, "none", "lease_tok_${lease1.fencing_token}",
+        true, true, true, true, l3_ok, true, true, true, true,
+    )
+    last_snap = snap3
+    if !ok3 {
+        return core_dst_fail_trace(mut s, last_snap, div3, exp3, obs3)
+    }
+
+    // Step 4: Fault lock_lost -> advance past TTL, actor-1 acquires fencing_token2 > token1, actor-0 stale renew/release fail LockLost.
+    core_dst_advance(mut s, s.fixture.lock_ttl + 3i64)
+    let l4_ok = true
+    let lease2_opt = s.env.locks.acquire(s.fixture.lock_key, "actor-1", s.vtime, s.fixture.lock_ttl)
+    let .Some(lease2) = lease2_opt else {
+        return core_dst_fail_trace(mut s, last_snap, "lock:reacquire_none", "Some(LockLease)", "None")
+    }
+    if lease2.fencing_token <= s.oracle.last_lock_token {
+        l4_ok = false
+    }
+    s.oracle.last_lock_token = lease2.fencing_token
+    if s.env.locks.verify_token(s.fixture.lock_key, lease1.fencing_token, s.vtime) {
+        l4_ok = false
+    }
+    if !s.env.locks.verify_token(s.fixture.lock_key, lease2.fencing_token, s.vtime) {
+        l4_ok = false
+    }
+    let stale_renew: Option<lms.core.CoreError> = try {
+        let _ = s.env.locks.renew(lease1.clone(), s.vtime, s.fixture.lock_ttl)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    let stale_rel: Option<lms.core.CoreError> = try {
+        s.env.locks.release(lease1.clone())?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if stale_renew != .Some(lms.core.CoreError.LockLost) || stale_rel != .Some(lms.core.CoreError.LockLost) {
+        l4_ok = false
+    }
+    s.env.locks.release(lease2.clone())?
+    if s.env.locks.verify_token(s.fixture.lock_key, lease2.fencing_token, s.vtime) {
+        l4_ok = false
+    }
+    core_dst_record_fault(mut s, "lock_lost")
+    core_dst_append_audit(mut s, 1u64, "lock_lost_fenced", s.fixture.lock_key)
+    let inp4 = core_dst_step_input(s.fixture.lock_key, s.vtime, "actor-0", "lock_manager", "stale=${lease1.fencing_token},live=${lease2.fencing_token}")
+    let (ok4, snap4, div4, exp4, obs4) = core_dst_finish_step(
+        mut s, 1u64, "lock_fencing_steal", inp4, "lock_lost", "err:lock_lost",
+        true, true, true, true, l4_ok, true, true, true, true,
+    )
+    last_snap = snap4
+    if !ok4 {
+        return core_dst_fail_trace(mut s, last_snap, div4, exp4, obs4)
+    }
+
+    // Step 5: Fault stale_cache_fill -> read ver0, write & invalidate, stale fill at ver0 rejected, fresh fill succeeds, invalidate_all blocks stale fill.
+    core_dst_advance(mut s, 1i64)
+    core_dst_track_cache_key(mut s, s.fixture.cache_key)
+    core_dst_track_cache_key(mut s, s.fixture.cache_key_aux)
+    let c5_ok = true
+    let ver0 = s.env.cache.version(s.fixture.cache_key)
+    let wrote1 = s.env.cache.set_if_version(s.fixture.cache_key, "fresh_v1_${s.fixture.base_id}", ver0)
+    if !wrote1 {
+        c5_ok = false
+    }
+    s.env.cache.invalidate(s.fixture.cache_key)
+    let stale_resurrect = s.env.cache.set_if_version(s.fixture.cache_key, "stale_ghost", ver0)
+    if stale_resurrect || s.env.cache.get(s.fixture.cache_key).is_some() {
+        c5_ok = false
+    }
+    let ver_after_inv = s.env.cache.version(s.fixture.cache_key)
+    let aux_ver = s.env.cache.version(s.fixture.cache_key_aux)
+    let wrote_aux = s.env.cache.set_if_version(s.fixture.cache_key_aux, "aux_v1_${s.fixture.base_id}", aux_ver)
+    if !wrote_aux {
+        c5_ok = false
+    }
+    s.env.cache.invalidate_all()
+    let stale_after_all = s.env.cache.set_if_version(s.fixture.cache_key, "ghost_after_all", ver_after_inv)
+    if stale_after_all {
+        c5_ok = false
+    }
+    let cur_ver = s.env.cache.version(s.fixture.cache_key)
+    let fresh_val = "fresh_v2_${s.fixture.base_id}"
+    let wrote2 = s.env.cache.set_if_version(s.fixture.cache_key, fresh_val, cur_ver)
+    if !wrote2 {
+        c5_ok = false
+    }
+    s.oracle.expected_cache.insert(s.fixture.cache_key.clone(), fresh_val.clone())
+    let _ = s.oracle.expected_cache.remove(s.fixture.cache_key_aux)
+    core_dst_record_fault(mut s, "stale_cache_fill")
+    core_dst_append_audit(mut s, 2u64, "cache_stale_rejected", s.fixture.cache_key)
+    let inp5 = core_dst_step_input(s.fixture.cache_key, s.vtime, "actor-2", "cache", fresh_val)
+    let (ok5, snap5, div5, exp5, obs5) = core_dst_finish_step(
+        mut s, 2u64, "cache_stale_fill_guard", inp5, "stale_cache_fill", "stale_rejected_fresh_committed",
+        c5_ok, true, true, true, true, true, true, true, true,
+    )
+    last_snap = snap5
+    if !ok5 {
+        return core_dst_fail_trace(mut s, last_snap, div5, exp5, obs5)
+    }
+
+    // Step 6: EventBus event-class collision isolation: same (kind, name), different source -> distinct handlers.
+    core_dst_advance(mut s, 1i64)
+    let ev6_ok = true
+    let key_core = lms.core.EventKey { kind: "domain", name: "enrol_updated", source: "core_enrol" }
+    let key_probe = lms.core.EventKey { kind: "domain", name: "enrol_updated", source: lms.core.PROBE_PLUGIN_COMPONENT }
+    s.env.events.register(key_core.clone(), "h_core_enrol")
+    s.env.events.register(key_probe.clone(), "h_probe_enrol")
+
+    let ev_core_id = "ev_core_${s.fixture.base_id}"
+    let res_core = s.env.events.dispatch(ev_core_id, key_core.clone(), "p_core")
+    if res_core.deduplicated || res_core.handlers_invoked != ["h_core_enrol"] {
+        ev6_ok = false
+    }
+    s.oracle.expected_event_deliveries += 1u64
+
+    let ev_probe_id = "ev_probe_${s.fixture.base_id}"
+    let res_probe = s.env.events.dispatch(ev_probe_id, key_probe.clone(), "p_probe")
+    if res_probe.deduplicated || res_probe.handlers_invoked != ["h_probe_enrol"] {
+        ev6_ok = false
+    }
+    s.oracle.expected_event_deliveries += 1u64
+
+    core_dst_append_audit(mut s, 0u64, "event_class_isolation", "enrol_updated")
+    let inp6 = core_dst_step_input("enrol_updated", s.vtime, "core_enrol|local_blood_probe", "event_bus", ev_core_id)
+    let (ok6, snap6, div6, exp6, obs6) = core_dst_finish_step(
+        mut s, 0u64, "event_class_collision_check", inp6, "none", "isolated_handlers_invoked",
+        true, ev6_ok, true, true, true, true, true, true, true,
+    )
+    last_snap = snap6
+    if !ok6 {
+        return core_dst_fail_trace(mut s, last_snap, div6, exp6, obs6)
+    }
+
+    // Step 7: Fault event_duplicate -> re-dispatching ev_core_id must be deduplicated with 0 handlers invoked.
+    core_dst_advance(mut s, 0i64)
+    let ev7_ok = true
+    let res_dup = s.env.events.dispatch(ev_core_id, key_core.clone(), "p_core_dup")
+    if !res_dup.deduplicated || !res_dup.handlers_invoked.is_empty() {
+        ev7_ok = false
+    }
+    core_dst_record_fault(mut s, "event_duplicate")
+    core_dst_append_audit(mut s, 1u64, "event_duplicate_dropped", ev_core_id)
+    let inp7 = core_dst_step_input("enrol_updated", s.vtime, "core_enrol", "event_bus", ev_core_id)
+    let (ok7, snap7, div7, exp7, obs7) = core_dst_finish_step(
+        mut s, 1u64, "event_duplicate_dispatch", inp7, "event_duplicate", "deduplicated",
+        true, ev7_ok, true, true, true, true, true, true, true,
+    )
+    last_snap = snap7
+    if !ok7 {
+        return core_dst_fail_trace(mut s, last_snap, div7, exp7, obs7)
+    }
+
+    // Step 8: Fault delivery_reorder -> out-of-order delivery at equal vtime (dt=0) with explicit delivery_order.
+    core_dst_advance(mut s, 0i64)
+    let ev8_ok = true
+    let ev_ord_a = "ev_ord_a_${s.fixture.base_id}"
+    let ev_ord_b = "ev_ord_b_${s.fixture.base_id}"
+    // Deliver B before A at the same virtual timestamp (reordered arrival).
+    let res_b = s.env.events.dispatch(ev_ord_b, key_probe.clone(), "reordered_first")
+    let res_a = s.env.events.dispatch(ev_ord_a, key_core.clone(), "reordered_second")
+    if res_b.deduplicated || res_b.handlers_invoked != ["h_probe_enrol"] {
+        ev8_ok = false
+    }
+    if res_a.deduplicated || res_a.handlers_invoked != ["h_core_enrol"] {
+        ev8_ok = false
+    }
+    s.oracle.expected_event_deliveries += 2u64
+    let res_b_dup = s.env.events.dispatch(ev_ord_b, key_probe.clone(), "late_dup")
+    if !res_b_dup.deduplicated {
+        ev8_ok = false
+    }
+    core_dst_record_fault(mut s, "delivery_reorder")
+    core_dst_append_audit(mut s, 2u64, "event_delivery_reordered", "$ev_ord_b,$ev_ord_a")
+    let inp8 = core_dst_step_input("enrol_updated", s.vtime, "reordered_net", "event_bus", "$ev_ord_b->$ev_ord_a")
+    let (ok8, snap8, div8, exp8, obs8) = core_dst_finish_step(
+        mut s, 2u64, "event_delivery_reorder", inp8, "delivery_reorder", "delivered_b_then_a",
+        true, ev8_ok, true, true, true, true, true, true, true,
+    )
+    last_snap = snap8
+    if !ok8 {
+        return core_dst_fail_trace(mut s, last_snap, div8, exp8, obs8)
+    }
+
+    // Step 9: HookDispatcher descending priority + FIFO tie-break + stop_on_match.
+    core_dst_advance(mut s, 1i64)
+    let hk9_ok = true
+    s.env.hooks.register("before_batch_publish", 10i64, "hk_low", false)
+    s.env.hooks.register("before_batch_publish", 50i64, "hk_mid_stop", true)
+    s.env.hooks.register("before_batch_publish", 50i64, "hk_mid_skipped", false)
+    s.env.hooks.register("before_batch_publish", 100i64, "hk_high", false)
+    let hk_out1 = s.env.hooks.run("before_batch_publish")
+    let hk_out2 = s.env.hooks.run("before_batch_publish")
+    if hk_out1 != ["hk_high", "hk_mid_stop"] || hk_out2 != hk_out1 {
+        hk9_ok = false
+    }
+
+    s.env.hooks.register("after_sync", 20i64, "sync_fifo_1", false)
+    s.env.hooks.register("after_sync", 20i64, "sync_fifo_2", false)
+    s.env.hooks.register("after_sync", 80i64, "sync_top", false)
+    let sync_out = s.env.hooks.run("after_sync")
+    if sync_out != ["sync_top", "sync_fifo_1", "sync_fifo_2"] {
+        hk9_ok = false
+    }
+    core_dst_append_audit(mut s, 0u64, "hook_dispatch", "before_batch_publish")
+    let inp9 = core_dst_step_input("before_batch_publish", s.vtime, "hooks", "hook_dispatcher", std.text.join(hk_out1, ","))
+    let (ok9, snap9, div9, exp9, obs9) = core_dst_finish_step(
+        mut s, 0u64, "hook_priority_and_stop", inp9, "none", "stopped_after_hk_mid_stop",
+        true, true, hk9_ok, true, true, true, true, true, true,
+    )
+    last_snap = snap9
+    if !ok9 {
+        return core_dst_fail_trace(mut s, last_snap, div9, exp9, obs9)
+    }
+
+    // Step 10: Fault task_retry -> TaskQueue dedup_key + retry loop to terminal Failed + MaxRetriesExceeded guard.
+    core_dst_advance(mut s, 1i64)
+    let t10_ok = true
+    let t_dedup_fail = "task_fail_${s.fixture.base_id}"
+    let tid1 = s.env.tasks.enqueue(t_dedup_fail, "sync_payload", 2u64)
+    let tid1_dup = s.env.tasks.enqueue(t_dedup_fail, "sync_payload_dup", 2u64)
+    if tid1 != tid1_dup {
+        t10_ok = false
+    }
+    // Attempt 1 -> Pending
+    let c_a1 = s.env.tasks.claim(s.vtime)
+    if !(c_a1 is .Some(_)) {
+        t10_ok = false
+    }
+    let st_a1 = s.env.tasks.fail_or_retry(tid1)?
+    if st_a1 != lms.core.TaskState.Pending {
+        t10_ok = false
+    }
+    // Attempt 2 -> Pending
+    let c_a2 = s.env.tasks.claim(s.vtime + 1i64)
+    if !(c_a2 is .Some(_)) {
+        t10_ok = false
+    }
+    let st_a2 = s.env.tasks.fail_or_retry(tid1)?
+    if st_a2 != lms.core.TaskState.Pending {
+        t10_ok = false
+    }
+    // Attempt 3 -> Failed
+    let c_a3 = s.env.tasks.claim(s.vtime + 2i64)
+    if !(c_a3 is .Some(_)) {
+        t10_ok = false
+    }
+    let st_a3 = s.env.tasks.fail_or_retry(tid1)?
+    if st_a3 != lms.core.TaskState.Failed {
+        t10_ok = false
+    }
+    s.oracle.failed_tasks.push(tid1)
+    let extra_retry: Option<lms.core.CoreError> = try {
+        let _ = s.env.tasks.fail_or_retry(tid1)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if extra_retry != .Some(lms.core.CoreError.MaxRetriesExceeded) {
+        t10_ok = false
+    }
+    if s.env.tasks.claim(s.vtime + 3i64).is_some() {
+        t10_ok = false
+    }
+    core_dst_record_fault(mut s, "task_retry")
+    core_dst_append_audit(mut s, 3u64, "task_retry_exhausted", t_dedup_fail)
+    let inp10 = core_dst_step_input(t_dedup_fail, s.vtime, "actor-3", "task_queue", "max_retries=2")
+    let (ok10, snap10, div10, exp10, obs10) = core_dst_finish_step(
+        mut s, 3u64, "task_retry_to_failed", inp10, "task_retry", "terminal_failed",
+        true, true, true, true, true, true, true, true, t10_ok,
+    )
+    last_snap = snap10
+    if !ok10 {
+        return core_dst_fail_trace(mut s, last_snap, div10, exp10, obs10)
+    }
+
+    // Step 11: TaskQueue retry then succeed -> Completed, double complete blocked.
+    core_dst_advance(mut s, 1i64)
+    let t11_ok = true
+    let t_dedup_ok = "task_ok_${s.fixture.base_id}"
+    let tid2 = s.env.tasks.enqueue(t_dedup_ok, "run_ok", 1u64)
+    let _ = s.env.tasks.claim(s.vtime)
+    let st_r = s.env.tasks.fail_or_retry(tid2)?
+    if st_r != lms.core.TaskState.Pending {
+        t11_ok = false
+    }
+    let _ = s.env.tasks.claim(s.vtime + 1i64)
+    s.env.tasks.complete(tid2)?
+    s.oracle.completed_tasks.push(tid2)
+    let dup_comp: Option<lms.core.CoreError> = try {
+        s.env.tasks.complete(tid2)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if dup_comp != .Some(lms.core.CoreError.InvalidTransition) {
+        t11_ok = false
+    }
+    core_dst_append_audit(mut s, 3u64, "task_completed", t_dedup_ok)
+    let inp11 = core_dst_step_input(t_dedup_ok, s.vtime, "actor-3", "task_queue", "tid=$tid2")
+    let (ok11, snap11, div11, exp11, obs11) = core_dst_finish_step(
+        mut s, 3u64, "task_complete_idempotent", inp11, "none", "completed_once",
+        true, true, true, true, true, true, true, true, t11_ok,
+    )
+    last_snap = snap11
+    if !ok11 {
+        return core_dst_fail_trace(mut s, last_snap, div11, exp11, obs11)
+    }
+
+    // Step 12: SessionContract TTL expiry + explicit revoke + require_valid.
+    core_dst_advance(mut s, 1i64)
+    let sess12_ok = true
+    let s1 = s.env.sessions.create(s.fixture.userid_a, s.vtime, s.fixture.session_ttl)
+    let s2 = s.env.sessions.create(s.fixture.userid_b, s.vtime, s.fixture.session_ttl + 20i64)
+    if !s.env.sessions.is_valid(s1.id, s.vtime) || !s.env.sessions.is_valid(s2.id, s.vtime) {
+        sess12_ok = false
+    }
+    let req1 = s.env.sessions.require_valid(s1.id, s.vtime)?
+    if req1.userid != s.fixture.userid_a {
+        sess12_ok = false
+    }
+    s.env.sessions.revoke(s2.id)
+    s.oracle.inactive_sessions.push(s2.id.clone())
+    if s.env.sessions.is_valid(s2.id, s.vtime) {
+        sess12_ok = false
+    }
+    // Advance vtime to expire s1.
+    s.vtime += s.fixture.session_ttl + 1i64
+    s.oracle.inactive_sessions.push(s1.id.clone())
+    if s.env.sessions.is_valid(s1.id, s.vtime) {
+        sess12_ok = false
+    }
+    core_dst_append_audit(mut s, 0u64, "session_ttl_revoke", "${s1.id},${s2.id}")
+    let inp12 = core_dst_step_input(s1.id, s.vtime, "auth_contract", "sessions", "revoked=${s2.id}")
+    let (ok12, snap12, div12, exp12, obs12) = core_dst_finish_step(
+        mut s, 0u64, "session_ttl_and_revoke", inp12, "none", "expired_and_revoked_rejected",
+        true, true, true, true, true, true, true, sess12_ok, true,
+    )
+    last_snap = snap12
+    if !ok12 {
+        return core_dst_fail_trace(mut s, last_snap, div12, exp12, obs12)
+    }
+
+    // Step 13: Fault published_rollback_blocked -> BatchJournal Planned->Running->Verified->Published, rollback MUST fail PublishedRollbackForbidden.
+    core_dst_advance(mut s, 1i64)
+    let j13_ok = true
+    core_dst_track_batch(mut s, s.fixture.batch_pub)
+    s.env.journal.plan(s.fixture.batch_pub)?
+    s.env.journal.start(s.fixture.batch_pub)?
+    s.env.journal.verify(s.fixture.batch_pub)?
+    s.env.journal.publish(s.fixture.batch_pub)?
+    s.oracle.published_batches.push(s.fixture.batch_pub.clone())
+    let rb_pub_err: Option<lms.core.CoreError> = try {
+        s.env.journal.rollback(s.fixture.batch_pub)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if rb_pub_err != .Some(lms.core.CoreError.PublishedRollbackForbidden) {
+        j13_ok = false
+    }
+    let blk_pub_err: Option<lms.core.CoreError> = try {
+        s.env.journal.block(s.fixture.batch_pub, "late_block")?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if blk_pub_err != .Some(lms.core.CoreError.InvalidTransition) {
+        j13_ok = false
+    }
+    core_dst_record_fault(mut s, "published_rollback_blocked")
+    core_dst_append_audit(mut s, 1u64, "journal_published_rollback_blocked", s.fixture.batch_pub)
+    let inp13 = core_dst_step_input(s.fixture.batch_pub, s.vtime, "actor-1", "batch_journal", "Published")
+    let (ok13, snap13, div13, exp13, obs13) = core_dst_finish_step(
+        mut s, 1u64, "journal_publish_block_rollback", inp13, "published_rollback_blocked", "err:published_rollback_forbidden",
+        true, true, true, j13_ok, true, true, true, true, true,
+    )
+    last_snap = snap13
+    if !ok13 {
+        return core_dst_fail_trace(mut s, last_snap, div13, exp13, obs13)
+    }
+
+    // Step 14: Fault journal_crash_before_verify -> plan & start, crash/reload via MemFs, recover rollback->start->verify->publish, also block a batch.
+    core_dst_advance(mut s, 1i64)
+    let j14_ok = true
+    core_dst_track_batch(mut s, s.fixture.batch_crash)
+    core_dst_track_batch(mut s, s.fixture.batch_blk)
+    s.env.journal.plan(s.fixture.batch_crash)?
+    s.env.journal.start(s.fixture.batch_crash)?
+
+    // Simulate process crash right on Running -> Verified boundary: reload from MemFs.
+    let reloaded = lms.core.BatchJournal.reload(s.fixture.journal_path)?
+    s.env.journal = move reloaded
+    if s.env.journal.state(s.fixture.batch_crash) != .Some(lms.core.BatchState.Running) {
+        j14_ok = false
+    }
+    if s.env.journal.state(s.fixture.batch_pub) != .Some(lms.core.BatchState.Published) {
+        j14_ok = false
+    }
+    let rb_after_reload: Option<lms.core.CoreError> = try {
+        s.env.journal.rollback(s.fixture.batch_pub)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if rb_after_reload != .Some(lms.core.CoreError.PublishedRollbackForbidden) {
+        j14_ok = false
+    }
+    // Recover from crash via rollback -> Planned -> start -> verify -> publish.
+    s.env.journal.rollback(s.fixture.batch_crash)?
+    s.env.journal.start(s.fixture.batch_crash)?
+    s.env.journal.verify(s.fixture.batch_crash)?
+    s.env.journal.publish(s.fixture.batch_crash)?
+    s.oracle.published_batches.push(s.fixture.batch_crash.clone())
+
+    // Verify terminal Blocked transition as well.
+    s.env.journal.plan(s.fixture.batch_blk)?
+    s.env.journal.block(s.fixture.batch_blk, "checksum_mismatch")?
+    s.oracle.blocked_batches.push(s.fixture.batch_blk.clone())
+
+    // Reload once more from MemFs to prove recovery durability.
+    let reloaded2 = lms.core.BatchJournal.reload(s.fixture.journal_path)?
+    s.env.journal = move reloaded2
+    match s.env.journal.get(s.fixture.batch_crash) {
+        .Some(rec) => if rec.state != lms.core.BatchState.Published || rec.attempts != 2u64 || !rec.rolled_back { j14_ok = false }
+        .None => j14_ok = false
+    }
+    core_dst_record_fault(mut s, "journal_crash_before_verify")
+    core_dst_append_audit(mut s, 2u64, "journal_crash_recovered", s.fixture.batch_crash)
+    let inp14 = core_dst_step_input(s.fixture.batch_crash, s.vtime, "actor-2", "batch_journal", s.fixture.journal_path)
+    let (ok14, snap14, div14, exp14, obs14) = core_dst_finish_step(
+        mut s, 2u64, "journal_crash_reload_recover", inp14, "journal_crash_before_verify", "reloaded_and_published",
+        true, true, true, j14_ok, true, true, true, true, true,
+    )
+    last_snap = snap14
+    if !ok14 {
+        return core_dst_fail_trace(mut s, last_snap, div14, exp14, obs14)
+    }
+
+    // Step 15: LogstoreContract filter & count verification.
+    core_dst_advance(mut s, 1i64)
+    let log15_ok = true
+    let filt_disable = s.env.logs.filter(.None, .Some("plugin_disable"), .Some(lms.core.PROBE_PLUGIN_COMPONENT))
+    if filt_disable.len() != 1u64 {
+        log15_ok = false
+    }
+    let filt_actor0 = s.env.logs.filter(.Some("actor-0"), .None, .None)
+    if filt_actor0.is_empty() {
+        log15_ok = false
+    }
+    core_dst_append_audit(mut s, 0u64, "logstore_audit_check", "logstore")
+    let inp15 = core_dst_step_input("plugin_disable", s.vtime, "actor-0", "logstore", "matched=${filt_disable.len()}")
+    let (ok15, snap15, div15, exp15, obs15) = core_dst_finish_step(
+        mut s, 0u64, "logstore_filter_audit", inp15, "none", "count_${s.env.logs.count()}",
+        true, true, true, true, true, log15_ok, true, true, true,
+    )
+    last_snap = snap15
+    if !ok15 {
+        return core_dst_fail_trace(mut s, last_snap, div15, exp15, obs15)
+    }
+
+    // Phase 2: Seeded randomized workload across all 9 real lms.core.* components (12 steps).
+    for iter in 0u64..12u64 {
+        let actor = rng.below(DST_W22_ACTOR_BUDGET)
+        let dt = rng.range_i64(0i64, 4i64)
+        let op = rng.below(8u64)
+        core_dst_advance(mut s, dt)
+
+        if op == 0u64 {
+            // Randomized Cache write / invalidate / stale-fill check.
+            let k = "rand_k_${rng.below(3u64)}"
+            core_dst_track_cache_key(mut s, k)
+            let v_old = s.env.cache.version(k)
+            let val = "val_${s.seed}_${iter}_${rng.below(1000u64)}"
+            let ok_c = true
+            let w_ok = s.env.cache.set_if_version(k, val, v_old)
+            if !w_ok {
+                ok_c = false
+            }
+            if rng.below(2u64) == 0u64 {
+                s.env.cache.invalidate(k)
+                let _ = s.oracle.expected_cache.remove(k)
+                if s.env.cache.set_if_version(k, "stale_rand", v_old) {
+                    ok_c = false
+                }
+                core_dst_append_audit(mut s, actor, "rand_cache_invalidate", k)
+                let inp = core_dst_step_input(k, s.vtime, "actor-$actor", "cache", "stale_blocked")
+                let (ok, snap, div, exp_m, obs_m) = core_dst_finish_step(
+                    mut s, actor, "rand_cache_stale_fill", inp, "stale_cache_fill", "stale_blocked",
+                    ok_c, true, true, true, true, true, true, true, true,
+                )
+                last_snap = snap
+                if !ok {
+                    return core_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+                }
+            } else {
+                s.oracle.expected_cache.insert(k.clone(), val.clone())
+                core_dst_append_audit(mut s, actor, "rand_cache_write", k)
+                let inp = core_dst_step_input(k, s.vtime, "actor-$actor", "cache", val)
+                let (ok, snap, div, exp_m, obs_m) = core_dst_finish_step(
+                    mut s, actor, "rand_cache_write", inp, "none", "written",
+                    ok_c, true, true, true, true, true, true, true, true,
+                )
+                last_snap = snap
+                if !ok {
+                    return core_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+                }
+            }
+        } else if op == 1u64 {
+            // Randomized Lock acquire / expiry steal / release.
+            let lk = "rand_lock_${rng.below(2u64)}"
+            let ok_l = true
+            let ttl = rng.range_i64(2i64, 6i64)
+            let observed = "acquired_and_released"
+            let fault_tag = "none"
+            if s.env.locks.acquire(lk, "actor-$actor", s.vtime, ttl) is .Some(l_a) {
+                if l_a.fencing_token <= s.oracle.last_lock_token {
+                    ok_l = false
+                }
+                s.oracle.last_lock_token = l_a.fencing_token
+                if rng.below(2u64) == 0u64 {
+                    s.vtime += ttl + 1i64
+                    let other_actor = (actor + 1u64) % DST_W22_ACTOR_BUDGET
+                    if s.env.locks.acquire(lk, "actor-$other_actor", s.vtime, ttl) is .Some(l_b) {
+                        if l_b.fencing_token <= s.oracle.last_lock_token {
+                            ok_l = false
+                        }
+                        s.oracle.last_lock_token = l_b.fencing_token
+                        let lost_err: Option<lms.core.CoreError> = try {
+                            s.env.locks.release(l_a.clone())?
+                            .None
+                        } catch {
+                            e => .Some(e)
+                        }
+                        if lost_err != .Some(lms.core.CoreError.LockLost) {
+                            ok_l = false
+                        }
+                        s.env.locks.release(l_b)?
+                        fault_tag = "lock_lost"
+                        observed = "stolen_and_fenced"
+                    } else {
+                        ok_l = false
+                    }
+                } else {
+                    s.env.locks.release(l_a)?
+                }
+            } else {
+                ok_l = false
+            }
+            core_dst_append_audit(mut s, actor, "rand_lock_cycle", lk)
+            let inp = core_dst_step_input(lk, s.vtime, "actor-$actor", "lock_manager", observed)
+            let (ok, snap, div, exp_m, obs_m) = core_dst_finish_step(
+                mut s, actor, "rand_lock_cycle", inp, fault_tag, observed,
+                true, true, true, true, ok_l, true, true, true, true,
+            )
+            last_snap = snap
+            if !ok {
+                return core_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        } else if op == 2u64 {
+            // Randomized EventBus dispatch + duplicate or collision check.
+            let ok_e = true
+            let use_probe = rng.below(2u64) == 0u64
+            let ev_key = if use_probe {
+                lms.core.EventKey { kind: "domain", name: "enrol_updated", source: lms.core.PROBE_PLUGIN_COMPONENT }
+            } else {
+                lms.core.EventKey { kind: "domain", name: "enrol_updated", source: "core_enrol" }
+            }
+            let expected_h = if use_probe { "h_probe_enrol" } else { "h_core_enrol" }
+            let eid = "rand_ev_${s.seed}_$iter"
+            let r1 = s.env.events.dispatch(eid, ev_key.clone(), "p_$iter")
+            if r1.deduplicated || r1.handlers_invoked != [expected_h] {
+                ok_e = false
+            }
+            s.oracle.expected_event_deliveries += 1u64
+            let r2 = s.env.events.dispatch(eid, ev_key.clone(), "p_dup_$iter")
+            if !r2.deduplicated || !r2.handlers_invoked.is_empty() {
+                ok_e = false
+            }
+            core_dst_append_audit(mut s, actor, "rand_event_dispatch", eid)
+            let inp = core_dst_step_input("enrol_updated", s.vtime, ev_key.source, "event_bus", eid)
+            let (ok, snap, div, exp_m, obs_m) = core_dst_finish_step(
+                mut s, actor, "rand_event_dispatch", inp, "event_duplicate", "dispatched_then_dedup",
+                true, ok_e, true, true, true, true, true, true, true,
+            )
+            last_snap = snap
+            if !ok {
+                return core_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        } else if op == 3u64 {
+            // Randomized HookDispatcher run check.
+            let ok_h = true
+            let out_h = s.env.hooks.run("before_batch_publish")
+            if out_h != ["hk_high", "hk_mid_stop"] {
+                ok_h = false
+            }
+            core_dst_append_audit(mut s, actor, "rand_hook_run", "before_batch_publish")
+            let inp = core_dst_step_input("before_batch_publish", s.vtime, "actor-$actor", "hook_dispatcher", std.text.join(out_h, ","))
+            let (ok, snap, div, exp_m, obs_m) = core_dst_finish_step(
+                mut s, actor, "rand_hook_run", inp, "none", "hook_order_ok",
+                true, true, ok_h, true, true, true, true, true, true,
+            )
+            last_snap = snap
+            if !ok {
+                return core_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        } else if op == 4u64 {
+            // Randomized TaskQueue enqueue + claim + retry/complete.
+            let ok_t = true
+            let dk = "rand_task_${s.seed}_$iter"
+            let tid = s.env.tasks.enqueue(dk, "work_$iter", 1u64)
+            let _ = s.env.tasks.claim(s.vtime)
+            let st1 = s.env.tasks.fail_or_retry(tid)?
+            if st1 != lms.core.TaskState.Pending {
+                ok_t = false
+            }
+            let _ = s.env.tasks.claim(s.vtime + 1i64)
+            if rng.below(2u64) == 0u64 {
+                s.env.tasks.complete(tid)?
+                s.oracle.completed_tasks.push(tid)
+            } else {
+                let st2 = s.env.tasks.fail_or_retry(tid)?
+                if st2 != lms.core.TaskState.Failed {
+                    ok_t = false
+                }
+                s.oracle.failed_tasks.push(tid)
+            }
+            core_dst_append_audit(mut s, actor, "rand_task_retry", dk)
+            let inp = core_dst_step_input(dk, s.vtime, "actor-$actor", "task_queue", "tid=$tid")
+            let (ok, snap, div, exp_m, obs_m) = core_dst_finish_step(
+                mut s, actor, "rand_task_cycle", inp, "task_retry", "task_terminal",
+                true, true, true, true, true, true, true, true, ok_t,
+            )
+            last_snap = snap
+            if !ok {
+                return core_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        } else if op == 5u64 {
+            // Randomized SessionContract create + revoke check.
+            let ok_s = true
+            let sess = s.env.sessions.create(s.fixture.userid_a, s.vtime, s.fixture.session_ttl)
+            if !s.env.sessions.is_valid(sess.id, s.vtime) {
+                ok_s = false
+            }
+            s.env.sessions.revoke(sess.id)
+            s.oracle.inactive_sessions.push(sess.id.clone())
+            if s.env.sessions.is_valid(sess.id, s.vtime) {
+                ok_s = false
+            }
+            core_dst_append_audit(mut s, actor, "rand_session_revoke", sess.id)
+            let inp = core_dst_step_input(sess.id, s.vtime, "actor-$actor", "sessions", "revoked")
+            let (ok, snap, div, exp_m, obs_m) = core_dst_finish_step(
+                mut s, actor, "rand_session_cycle", inp, "none", "revoked_ok",
+                true, true, true, true, true, true, true, ok_s, true,
+            )
+            last_snap = snap
+            if !ok {
+                return core_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        } else if op == 6u64 {
+            // Randomized PluginRegistry enable/put_data/disable toggle while preserving probe data.
+            let ok_p = true
+            let new_val = "probe_v_${s.seed}_$iter"
+            s.env.plugins.enable(lms.core.PROBE_PLUGIN_COMPONENT)?
+            s.env.plugins.put_data(lms.core.PROBE_PLUGIN_COMPONENT, s.fixture.probe_key, new_val)?
+            s.oracle.expected_probe_data = .Some(new_val.clone())
+            s.env.plugins.disable(lms.core.PROBE_PLUGIN_COMPONENT)?
+            if s.env.plugins.is_enabled(lms.core.PROBE_PLUGIN_COMPONENT) ||
+                s.env.plugins.get_data(lms.core.PROBE_PLUGIN_COMPONENT, s.fixture.probe_key) != .Some(new_val.clone()) {
+                ok_p = false
+            }
+            core_dst_append_audit(mut s, actor, "rand_plugin_toggle", lms.core.PROBE_PLUGIN_COMPONENT)
+            let inp = core_dst_step_input(s.fixture.probe_key, s.vtime, "actor-$actor", lms.core.PROBE_PLUGIN_COMPONENT, new_val)
+            let (ok, snap, div, exp_m, obs_m) = core_dst_finish_step(
+                mut s, actor, "rand_plugin_disable_keep_data", inp, "plugin_disabled_data_kept", "data_kept",
+                true, true, true, true, true, true, ok_p, true, true,
+            )
+            last_snap = snap
+            if !ok {
+                return core_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        } else {
+            // Randomized BatchJournal cycle with reload + published rollback rejection.
+            let ok_j = true
+            let bid = "rbatch_${s.seed}_$iter"
+            core_dst_track_batch(mut s, bid)
+            s.env.journal.plan(bid)?
+            s.env.journal.start(bid)?
+            let reloaded = lms.core.BatchJournal.reload(s.fixture.journal_path)?
+            s.env.journal = move reloaded
+            s.env.journal.verify(bid)?
+            s.env.journal.publish(bid)?
+            s.oracle.published_batches.push(bid.clone())
+            let rb_err: Option<lms.core.CoreError> = try {
+                s.env.journal.rollback(bid)?
+                .None
+            } catch {
+                e => .Some(e)
+            }
+            if rb_err != .Some(lms.core.CoreError.PublishedRollbackForbidden) {
+                ok_j = false
+            }
+            core_dst_append_audit(mut s, actor, "rand_journal_publish", bid)
+            let inp = core_dst_step_input(bid, s.vtime, "actor-$actor", "batch_journal", "Published")
+            let (ok, snap, div, exp_m, obs_m) = core_dst_finish_step(
+                mut s, actor, "rand_journal_cycle", inp, "published_rollback_blocked", "published_and_protected",
+                true, true, true, ok_j, true, true, true, true, true,
+            )
+            last_snap = snap
+            if !ok {
+                return core_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        }
+    }
+
+    // Post-run checks: all 8 mandatory fault markers must be hit, and step budget must hold.
+    let (all_faults, missing_fault) = core_dst_has_all_mandatory_faults(s.faults_hit.view_of())
+    if !all_faults {
+        return core_dst_fail_trace(mut s, last_snap, "post:mandatory_fault_missing", missing_fault, "missing")
+    }
+    if s.step == 0u64 || s.step > DST_W22_STEP_BUDGET {
+        return core_dst_fail_trace(mut s, last_snap, "post:step_budget", "1..=$DST_W22_STEP_BUDGET", "${s.step}")
+    }
+
+    let ok_v = CoreDstVerdict {
+        status: "PASS",
+        first_divergence: "",
+        expected: "",
+        observed: "ok",
+    }
+    s.trace.push(core_dst_write_summary(s, last_snap.state_digest, ok_v))
+    s.trace
+}
+
+/// Run the W2.2 core services DST simulation for `seed`, returning a canonical JSONL trace
+/// conforming to `docs/DST_PROTOCOL.md` (`w2.2-jsonl-1`).
+/// Provisions an isolated deterministic `std.sys.MemFs()` for `BatchJournal` file durability.
+pub fn simulate_core_jsonl(seed: i64) -> str {
+    simulate_core_jsonl_with_rev(seed, DST_W22_REVISION)
+}
+
+/// Run the W2.2 core services DST simulation with an explicit revision tag.
+pub fn simulate_core_jsonl_with_rev(seed: i64, revision: str) -> str {
+    provide { std.sys.MemFs() } {
+        try {
+            simulate_core_inner(seed, revision)?
+        } catch {
+            e => core_dst_write_error_summary(seed, "core_error:$e")
+        }
+    }
+}
+
+/// Run a multi-seed sweep (`start_seed .. start_seed + count`), executing each seed twice
+/// and verifying byte-identical JSONL determinism, PASS status, and unique digest count.
+pub fn sweep_core_dst(start_seed: i64, count: u64) -> CoreSweepSummary {
+    let digests: Vec<str> = Vec.with_capacity<str>(count)
+    let seen_digests: Set<str> = Set.new()
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+    let deterministic = true
+    let first_error = ""
+
+    for offset in 0u64..count {
+        let seed = start_seed + offset.to_i64()
+        let first = simulate_core_jsonl(seed)
+        let second = simulate_core_jsonl(seed)
+        if first != second {
+            deterministic = false
+            failed += 1u64
+            if first_error.is_empty() {
+                first_error = "nondeterminism profile=core seed=$seed"
+            }
+        } else if !first.contains("\"status\":\"PASS\"") || first.contains("\"status\":\"FAIL\"") {
+            failed += 1u64
+            if first_error.is_empty() {
+                first_error = "failed profile=core seed=$seed"
+            }
+        } else {
+            passed += 1u64
+            let tag = core_dst_blake3_tag(first)
+            let _ = seen_digests.insert(tag.clone())
+            digests.push(move tag)
+        }
+    }
+
+    CoreSweepSummary {
+        start_seed,
+        count,
+        passed,
+        failed,
+        unique_digests: seen_digests.len(),
+        deterministic,
+        digests: move digests,
+        first_error,
+    }
+}
+
+/// Public dispatcher for `main.blood` CLI integration:
+/// - `mode == "w2.2-sweep"`: runs 100 seeds (`seed .. seed + 100`) x 2 runs, checks byte-identical
+///   determinism and >= 90 unique digests, and emits TSV `seed\tdigest` + `PASS ...` (or `FAIL ...`).
+/// - `mode == "w2.2"`: emits canonical `w2.2-jsonl-1` JSONL trace for `seed`.
+pub fn dst_run_core_mode(mode: str, seed: i64) -> str {
+    if mode == "w2.2-sweep" {
+        let sum = sweep_core_dst(seed, DST_W22_SWEEP_COUNT)
+        let out = "seed\tdigest\n"
+        for i in 0u64..sum.digests.len() {
+            let s = seed + i.to_i64()
+            out.push("$s\t${sum.digests[i]}\n")
+        }
+        if !sum.deterministic || sum.failed > 0u64 {
+            out.push("FAIL ${sum.first_error}\n")
+        } else if sum.unique_digests < DST_W22_MIN_UNIQUE_DIGESTS {
+            out.push("FAIL unique_digests=${sum.unique_digests} < $DST_W22_MIN_UNIQUE_DIGESTS\n")
+        } else {
+            out.push("PASS profile=core passed=${sum.passed} unique=${sum.unique_digests} deterministic=true\n")
+        }
+        return out
+    }
+    if mode == "w2.2" {
+        return simulate_core_jsonl(seed)
+    }
+    "FAIL unknown core DST mode '$mode'\n"
+}

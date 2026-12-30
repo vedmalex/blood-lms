@@ -1,0 +1,48 @@
+namespace lms.core
+
+pub struct LogstoreContract {
+    priv items: Vec<LogEntry>,
+}
+
+pub fn LogstoreContract.new() -> LogstoreContract {
+    LogstoreContract {
+        items: [],
+    }
+}
+
+pub fn LogstoreContract.append(mut log: LogstoreContract, actor: str, action: str, target: str, vtime: i64) {
+    let seq = log.items.len() + 1u64
+    log.items.push(LogEntry {
+        seq,
+        actor: actor.clone(),
+        action: action.clone(),
+        target: target.clone(),
+        vtime,
+    })
+}
+
+pub fn LogstoreContract.count(log: LogstoreContract) -> u64 {
+    log.items.len()
+}
+
+pub fn LogstoreContract.filter(log: LogstoreContract, actor: Option<str>, action: Option<str>, target: Option<str>) -> Vec<LogEntry> {
+    let out: Vec<LogEntry> = []
+    for item in log.items {
+        let actor_ok = match actor {
+            .Some(a) => item.actor == a,
+            .None => true,
+        }
+        let action_ok = match action {
+            .Some(a) => item.action == a,
+            .None => true,
+        }
+        let target_ok = match target {
+            .Some(t) => item.target == t,
+            .None => true,
+        }
+        if actor_ok && action_ok && target_ok {
+            out.push(item.clone())
+        }
+    }
+    out
+}

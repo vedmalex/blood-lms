@@ -1,0 +1,55 @@
+namespace lms.core
+
+pub struct HookDispatcher {
+    priv hooks: Map<str, Vec<HookEntry>>,
+    priv next_seq: u64,
+}
+
+pub fn HookDispatcher.new() -> HookDispatcher {
+    HookDispatcher {
+        hooks: Map.new(),
+        next_seq: 0u64,
+    }
+}
+
+pub fn HookDispatcher.register(mut d: HookDispatcher, hook_name: str, priority: i64, handler_id: str, stop_on_match: bool) {
+    let seq = d.next_seq
+    d.next_seq += 1u64
+    let entry = HookEntry {
+        priority,
+        seq,
+        handler_id: handler_id.clone(),
+        stop_on_match,
+    }
+    let existing: Vec<HookEntry> = match d.hooks.lookup(hook_name) {
+        .Some(list) => list,
+        .None => [],
+    }
+    let sorted: Vec<HookEntry> = []
+    let inserted = false
+    for item in existing {
+        if !inserted && (entry.priority > item.priority || (entry.priority == item.priority && entry.seq < item.seq)) {
+            sorted.push(entry.clone())
+            inserted = true
+        }
+        sorted.push(item.clone())
+    }
+    if !inserted {
+        sorted.push(move entry)
+    }
+    d.hooks.insert(hook_name.clone(), move sorted)
+}
+
+pub fn HookDispatcher.run(d: HookDispatcher, hook_name: str) -> Vec<str> {
+    let .Some(entries) = d.hooks.lookup(hook_name) else {
+        return []
+    }
+    let out: Vec<str> = []
+    for item in entries {
+        out.push(item.handler_id.clone())
+        if item.stop_on_match {
+            break
+        }
+    }
+    out
+}

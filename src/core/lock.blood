@@ -1,0 +1,72 @@
+namespace lms.core
+
+pub struct LockManager {
+    priv leases: Map<str, LockLease>,
+    priv next_token: u64,
+}
+
+pub fn LockManager.new() -> LockManager {
+    LockManager {
+        leases: Map.new(),
+        next_token: 1u64,
+    }
+}
+
+pub fn LockManager.acquire(mut mgr: LockManager, key: str, owner: str, now: i64, ttl: i64) -> Option<LockLease> {
+    if ttl <= 0i64 || key.is_empty() || owner.is_empty() {
+        return .None
+    }
+    if mgr.leases.lookup(key) is .Some(existing) {
+        if now < existing.expires_at {
+            return .None
+        }
+    }
+    let token = mgr.next_token
+    mgr.next_token += 1u64
+    let expires_at = saturating_add_i64(now, ttl)
+    let lease = LockLease {
+        key: key.clone(),
+        owner: owner.clone(),
+        fencing_token: token,
+        expires_at,
+    }
+    mgr.leases.insert(key.clone(), lease.clone())
+    .Some(lease)
+}
+
+pub fn LockManager.renew(mut mgr: LockManager, lease: LockLease, now: i64, ttl: i64) -> LockLease fails { CoreError } {
+    let .Some(current) = mgr.leases.lookup(lease.key) else {
+        fail CoreError.LockLost
+    }
+    if current.fencing_token != lease.fencing_token || current.owner != lease.owner {
+        fail CoreError.LockLost
+    }
+    if now >= current.expires_at || ttl <= 0i64 {
+        fail CoreError.LockExpired
+    }
+    let updated = LockLease {
+        key: current.key.clone(),
+        owner: current.owner.clone(),
+        fencing_token: current.fencing_token,
+        expires_at: saturating_add_i64(now, ttl),
+    }
+    mgr.leases.insert(current.key.clone(), updated.clone())
+    updated
+}
+
+pub fn LockManager.release(mut mgr: LockManager, lease: LockLease) fails { CoreError } {
+    let .Some(current) = mgr.leases.lookup(lease.key) else {
+        fail CoreError.LockLost
+    }
+    if current.fencing_token != lease.fencing_token || current.owner != lease.owner {
+        fail CoreError.LockLost
+    }
+    let _ = mgr.leases.remove(lease.key)
+}
+
+pub fn LockManager.verify_token(mgr: LockManager, key: str, token: u64, now: i64) -> bool {
+    match mgr.leases.lookup(key) {
+        .Some(current) => current.fencing_token == token && now < current.expires_at,
+        .None => false,
+    }
+}

@@ -1,0 +1,597 @@
+namespace lms.core
+
+test "cache versioned set get and anti-resurrection after invalidate and update" {
+    let cache = Cache.new()
+    assert cache.len() == 0u64
+    assert cache.get("k1") is .None
+    let v0 = cache.version("k1")
+    assert cache.set_if_version("k1", "val1", v0)
+    assert cache.len() == 1u64
+    assert cache.get("k1") == .Some("val1")
+    let v1 = cache.version("k1")
+    assert v1 > v0
+
+    // Stale fill with v0 must not overwrite val1.
+    assert !cache.set_if_version("k1", "stale-val", v0)
+    assert cache.get("k1") == .Some("val1")
+
+    // Invalidate must bump version and prevent stale fill from resurrecting k1.
+    cache.invalidate("k1")
+    assert cache.len() == 0u64
+    assert cache.get("k1") is .None
+    let v2 = cache.version("k1")
+    assert v2 > v1
+    assert !cache.set_if_version("k1", "resurrected", v1)
+    assert cache.get("k1") is .None
+
+    // Miss -> invalidate -> stale fill must also be rejected.
+    let v_miss = cache.version("k2")
+    cache.invalidate("k2")
+    assert !cache.set_if_version("k2", "ghost", v_miss)
+    assert cache.get("k2") is .None
+
+    let v_fresh = cache.version("k2")
+    assert cache.set_if_version("k2", "ok", v_fresh)
+    assert cache.get("k2") == .Some("ok")
+}
+
+test "cache invalidate_all prevents stale fill across all keys" {
+    let cache = Cache.new()
+    let va0 = cache.version("a")
+    assert cache.set_if_version("a", "1", va0)
+    let vb0 = cache.version("b")
+    assert cache.set_if_version("b", "2", vb0)
+    let va1 = cache.version("a")
+    let vb1 = cache.version("b")
+    let vc0 = cache.version("c")
+
+    cache.invalidate_all()
+    assert cache.len() == 0u64
+    assert cache.get("a") is .None
+    assert cache.get("b") is .None
+
+    assert !cache.set_if_version("a", "stale-a", va1)
+    assert !cache.set_if_version("b", "stale-b", vb1)
+    assert !cache.set_if_version("c", "stale-c", vc0)
+    assert cache.len() == 0u64
+
+    let va2 = cache.version("a")
+    assert va2 > va1
+    assert cache.set_if_version("a", "fresh-a", va2)
+    assert cache.get("a") == .Some("fresh-a")
+}
+
+test "lock manager acquire contention renew release and monotonic fencing tokens" {
+    let mgr = LockManager.new()
+    assert mgr.acquire("res", "owner-a", 100i64, 0i64) is .None
+    assert mgr.acquire("res", "owner-a", 100i64, -5i64) is .None
+
+    let .Some(l1) = mgr.acquire("res", "owner-a", 100i64, 50i64) else {
+        assert false
+        return
+    }
+    assert l1.key == "res"
+    assert l1.owner == "owner-a"
+    assert l1.fencing_token == 1u64
+    assert l1.expires_at == 150i64
+    assert mgr.verify_token("res", 1u64, 100i64)
+    assert mgr.verify_token("res", 1u64, 149i64)
+    assert !mgr.verify_token("res", 1u64, 150i64)
+
+    // Contention while lease is active.
+    assert mgr.acquire("res", "owner-b", 120i64, 50i64) is .None
+    assert mgr.acquire("res", "owner-a", 120i64, 50i64) is .None
+
+    // Renew preserves fencing token and extends expires_at.
+    let l1_renewed = mgr.renew(l1, 140i64, 50i64)?
+    assert l1_renewed.fencing_token == 1u64
+    assert l1_renewed.expires_at == 190i64
+    assert mgr.verify_token("res", 1u64, 189i64)
+    assert !mgr.verify_token("res", 1u64, 190i64)
+
+    // Release clears lock; second release fails with LockLost.
+    mgr.release(l1_renewed)?
+    assert !mgr.verify_token("res", 1u64, 145i64)
+
+    let rel_twice: Option<CoreError> = try {
+        mgr.release(l1_renewed)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert rel_twice == .Some(CoreError.LockLost)
+
+    // Re-acquisition gets a strictly higher monotonic fencing token.
+    let .Some(l2) = mgr.acquire("res", "owner-b", 145i64, 30i64) else {
+        assert false
+        return
+    }
+    assert l2.fencing_token == 2u64
+    assert l2.fencing_token > l1.fencing_token
+}
+
+test "lock manager expiry takeover and stale owner protection" {
+    let mgr = LockManager.new()
+    let .Some(l1) = mgr.acquire("job", "owner-a", 100i64, 20i64) else {
+        assert false
+        return
+    }
+
+    // Renew at or after expiry fails with LockExpired.
+    let renew_expired: Option<CoreError> = try {
+        let _ = mgr.renew(l1, 120i64, 20i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert renew_expired == .Some(CoreError.LockExpired)
+
+    // Owner B takes over after expiry with higher token.
+    let .Some(l2) = mgr.acquire("job", "owner-b", 120i64, 30i64) else {
+        assert false
+        return
+    }
+    assert l2.fencing_token > l1.fencing_token
+    assert !mgr.verify_token("job", l1.fencing_token, 125i64)
+    assert mgr.verify_token("job", l2.fencing_token, 125i64)
+
+    // Stale owner A cannot renew or release owner B's lock.
+    let stale_renew: Option<CoreError> = try {
+        let _ = mgr.renew(l1, 125i64, 30i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert stale_renew == .Some(CoreError.LockLost)
+
+    let stale_release: Option<CoreError> = try {
+        mgr.release(l1)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert stale_release == .Some(CoreError.LockLost)
+    assert mgr.verify_token("job", l2.fencing_token, 125i64)
+}
+
+test "event bus composite key avoids same-name collisions and deduplicates event_id" {
+    let bus = EventBus.new()
+    let assign_key = EventKey {
+        kind: "event-class",
+        name: "course_module_viewed",
+        source: "mod/assign",
+    }
+    let forum_key = EventKey {
+        kind: "event-class",
+        name: "course_module_viewed",
+        source: "mod/forum",
+    }
+
+    bus.register(assign_key, "h_assign_1")
+    bus.register(assign_key, "h_assign_2")
+    bus.register(assign_key, "h_assign_1")
+    bus.register(forum_key, "h_forum_1")
+
+    let r1 = bus.dispatch("ev-1", assign_key, "assign-payload")
+    assert !r1.deduplicated
+    assert r1.event_id == "ev-1"
+    assert r1.handlers_invoked == ["h_assign_1", "h_assign_2"]
+    assert bus.delivery_count() == 2u64
+
+    let r2 = bus.dispatch("ev-2", forum_key, "forum-payload")
+    assert !r2.deduplicated
+    assert r2.handlers_invoked == ["h_forum_1"]
+    assert bus.delivery_count() == 3u64
+
+    // Duplicate event_id is deduplicated with zero side effects.
+    let r1_dup = bus.dispatch("ev-1", forum_key, "replay-payload")
+    assert r1_dup.deduplicated
+    assert r1_dup.handlers_invoked.is_empty()
+    assert bus.delivery_count() == 3u64
+}
+
+test "hook dispatcher sorts descending priority stably handles stop_propagation and repeats" {
+    let d = HookDispatcher.new()
+    d.register("after_enrol", 10i64, "h_low", false)
+    d.register("after_enrol", 50i64, "h_mid_1", false)
+    d.register("after_enrol", 100i64, "h_high", false)
+    d.register("after_enrol", 50i64, "h_mid_2", false)
+    d.register("after_enrol", -10i64, "h_neg", false)
+
+    let expected = ["h_high", "h_mid_1", "h_mid_2", "h_low", "h_neg"]
+    assert d.run("after_enrol") == expected
+    assert d.run("after_enrol") == expected
+
+    d.register("before_publish", 10i64, "s_low", false)
+    d.register("before_publish", 50i64, "s_stop_1", true)
+    d.register("before_publish", 50i64, "s_stop_2", false)
+    d.register("before_publish", 100i64, "s_high", false)
+
+    let stopped = ["s_high", "s_stop_1"]
+    assert d.run("before_publish") == stopped
+    assert d.run("before_publish") == stopped
+    assert d.run("unknown_hook").is_empty()
+}
+
+test "task queue enforces dedup_key idempotency retries to Failed and no duplicate completion" {
+    let q = TaskQueue.new()
+    let id1 = q.enqueue("sync-course-1", "payload-1", 2u64)
+    let id1_dup = q.enqueue("sync-course-1", "payload-duplicate", 2u64)
+    assert id1 == 1u64
+    assert id1_dup == id1
+    assert q.len() == 1u64
+
+    // Attempt 1 -> retry 1
+    let .Some(t1) = q.claim(100i64) else {
+        assert false
+        return
+    }
+    assert t1.id == id1
+    assert t1.attempts == 1u64
+    assert t1.state == TaskState.Running
+    assert q.claim(101i64) is .None
+    assert q.fail_or_retry(id1)? == TaskState.Pending
+
+    // Attempt 2 -> retry 2
+    let .Some(t2) = q.claim(110i64) else {
+        assert false
+        return
+    }
+    assert t2.attempts == 2u64
+    assert q.fail_or_retry(id1)? == TaskState.Pending
+
+    // Attempt 3 -> retries exhausted -> terminal Failed
+    let .Some(t3) = q.claim(120i64) else {
+        assert false
+        return
+    }
+    assert t3.attempts == 3u64
+    assert q.fail_or_retry(id1)? == TaskState.Failed
+    assert q.claim(130i64) is .None
+
+    let .Some(f1) = q.get(id1) else {
+        assert false
+        return
+    }
+    assert f1.state == TaskState.Failed
+    assert f1.attempts == 3u64
+
+    // Extra retry on terminal Failed raises MaxRetriesExceeded.
+    let retry_failed: Option<CoreError> = try {
+        let _ = q.fail_or_retry(id1)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert retry_failed == .Some(CoreError.MaxRetriesExceeded)
+
+    // Completing a Failed task raises InvalidTransition.
+    let comp_failed: Option<CoreError> = try {
+        q.complete(id1)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert comp_failed == .Some(CoreError.InvalidTransition)
+
+    // Completion prevents duplicate side effects.
+    let id2 = q.enqueue("sync-course-2", "payload-2", 1u64)
+    let .Some(c1) = q.claim(140i64) else {
+        assert false
+        return
+    }
+    assert c1.id == id2
+    q.complete(id2)?
+    let .Some(done2) = q.get(id2) else {
+        assert false
+        return
+    }
+    assert done2.state == TaskState.Completed
+
+    let comp_twice: Option<CoreError> = try {
+        q.complete(id2)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert comp_twice == .Some(CoreError.InvalidTransition)
+    assert q.enqueue("sync-course-2", "payload-2-again", 1u64) == id2
+    assert q.claim(150i64) is .None
+
+    // Zero max_retries fails immediately on first failure.
+    let id3 = q.enqueue("one-shot", "p3", 0u64)
+    let .Some(o1) = q.claim(160i64) else {
+        assert false
+        return
+    }
+    assert o1.id == id3
+    assert q.fail_or_retry(id3)? == TaskState.Failed
+    assert q.len() == 3u64
+}
+
+test "session contract validates ttl boundaries revokes and fails closed" {
+    let sc = SessionContract.new()
+    let s = sc.create(42i64, 1000i64, 60i64)
+    assert s.userid == 42i64
+    assert s.created_at == 1000i64
+    assert s.expires_at == 1060i64
+    assert !s.revoked
+
+    assert !sc.is_valid(s.id, 999i64)
+    assert sc.is_valid(s.id, 1000i64)
+    assert sc.is_valid(s.id, 1059i64)
+    assert !sc.is_valid(s.id, 1060i64)
+
+    let got = sc.require_valid(s.id, 1059i64)?
+    assert got.userid == 42i64
+
+    let req_exp: Option<CoreError> = try {
+        let _ = sc.require_valid(s.id, 1060i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert req_exp == .Some(CoreError.SessionInvalid)
+
+    sc.revoke(s.id)
+    assert !sc.is_valid(s.id, 1010i64)
+    let req_rev: Option<CoreError> = try {
+        let _ = sc.require_valid(s.id, 1010i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert req_rev == .Some(CoreError.SessionInvalid)
+
+    assert !sc.is_valid("nonexistent", 1010i64)
+    let bad_ttl = sc.create(42i64, 1000i64, 0i64)
+    assert !sc.is_valid(bad_ttl.id, 1000i64)
+    let bad_uid = sc.create(0i64, 1000i64, 60i64)
+    assert !sc.is_valid(bad_uid.id, 1000i64)
+}
+
+test "logstore contract appends structured entries and filters without side mutations" {
+    let log = LogstoreContract.new()
+    assert log.count() == 0u64
+
+    log.append("actor-1", "enrol", "course:10", 100i64)
+    log.append("actor-2", "cache_invalidate", "course:10", 105i64)
+    log.append("actor-1", "enrol", "course:20", 110i64)
+
+    assert log.count() == 3u64
+    let all = log.filter(.None, .None, .None)
+    assert all.len() == 3u64
+    assert all[0].seq == 1u64
+    assert all[2].seq == 3u64
+    assert all[2].vtime == 110i64
+
+    let by_actor = log.filter(.Some("actor-1"), .None, .None)
+    assert by_actor.len() == 2u64
+    assert by_actor[0].target == "course:10"
+    assert by_actor[1].target == "course:20"
+
+    let by_action = log.filter(.None, .Some("cache_invalidate"), .None)
+    assert by_action.len() == 1u64
+    assert by_action[0].actor == "actor-2"
+
+    let by_target = log.filter(.None, .None, .Some("course:10"))
+    assert by_target.len() == 2u64
+    assert log.count() == 3u64
+}
+
+test "plugin registry local_blood_probe preserves data across disable and re-enable" {
+    let reg = PluginRegistry.new()
+    register_local_blood_probe(mut reg)?
+    assert !reg.is_enabled(PROBE_PLUGIN_COMPONENT)
+
+    let discovered = reg.discover()
+    assert discovered.len() == 1u64
+    assert discovered[0].component == PROBE_PLUGIN_COMPONENT
+    assert discovered[0].plugin_type == PROBE_PLUGIN_TYPE
+    assert !discovered[0].enabled
+
+    // Duplicate registration fails with DuplicatePlugin.
+    let dup_err: Option<CoreError> = try {
+        reg.register(PROBE_PLUGIN_COMPONENT, PROBE_PLUGIN_TYPE)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert dup_err == .Some(CoreError.DuplicatePlugin)
+
+    // Unknown plugin operations fail with UnknownPlugin.
+    let unk_en: Option<CoreError> = try {
+        reg.enable("local_missing")?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert unk_en == .Some(CoreError.UnknownPlugin)
+
+    let unk_data: Option<CoreError> = try {
+        reg.put_data("local_missing", "k", "v")?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert unk_data == .Some(CoreError.UnknownPlugin)
+
+    // Enable -> write data -> disable -> data MUST remain intact -> re-enable.
+    reg.enable(PROBE_PLUGIN_COMPONENT)?
+    assert reg.is_enabled(PROBE_PLUGIN_COMPONENT)
+    reg.put_data(PROBE_PLUGIN_COMPONENT, "cursor", "42")?
+    reg.put_data(PROBE_PLUGIN_COMPONENT, "status", "active")?
+    reg.disable(PROBE_PLUGIN_COMPONENT)?
+    assert !reg.is_enabled(PROBE_PLUGIN_COMPONENT)
+    assert reg.get_data(PROBE_PLUGIN_COMPONENT, "cursor") == .Some("42")
+    assert reg.get_data(PROBE_PLUGIN_COMPONENT, "status") == .Some("active")
+    reg.enable(PROBE_PLUGIN_COMPONENT)?
+    assert reg.is_enabled(PROBE_PLUGIN_COMPONENT)
+    assert reg.get_data(PROBE_PLUGIN_COMPONENT, "cursor") == .Some("42")
+}
+
+test "batch journal in_memory enforces strict state machine and PublishedRollbackForbidden" {
+    provide { std.sys.MemFs() } {
+        let j = BatchJournal.in_memory()
+        assert j.len() == 0u64
+
+        // Full happy path: Planned -> Running -> Verified -> Published.
+        j.plan("b1")?
+        assert j.state("b1") == .Some(BatchState.Planned)
+        j.start("b1")?
+        assert j.state("b1") == .Some(BatchState.Running)
+        j.verify("b1")?
+        assert j.state("b1") == .Some(BatchState.Verified)
+        j.publish("b1")?
+        assert j.state("b1") == .Some(BatchState.Published)
+
+        // Fail-closed: rollback on Published MUST return PublishedRollbackForbidden.
+        let rb_pub: Option<CoreError> = try {
+            j.rollback("b1")?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert rb_pub == .Some(CoreError.PublishedRollbackForbidden)
+        assert j.state("b1") == .Some(BatchState.Published)
+
+        // Blocking Published is forbidden.
+        let blk_pub: Option<CoreError> = try {
+            j.block("b1", "too-late")?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert blk_pub == .Some(CoreError.InvalidTransition)
+        assert j.state("b1") == .Some(BatchState.Published)
+
+        // Invalid jumps & pre-publish rollback recovery.
+        j.plan("b2")?
+        let skip_run: Option<CoreError> = try {
+            j.verify("b2")?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert skip_run == .Some(CoreError.InvalidTransition)
+
+        j.start("b2")?
+        let skip_ver: Option<CoreError> = try {
+            j.publish("b2")?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert skip_ver == .Some(CoreError.InvalidTransition)
+
+        // Rollback from Running returns to Planned and increments attempts on retry.
+        j.rollback("b2")?
+        assert j.state("b2") == .Some(BatchState.Planned)
+        j.start("b2")?
+        j.verify("b2")?
+        j.rollback("b2")?
+        assert j.state("b2") == .Some(BatchState.Planned)
+        j.start("b2")?
+        j.verify("b2")?
+        j.publish("b2")?
+
+        let .Some(b2_rec) = j.get("b2") else {
+            assert false
+            return
+        }
+        assert b2_rec.state == BatchState.Published
+        assert b2_rec.attempts == 3u64
+        assert b2_rec.rolled_back
+
+        // Blocked is terminal.
+        j.plan("b3")?
+        j.start("b3")?
+        j.block("b3", "checksum mismatch")?
+        let .Some(b3_rec) = j.get("b3") else {
+            assert false
+            return
+        }
+        assert b3_rec.state == BatchState.Blocked
+        assert b3_rec.reason == "checksum mismatch"
+
+        let blk_verify: Option<CoreError> = try {
+            j.verify("b3")?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert blk_verify == .Some(CoreError.InvalidTransition)
+        assert j.len() == 3u64
+    }
+}
+
+test "batch journal persists externally and recovers via with_temp_dir reload" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("blood-lms-journal-") { dir =>
+            let jpath = std.path.join(dir, "batch_journal.jsonl")
+            let j1 = BatchJournal.open(jpath)?
+
+            j1.plan("batch-001")?
+            j1.start("batch-001")?
+            j1.verify("batch-001")?
+            j1.publish("batch-001")?
+
+            // Simulate crash on Running -> Verified boundary for batch-002.
+            j1.plan("batch-002")?
+            j1.start("batch-002")?
+
+            // Block batch-003 with special characters to test JSON escaping.
+            j1.plan("batch-003")?
+            j1.block("batch-003", "drift: \"col\"\nline2")?
+
+            // Reopen from disk after simulated process crash.
+            let j2 = BatchJournal.reload(jpath)?
+            assert j2.len() == 3u64
+            assert j2.state("batch-001") == .Some(BatchState.Published)
+            assert j2.state("batch-002") == .Some(BatchState.Running)
+            assert j2.state("batch-003") == .Some(BatchState.Blocked)
+            let .Some(r3) = j2.get("batch-003") else {
+                assert false
+                return
+            }
+            assert r3.reason == "drift: \"col\"\nline2"
+
+            // Published rollback remains forbidden after reload.
+            let rb_pub: Option<CoreError> = try {
+                j2.rollback("batch-001")?
+                .None
+            } catch {
+                e => .Some(e)
+            }
+            assert rb_pub == .Some(CoreError.PublishedRollbackForbidden)
+
+            // Complete recovery of batch-002 and reload again.
+            j2.verify("batch-002")?
+            j2.publish("batch-002")?
+
+            let j3 = BatchJournal.reload(jpath)?
+            assert j3.state("batch-002") == .Some(BatchState.Published)
+
+            // Missing file reload fails closed with IoFailed.
+            let missing_path = std.path.join(dir, "does_not_exist.jsonl")
+            let miss_err: Option<CoreError> = try {
+                let _ = BatchJournal.reload(missing_path)?
+                .None
+            } catch {
+                e => .Some(e)
+            }
+            assert miss_err == .Some(CoreError.IoFailed)
+
+            // Corrupted JSONL line on disk fails closed with IoFailed.
+            let corrupt_path = std.path.join(dir, "corrupt.jsonl")
+            std.sys.write_text(corrupt_path, "{not-valid-json}\n")?
+            let corrupt_err: Option<CoreError> = try {
+                let _ = BatchJournal.reload(corrupt_path)?
+                .None
+            } catch {
+                e => .Some(e)
+            }
+            assert corrupt_err == .Some(CoreError.IoFailed)
+        }?
+    }
+}

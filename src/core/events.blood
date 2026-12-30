@@ -1,0 +1,58 @@
+namespace lms.core
+
+pub struct EventBus {
+    priv handlers: Map<EventKey, Vec<str>>,
+    priv seen_event_ids: Set<str>,
+    priv deliveries: Vec<DeliveredEvent>,
+}
+
+pub fn EventBus.new() -> EventBus {
+    EventBus {
+        handlers: Map.new(),
+        seen_event_ids: Set.new(),
+        deliveries: [],
+    }
+}
+
+pub fn EventBus.register(mut bus: EventBus, key: EventKey, handler_id: str) {
+    let list: Vec<str> = match bus.handlers.lookup(key) {
+        .Some(existing) => existing,
+        .None => [],
+    }
+    if !list.contains(handler_id) {
+        list.push(handler_id.clone())
+    }
+    bus.handlers.insert(key.clone(), move list)
+}
+
+pub fn EventBus.dispatch(mut bus: EventBus, event_id: str, key: EventKey, payload: str) -> DispatchResult {
+    if bus.seen_event_ids.contains(event_id) {
+        return DispatchResult {
+            event_id: event_id.clone(),
+            deduplicated: true,
+            handlers_invoked: [],
+        }
+    }
+    let _ = bus.seen_event_ids.insert(event_id.clone())
+    let invoked: Vec<str> = []
+    if bus.handlers.lookup(key) is .Some(list) {
+        for hid in list {
+            bus.deliveries.push(DeliveredEvent {
+                event_id: event_id.clone(),
+                key: key.clone(),
+                handler_id: hid.clone(),
+                payload: payload.clone(),
+            })
+            invoked.push(hid.clone())
+        }
+    }
+    DispatchResult {
+        event_id: event_id.clone(),
+        deduplicated: false,
+        handlers_invoked: move invoked,
+    }
+}
+
+pub fn EventBus.delivery_count(bus: EventBus) -> u64 {
+    bus.deliveries.len()
+}

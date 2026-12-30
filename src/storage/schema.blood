@@ -9,47 +9,89 @@ priv enum ColKind {
 priv struct ExpectedCol {
     name: str,
     kind: ColKind,
+    expected_default: Option<str>,
 }
 
 priv struct ActualCol {
     name: str,
     col_type: str,
     not_null: bool,
+    default_val: Option<str>,
+}
+
+priv struct ExpectedFk {
+    from_col: str,
+    to_base_table: str,
+    to_col: str,
+}
+
+priv struct ActualFk {
+    fk_id: i64,
+    seq: i64,
+    to_table: str,
+    from_col: str,
+    to_col: Option<str>,
 }
 
 priv fn col(name: str, kind: ColKind) -> ExpectedCol {
-    ExpectedCol { name: name.clone(), kind }
+    ExpectedCol { name: name.clone(), kind, expected_default: .None }
+}
+
+priv fn col_default(name: str, kind: ColKind, default_val: str) -> ExpectedCol {
+    ExpectedCol { name: name.clone(), kind, expected_default: .Some(default_val.clone()) }
+}
+
+priv fn fk(from_col: str, to_base_table: str, to_col: str) -> ExpectedFk {
+    ExpectedFk {
+        from_col: from_col.clone(),
+        to_base_table: to_base_table.clone(),
+        to_col: to_col.clone(),
+    }
 }
 
 priv fn expected_columns_for(base: str) -> Vec<ExpectedCol> {
     match base {
         "config" => [
             col("id", .Int),
-            col("name", .Text),
+            col_default("name", .Text, ""),
             col("value", .Text),
         ],
         "user" => [
             col("id", .Int),
-            col("deleted", .Int),
+            col_default("deleted", .Int, "0"),
         ],
         "course" => [
             col("id", .Int),
         ],
         "enrol" => [
             col("id", .Int),
-            col("status", .Int),
+            col_default("status", .Int, "0"),
             col("courseid", .Int),
         ],
         "user_enrolments" => [
             col("id", .Int),
-            col("status", .Int),
+            col_default("status", .Int, "0"),
             col("enrolid", .Int),
             col("userid", .Int),
-            col("timestart", .Int),
-            col("timeend", .Int),
-            col("modifierid", .Int),
-            col("timecreated", .Int),
-            col("timemodified", .Int),
+            col_default("timestart", .Int, "0"),
+            col_default("timeend", .Int, "2147483647"),
+            col_default("modifierid", .Int, "0"),
+            col_default("timecreated", .Int, "0"),
+            col_default("timemodified", .Int, "0"),
+        ],
+        _ => [],
+    }
+}
+
+priv fn expected_fks_for(base: str) -> Vec<ExpectedFk> {
+    match base {
+        "enrol" => [
+            fk("courseid", "course", "id"),
+        ],
+        "user_enrolments" => [
+            fk("enrolid", "enrol", "id"),
+            fk("userid", "user", "id"),
+            fk("modifierid", "user", "id"),
         ],
         _ => [],
     }
@@ -149,6 +191,142 @@ priv fn val_to_i64(op: StorageOp, v: sql.Val) -> i64 fails { StorageError } {
         fail StorageError.Database { op, cause: .Decode }
     }
     n
+}
+
+priv fn val_to_opt_str(op: StorageOp, v: sql.Val) -> Option<str> fails { StorageError } {
+    match v {
+        .Null => .None,
+        .Text(s) => .Some(s.clone()),
+        _ => fail StorageError.Database { op, cause: .Decode },
+    }
+}
+
+priv fn val_to_opt_default(op: StorageOp, v: sql.Val) -> Option<str> fails { StorageError } {
+    match v {
+        .Null => .None,
+        .Text(s) => .Some(s.clone()),
+        .Int(n) => {
+            let out = ""
+            std.text.push_i64(mut out, n)
+            .Some(out)
+        },
+        _ => fail StorageError.Database { op, cause: .Decode },
+    }
+}
+
+priv fn normalize_sqlite_default(raw: str) -> str {
+    let s = raw.trim()
+    if s.len() >= 2u64 && s.byte(0u64) == 39u8 && s.byte(s.len() - 1u64) == 39u8 {
+        let out = ""
+        let end = s.len() - 1u64
+        let i = 1u64
+        let seg_start = 1u64
+        let valid = true
+        while i < end {
+            if s.byte(i) == 39u8 {
+                if seg_start < i {
+                    out.push(s[seg_start..i])
+                }
+                if i + 1u64 < end && s.byte(i + 1u64) == 39u8 {
+                    out.push("'")
+                    i += 2u64
+                    seg_start = i
+                } else {
+                    valid = false
+                    break
+                }
+            } else {
+                i += 1u64
+            }
+        }
+        if valid {
+            if seg_start < end {
+                out.push(s[seg_start..end])
+            }
+            return out
+        }
+    }
+    s
+}
+
+priv fn check_sqlite_defaults(
+    table: str,
+    expected: [ExpectedCol],
+    actual: [ActualCol],
+) fails { StorageError } {
+    for exp in expected {
+        let .Some(exp_dflt) = exp.expected_default else {
+            continue
+        }
+        let .Some(got) = find_actual_col(actual, exp.name) else {
+            fail StorageError.MissingColumn { table: table.clone(), column: exp.name.clone() }
+        }
+        let disp = if exp_dflt.is_empty() { "''" } else { exp_dflt.clone() }
+        let .Some(raw_dflt) = got.default_val else {
+            fail StorageError.SchemaMismatch {
+                table: table.clone(),
+                detail: "column ${exp.name} missing DEFAULT $disp",
+            }
+        }
+        let norm = normalize_sqlite_default(raw_dflt)
+        if norm != exp_dflt {
+            fail StorageError.SchemaMismatch {
+                table: table.clone(),
+                detail: "column ${exp.name} has unexpected DEFAULT $raw_dflt (expected $disp)",
+            }
+        }
+    }
+}
+
+priv fn fk_col_count(fks: [ActualFk], fk_id: i64) -> u64 {
+    let n = 0u64
+    for fk in fks {
+        if fk.fk_id == fk_id {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn verify_sqlite_foreign_keys(prefix: str, base: str) needs { sql.Db } fails { StorageError } {
+    let expected = expected_fks_for(base)
+    if expected.is_empty() {
+        return
+    }
+    let tname = table_name(prefix, base)?
+    let fk_rows = raw_query_rows(.VerifyProfile, "PRAGMA foreign_key_list(\"$tname\")")?
+    let actual: Vec<ActualFk> = []
+    for rec in fk_rows.items {
+        if rec.vals.len() < 5u64 {
+            fail StorageError.Database { op: .VerifyProfile, cause: .Decode }
+        }
+        let fk_id = val_to_i64(.VerifyProfile, rec.vals[0])?
+        let seq = val_to_i64(.VerifyProfile, rec.vals[1])?
+        let to_table = val_to_str(.VerifyProfile, rec.vals[2])?
+        let from_col = val_to_str(.VerifyProfile, rec.vals[3])?
+        let to_col = val_to_opt_str(.VerifyProfile, rec.vals[4])?
+        actual.push(ActualFk { fk_id, seq, to_table, from_col, to_col })
+    }
+    for exp in expected {
+        let target_table = table_name(prefix, exp.to_base_table)?
+        let matched = for got in actual {
+            if got.seq == 0i64 &&
+                fk_col_count(actual.view_of(), got.fk_id) == 1u64 &&
+                got.from_col == exp.from_col &&
+                got.to_table == target_table &&
+                got.to_col == .Some(exp.to_col.clone()) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !matched {
+            fail StorageError.SchemaMismatch {
+                table: tname.clone(),
+                detail: "missing FOREIGN KEY (${exp.from_col}) REFERENCES ${target_table}(${exp.to_col})",
+            }
+        }
+    }
 }
 
 pub fn enable_sqlite_foreign_keys() needs { sql.Db } fails { StorageError } {
@@ -266,6 +444,7 @@ priv fn verify_sqlite_table(prefix: str, base: str) needs { sql.Db } fails { Sto
         let col_name = val_to_str(.VerifyProfile, rec.vals[1])?
         let col_type = val_to_str(.VerifyProfile, rec.vals[2])?
         let notnull = val_to_i64(.VerifyProfile, rec.vals[3])?
+        let default_val = val_to_opt_default(.VerifyProfile, rec.vals[4])?
         let pk = val_to_i64(.VerifyProfile, rec.vals[5])?
         if pk > 0i64 {
             pk_count += 1u64
@@ -277,6 +456,7 @@ priv fn verify_sqlite_table(prefix: str, base: str) needs { sql.Db } fails { Sto
             name: col_name,
             col_type,
             not_null: notnull == 1i64 || pk > 0i64,
+            default_val,
         })
     }
     let expected = expected_columns_for(base)
@@ -287,6 +467,8 @@ priv fn verify_sqlite_table(prefix: str, base: str) needs { sql.Db } fails { Sto
             detail: "missing PRIMARY KEY (id)",
         }
     }
+    check_sqlite_defaults(tname, expected.view_of(), actual.view_of())?
+    verify_sqlite_foreign_keys(prefix, base)?
 }
 
 priv fn verify_sqlite_unique_config_index(prefix: str) needs { sql.Db } fails { StorageError } {
@@ -448,6 +630,7 @@ priv fn verify_postgres_table(prefix: str, base: str) needs { sql.Db } fails { S
             name: col_name,
             col_type: data_type,
             not_null: is_nullable == "NO",
+            default_val: .None,
         })
     }
     let expected = expected_columns_for(base)

@@ -1,0 +1,203 @@
+namespace lms
+
+priv fn core_test_assert_keys_in_order(json_line: str, keys: [str]) fails { std.NotFound } {
+    let prev: u64 = 0u64
+    for i in 0u64..keys.len() {
+        let pos = json_line.find(keys[i])?
+        if i > 0u64 {
+            assert pos > prev
+        }
+        prev = pos
+    }
+}
+
+priv fn core_test_assert_valid_jsonl(trace: str, seed: i64) fails { std.json.Bad, std.NotFound } {
+    let lines = trace.trim().split("\n")
+    assert lines.len() >= 17u64
+
+    // Validate header fields and strict alphabetical key ordering.
+    let header = lines[0]
+    let hc = std.json.Cursor.new(std.bytes.of_str(header).view_of())
+    assert hc.field("record")?.as_str()? == "header"
+    assert hc.field("format_version")?.as_str()? == "w2.2-jsonl-1"
+    assert hc.field("blood_version")?.as_str()? == "0.0.28"
+    assert hc.field("moodle_version")?.as_str()? == "2026100502.02"
+    assert hc.field("profile")?.as_str()? == "core"
+    assert hc.field("scenario")?.as_str()? == "w2.2-core-services"
+    assert hc.field("seed")?.as_i64()? == seed
+    assert hc.field("actor_budget")?.as_u64()? == DST_W22_ACTOR_BUDGET
+    assert hc.field("step_budget")?.as_u64()? == DST_W22_STEP_BUDGET
+    assert header.contains("\"fixture_hash\":\"blake3:")
+
+    let header_keys = [
+        "\"actor_budget\":",
+        "\"blood_version\":",
+        "\"fixture_hash\":",
+        "\"format_version\":",
+        "\"moodle_version\":",
+        "\"profile\":",
+        "\"record\":",
+        "\"revision\":",
+        "\"scenario\":",
+        "\"seed\":",
+        "\"step_budget\":",
+    ]
+    core_test_assert_keys_in_order(header, header_keys)?
+
+    // Validate every JSONL line parses cleanly and contains no memory addresses or wall-clock timestamps.
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        assert !line.is_empty()
+        assert !line.contains("0x")
+        assert !line.contains("T00:")
+        assert !line.contains("Z\"")
+        let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+        let rec = cur.field("record")?.as_str()?
+        assert rec == "header" || rec == "step" || rec == "summary"
+    }
+
+    // Validate step key ordering (top-level + nested objects) across every step line.
+    let step_keys = [
+        "\"action\":",
+        "\"actor\":",
+        "\"delivery_order\":",
+        "\"fault\":",
+        "\"input\":",
+        "\"invariants\":",
+        "\"observed\":",
+        "\"record\":",
+        "\"state\":",
+        "\"step\":",
+        "\"vtime\":",
+    ]
+    let input_keys = ["\"key\":", "\"now\":", "\"source\":", "\"target\":", "\"value\":"]
+    let inv_keys = [
+        "\"cache_no_resurrection\":",
+        "\"event_class_isolation\":",
+        "\"hook_order_and_stop\":",
+        "\"journal_durable_and_monotonic\":",
+        "\"lock_fencing_safe\":",
+        "\"logstore_consistent\":",
+        "\"plugin_data_preserved\":",
+        "\"session_ttl_and_revoke\":",
+        "\"task_idempotent_and_bounded\":",
+    ]
+    let state_keys = [
+        "\"cache_len\":",
+        "\"event_deliveries\":",
+        "\"journal_len\":",
+        "\"log_count\":",
+        "\"probe_enabled\":",
+        "\"state_digest\":",
+        "\"task_len\":",
+    ]
+    for si in 1u64..(lines.len() - 1u64) {
+        let sline = lines[si]
+        core_test_assert_keys_in_order(sline, step_keys)?
+        core_test_assert_keys_in_order(sline, input_keys)?
+        core_test_assert_keys_in_order(sline, inv_keys)?
+        core_test_assert_keys_in_order(sline, state_keys)?
+        assert sline.contains("\"cache_no_resurrection\":true")
+        assert sline.contains("\"journal_durable_and_monotonic\":true")
+        assert sline.contains("\"lock_fencing_safe\":true")
+        assert sline.contains("\"plugin_data_preserved\":true")
+    }
+
+    // Validate summary fields, sorted keys, replay_cmd, and all 8 mandatory fault markers.
+    let summary = lines[lines.len() - 1u64]
+    let sc = std.json.Cursor.new(std.bytes.of_str(summary).view_of())
+    assert sc.field("record")?.as_str()? == "summary"
+    assert sc.field("status")?.as_str()? == "PASS"
+    assert sc.field("seed")?.as_i64()? == seed
+    assert sc.field("replay_cmd")?.as_str()? == "DST_MODE=w2.2 DST_SEED=$seed ./scripts/dst"
+    assert summary.contains("\"state_digest\":\"blake3:")
+
+    let summary_keys = [
+        "\"expected\":",
+        "\"faults_hit\":",
+        "\"first_divergence\":",
+        "\"observed\":",
+        "\"record\":",
+        "\"replay_cmd\":",
+        "\"seed\":",
+        "\"state_digest\":",
+        "\"status\":",
+        "\"steps\":",
+        "\"vtime\":",
+    ]
+    core_test_assert_keys_in_order(summary, summary_keys)?
+
+    let required_faults = [
+        "lock_lost",
+        "stale_cache_fill",
+        "task_retry",
+        "event_duplicate",
+        "delivery_reorder",
+        "journal_crash_before_verify",
+        "published_rollback_blocked",
+        "plugin_disabled_data_kept",
+    ]
+    for i in 0u64..required_faults.len() {
+        let marker = required_faults[i]
+        assert summary.contains("\"$marker\"")
+        assert trace.contains("\"fault\":\"$marker\"")
+    }
+}
+
+test "w2.2 core dst determinism, all 8 fault markers, sorted jsonl and protocol" {
+    let first = simulate_core_jsonl(42i64)
+    let second = simulate_core_jsonl(42i64)
+    assert first == second
+    assert first != simulate_core_jsonl(43i64)
+
+    core_test_assert_valid_jsonl(first, 42i64)?
+
+    // Verify all 9 real lms.core.* component contracts are visibly exercised in the trace.
+    assert first.contains("\"action\":\"plugin_register_enable\"")
+    assert first.contains("\"action\":\"plugin_disable_keep_data\"")
+    assert first.contains("\"action\":\"lock_fencing_steal\"")
+    assert first.contains("\"action\":\"cache_stale_fill_guard\"")
+    assert first.contains("\"action\":\"event_class_collision_check\"")
+    assert first.contains("\"action\":\"event_duplicate_dispatch\"")
+    assert first.contains("\"action\":\"event_delivery_reorder\"")
+    assert first.contains("\"action\":\"hook_priority_and_stop\"")
+    assert first.contains("\"action\":\"task_retry_to_failed\"")
+    assert first.contains("\"action\":\"task_complete_idempotent\"")
+    assert first.contains("\"action\":\"session_ttl_and_revoke\"")
+    assert first.contains("\"action\":\"journal_publish_block_rollback\"")
+    assert first.contains("\"action\":\"journal_crash_reload_recover\"")
+    assert first.contains("\"action\":\"logstore_filter_audit\"")
+
+    // Public dispatcher w2.2 mode matches simulate_core_jsonl byte-for-byte.
+    assert dst_run_core_mode("w2.2", 42i64) == first
+    assert dst_run_core_mode("unknown-mode", 42i64).starts_with("FAIL ")
+}
+
+test "w2.2 core dst seeded property holds deterministically across seeds" (seed: u64) {
+    let sim_seed = (seed % 1000u64).to_i64() + 1i64
+    let first = simulate_core_jsonl(sim_seed)
+    let second = simulate_core_jsonl(sim_seed)
+    assert first == second
+    core_test_assert_valid_jsonl(first, sim_seed)?
+}
+
+test "w2.2 core dst 100-seed sweep is deterministic with at least 90 unique digests" {
+    let sum = sweep_core_dst(1i64, 100u64)
+    assert sum.deterministic
+    assert sum.failed == 0u64
+    assert sum.passed == 100u64
+    assert sum.digests.len() == 100u64
+    assert sum.unique_digests >= 90u64
+    assert sum.unique_digests == 100u64
+    assert sum.digests[0] != sum.digests[1]
+
+    // Verify public w2.2-sweep dispatcher TSV output format and PASS trailer.
+    let tsv = dst_run_core_mode("w2.2-sweep", 1i64)
+    let tsv_lines = tsv.trim().split("\n")
+    assert tsv_lines.len() == 102u64
+    assert tsv_lines[0] == "seed\tdigest"
+    assert tsv.contains("1\tblake3:")
+    assert tsv.contains("100\tblake3:")
+    assert tsv_lines[101] == "PASS profile=core passed=100 unique=100 deterministic=true"
+    assert !tsv.contains("FAIL ")
+}

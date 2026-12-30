@@ -1,0 +1,314 @@
+namespace lms.content
+
+priv fn apply_multilang(text: str, locale: lms.ui_model.Locale) -> str {
+    let target = lms.ui_model.locale_code(locale)
+    let out = std.bytes.Bytes.new()
+    let n = text.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        if starts_with_ascii_ci(text, i, "{mlang ") {
+            let lang_start = i + 7u64
+            let j = lang_start
+            while j < n && text.byte(j) != 125u8 {
+                j += 1u64
+            }
+            if j >= n {
+                break
+            }
+            let lang_code = std.text.ascii_lower_str(text[lang_start..j].trim())
+            let body_start = j + 1u64
+            let k = body_start
+            let found_close = false
+            while k + 7u64 <= n {
+                if starts_with_ascii_ci(text, k, "{mlang}") {
+                    found_close = true
+                    break
+                }
+                k += 1u64
+            }
+            if !found_close {
+                break
+            }
+            if lang_code == target {
+                out.push_str(text[body_start..k].clone())
+            }
+            i = k + 7u64
+        } else {
+            out.push_byte(text.byte(i))
+            i += 1u64
+        }
+    }
+
+    out.to_str() ?? ""
+}
+
+priv fn is_url_stop(b: u8) -> bool {
+    is_ascii_ws(b) || b == 60u8 || b == 62u8 || b == 34u8 || b == 39u8
+}
+
+priv fn is_trailing_url_punct(b: u8) -> bool {
+    b == 46u8 || b == 44u8 || b == 59u8 || b == 33u8 || b == 63u8 || b == 41u8
+}
+
+priv fn apply_autolink(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = text.len()
+    let i: u64 = 0u64
+    let in_anchor = false
+
+    while i < n {
+        let b = text.byte(i)
+        if b == 60u8 {
+            let .Some(end_gt) = find_tag_end(text, i + 1u64) else {
+                out.push_str(text[i..n].clone())
+                break
+            }
+            let tag_slice = text[i..end_gt + 1u64].clone()
+            if starts_with_ascii_ci(text, i, "<a ") || starts_with_ascii_ci(text, i, "<a>") {
+                in_anchor = true
+            } else if starts_with_ascii_ci(text, i, "</a>") {
+                in_anchor = false
+            }
+            out.push_str(tag_slice)
+            i = end_gt + 1u64
+            continue
+        }
+
+        if !in_anchor &&
+            (starts_with_ascii_ci(text, i, "https://") || starts_with_ascii_ci(text, i, "http://")) {
+            let j = i
+            while j < n && !is_url_stop(text.byte(j)) {
+                j += 1u64
+            }
+            let url_end = j
+            while url_end > i && is_trailing_url_punct(text.byte(url_end - 1u64)) {
+                url_end -= 1u64
+            }
+            let raw_url = text[i..url_end].clone()
+            if sanitize_url(raw_url) is .Some(safe_url) {
+                let esc = escape_html_attr(safe_url)
+                out.push_str("<a href=\"")
+                out.push_str(esc)
+                out.push_str("\">")
+                out.push_str(esc)
+                out.push_str("</a>")
+                i = url_end
+                continue
+            }
+        }
+
+        out.push_byte(b)
+        i += 1u64
+    }
+
+    out.to_str() ?? ""
+}
+
+priv fn apply_mathjax(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = text.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        let b = text.byte(i)
+        if b == 60u8 {
+            let .Some(end_gt) = find_tag_end(text, i + 1u64) else {
+                out.push_str(text[i..n].clone())
+                break
+            }
+            out.push_str(text[i..end_gt + 1u64].clone())
+            i = end_gt + 1u64
+            continue
+        }
+
+        // Display math: $$...$$
+        if b == 36u8 && i + 1u64 < n && text.byte(i + 1u64) == 36u8 {
+            let j = i + 2u64
+            let found = false
+            while j + 1u64 < n && text.byte(j) != 60u8 {
+                if text.byte(j) == 36u8 && text.byte(j + 1u64) == 36u8 {
+                    found = true
+                    break
+                }
+                j += 1u64
+            }
+            if found && j > i + 2u64 {
+                let expr = text[i + 2u64..j].trim()
+                if !expr.is_empty() {
+                    out.push_str("<i>[math] ")
+                    out.push_str(escape_html_text(expr))
+                    out.push_str(" [/math]</i>")
+                    i = j + 2u64
+                    continue
+                }
+            }
+        }
+
+        // Inline math: \(...\)
+        if b == 92u8 && i + 1u64 < n && text.byte(i + 1u64) == 40u8 {
+            let j = i + 2u64
+            let found = false
+            while j + 1u64 < n && text.byte(j) != 60u8 {
+                if text.byte(j) == 92u8 && text.byte(j + 1u64) == 41u8 {
+                    found = true
+                    break
+                }
+                j += 1u64
+            }
+            if found && j > i + 2u64 {
+                let expr = text[i + 2u64..j].trim()
+                if !expr.is_empty() {
+                    out.push_str("<i>[math] ")
+                    out.push_str(escape_html_text(expr))
+                    out.push_str(" [/math]</i>")
+                    i = j + 2u64
+                    continue
+                }
+            }
+        }
+
+        out.push_byte(b)
+        i += 1u64
+    }
+
+    out.to_str() ?? ""
+}
+
+priv fn media_kind_from_url(url: str) -> Option<str> {
+    let n = url.len()
+    let cut = n
+    for i in 0u64..n {
+        let b = url.byte(i)
+        if b == 63u8 || b == 35u8 {
+            cut = i
+            break
+        }
+    }
+    let clean = std.text.ascii_lower_str(url[0u64..cut].clone())
+    if clean.ends_with(".mp4") || clean.ends_with(".webm") || clean.ends_with(".ogv") || clean.ends_with(".mov") || clean.ends_with(".m4v") {
+        .Some("video")
+    } else if clean.ends_with(".mp3") || clean.ends_with(".wav") || clean.ends_with(".m4a") || clean.ends_with(".oga") || clean.ends_with(".ogg") || clean.ends_with(".flac") {
+        .Some("audio")
+    } else {
+        .None
+    }
+}
+
+priv fn apply_mediaplayer(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = text.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        if starts_with_ascii_ci(text, i, "<a ") {
+            let .Some(open_end) = find_tag_end(text, i + 1u64) else {
+                out.push_str(text[i..n].clone())
+                break
+            }
+            let attrs = parse_safe_attrs(text, i + 2u64, open_end, "a")
+            let close_pos = open_end + 1u64
+            let found_close = false
+            while close_pos + 4u64 <= n {
+                if starts_with_ascii_ci(text, close_pos, "</a>") {
+                    found_close = true
+                    break
+                }
+                close_pos += 1u64
+            }
+            if found_close {
+                let after_close = close_pos + 4u64
+                out.push_str(text[i..after_close].clone())
+                if attrs.href is .Some(href_url) {
+                    if media_kind_from_url(href_url) is .Some(kind) {
+                        if !starts_with_ascii_ci(text, after_close, " <i>[media:") {
+                            out.push_str(" <i>[media:")
+                            out.push_str(kind)
+                            out.push_str("]</i>")
+                        }
+                    }
+                }
+                i = after_close
+                continue
+            }
+        }
+        out.push_byte(text.byte(i))
+        i += 1u64
+    }
+
+    out.to_str() ?? ""
+}
+
+pub fn apply_filters(
+    sanitized_markup: str,
+    filters: [FilterKind],
+    locale: lms.ui_model.Locale,
+) -> str {
+    let current = sanitized_markup.clone()
+    for i in 0u64..filters.len {
+        current = match filters[i] {
+            FilterKind.Multilang => apply_multilang(current, locale),
+            FilterKind.AutoLink => apply_autolink(current),
+            FilterKind.MathJax => apply_mathjax(current),
+            FilterKind.MediaPlayer => apply_mediaplayer(current),
+        }
+    }
+    current
+}
+
+pub fn render_safe_content(
+    raw_html: str,
+    filters: [FilterKind],
+    locale: lms.ui_model.Locale,
+) -> str {
+    let clean = sanitize_markup(raw_html)
+    apply_filters(clean, filters, locale)
+}
+
+priv fn classify_supported_media_mime(mimetype: str) -> Option<str> {
+    let norm = std.text.ascii_lower_str(mimetype.trim())
+    if norm == "application/pdf" {
+        return .Some("pdf")
+    }
+    if norm.starts_with("audio/") && norm.len() > 6u64 {
+        return .Some("audio")
+    }
+    if norm.starts_with("video/") && norm.len() > 6u64 {
+        return .Some("video")
+    }
+    if norm.starts_with("image/") && norm.len() > 6u64 && norm != "image/svg+xml" {
+        return .Some("image")
+    }
+    .None
+}
+
+pub fn resolve_media(
+    file_id: i64,
+    file_store: lms.files.FileStore,
+    rbac: lms.auth.RbacStore,
+    users: lms.auth.UserStore,
+    actor_id: i64,
+    is_admin: bool,
+) -> MediaDescriptor fails { ContentError } {
+    let .Some(file) = file_store.get_file(file_id) else {
+        fail ContentError.NotFound
+    }
+    if !lms.files.can_download_file(file, rbac, users, actor_id, is_admin) {
+        fail ContentError.AccessDenied
+    }
+    if file.status != lms.files.ScanStatus.Clean || !file_store.has_blob(file.contenthash) {
+        fail ContentError.BrokenOrUnsafeFileLink
+    }
+    let .Some(media_kind) = classify_supported_media_mime(file.mimetype) else {
+        fail ContentError.UnsupportedMediaType
+    }
+    MediaDescriptor {
+        file_id: file.id,
+        context_id: file.contextid,
+        filename: file.filename,
+        mimetype: file.mimetype,
+        media_kind,
+        contenthash: file.contenthash,
+        filesize: file.filesize,
+    }
+}

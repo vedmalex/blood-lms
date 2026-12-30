@@ -1,0 +1,318 @@
+namespace lms
+
+priv fn content_test_assert_keys_in_order(json_line: str, keys: [str]) fails { std.NotFound } {
+    let prev: u64 = 0u64
+    for i in 0u64..keys.len() {
+        let pos = json_line.find(keys[i])?
+        if i > 0u64 {
+            assert pos > prev
+        }
+        prev = pos
+    }
+}
+
+priv fn content_test_assert_valid_jsonl(trace: str, seed: i64) fails { std.json.Bad, std.NotFound } {
+    let lines = trace.trim().split("\n")
+    assert lines.len() >= 18u64
+
+    // Validate header fields and strict alphabetical key ordering.
+    let header = lines[0]
+    let hc = std.json.Cursor.new(std.bytes.of_str(header).view_of())
+    assert hc.field("record")?.as_str()? == "header"
+    assert hc.field("format_version")?.as_str()? == "w6-jsonl-1"
+    assert hc.field("blood_version")?.as_str()? == "0.0.28"
+    assert hc.field("moodle_version")?.as_str()? == "2026100502.02"
+    assert hc.field("profile")?.as_str()? == "content-ui"
+    assert hc.field("scenario")?.as_str()? == "w6-content-ui-dst"
+    assert hc.field("seed")?.as_i64()? == seed
+    assert hc.field("actor_budget")?.as_u64()? == DST_W6_ACTOR_BUDGET
+    assert hc.field("step_budget")?.as_u64()? == DST_W6_STEP_BUDGET
+    assert hc.field("fonts")?.as_str()? == DST_W6_FONTS
+    let sc_val = hc.field("scale")?.as_f64()?
+    assert sc_val == 1.0 || sc_val == 2.0
+    assert hc.field("viewport_w")?.as_u64()? >= 800u64
+    assert hc.field("viewport_h")?.as_u64()? >= 600u64
+    assert header.contains("\"fixture_hash\":\"blake3:")
+
+    let header_keys = [
+        "\"actor_budget\":",
+        "\"blood_version\":",
+        "\"fixture_hash\":",
+        "\"fonts\":",
+        "\"format_version\":",
+        "\"locale\":",
+        "\"moodle_version\":",
+        "\"motion\":",
+        "\"profile\":",
+        "\"record\":",
+        "\"revision\":",
+        "\"scale\":",
+        "\"scenario\":",
+        "\"seed\":",
+        "\"step_budget\":",
+        "\"theme\":",
+        "\"viewport_h\":",
+        "\"viewport_w\":",
+    ]
+    content_test_assert_keys_in_order(header, header_keys)?
+
+    // Validate every JSONL line parses cleanly and contains no memory addresses or wall-clock timestamps.
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        assert !line.is_empty()
+        assert !line.contains("0x")
+        assert !line.contains("T00:")
+        assert !line.contains("Z\"")
+        let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+        let rec = cur.field("record")?.as_str()?
+        assert rec == "header" || rec == "step" || rec == "summary"
+    }
+
+    // Validate step key ordering (top-level + nested input/invariants/state) and all 7 invariants on every step.
+    let step_keys = [
+        "\"a11y_name\":",
+        "\"a11y_role\":",
+        "\"action\":",
+        "\"action_enabled\":",
+        "\"action_visible\":",
+        "\"actor\":",
+        "\"delivery_order\":",
+        "\"fault\":",
+        "\"focus_after\":",
+        "\"focus_before\":",
+        "\"input\":",
+        "\"input_kind\":",
+        "\"invariants\":",
+        "\"key_path\":",
+        "\"observed\":",
+        "\"record\":",
+        "\"state\":",
+        "\"step\":",
+        "\"vtime\":",
+    ]
+    let input_keys = ["\"key\":", "\"msg\":", "\"role\":"]
+    let inv_keys = [
+        "\"archived_immutable\":",
+        "\"file_links_always_clean\":",
+        "\"h5p_version_monotonic\":",
+        "\"markup_always_sanitized\":",
+        "\"no_stale_overwrite\":",
+        "\"role_edit_enforced\":",
+        "\"xapi_no_duplicates\":",
+    ]
+    let state_keys = [
+        "\"h5p_packages\":",
+        "\"items\":",
+        "\"preview_open\":",
+        "\"status\":",
+        "\"version\":",
+        "\"xapi_count\":",
+    ]
+    for si in 1u64..(lines.len() - 1u64) {
+        let sline = lines[si]
+        content_test_assert_keys_in_order(sline, step_keys)?
+        content_test_assert_keys_in_order(sline, input_keys)?
+        content_test_assert_keys_in_order(sline, inv_keys)?
+        content_test_assert_keys_in_order(sline, state_keys)?
+        assert sline.contains("\"archived_immutable\":true")
+        assert sline.contains("\"file_links_always_clean\":true")
+        assert sline.contains("\"h5p_version_monotonic\":true")
+        assert sline.contains("\"markup_always_sanitized\":true")
+        assert sline.contains("\"no_stale_overwrite\":true")
+        assert sline.contains("\"role_edit_enforced\":true")
+        assert sline.contains("\"xapi_no_duplicates\":true")
+    }
+
+    // Validate summary fields, sorted keys, replay_cmd, and all 7 mandatory fault markers.
+    let summary = lines[lines.len() - 1u64]
+    let sc = std.json.Cursor.new(std.bytes.of_str(summary).view_of())
+    assert sc.field("record")?.as_str()? == "summary"
+    assert sc.field("status")?.as_str()? == "PASS"
+    assert sc.field("first_divergence")?.as_str()? == ""
+    assert sc.field("expected")?.as_str()? == ""
+    assert sc.field("observed")?.as_str()? == "ok"
+    assert sc.field("seed")?.as_i64()? == seed
+    assert sc.field("steps")?.as_u64()? == lines.len() - 2u64
+    assert sc.field("vtime")?.as_i64()? > 0i64
+    assert sc.field("replay_cmd")?.as_str()? == "DST_MODE=w6 DST_SEED=$seed ./scripts/dst"
+    assert summary.contains("\"state_digest\":\"blake3:")
+
+    let summary_keys = [
+        "\"expected\":",
+        "\"faults_hit\":",
+        "\"first_divergence\":",
+        "\"observed\":",
+        "\"record\":",
+        "\"replay_cmd\":",
+        "\"seed\":",
+        "\"state_digest\":",
+        "\"status\":",
+        "\"steps\":",
+        "\"vtime\":",
+    ]
+    content_test_assert_keys_in_order(summary, summary_keys)?
+
+    let required_faults = [
+        "stale_save_rejected",
+        "xss_markup_sanitized",
+        "unsafe_file_link_blocked",
+        "xapi_duplicate_idempotent",
+        "xapi_conflict_rejected",
+        "h5p_downgrade_blocked",
+        "unauthorized_edit_denied",
+    ]
+    for i in 0u64..required_faults.len() {
+        let marker = required_faults[i]
+        assert summary.contains("\"$marker\"")
+        assert trace.contains("\"fault\":\"$marker\"")
+    }
+}
+
+test "w6 content dst determinism, all 7 fault markers, all 7 invariants, sorted jsonl and protocol" {
+    let first = simulate_content_jsonl(42i64)
+    let second = simulate_content_jsonl(42i64)
+    assert first == second
+    assert first != simulate_content_jsonl(43i64)
+
+    content_test_assert_valid_jsonl(first, 42i64)?
+
+    // Verify core W6 content/UI DST actions are present.
+    assert first.contains("\"action\":\"create_item_xss_sanitized\"")
+    assert first.contains("\"action\":\"filter_pipeline_and_resolve_media\"")
+    assert first.contains("\"action\":\"unauthorized_edit_denied\"")
+    assert first.contains("\"action\":\"unsafe_file_link_blocked\"")
+    assert first.contains("\"action\":\"edit_save_and_stale_rejected\"")
+    assert first.contains("\"action\":\"h5p_monotonic_and_draft_preview_play\"")
+    assert first.contains("\"action\":\"publish_item_and_role_gates\"")
+    assert first.contains("\"action\":\"xapi_emit_and_duplicate_idempotent\"")
+    assert first.contains("\"action\":\"xapi_conflict_score_and_version_rejected\"")
+    assert first.contains("\"action\":\"archive_immutable_and_admin_preview\"")
+
+    // Public dispatcher w6 mode matches simulate_content_jsonl byte-for-byte; unknown mode fails closed.
+    assert dst_run_content_mode("w6", 42i64) == first
+    assert dst_run_content_mode("unknown-mode", 42i64).starts_with("FAIL ")
+}
+
+test "w6 content dst seeded property holds deterministically across seeds" (seed: u64) {
+    let sim_seed = (seed % 1000u64).to_i64() + 1i64
+    let first = simulate_content_jsonl(sim_seed)
+    let second = simulate_content_jsonl(sim_seed)
+    assert first == second
+    content_test_assert_valid_jsonl(first, sim_seed)?
+}
+
+test "w6 content dst 100-seed sweep is deterministic with at least 90 unique digests" {
+    let sum = sweep_content_dst(1i64, 100u64)
+    assert sum.deterministic
+    assert sum.failed == 0u64
+    assert sum.passed == 100u64
+    assert sum.digests.len() == 100u64
+    assert sum.unique_digests >= 90u64
+    assert sum.unique_digests == 100u64
+    assert sum.digests[0] != sum.digests[1]
+
+    // Verify public w6-sweep dispatcher TSV output format and PASS trailer.
+    let tsv = dst_run_content_mode("w6-sweep", 1i64)
+    let tsv_lines = tsv.trim().split("\n")
+    assert tsv_lines.len() == 102u64
+    assert tsv_lines[0] == "seed\tdigest"
+    assert tsv.contains("1\tblake3:")
+    assert tsv.contains("100\tblake3:")
+    assert tsv_lines[101] == "PASS profile=content-ui passed=100 unique=100 deterministic=true"
+    assert !tsv.contains("FAIL ")
+}
+
+test "w6 content dst invariant checker detects corrupted version, h5p downgrade, archived mutation, and xapi mismatch" {
+    let init_res = content_dst_init_state(42i64, DST_W6_REVISION)
+    let (s, _) = match init_res {
+        .Ok(pair) => pair,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+
+    let ok_flags = content_checks_all_true()
+
+    // Baseline passes all 7 invariants.
+    let (inv_ok, _, div_ok, _, _) = content_dst_check_invariants(s, lms.ui.content.KEY_ROOT, ok_flags)
+    assert inv_ok.archived_immutable &&
+        inv_ok.file_links_always_clean &&
+        inv_ok.h5p_version_monotonic &&
+        inv_ok.markup_always_sanitized &&
+        inv_ok.no_stale_overwrite &&
+        inv_ok.role_edit_enforced &&
+        inv_ok.xapi_no_duplicates
+    assert div_ok == ""
+
+    // Create a clean item and register H5P package.
+    let linked: Vec<i64> = [s.oracle.clean_img_id]
+    let it = s.ui.store.create_item(
+        W6_CTX_COURSE,
+        s.oracle.owner_id,
+        s.oracle.owner_id,
+        .Teacher,
+        "Check Item",
+        "<p>Clean body</p>",
+        linked.view_of(),
+        s.ui.files,
+        s.vtime,
+    )?
+    s.oracle.expected_item_count = 1u64
+    s.oracle.expected_versions.insert(it.id, 1u64)
+    s.ui.select_item(.Some(it.id))
+    content_dst_sync_and_step(mut s)
+
+    let (inv_clean, _, _, _, _) = content_dst_check_invariants(s, lms.ui.content.KEY_ROOT, ok_flags)
+    assert inv_clean.archived_immutable &&
+        inv_clean.file_links_always_clean &&
+        inv_clean.h5p_version_monotonic &&
+        inv_clean.markup_always_sanitized &&
+        inv_clean.no_stale_overwrite &&
+        inv_clean.role_edit_enforced &&
+        inv_clean.xapi_no_duplicates
+
+    // 1. Corrupt expected_versions -> no_stale_overwrite must fail.
+    s.oracle.expected_versions.insert(it.id, 99u64)
+    let (inv_stale, _, div_stale, _, _) = content_dst_check_invariants(s, lms.ui.content.KEY_ROOT, ok_flags)
+    assert !inv_stale.no_stale_overwrite
+    assert div_stale == "invariant:no_stale_overwrite"
+    s.oracle.expected_versions.insert(it.id, 1u64)
+
+    // 2. Corrupt h5p_high_water above package version -> h5p_version_monotonic must fail.
+    let pkg = s.ui.store.register_h5p(
+        it.id,
+        "H5P.Check",
+        lms.content.H5pVersion { major: 1u32, minor: 0u32, patch: 0u32 },
+        s.oracle.h5p_v1_file_id,
+        s.oracle.owner_id,
+        .Teacher,
+        s.ui.files,
+        s.vtime,
+    )?
+    s.oracle.expected_h5p_count = 1u64
+    s.oracle.h5p_high_water.insert(pkg.id, lms.content.H5pVersion { major: 2u32, minor: 0u32, patch: 0u32 })
+    let (inv_h5p, _, div_h5p, _, _) = content_dst_check_invariants(s, lms.ui.content.KEY_ROOT, ok_flags)
+    assert !inv_h5p.h5p_version_monotonic
+    assert div_h5p == "invariant:h5p_version_monotonic"
+    s.oracle.h5p_high_water.insert(pkg.id, pkg.version())
+
+    // 3. Inject forged archived snapshot on a Draft item -> archived_immutable must fail.
+    s.oracle.archived_snapshots.push(ArchivedItemSnapshot {
+        item_id: it.id,
+        version: it.version,
+        body_sanitized: it.body_sanitized.clone(),
+        linked_file_ids: it.linked_file_ids.clone(),
+        timemodified: it.timemodified,
+    })
+    let (inv_arch, _, div_arch, _, _) = content_dst_check_invariants(s, lms.ui.content.KEY_ROOT, ok_flags)
+    assert !inv_arch.archived_immutable
+    assert div_arch == "invariant:archived_immutable"
+    s.oracle.archived_snapshots = []
+
+    // 4. Corrupt expected_xapi_count -> xapi_no_duplicates must fail.
+    s.oracle.expected_xapi_count = 3u64
+    let (inv_xapi, _, div_xapi, _, _) = content_dst_check_invariants(s, lms.ui.content.KEY_ROOT, ok_flags)
+    assert !inv_xapi.xapi_no_duplicates
+    assert div_xapi == "invariant:xapi_no_duplicates"
+}

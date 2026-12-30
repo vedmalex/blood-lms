@@ -1,0 +1,254 @@
+namespace lms.content
+
+pub struct ContentStore {
+    priv items: Map<i64, ContentItem>,
+    priv h5p_packages: Map<i64, H5pPackage>,
+    priv xapi_statements: Map<str, XapiStatement>,
+    priv xapi_order: Vec<str>,
+    priv next_item_id: i64,
+    priv next_h5p_id: i64,
+}
+
+pub fn ContentStore.new(start_id: i64 = 1i64) -> ContentStore {
+    let init_id = if start_id > 0i64 { start_id } else { 1i64 }
+    ContentStore {
+        items: Map.new(),
+        h5p_packages: Map.new(),
+        xapi_statements: Map.new(),
+        xapi_order: [],
+        next_item_id: init_id,
+        next_h5p_id: init_id,
+    }
+}
+
+priv fn require_clean_file(
+    file_id: i64,
+    file_store: lms.files.FileStore,
+) -> lms.files.StoredFile fails { ContentError } {
+    if file_id <= 0i64 {
+        fail ContentError.BrokenOrUnsafeFileLink
+    }
+    let .Some(file) = file_store.get_file(file_id) else {
+        fail ContentError.BrokenOrUnsafeFileLink
+    }
+    if file.status != lms.files.ScanStatus.Clean || !file_store.has_blob(file.contenthash) {
+        fail ContentError.BrokenOrUnsafeFileLink
+    }
+    file
+}
+
+priv fn validate_links_and_markup(
+    context_id: i64,
+    body_sanitized: str,
+    linked_file_ids: [i64],
+    file_store: lms.files.FileStore,
+) fails { ContentError } {
+    for i in 0u64..linked_file_ids.len {
+        let _ = require_clean_file(linked_file_ids[i], file_store)?
+    }
+    let _ = resolve_pluginfile_links(body_sanitized, context_id, file_store)?
+}
+
+pub fn ContentStore.create_item(
+    mut store: ContentStore,
+    context_id: i64,
+    owner_id: i64,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+    title: str,
+    raw_body: str,
+    linked_file_ids: [i64],
+    file_store: lms.files.FileStore,
+    now: i64,
+) -> ContentItem fails { ContentError } {
+    if !can_edit_content(actor_id, actor_role, owner_id) {
+        fail ContentError.AccessDenied
+    }
+    if context_id <= 0i64 || owner_id <= 0i64 {
+        fail ContentError.InvalidInput
+    }
+    let clean_title = title.trim()
+    if clean_title.is_empty() || has_control_char(clean_title) || has_null_byte(title) {
+        fail ContentError.InvalidInput
+    }
+
+    let body_sanitized = sanitize_markup(raw_body)
+    validate_links_and_markup(context_id, body_sanitized, linked_file_ids, file_store)?
+
+    let id = store.next_item_id
+    store.next_item_id = saturating_add_i64(store.next_item_id, 1i64)
+
+    let item = ContentItem {
+        id,
+        context_id,
+        owner_id,
+        title: clean_title,
+        body_sanitized,
+        linked_file_ids: linked_file_ids.to_vec(),
+        version: 1u64,
+        status: ContentStatus.Draft,
+        timecreated: now,
+        timemodified: now,
+    }
+    store.items.insert(id, item.clone())
+    item
+}
+
+pub fn ContentStore.get_item(store: ContentStore, item_id: i64) -> Option<ContentItem> {
+    store.items.lookup(item_id)
+}
+
+pub fn ContentStore.list_items(store: ContentStore) -> Vec<ContentItem> {
+    let keys = store.items.keys_view().to_vec()
+    keys.sort()
+    let out: Vec<ContentItem> = []
+    for id in keys {
+        if store.items.lookup(id) is .Some(item) {
+            out.push(move item)
+        }
+    }
+    out
+}
+
+pub fn ContentStore.item_count(store: ContentStore) -> u64 {
+    store.items.len()
+}
+
+pub fn ContentStore.save_item(
+    mut store: ContentStore,
+    item_id: i64,
+    expected_version: u64,
+    new_body: str,
+    linked_file_ids: [i64],
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+    file_store: lms.files.FileStore,
+    now: i64,
+) -> ContentItem fails { ContentError } {
+    let .Some(existing) = store.items.lookup(item_id) else {
+        fail ContentError.NotFound
+    }
+    if existing.status == ContentStatus.Archived {
+        fail ContentError.ArchivedImmutable
+    }
+    if !can_edit_content(actor_id, actor_role, existing.owner_id) {
+        fail ContentError.AccessDenied
+    }
+    if expected_version != existing.version {
+        fail ContentError.StaleVersion
+    }
+
+    let body_sanitized = sanitize_markup(new_body)
+    validate_links_and_markup(existing.context_id, body_sanitized, linked_file_ids, file_store)?
+
+    let updated = ContentItem {
+        id: existing.id,
+        context_id: existing.context_id,
+        owner_id: existing.owner_id,
+        title: existing.title,
+        body_sanitized,
+        linked_file_ids: linked_file_ids.to_vec(),
+        version: existing.version + 1u64,
+        status: existing.status,
+        timecreated: existing.timecreated,
+        timemodified: now,
+    }
+    store.items.insert(item_id, updated.clone())
+    updated
+}
+
+pub fn ContentStore.publish_item(
+    mut store: ContentStore,
+    item_id: i64,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+    file_store: lms.files.FileStore,
+    now: i64,
+) -> ContentItem fails { ContentError } {
+    let .Some(existing) = store.items.lookup(item_id) else {
+        fail ContentError.NotFound
+    }
+    if existing.status == ContentStatus.Archived {
+        fail ContentError.ArchivedImmutable
+    }
+    if !can_edit_content(actor_id, actor_role, existing.owner_id) {
+        fail ContentError.AccessDenied
+    }
+    if existing.status != ContentStatus.Draft {
+        fail ContentError.InvalidState
+    }
+
+    validate_links_and_markup(
+        existing.context_id,
+        existing.body_sanitized,
+        existing.linked_file_ids.view_of(),
+        file_store,
+    )?
+
+    let updated = ContentItem {
+        id: existing.id,
+        context_id: existing.context_id,
+        owner_id: existing.owner_id,
+        title: existing.title,
+        body_sanitized: existing.body_sanitized,
+        linked_file_ids: existing.linked_file_ids,
+        version: existing.version,
+        status: ContentStatus.Published,
+        timecreated: existing.timecreated,
+        timemodified: now,
+    }
+    store.items.insert(item_id, updated.clone())
+    updated
+}
+
+pub fn ContentStore.archive_item(
+    mut store: ContentStore,
+    item_id: i64,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> ContentItem fails { ContentError } {
+    let .Some(existing) = store.items.lookup(item_id) else {
+        fail ContentError.NotFound
+    }
+    if existing.status == ContentStatus.Archived {
+        fail ContentError.ArchivedImmutable
+    }
+    if !can_edit_content(actor_id, actor_role, existing.owner_id) {
+        fail ContentError.AccessDenied
+    }
+    if existing.status != ContentStatus.Published {
+        fail ContentError.InvalidState
+    }
+
+    let updated = ContentItem {
+        id: existing.id,
+        context_id: existing.context_id,
+        owner_id: existing.owner_id,
+        title: existing.title,
+        body_sanitized: existing.body_sanitized,
+        linked_file_ids: existing.linked_file_ids,
+        version: existing.version,
+        status: ContentStatus.Archived,
+        timecreated: existing.timecreated,
+        timemodified: now,
+    }
+    store.items.insert(item_id, updated.clone())
+    updated
+}
+
+pub fn ContentStore.validate_item_links(
+    store: ContentStore,
+    item_id: i64,
+    file_store: lms.files.FileStore,
+) fails { ContentError } {
+    let .Some(existing) = store.items.lookup(item_id) else {
+        fail ContentError.NotFound
+    }
+    validate_links_and_markup(
+        existing.context_id,
+        existing.body_sanitized,
+        existing.linked_file_ids.view_of(),
+        file_store,
+    )?
+}

@@ -1,0 +1,238 @@
+namespace lms.content
+
+@derive(Copy, Eq, Show)
+pub enum ContentError {
+    NotFound,
+    AccessDenied,
+    StaleVersion,
+    ArchivedImmutable,
+    BrokenOrUnsafeFileLink,
+    UnsupportedMediaType,
+    H5pDowngradeBlocked,
+    H5pVersionConflict,
+    XapiConflict,
+    InvalidState,
+    InvalidInput,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ContentStatus {
+    Draft,
+    Published,
+    Archived,
+}
+
+pub fn content_status_name(status: ContentStatus) -> str {
+    match status {
+        .Draft => "Draft",
+        .Published => "Published",
+        .Archived => "Archived",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum FilterKind {
+    Multilang,
+    AutoLink,
+    MathJax,
+    MediaPlayer,
+}
+
+@derive(Eq, Show)
+pub struct ContentItem {
+    pub id: i64,
+    pub context_id: i64,
+    pub owner_id: i64,
+    pub title: str,
+    pub body_sanitized: str,
+    pub linked_file_ids: Vec<i64>,
+    pub version: u64,
+    pub status: ContentStatus,
+    pub timecreated: i64,
+    pub timemodified: i64,
+}
+
+@derive(Eq, Show)
+pub struct MediaDescriptor {
+    pub file_id: i64,
+    pub context_id: i64,
+    pub filename: str,
+    pub mimetype: str,
+    pub media_kind: str,
+    pub contenthash: str,
+    pub filesize: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct H5pVersion {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+}
+
+pub fn H5pVersion.cmp(a: H5pVersion, b: H5pVersion) -> Ordering {
+    if a.major < b.major {
+        Ordering.Less
+    } else if a.major > b.major {
+        Ordering.Greater
+    } else if a.minor < b.minor {
+        Ordering.Less
+    } else if a.minor > b.minor {
+        Ordering.Greater
+    } else if a.patch < b.patch {
+        Ordering.Less
+    } else if a.patch > b.patch {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+@derive(Eq, Show)
+pub struct H5pPackage {
+    pub id: i64,
+    pub content_item_id: i64,
+    pub library_name: str,
+    pub major_version: u32,
+    pub minor_version: u32,
+    pub patch_version: u32,
+    pub contenthash: str,
+    pub enabled: bool,
+    pub timecreated: i64,
+    pub timemodified: i64,
+}
+
+pub fn H5pPackage.version(pkg: H5pPackage) -> H5pVersion {
+    H5pVersion {
+        major: pkg.major_version,
+        minor: pkg.minor_version,
+        patch: pkg.patch_version,
+    }
+}
+
+@derive(Eq, Show)
+pub struct XapiStatement {
+    pub statement_id: str,
+    pub actor_id: i64,
+    pub verb: str,
+    pub object_id: i64,
+    pub result_score: Option<i64>,
+    pub version_snapshot: u64,
+    pub timestamp: i64,
+}
+
+pub fn can_edit_content(actor_id: i64, actor_role: lms.ui_model.Role, owner_id: i64) -> bool {
+    match actor_role {
+        lms.ui_model.Role.Admin => actor_id > 0i64,
+        lms.ui_model.Role.Teacher => actor_id > 0i64 && owner_id > 0i64 && actor_id == owner_id,
+        lms.ui_model.Role.Student | lms.ui_model.Role.Guest => false,
+    }
+}
+
+priv fn saturating_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a > std.i64.MAX - b {
+        std.i64.MAX
+    } else if b < 0i64 && a < std.i64.MIN - b {
+        std.i64.MIN
+    } else {
+        a + b
+    }
+}
+
+priv fn has_null_byte(s: str) -> bool {
+    let n = s.len()
+    for i in 0u64..n {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_control_char(s: str) -> bool {
+    let n = s.len()
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8
+}
+
+priv fn starts_with_ascii_ci(s: str, pos: u64, needle_lower: str) -> bool {
+    let nlen = needle_lower.len()
+    if pos + nlen > s.len() {
+        return false
+    }
+    for j in 0u64..nlen {
+        if ascii_lower_byte(s.byte(pos + j)) != needle_lower.byte(j) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn escape_html_attr(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = s.len()
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b == 38u8 {
+            out.push_str("&amp;")
+        } else if b == 34u8 {
+            out.push_str("&quot;")
+        } else if b == 39u8 {
+            out.push_str("&#39;")
+        } else if b == 60u8 {
+            out.push_str("&lt;")
+        } else if b == 62u8 {
+            out.push_str("&gt;")
+        } else if b < 32u8 || b == 127u8 {
+            // strip control chars
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn escape_html_text(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = s.len()
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b == 38u8 {
+            out.push_str("&amp;")
+        } else if b == 60u8 {
+            out.push_str("&lt;")
+        } else if b == 62u8 {
+            out.push_str("&gt;")
+        } else if b == 0u8 {
+            // strip NUL
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}

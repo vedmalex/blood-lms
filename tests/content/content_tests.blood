@@ -1,0 +1,679 @@
+namespace lms.content
+
+priv fn mk_auth_and_files() -> (lms.auth.UserStore, lms.auth.RbacStore, lms.files.FileStore, i64, i64, i64, i64) fails { lms.auth.AuthError } {
+    let users = lms.auth.UserStore.new()
+    let teacher = users.create_user(
+        lms.auth.NewUser {
+            username: "teacher1",
+            email: "teacher1@example.org",
+            firstname: "Teach",
+            lastname: "One",
+            password_hash: "h1",
+            auth_plugin: "manual",
+        },
+        10i64,
+    )?
+    let student = users.create_user(
+        lms.auth.NewUser {
+            username: "student1",
+            email: "student1@example.org",
+            firstname: "Stud",
+            lastname: "One",
+            password_hash: "h2",
+            auth_plugin: "manual",
+        },
+        10i64,
+    )?
+    let outsider = users.create_user(
+        lms.auth.NewUser {
+            username: "outsider1",
+            email: "outsider1@example.org",
+            firstname: "Out",
+            lastname: "One",
+            password_hash: "h3",
+            auth_plugin: "manual",
+        },
+        10i64,
+    )?
+
+    let rbac = lms.auth.RbacStore.new()
+    rbac.register_capability(lms.files.CAP_FILES_DOWNLOAD)?
+    let ctx_id = 100i64
+    let _ = rbac.add_context(ctx_id, lms.auth.ContextLevel.Course, 10i64, .Some(lms.auth.SYSTEM_CONTEXT_ID))?
+    let _ = rbac.create_role(10i64, "student", "Student")?
+    rbac.set_role_permission(10i64, lms.files.CAP_FILES_DOWNLOAD, lms.auth.Permission.Allow)?
+    rbac.assign_role(student.id, 10i64, ctx_id)?
+
+    let files = lms.files.FileStore.new()
+    (users, rbac, files, teacher.id, student.id, outsider.id, ctx_id)
+}
+
+priv fn add_clean_file(
+    mut files: lms.files.FileStore,
+    upload_id: str,
+    owner_id: i64,
+    context_id: i64,
+    filename: str,
+    payload: [u8],
+    now: i64,
+) -> lms.files.StoredFile fails { lms.files.FileError } {
+    let draft = files.upload_draft(
+        upload_id,
+        owner_id,
+        "/",
+        filename,
+        payload,
+        "cc-by",
+        false,
+        now,
+        context_id,
+    )?
+    files.scan_file(draft.id, lms.files.ScanStatus.Clean, now + 1i64)?
+}
+
+test "acl can_edit_content matrix" {
+    assert can_edit_content(1i64, lms.ui_model.Role.Admin, 99i64)
+    assert can_edit_content(10i64, lms.ui_model.Role.Teacher, 10i64)
+    assert !can_edit_content(11i64, lms.ui_model.Role.Teacher, 10i64)
+    assert !can_edit_content(10i64, lms.ui_model.Role.Student, 10i64)
+    assert !can_edit_content(10i64, lms.ui_model.Role.Guest, 10i64)
+    assert !can_edit_content(0i64, lms.ui_model.Role.Admin, 10i64)
+    assert !can_edit_content(0i64, lms.ui_model.Role.Teacher, 0i64)
+}
+
+test "sanitize_markup strict allowlist and xss vectors" {
+    // Allowlisted tags and safe attributes preserved.
+    let safe_in = "<P>Hello <B>world</B> and <I>course</I></P><ul><li><A HREF=\"HTTPS://example.org/doc\">Read</A></li><li><IMG SRC=\"@@pluginfile@@/fig1.png\" ALT=\"Figure 1\"></li></ul>"
+    let safe_out = sanitize_markup(safe_in)
+    assert safe_out.contains("<p>Hello <b>world</b> and <i>course</i></p>")
+    assert safe_out.contains("<ul><li><a href=\"https://example.org/doc\">Read</a></li>")
+    assert safe_out.contains("<img src=\"@@PLUGINFILE@@/fig1.png\" alt=\"Figure 1\">")
+    // Idempotent on already sanitized markup.
+    assert sanitize_markup(safe_out) == safe_out
+
+    // Dangerous tags and contents stripped (including unclosed).
+    let xss1 = "<script>alert('xss')</script><style>body{display:none}</style><p>Safe</p><iframe src=\"https://evil.test\">frame</iframe><svg onload=\"alert(1)\"><circle/></svg><object data=\"x\">obj</object><embed src=\"x\">"
+    let out1 = sanitize_markup(xss1)
+    assert out1 == "<p>Safe</p>"
+    assert !out1.contains("script")
+    assert !out1.contains("alert")
+    assert !out1.contains("iframe")
+    assert !out1.contains("svg")
+    assert !out1.contains("object")
+    assert !out1.contains("embed")
+    assert !out1.contains("style")
+
+    // Unclosed dangerous tag dropped completely.
+    let unclosed = "<p>ok</p><script>alert(document.cookie)"
+    assert sanitize_markup(unclosed) == "<p>ok</p>"
+
+    // Event handlers and dangerous URL schemes (including HTML entities & mixed case & whitespace).
+    let xss2 = "<a href=\"javascript:alert(1)\" onclick=\"steal()\">j1</a>"
+    assert sanitize_markup(xss2) == "<a>j1</a>"
+
+    let xss3 = "<a href=\"&#106;avascript:alert(1)\">j2</a>"
+    assert sanitize_markup(xss3) == "<a>j2</a>"
+
+    let xss4 = "<a href=\"&#x6A;avascript:alert(1)\">j3</a>"
+    assert sanitize_markup(xss4) == "<a>j3</a>"
+
+    let xss5 = "<a href=\"java&#x09;script:alert(1)\">j4</a>"
+    assert sanitize_markup(xss5) == "<a>j4</a>"
+
+    let xss6 = "<a href=\"VbScRiPt:msgbox(1)\">v1</a>"
+    assert sanitize_markup(xss6) == "<a>v1</a>"
+
+    let xss7 = "<img src=\"data:text/html,<script>alert(1)</script>\" alt=\"pic\" onerror=\"alert(1)\">"
+    let out7 = sanitize_markup(xss7)
+    assert out7 == "<img alt=\"pic\">"
+    assert !out7.contains("data:")
+    assert !out7.contains("onerror")
+    assert !out7.contains("script")
+
+    // Disallowed benign wrapper tags keep inner text safely.
+    assert sanitize_markup("<div><span>plain</span></div>") == "plain"
+}
+
+test "resolve_pluginfile_links enforces context_id validate_filename and clean status" {
+    let (_, _, files, teacher_id, _, _, ctx_id) = mk_auth_and_files()?
+    let png_bytes: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    let clean_f = add_clean_file(mut files, "up-clean", teacher_id, ctx_id, "diagram.png", png_bytes.view_of(), 100i64)?
+
+    // Unscanned file in same context.
+    let _ = files.upload_draft("up-unscanned", teacher_id, "/", "pending.png", png_bytes.view_of(), "cc-by", false, 110i64, ctx_id)?
+
+    // Quarantined file in same context.
+    let q_draft = files.upload_draft("up-q", teacher_id, "/", "bad.png", png_bytes.view_of(), "cc-by", false, 120i64, ctx_id)?
+    let _ = files.scan_file(q_draft.id, lms.files.ScanStatus.Quarantined("trojan"), 121i64)?
+
+    // Clean file in DIFFERENT context.
+    let _ = add_clean_file(mut files, "up-other-ctx", teacher_id, 200i64, "other.png", png_bytes.view_of(), 130i64)?
+
+    // Valid link resolves deterministically and deduplicates repeated mentions.
+    let ids = resolve_pluginfile_links(
+        "<img src=\"@@PLUGINFILE@@/diagram.png\"><a href=\"@@pluginfile@@/diagram.png\">dl</a>",
+        ctx_id,
+        files,
+    )?
+    assert ids.len() == 1u64
+    assert ids[0] == clean_f.id
+
+    // No links returns empty vec.
+    let empty_ids = resolve_pluginfile_links("<p>no files</p>", ctx_id, files)?
+    assert empty_ids.is_empty()
+
+    // Traversal, unscanned, quarantined, missing, wrong context all fail with BrokenOrUnsafeFileLink.
+    let bad_markups: Vec<str> = [
+        "<img src=\"@@PLUGINFILE@@/../etc/passwd\">",
+        "<img src=\"@@PLUGINFILE@@/sub/diagram.png\">",
+        "<img src=\"@@PLUGINFILE@@/pending.png\">",
+        "<img src=\"@@PLUGINFILE@@/bad.png\">",
+        "<img src=\"@@PLUGINFILE@@/missing.png\">",
+        "<img src=\"@@PLUGINFILE@@/other.png\">",
+        "<img src=\"@@PLUGINFILE@@/\">",
+    ]
+    for m in bad_markups {
+        let err: Option<ContentError> = try {
+            let _ = resolve_pluginfile_links(m, ctx_id, files)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert err == .Some(ContentError.BrokenOrUnsafeFileLink)
+    }
+}
+
+test "filters pipeline runs strictly sanitize_markup then apply_filters" {
+    let raw = "<script>alert(1)</script>{mlang en}<p>Visit https://moodle.org $$$$x+1$$$$ <a href=\"https://cdn.example/lec.mp4\">Video</a></p>{mlang}{mlang ru}<p>Откройте https://moodle.org</p>{mlang}"
+    let all_filters: Vec<FilterKind> = [
+        FilterKind.Multilang,
+        FilterKind.AutoLink,
+        FilterKind.MathJax,
+        FilterKind.MediaPlayer,
+    ]
+    let en_out = render_safe_content(raw, all_filters.view_of(), lms.ui_model.Locale.En)
+    assert !en_out.contains("script")
+    assert !en_out.contains("alert")
+    assert en_out.contains("<a href=\"https://moodle.org\">https://moodle.org</a>")
+    assert en_out.contains("[math]")
+    assert en_out.contains("x+1")
+    assert en_out.contains("[media:video]")
+    assert !en_out.contains("Откройте")
+
+    let ru_out = render_safe_content(raw, all_filters.view_of(), lms.ui_model.Locale.Ru)
+    assert ru_out.contains("Откройте")
+    assert ru_out.contains("<a href=\"https://moodle.org\">https://moodle.org</a>")
+    assert !ru_out.contains("Visit")
+}
+
+test "resolve_media checks rbac clean status and supported mime types" {
+    let (users, rbac, files, teacher_id, student_id, outsider_id, ctx_id) = mk_auth_and_files()?
+    let pdf_bytes = std.bytes.of_str("%PDF-1.4\nhello")
+    let pdf_f = add_clean_file(mut files, "m-pdf", teacher_id, ctx_id, "slides.pdf", pdf_bytes.view_of(), 200i64)?
+    let mp4_bytes = std.bytes.of_str("ftypmp42")
+    let mp4_f = add_clean_file(mut files, "m-mp4", teacher_id, ctx_id, "lecture.mp4", mp4_bytes.view_of(), 205i64)?
+    let txt_bytes = std.bytes.of_str("plain text")
+    let txt_f = add_clean_file(mut files, "m-txt", teacher_id, ctx_id, "notes.txt", txt_bytes.view_of(), 210i64)?
+    let unscanned_f = files.upload_draft("m-unscanned", teacher_id, "/", "raw.pdf", pdf_bytes.view_of(), "cc-by", false, 215i64, ctx_id)?
+
+    // Student with CAP_FILES_DOWNLOAD in ctx_id can resolve clean PDF and MP4.
+    let d_pdf = resolve_media(pdf_f.id, files, rbac, users, student_id, false)?
+    assert d_pdf.file_id == pdf_f.id
+    assert d_pdf.media_kind == "pdf"
+    assert d_pdf.mimetype == "application/pdf"
+
+    let d_mp4 = resolve_media(mp4_f.id, files, rbac, users, student_id, false)?
+    assert d_mp4.media_kind == "video"
+
+    // Outsider without capability is denied.
+    let denied: Option<ContentError> = try {
+        let _ = resolve_media(pdf_f.id, files, rbac, users, outsider_id, false)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert denied == .Some(ContentError.AccessDenied)
+
+    // Admin bypasses capability check.
+    let d_admin = resolve_media(pdf_f.id, files, rbac, users, 999i64, true)?
+    assert d_admin.file_id == pdf_f.id
+
+    // Unscanned media blocked.
+    let unscanned_err: Option<ContentError> = try {
+        let _ = resolve_media(unscanned_f.id, files, rbac, users, teacher_id, false)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert unscanned_err == .Some(ContentError.BrokenOrUnsafeFileLink)
+
+    // Unsupported MIME type rejected.
+    let mime_err: Option<ContentError> = try {
+        let _ = resolve_media(txt_f.id, files, rbac, users, teacher_id, false)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert mime_err == .Some(ContentError.UnsupportedMediaType)
+}
+
+test "contentbank lifecycle optimistic concurrency acl clean links and archived immutable" {
+    let (_, _, files, teacher_id, student_id, outsider_id, ctx_id) = mk_auth_and_files()?
+    let png_bytes: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    let f_clean = add_clean_file(mut files, "cb-1", teacher_id, ctx_id, "img.png", png_bytes.view_of(), 300i64)?
+    let f_unscanned = files.upload_draft("cb-2", teacher_id, "/", "raw.png", png_bytes.view_of(), "cc-by", false, 305i64, ctx_id)?
+
+    let store = ContentStore.new()
+    let linked: Vec<i64> = [f_clean.id]
+
+    // Student cannot create content.
+    let create_denied: Option<ContentError> = try {
+        let _ = store.create_item(ctx_id, teacher_id, student_id, lms.ui_model.Role.Student, "Unit 1", "<p>hi</p>", linked.view_of(), files, 310i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert create_denied == .Some(ContentError.AccessDenied)
+
+    // Owner teacher creates Draft item with XSS stripped.
+    let item1 = store.create_item(
+        ctx_id,
+        teacher_id,
+        teacher_id,
+        lms.ui_model.Role.Teacher,
+        "Unit 1",
+        "<script>bad()</script><p>Intro <img src=\"@@PLUGINFILE@@/img.png\" alt=\"img\"></p>",
+        linked.view_of(),
+        files,
+        320i64,
+    )?
+    assert item1.version == 1u64
+    assert item1.status == ContentStatus.Draft
+    assert !item1.body_sanitized.contains("script")
+    assert store.item_count() == 1u64
+
+    // Non-owner teacher denied on save.
+    let non_owner_err: Option<ContentError> = try {
+        let _ = store.save_item(item1.id, 1u64, "<p>hijack</p>", linked.view_of(), outsider_id, lms.ui_model.Role.Teacher, files, 325i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert non_owner_err == .Some(ContentError.AccessDenied)
+
+    // Save with matching version succeeds and bumps version to 2.
+    let item2 = store.save_item(item1.id, 1u64, "<p>Updated</p>", linked.view_of(), teacher_id, lms.ui_model.Role.Teacher, files, 330i64)?
+    assert item2.version == 2u64
+    assert item2.body_sanitized == "<p>Updated</p>"
+
+    // Late save with stale version 1 fails without mutating.
+    let stale_err: Option<ContentError> = try {
+        let _ = store.save_item(item1.id, 1u64, "<p>Stale</p>", linked.view_of(), teacher_id, lms.ui_model.Role.Teacher, files, 335i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert stale_err == .Some(ContentError.StaleVersion)
+    let .Some(check_after_stale) = store.get_item(item1.id) else {
+        assert false
+        return
+    }
+    assert check_after_stale.version == 2u64
+    assert check_after_stale.body_sanitized == "<p>Updated</p>"
+
+    // Unscanned linked file rejected on save.
+    let bad_links: Vec<i64> = [f_unscanned.id]
+    let bad_link_err: Option<ContentError> = try {
+        let _ = store.save_item(item1.id, 2u64, "<p>Bad link</p>", bad_links.view_of(), teacher_id, lms.ui_model.Role.Teacher, files, 340i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert bad_link_err == .Some(ContentError.BrokenOrUnsafeFileLink)
+
+    // Cannot archive Draft directly.
+    let arch_draft_err: Option<ContentError> = try {
+        let _ = store.archive_item(item1.id, teacher_id, lms.ui_model.Role.Teacher, 345i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert arch_draft_err == .Some(ContentError.InvalidState)
+
+    // Publish succeeds when links are Clean.
+    let pub_item = store.publish_item(item1.id, teacher_id, lms.ui_model.Role.Teacher, files, 350i64)?
+    assert pub_item.status == ContentStatus.Published
+
+    // Delete linked file -> validate_item_links fails closed.
+    files.delete_file(f_clean.id, teacher_id, false)?
+    let broken_after_del: Option<ContentError> = try {
+        store.validate_item_links(item1.id, files)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert broken_after_del == .Some(ContentError.BrokenOrUnsafeFileLink)
+
+    // Admin can archive published item.
+    let archived = store.archive_item(item1.id, 1i64, lms.ui_model.Role.Admin, 360i64)?
+    assert archived.status == ContentStatus.Archived
+
+    // Archived is strictly immutable for save, publish, and archive even for Admin.
+    let empty_links: Vec<i64> = []
+    let imm_save: Option<ContentError> = try {
+        let _ = store.save_item(item1.id, 2u64, "<p>edit</p>", empty_links.view_of(), 1i64, lms.ui_model.Role.Admin, files, 370i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert imm_save == .Some(ContentError.ArchivedImmutable)
+
+    let imm_pub: Option<ContentError> = try {
+        let _ = store.publish_item(item1.id, 1i64, lms.ui_model.Role.Admin, files, 371i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert imm_pub == .Some(ContentError.ArchivedImmutable)
+
+    let imm_arch: Option<ContentError> = try {
+        let _ = store.archive_item(item1.id, 1i64, lms.ui_model.Role.Admin, 372i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert imm_arch == .Some(ContentError.ArchivedImmutable)
+}
+
+test "h5p clean contenthash monotonicity idempotency and conflict" {
+    let (_, _, files, teacher_id, student_id, _, ctx_id) = mk_auth_and_files()?
+    let v1_bytes = std.bytes.of_str("h5p-pkg-v1")
+    let v1_alt_bytes = std.bytes.of_str("h5p-pkg-v1-tampered")
+    let v2_bytes = std.bytes.of_str("h5p-pkg-v2")
+
+    let f_v1 = add_clean_file(mut files, "h5p-1", teacher_id, ctx_id, "pkg1.zip", v1_bytes.view_of(), 400i64)?
+    let f_v1_alt = add_clean_file(mut files, "h5p-1b", teacher_id, ctx_id, "pkg1b.zip", v1_alt_bytes.view_of(), 405i64)?
+    let f_v2 = add_clean_file(mut files, "h5p-2", teacher_id, ctx_id, "pkg2.zip", v2_bytes.view_of(), 410i64)?
+    let f_unscanned = files.upload_draft("h5p-raw", teacher_id, "/", "raw.zip", v2_bytes.view_of(), "cc-by", false, 415i64, ctx_id)?
+
+    let store = ContentStore.new()
+    let empty_links: Vec<i64> = []
+    let item = store.create_item(ctx_id, teacher_id, teacher_id, lms.ui_model.Role.Teacher, "H5P Quiz", "<p>Quiz</p>", empty_links.view_of(), files, 420i64)?
+
+    let v10 = H5pVersion { major: 1u32, minor: 0u32, patch: 0u32 }
+    let v11 = H5pVersion { major: 1u32, minor: 1u32, patch: 0u32 }
+    let v09 = H5pVersion { major: 0u32, minor: 9u32, patch: 0u32 }
+
+    // Student cannot register H5P.
+    let stu_err: Option<ContentError> = try {
+        let _ = store.register_h5p(item.id, "H5P.MultiChoice", v10, f_v1.id, student_id, lms.ui_model.Role.Student, files, 425i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert stu_err == .Some(ContentError.AccessDenied)
+
+    // Unscanned H5P file rejected.
+    let raw_err: Option<ContentError> = try {
+        let _ = store.register_h5p(item.id, "H5P.MultiChoice", v10, f_unscanned.id, teacher_id, lms.ui_model.Role.Teacher, files, 426i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert raw_err == .Some(ContentError.BrokenOrUnsafeFileLink)
+
+    // Register v1.0.0 with clean file extracts real contenthash.
+    let pkg1 = store.register_h5p(item.id, "H5P.MultiChoice", v10, f_v1.id, teacher_id, lms.ui_model.Role.Teacher, files, 430i64)?
+    assert pkg1.contenthash == f_v1.contenthash
+    assert pkg1.version() == v10
+    assert store.h5p_count() == 1u64
+
+    // Same version + same contenthash -> idempotent no-op.
+    let pkg_idem = store.upgrade_h5p(pkg1.id, v10, f_v1.id, teacher_id, lms.ui_model.Role.Teacher, files, 435i64)?
+    assert pkg_idem == pkg1
+
+    // Same version + different contenthash -> H5pVersionConflict.
+    let conflict_err: Option<ContentError> = try {
+        let _ = store.upgrade_h5p(pkg1.id, v10, f_v1_alt.id, teacher_id, lms.ui_model.Role.Teacher, files, 440i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert conflict_err == .Some(ContentError.H5pVersionConflict)
+
+    // Lower version -> H5pDowngradeBlocked.
+    let down_err: Option<ContentError> = try {
+        let _ = store.upgrade_h5p(pkg1.id, v09, f_v2.id, teacher_id, lms.ui_model.Role.Teacher, files, 445i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert down_err == .Some(ContentError.H5pDowngradeBlocked)
+
+    // Higher version succeeds and updates contenthash.
+    let pkg2 = store.upgrade_h5p(pkg1.id, v11, f_v2.id, teacher_id, lms.ui_model.Role.Teacher, files, 450i64)?
+    assert pkg2.version() == v11
+    assert pkg2.contenthash == f_v2.contenthash
+
+    // Downgrade from v1.1.0 back to v1.0.0 is blocked.
+    let down2_err: Option<ContentError> = try {
+        let _ = store.upgrade_h5p(pkg1.id, v10, f_v1.id, teacher_id, lms.ui_model.Role.Teacher, files, 455i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert down2_err == .Some(ContentError.H5pDowngradeBlocked)
+
+    // Archived item blocks H5P upgrade.
+    let _ = store.publish_item(item.id, teacher_id, lms.ui_model.Role.Teacher, files, 460i64)?
+    let _ = store.archive_item(item.id, teacher_id, lms.ui_model.Role.Teacher, 465i64)?
+    let arch_h5p: Option<ContentError> = try {
+        let _ = store.upgrade_h5p(pkg1.id, H5pVersion { major: 2u32, minor: 0u32, patch: 0u32 }, f_v2.id, 1i64, lms.ui_model.Role.Admin, files, 470i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert arch_h5p == .Some(ContentError.ArchivedImmutable)
+}
+
+test "xapi requires published non-guest binds version_snapshot deduplicates and rejects conflict" {
+    let (_, _, files, teacher_id, student_id, _, ctx_id) = mk_auth_and_files()?
+    let store = ContentStore.new()
+    let empty_links: Vec<i64> = []
+    let item = store.create_item(ctx_id, teacher_id, teacher_id, lms.ui_model.Role.Teacher, "Interactive", "<p>Body</p>", empty_links.view_of(), files, 500i64)?
+
+    // Draft item rejects xAPI with InvalidState.
+    let draft_err: Option<ContentError> = try {
+        let _ = store.record_xapi_statement("stmt-1", student_id, lms.ui_model.Role.Student, "completed", item.id, .Some(90i64), 505i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert draft_err == .Some(ContentError.InvalidState)
+
+    // Publish item.
+    let _ = store.publish_item(item.id, teacher_id, lms.ui_model.Role.Teacher, files, 510i64)?
+
+    // Guest is denied xAPI emission.
+    let guest_err: Option<ContentError> = try {
+        let _ = store.record_xapi_statement("stmt-g", 1i64, lms.ui_model.Role.Guest, "completed", item.id, .Some(50i64), 515i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert guest_err == .Some(ContentError.AccessDenied)
+
+    // Student records xAPI statement bound to version_snapshot == 1.
+    let st1 = store.record_xapi_statement("stmt-1", student_id, lms.ui_model.Role.Student, "completed", item.id, .Some(90i64), 520i64)?
+    assert st1.version_snapshot == 1u64
+    assert st1.result_score == .Some(90i64)
+    assert store.xapi_count() == 1u64
+
+    // Duplicate with identical fields -> idempotent no-op (keeps original timestamp).
+    let st1_dup = store.record_xapi_statement("stmt-1", student_id, lms.ui_model.Role.Student, "completed", item.id, .Some(90i64), 525i64)?
+    assert st1_dup == st1
+    assert store.xapi_count() == 1u64
+
+    // Duplicate statement_id with differing score -> XapiConflict.
+    let conflict_score: Option<ContentError> = try {
+        let _ = store.record_xapi_statement("stmt-1", student_id, lms.ui_model.Role.Student, "completed", item.id, .Some(100i64), 530i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert conflict_score == .Some(ContentError.XapiConflict)
+
+    // Save item to bump version to 2; re-sending same statement_id now mismatches version_snapshot -> XapiConflict.
+    let _ = store.save_item(item.id, 1u64, "<p>Body v2</p>", empty_links.view_of(), teacher_id, lms.ui_model.Role.Teacher, files, 535i64)?
+    let conflict_ver: Option<ContentError> = try {
+        let _ = store.record_xapi_statement("stmt-1", student_id, lms.ui_model.Role.Student, "completed", item.id, .Some(90i64), 540i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert conflict_ver == .Some(ContentError.XapiConflict)
+
+    // New statement_id records version_snapshot == 2.
+    let st2 = store.record_xapi_statement("stmt-2", student_id, lms.ui_model.Role.Student, "passed", item.id, .Some(95i64), 545i64)?
+    assert st2.version_snapshot == 2u64
+    assert store.xapi_count() == 2u64
+
+    // Archived item rejects new xAPI statements with InvalidState.
+    let _ = store.archive_item(item.id, teacher_id, lms.ui_model.Role.Teacher, 550i64)?
+    let arch_xapi: Option<ContentError> = try {
+        let _ = store.record_xapi_statement("stmt-3", student_id, lms.ui_model.Role.Student, "completed", item.id, .Some(80i64), 555i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert arch_xapi == .Some(ContentError.InvalidState)
+}
+
+test "sanitize_markup handles comments colon entity misnested tags and angle brackets" {
+    // HTML comments stripped.
+    assert sanitize_markup("<!-- <script>alert(1)</script> --><p>ok</p>") == "<p>ok</p>"
+    assert sanitize_markup("<p>ok</p><!-- unclosed comment") == "<p>ok</p>"
+
+    // Named &colon; entity XSS stripped.
+    assert sanitize_markup("<a href=\"javascript&colon;alert(1)\">bad</a>") == "<a>bad</a>"
+
+    // Misnested and unclosed allowlisted tags balanced cleanly.
+    assert sanitize_markup("<p><b>hi</p></b>") == "<p><b>hi</b></p>"
+    assert sanitize_markup("<p>unclosed") == "<p>unclosed</p>"
+
+    // Lone < and > in text escaped safely.
+    assert sanitize_markup("<p>2 < 3 and 5 > 4</p>") == "<p>2 &lt; 3 and 5 &gt; 4</p>"
+
+    // Self-closing SVG does not swallow following content.
+    assert sanitize_markup("<svg onload=\"alert(1)\"/><p>after</p>") == "<p>after</p>"
+}
+
+test "filters cover arabic locale inline mathjax audio mediaplayer and autolink idempotence" {
+    let raw = "{mlang ar}<p>مرحبا https://lms.example/info. \\(a^2 + b^2\\) <a href=\"@@PLUGINFILE@@/clip.mp3\">Audio</a></p>{mlang}{mlang en}<p>Hello</p>{mlang}"
+    let flt: Vec<FilterKind> = [
+        FilterKind.Multilang,
+        FilterKind.AutoLink,
+        FilterKind.MathJax,
+        FilterKind.MediaPlayer,
+    ]
+    let out = render_safe_content(raw, flt.view_of(), lms.ui_model.Locale.Ar)
+    assert out.contains("مرحبا")
+    assert !out.contains("Hello")
+    assert out.contains("<a href=\"https://lms.example/info\">https://lms.example/info</a>.")
+    assert out.contains("<i>[math] a^2 + b^2 [/math]</i>")
+    assert out.contains("[media:audio]")
+
+    // Re-applying AutoLink and MediaPlayer on already filtered output does not double-wrap.
+    let flt2: Vec<FilterKind> = [FilterKind.AutoLink, FilterKind.MediaPlayer]
+    let out2 = apply_filters(out, flt2.view_of(), lms.ui_model.Locale.Ar)
+    assert out2 == out
+}
+
+test "resolve_media supports image and audio and blocks svg or missing file" {
+    let (users, rbac, files, teacher_id, student_id, _, ctx_id) = mk_auth_and_files()?
+    let png_bytes: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    let img_f = add_clean_file(mut files, "m-png", teacher_id, ctx_id, "logo.png", png_bytes.view_of(), 600i64)?
+    let mp3_bytes = std.bytes.of_str("ID3audio")
+    let aud_f = add_clean_file(mut files, "m-mp3", teacher_id, ctx_id, "track.mp3", mp3_bytes.view_of(), 605i64)?
+    let svg_bytes = std.bytes.of_str("<svg></svg>")
+    let svg_f = add_clean_file(mut files, "m-svg", teacher_id, ctx_id, "vec.svg", svg_bytes.view_of(), 610i64)?
+
+    let d_img = resolve_media(img_f.id, files, rbac, users, student_id, false)?
+    assert d_img.media_kind == "image"
+
+    let d_aud = resolve_media(aud_f.id, files, rbac, users, student_id, false)?
+    assert d_aud.media_kind == "audio"
+
+    // SVG rejected as UnsupportedMediaType to prevent XSS via image/svg+xml.
+    let svg_err: Option<ContentError> = try {
+        let _ = resolve_media(svg_f.id, files, rbac, users, student_id, false)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert svg_err == .Some(ContentError.UnsupportedMediaType)
+
+    // Non-existent file -> NotFound.
+    let nf_err: Option<ContentError> = try {
+        let _ = resolve_media(99999i64, files, rbac, users, 1i64, true)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert nf_err == .Some(ContentError.NotFound)
+}
+
+test "publish_item re-validates linked files and store queries are deterministic" {
+    let (_, _, files, teacher_id, student_id, _, ctx_id) = mk_auth_and_files()?
+    let png_bytes: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    let f1 = add_clean_file(mut files, "pv-1", teacher_id, ctx_id, "a.png", png_bytes.view_of(), 700i64)?
+    let f2 = add_clean_file(mut files, "pv-2", teacher_id, ctx_id, "b.zip", std.bytes.of_str("zipdata").view_of(), 705i64)?
+
+    let store = ContentStore.new()
+    let links: Vec<i64> = [f1.id]
+    let it1 = store.create_item(ctx_id, teacher_id, teacher_id, lms.ui_model.Role.Teacher, "First", "<p>1</p>", links.view_of(), files, 710i64)?
+    let empty: Vec<i64> = []
+    let it2 = store.create_item(ctx_id, teacher_id, 1i64, lms.ui_model.Role.Admin, "Second", "<p>2</p>", empty.view_of(), files, 715i64)?
+
+    // Delete f1 before publishing it1 -> publish_item must fail with BrokenOrUnsafeFileLink.
+    files.delete_file(f1.id, teacher_id, false)?
+    let pub_broken: Option<ContentError> = try {
+        let _ = store.publish_item(it1.id, teacher_id, lms.ui_model.Role.Teacher, files, 720i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert pub_broken == .Some(ContentError.BrokenOrUnsafeFileLink)
+
+    // Deterministic listing and status names.
+    let items = store.list_items()
+    assert items.len() == 2u64
+    assert items[0].id == it1.id
+    assert items[1].id == it2.id
+    assert content_status_name(ContentStatus.Draft) == "Draft"
+    assert content_status_name(ContentStatus.Published) == "Published"
+    assert content_status_name(ContentStatus.Archived) == "Archived"
+
+    // Register H5P and verify deterministic queries + idempotent re-register.
+    let v1 = H5pVersion { major: 1u32, minor: 0u32, patch: 0u32 }
+    let pkg = store.register_h5p(it2.id, "H5P.Dialogcards", v1, f2.id, teacher_id, lms.ui_model.Role.Teacher, files, 725i64)?
+    let pkg_same = store.register_h5p(it2.id, "H5P.Dialogcards", v1, f2.id, teacher_id, lms.ui_model.Role.Teacher, files, 726i64)?
+    assert pkg_same == pkg
+    assert store.get_h5p(pkg.id) == .Some(pkg.clone())
+    assert store.list_h5p_packages().len() == 1u64
+    assert store.list_h5p_for_item(it2.id).len() == 1u64
+
+    // Publish it2 and check xAPI query helpers and verb conflict.
+    let _ = store.publish_item(it2.id, teacher_id, lms.ui_model.Role.Teacher, files, 730i64)?
+    let st = store.record_xapi_statement("s-100", student_id, lms.ui_model.Role.Student, "attempted", it2.id, .None, 735i64)?
+    assert store.get_xapi_statement("s-100") == .Some(st)
+    assert store.list_xapi_statements().len() == 1u64
+
+    let verb_conflict: Option<ContentError> = try {
+        let _ = store.record_xapi_statement("s-100", student_id, lms.ui_model.Role.Student, "completed", it2.id, .None, 740i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert verb_conflict == .Some(ContentError.XapiConflict)
+}

@@ -129,5 +129,16 @@ DA/LV Luna первоначально отметил неполный охват
 - Независимый `DA_GATE` (`Gemini Helium High`) выдал **`PASS`** (0 CRITICAL, 0 HIGH, 0 MEDIUM; 6 advisory `LOW` зафиксированы как follow-up на W17–W18: граница 1024 Б в `has_dangerous_signature`, retention `UploadReceipt`, экспорт `filepicker_list_with_rbac`, детализация атрибуции ошибок в `files_dst_check_invariants`, дозаполнение переходов в `03-files-and-quarantine.md`).
 - Финальная регрессия: `./scripts/check` (`103/103` тестов passed, 0 lint warnings, W1 + W2.1 + W2.2 + W3 + W4 + W5 100-seed baseline match), `git diff --check` OK. Волна **W5** переведена в `ARCHIVED`.
 
+## 2026-12-30 · Интеграция и архивация W6 (редакторы, фильтры, мультимедиа, банк контента, H5P, xAPI и Content/UI DST)
+
+- База `3774447`. `PLAN_GATE` W6 (`docs/WAVE6_PLAN.md`) пройден с вердиктом `PASS` (`Gemini Helium High`, `revise_count: 1`).
+- Создана декларативная спецификация `docs/domain/workflows/04-content-and-h5p.md` (`Draft → Published → Archived` + ортогональный `preview_open: bool`, `form_spec`, `element_dependencies`).
+- Реализованы и интегрированы 3 трека (`W6-A → W6-B → W6-C`):
+  - **W6-A** (`src/content/{types,editor,filters,contentbank,h5p_xapi}.blood`, `tests/content/content_tests.blood`): allowlist XSS-очистка (`sanitize_markup`), конвейер `sanitize_markup → apply_filters`, `resolve_media` с `lms.files.can_download_file`, `@@PLUGINFILE@@` в `context_id` + `validate_filename`, `ContentStore` (`StaleVersion`, `ArchivedImmutable`, ACL включая non-owner `Teacher` denial, повторная проверка `Clean` ссылок), H5P (`Clean` `contenthash`, `H5pDowngradeBlocked`, идемпотентность/конфликт), xAPI (`Published` + non-`Guest`, `version_snapshot`, дедупликация + `XapiConflict`), 12/12 тестов RED → GREEN.
+  - **W6-B** (`src/ui/content_view.blood`, `tests/ui/content_ui_tests.blood`, `namespace lms.ui.content`): чистый нативный `pkg/ui` MVU-экран со стабильными ключами `wf_w6_*`, ортогональный `preview_open`, `Archived` иммутабелен, `empty`/`error`, `Reduced`/`Instant`, клавиатура/фокус/`a11y`, `d2 == d1` на redraw, 4/4 headless Level 1 тестов RED → GREEN.
+  - **W6-C** (`src/dst/content_sim.blood`, `tests/dst/content_sim_tests.blood`): нативный Content/UI DST поверх реальных `lms.content.*` + `lms.ui.content.*` и `ui.Scene.open`, 7 fault-маркеров, 7 шаговых инвариантов, канонический JSONL `w6-jsonl-1` (`std.json.Writer`), RED → GREEN с `blood test --replay 'bt1_71_...'`, 100 seeds × 2 прогона (`100` уникальных дайджестов, `docs/evidence/w6-replay.tsv`).
+- Независимый `DA_GATE` (`Gemini Helium High`) выдал **`PASS`** (0 CRITICAL, 0 HIGH; 1 hardening `MEDIUM` по проверке `context_id` в `require_clean_file` для `linked_file_ids`/H5P и 6 advisory `LOW` зафиксированы как follow-up до W12/W14.5).
+- Финальная регрессия: `./scripts/check` (`123/123` тестов passed, 0 lint warnings, W1 + W2.1 + W2.2 + W3 + W4 + W5 + W6 100-seed baseline match), `git diff --check` OK. Волна **W6** переведена в `ARCHIVED`.
+
 ## 2026-12-30 — Workflow Update (`v1.3.0`)
 - Обновлён workflow до `v1.3.0` (`WORKFLOW_TEMPLATE.md`, `workflows/`, 16 upstream `skills/` включая `actor-workflow-da`, `ui-workflow-qa` и `GENERAL_SPEED_CHECKLIST.md`, `AGENTS.md`).

@@ -1,0 +1,254 @@
+namespace lms.content
+
+priv fn find_h5p_by_item_and_lib(
+    store: ContentStore,
+    content_item_id: i64,
+    library_name: str,
+) -> Option<H5pPackage> {
+    let keys = store.h5p_packages.keys_view().to_vec()
+    keys.sort()
+    for id in keys {
+        if store.h5p_packages.lookup(id) is .Some(pkg) {
+            if pkg.content_item_id == content_item_id && pkg.library_name == library_name {
+                return .Some(pkg)
+            }
+        }
+    }
+    .None
+}
+
+pub fn ContentStore.register_h5p(
+    mut store: ContentStore,
+    content_item_id: i64,
+    library_name: str,
+    ver: H5pVersion,
+    file_id: i64,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+    file_store: lms.files.FileStore,
+    now: i64,
+) -> H5pPackage fails { ContentError } {
+    let .Some(item) = store.items.lookup(content_item_id) else {
+        fail ContentError.NotFound
+    }
+    if item.status == ContentStatus.Archived {
+        fail ContentError.ArchivedImmutable
+    }
+    if !can_edit_content(actor_id, actor_role, item.owner_id) {
+        fail ContentError.AccessDenied
+    }
+    let clean_lib = library_name.trim()
+    if clean_lib.is_empty() || has_control_char(clean_lib) || has_null_byte(library_name) {
+        fail ContentError.InvalidInput
+    }
+
+    let stored_file = require_clean_file(file_id, file_store)?
+    if stored_file.contenthash.is_empty() {
+        fail ContentError.BrokenOrUnsafeFileLink
+    }
+
+    if find_h5p_by_item_and_lib(store, content_item_id, clean_lib) is .Some(existing) {
+        match H5pVersion.cmp(ver, existing.version()) {
+            Ordering.Less => fail ContentError.H5pDowngradeBlocked,
+            Ordering.Equal => {
+                if stored_file.contenthash == existing.contenthash {
+                    return existing
+                }
+                fail ContentError.H5pVersionConflict
+            }
+            Ordering.Greater => {
+                let upgraded = H5pPackage {
+                    id: existing.id,
+                    content_item_id: existing.content_item_id,
+                    library_name: existing.library_name,
+                    major_version: ver.major,
+                    minor_version: ver.minor,
+                    patch_version: ver.patch,
+                    contenthash: stored_file.contenthash,
+                    enabled: existing.enabled,
+                    timecreated: existing.timecreated,
+                    timemodified: now,
+                }
+                store.h5p_packages.insert(existing.id, upgraded.clone())
+                return upgraded
+            }
+        }
+    }
+
+    let pkg_id = store.next_h5p_id
+    store.next_h5p_id = saturating_add_i64(store.next_h5p_id, 1i64)
+
+    let pkg = H5pPackage {
+        id: pkg_id,
+        content_item_id,
+        library_name: clean_lib,
+        major_version: ver.major,
+        minor_version: ver.minor,
+        patch_version: ver.patch,
+        contenthash: stored_file.contenthash,
+        enabled: true,
+        timecreated: now,
+        timemodified: now,
+    }
+    store.h5p_packages.insert(pkg_id, pkg.clone())
+    pkg
+}
+
+pub fn ContentStore.upgrade_h5p(
+    mut store: ContentStore,
+    pkg_id: i64,
+    new_ver: H5pVersion,
+    file_id: i64,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+    file_store: lms.files.FileStore,
+    now: i64,
+) -> H5pPackage fails { ContentError } {
+    let .Some(existing) = store.h5p_packages.lookup(pkg_id) else {
+        fail ContentError.NotFound
+    }
+    let .Some(item) = store.items.lookup(existing.content_item_id) else {
+        fail ContentError.NotFound
+    }
+    if item.status == ContentStatus.Archived {
+        fail ContentError.ArchivedImmutable
+    }
+    if !can_edit_content(actor_id, actor_role, item.owner_id) {
+        fail ContentError.AccessDenied
+    }
+
+    let stored_file = require_clean_file(file_id, file_store)?
+    if stored_file.contenthash.is_empty() {
+        fail ContentError.BrokenOrUnsafeFileLink
+    }
+
+    match H5pVersion.cmp(new_ver, existing.version()) {
+        Ordering.Less => fail ContentError.H5pDowngradeBlocked,
+        Ordering.Equal => {
+            if stored_file.contenthash == existing.contenthash {
+                return existing
+            }
+            fail ContentError.H5pVersionConflict
+        }
+        Ordering.Greater => {
+            let upgraded = H5pPackage {
+                id: existing.id,
+                content_item_id: existing.content_item_id,
+                library_name: existing.library_name,
+                major_version: new_ver.major,
+                minor_version: new_ver.minor,
+                patch_version: new_ver.patch,
+                contenthash: stored_file.contenthash,
+                enabled: existing.enabled,
+                timecreated: existing.timecreated,
+                timemodified: now,
+            }
+            store.h5p_packages.insert(pkg_id, upgraded.clone())
+            upgraded
+        }
+    }
+}
+
+pub fn ContentStore.get_h5p(store: ContentStore, pkg_id: i64) -> Option<H5pPackage> {
+    store.h5p_packages.lookup(pkg_id)
+}
+
+pub fn ContentStore.list_h5p_packages(store: ContentStore) -> Vec<H5pPackage> {
+    let keys = store.h5p_packages.keys_view().to_vec()
+    keys.sort()
+    let out: Vec<H5pPackage> = []
+    for id in keys {
+        if store.h5p_packages.lookup(id) is .Some(pkg) {
+            out.push(move pkg)
+        }
+    }
+    out
+}
+
+pub fn ContentStore.list_h5p_for_item(store: ContentStore, content_item_id: i64) -> Vec<H5pPackage> {
+    let all = store.list_h5p_packages()
+    let out: Vec<H5pPackage> = []
+    for pkg in all {
+        if pkg.content_item_id == content_item_id {
+            out.push(pkg.clone())
+        }
+    }
+    out
+}
+
+pub fn ContentStore.h5p_count(store: ContentStore) -> u64 {
+    store.h5p_packages.len()
+}
+
+pub fn ContentStore.record_xapi_statement(
+    mut store: ContentStore,
+    statement_id: str,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+    verb: str,
+    item_id: i64,
+    result_score: Option<i64>,
+    now: i64,
+) -> XapiStatement fails { ContentError } {
+    if actor_role == lms.ui_model.Role.Guest || actor_id <= 0i64 {
+        fail ContentError.AccessDenied
+    }
+    let sid_trim = statement_id.trim()
+    if sid_trim.is_empty() || sid_trim != statement_id || has_control_char(statement_id) || has_null_byte(statement_id) {
+        fail ContentError.InvalidInput
+    }
+    let verb_trim = verb.trim()
+    if verb_trim.is_empty() || verb_trim != verb || has_control_char(verb) || has_null_byte(verb) {
+        fail ContentError.InvalidInput
+    }
+
+    let .Some(item) = store.items.lookup(item_id) else {
+        fail ContentError.NotFound
+    }
+    if item.status != ContentStatus.Published {
+        fail ContentError.InvalidState
+    }
+
+    let version_snapshot = item.version
+    if store.xapi_statements.lookup(statement_id) is .Some(existing) {
+        if existing.actor_id == actor_id &&
+            existing.verb == verb &&
+            existing.object_id == item_id &&
+            existing.result_score == result_score &&
+            existing.version_snapshot == version_snapshot {
+            return existing
+        }
+        fail ContentError.XapiConflict
+    }
+
+    let stmt = XapiStatement {
+        statement_id: statement_id.clone(),
+        actor_id,
+        verb: verb.clone(),
+        object_id: item_id,
+        result_score,
+        version_snapshot,
+        timestamp: now,
+    }
+    store.xapi_statements.insert(statement_id.clone(), stmt.clone())
+    store.xapi_order.push(statement_id.clone())
+    stmt
+}
+
+pub fn ContentStore.get_xapi_statement(store: ContentStore, statement_id: str) -> Option<XapiStatement> {
+    store.xapi_statements.lookup(statement_id)
+}
+
+pub fn ContentStore.list_xapi_statements(store: ContentStore) -> Vec<XapiStatement> {
+    let out: Vec<XapiStatement> = []
+    for sid in store.xapi_order {
+        if store.xapi_statements.lookup(sid) is .Some(stmt) {
+            out.push(move stmt)
+        }
+    }
+    out
+}
+
+pub fn ContentStore.xapi_count(store: ContentStore) -> u64 {
+    store.xapi_statements.len()
+}

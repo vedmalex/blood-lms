@@ -1,0 +1,2353 @@
+namespace lms
+
+pub const DST_W6_FORMAT_VERSION: str = "w6-jsonl-1"
+pub const DST_W6_BLOOD_VERSION: str = "0.0.28"
+pub const DST_W6_MOODLE_VERSION: str = "2026100502.02"
+pub const DST_W6_PROFILE: str = "content-ui"
+pub const DST_W6_REVISION: str = "3774447"
+pub const DST_W6_SCENARIO: str = "w6-content-ui-dst"
+pub const DST_W6_FONTS: str = "outline-deterministic-v1"
+pub const DST_W6_ACTOR_BUDGET: u64 = 4u64
+pub const DST_W6_STEP_BUDGET: u64 = 64u64
+pub const DST_W6_SWEEP_COUNT: u64 = 100u64
+pub const DST_W6_MIN_UNIQUE_DIGESTS: u64 = 90u64
+
+priv const W6_ROLE_ADMIN: i64 = 1i64
+priv const W6_ROLE_TEACHER: i64 = 2i64
+priv const W6_ROLE_STUDENT: i64 = 3i64
+priv const W6_ROLE_GUEST: i64 = 4i64
+
+priv const W6_CTX_COURSE: i64 = 20i64
+
+pub struct ContentSweepSummary {
+    pub start_seed: i64,
+    pub count: u64,
+    pub passed: u64,
+    pub failed: u64,
+    pub unique_digests: u64,
+    pub deterministic: bool,
+    pub digests: Vec<str>,
+    pub first_error: str,
+}
+
+priv struct ContentDstFixture {
+    base_id: i64,
+    init_now: i64,
+    viewport_w: u64,
+    viewport_h: u64,
+    viewport_wf: f32,
+    viewport_hf: f32,
+    scale: f64,
+    scale_f32: f32,
+    theme: str,
+    locale_enum: lms.ui_model.Locale,
+    locale: str,
+    motion_enum: lms.ui_model.MotionPref,
+    motion: str,
+    clean_img_name: str,
+    clean_img_bytes: Vec<u8>,
+    clean_mp4_name: str,
+    clean_mp4_bytes: Vec<u8>,
+    clean_pdf_name: str,
+    clean_pdf_bytes: Vec<u8>,
+    clean_txt_name: str,
+    clean_txt_bytes: Vec<u8>,
+    h5p_v1_name: str,
+    h5p_v1_bytes: Vec<u8>,
+    h5p_v2_name: str,
+    h5p_v2_bytes: Vec<u8>,
+    h5p_v3_name: str,
+    h5p_v3_bytes: Vec<u8>,
+    h5p_conflict_name: str,
+    h5p_conflict_bytes: Vec<u8>,
+    quarantined_name: str,
+    quarantined_bytes: Vec<u8>,
+    unscanned_name: str,
+    unscanned_bytes: Vec<u8>,
+    fixture_hash: str,
+}
+
+priv struct ContentDstStepInput {
+    key: str,
+    msg: str,
+    role: str,
+}
+
+@derive(Copy)
+priv struct ContentDstInvariants {
+    archived_immutable: bool,
+    file_links_always_clean: bool,
+    h5p_version_monotonic: bool,
+    markup_always_sanitized: bool,
+    no_stale_overwrite: bool,
+    role_edit_enforced: bool,
+    xapi_no_duplicates: bool,
+}
+
+priv fn ContentDstInvariants.all_ok(inv: ContentDstInvariants) -> bool {
+    inv.archived_immutable &&
+        inv.file_links_always_clean &&
+        inv.h5p_version_monotonic &&
+        inv.markup_always_sanitized &&
+        inv.no_stale_overwrite &&
+        inv.role_edit_enforced &&
+        inv.xapi_no_duplicates
+}
+
+@derive(Copy)
+priv struct ContentStepCheckFlags {
+    archived_ok: bool,
+    links_ok: bool,
+    h5p_ok: bool,
+    markup_ok: bool,
+    stale_ok: bool,
+    role_ok: bool,
+    xapi_ok: bool,
+}
+
+priv fn content_checks_all_true() -> ContentStepCheckFlags {
+    ContentStepCheckFlags {
+        archived_ok: true,
+        links_ok: true,
+        h5p_ok: true,
+        markup_ok: true,
+        stale_ok: true,
+        role_ok: true,
+        xapi_ok: true,
+    }
+}
+
+priv struct ContentDstSnapshot {
+    h5p_packages: u64,
+    items: u64,
+    preview_open: bool,
+    status: str,
+    version: u64,
+    xapi_count: u64,
+    state_digest: str,
+}
+
+priv struct ContentDstVerdict {
+    status: str,
+    first_divergence: str,
+    expected: str,
+    observed: str,
+}
+
+priv struct ArchivedItemSnapshot {
+    item_id: i64,
+    version: u64,
+    body_sanitized: str,
+    linked_file_ids: Vec<i64>,
+    timemodified: i64,
+}
+
+priv struct ContentDstOracle {
+    admin_id: i64,
+    owner_id: i64,
+    other_teacher_id: i64,
+    student_id: i64,
+    outsider_id: i64,
+    clean_img_id: i64,
+    clean_mp4_id: i64,
+    clean_pdf_id: i64,
+    clean_txt_id: i64,
+    h5p_v1_file_id: i64,
+    h5p_v2_file_id: i64,
+    h5p_v3_file_id: i64,
+    h5p_conflict_file_id: i64,
+    quarantined_file_id: i64,
+    unscanned_file_id: i64,
+    expected_item_count: u64,
+    expected_h5p_count: u64,
+    expected_xapi_count: u64,
+    expected_versions: Map<i64, u64>,
+    h5p_high_water: Map<i64, lms.content.H5pVersion>,
+    archived_snapshots: Vec<ArchivedItemSnapshot>,
+    xapi_snapshots: Map<str, lms.content.XapiStatement>,
+}
+
+priv struct ContentDstState {
+    seed: i64,
+    revision: str,
+    fixture: ContentDstFixture,
+    ui: lms.ui.content.ContentUiState,
+    rbac: lms.auth.RbacStore,
+    users: lms.auth.UserStore,
+    scene: ui.Scene<lms.ui.content.ContentUiMsg>,
+    shell: ui.FakeShell,
+    oracle: ContentDstOracle,
+    vtime: i64,
+    step: u64,
+    delivery_order: u64,
+    faults_hit: Vec<str>,
+    trace: str,
+}
+
+priv struct ContentDstStepMeta {
+    actor: u64,
+    action: str,
+    control_key: str,
+    input_kind: str,
+    fault: str,
+    focus_before: str,
+    focus_after: str,
+    observed: str,
+}
+
+priv fn content_dst_blake3_tag(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let digest = std.hash.blake3(bytes.view_of())
+    "blake3:${std.enc.hex_32(digest)}"
+}
+
+priv fn content_dst_build_png(base_id: i64, seed: i64, tag: str) -> Vec<u8> {
+    let out: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    let extra = std.bytes.of_str("W6-$tag-$base_id-$seed")
+    for i in 0u64..extra.len() {
+        out.push(extra[i])
+    }
+    out
+}
+
+priv fn content_dst_build_zip(base_id: i64, seed: i64, tag: str) -> Vec<u8> {
+    let out: Vec<u8> = [80u8, 75u8, 3u8, 4u8, 20u8, 0u8, 0u8, 0u8]
+    let extra = std.bytes.of_str("H5P-$tag-$base_id-$seed")
+    for i in 0u64..extra.len() {
+        out.push(extra[i])
+    }
+    out
+}
+
+priv fn content_dst_build_fixture(seed: i64, mut rng: std.rand.Rng) -> ContentDstFixture {
+    let base_id = rng.range_i64(1000i64, 99999i64)
+    let init_now = 30_000i64 + rng.range_i64(0i64, 50_000i64)
+
+    let vp_idx = rng.below(3u64)
+    let (viewport_w, viewport_h, viewport_wf, viewport_hf): (u64, u64, f32, f32) = if vp_idx == 0u64 {
+        (800u64, 600u64, 800.0, 600.0)
+    } else if vp_idx == 1u64 {
+        (960u64, 640u64, 960.0, 640.0)
+    } else {
+        (1024u64, 768u64, 1024.0, 768.0)
+    }
+    let scale_idx = rng.below(2u64)
+    let (scale, scale_f32): (f64, f32) = if scale_idx == 0u64 {
+        (1.0, 1.0)
+    } else {
+        (2.0, 2.0)
+    }
+
+    let themes = ["light", "dark", "high_contrast"]
+    let theme = themes[rng.below(themes.len())].clone()
+
+    let loc_idx = rng.below(3u64)
+    let locale_enum = if loc_idx == 0u64 {
+        lms.ui_model.Locale.En
+    } else if loc_idx == 1u64 {
+        lms.ui_model.Locale.Ru
+    } else {
+        lms.ui_model.Locale.Ar
+    }
+    let locale = lms.ui_model.locale_code(locale_enum)
+
+    let mot_idx = rng.below(3u64)
+    let motion_enum = if mot_idx == 0u64 {
+        lms.ui_model.MotionPref.Full
+    } else if mot_idx == 1u64 {
+        lms.ui_model.MotionPref.Reduced
+    } else {
+        lms.ui_model.MotionPref.Instant
+    }
+    let motion = lms.ui_model.motion_name(motion_enum)
+
+    let clean_img_name = "diagram_${base_id}.png"
+    let clean_img_bytes = content_dst_build_png(base_id, seed, "clean")
+
+    let clean_mp4_name = "lecture_${base_id}.mp4"
+    let clean_mp4_bytes = std.bytes.of_str("ftypmp42-W6-VIDEO-$base_id-$seed")
+
+    let clean_pdf_name = "slides_${base_id}.pdf"
+    let clean_pdf_bytes = std.bytes.of_str("%PDF-1.4\nW6-SLIDES-$base_id-$seed")
+
+    let clean_txt_name = "notes_${base_id}.txt"
+    let clean_txt_bytes = std.bytes.of_str("W6 plain text notes $base_id $seed")
+
+    let h5p_v1_name = "quiz_v1_${base_id}.zip"
+    let h5p_v1_bytes = content_dst_build_zip(base_id, seed, "v1")
+
+    let h5p_v2_name = "quiz_v2_${base_id}.zip"
+    let h5p_v2_bytes = content_dst_build_zip(base_id, seed, "v2")
+
+    let h5p_v3_name = "quiz_v3_${base_id}.zip"
+    let h5p_v3_bytes = content_dst_build_zip(base_id, seed, "v3")
+
+    let h5p_conflict_name = "quiz_conflict_${base_id}.zip"
+    let h5p_conflict_bytes = content_dst_build_zip(base_id, seed, "conflict")
+
+    let quarantined_name = "malware_${base_id}.png"
+    let quarantined_bytes = content_dst_build_png(base_id, seed, "eicar")
+
+    let unscanned_name = "pending_${base_id}.png"
+    let unscanned_bytes = content_dst_build_png(base_id, seed, "unscanned")
+
+    let img_hash = lms.files.compute_contenthash(clean_img_bytes.view_of())
+    let h5p_hash = lms.files.compute_contenthash(h5p_v1_bytes.view_of())
+    let canonical = "moodle=$DST_W6_MOODLE_VERSION|profile=$DST_W6_PROFILE|base=$base_id|now=$init_now|vp=${viewport_w}x${viewport_h}|sc=$scale|th=$theme|loc=$locale|mot=$motion|img=$img_hash|h5p=$h5p_hash"
+    let fixture_hash = content_dst_blake3_tag(canonical)
+
+    ContentDstFixture {
+        base_id,
+        init_now,
+        viewport_w,
+        viewport_h,
+        viewport_wf,
+        viewport_hf,
+        scale,
+        scale_f32,
+        theme,
+        locale_enum,
+        locale,
+        motion_enum,
+        motion,
+        clean_img_name,
+        clean_img_bytes,
+        clean_mp4_name,
+        clean_mp4_bytes,
+        clean_pdf_name,
+        clean_pdf_bytes,
+        clean_txt_name,
+        clean_txt_bytes,
+        h5p_v1_name,
+        h5p_v1_bytes,
+        h5p_v2_name,
+        h5p_v2_bytes,
+        h5p_v3_name,
+        h5p_v3_bytes,
+        h5p_conflict_name,
+        h5p_conflict_bytes,
+        quarantined_name,
+        quarantined_bytes,
+        unscanned_name,
+        unscanned_bytes,
+        fixture_hash,
+    }
+}
+
+priv fn content_dst_step_scene(mut s: ContentDstState) {
+    let _ = s.scene.step_with(s.ui, mut s.shell, ui.OutlineText {}, lms.ui.content.draw)
+}
+
+priv fn content_dst_sync_and_step(mut s: ContentDstState) {
+    s.ui.sync_from_store()
+    s.scene.invalidate()
+    content_dst_step_scene(mut s)
+}
+
+priv fn content_dst_current_focus_key(s: ContentDstState) -> str {
+    let k = lms.ui.content.control_key_from_id(s.scene.focused())
+    if k.is_empty() {
+        s.ui.focus_key.clone()
+    } else {
+        k
+    }
+}
+
+priv fn content_dst_click_control(mut s: ContentDstState, action_key: str) -> bool {
+    let id = lms.ui.content.control_id(action_key)
+    let .Some(rect) = s.scene.rect_of(id) else {
+        return false
+    }
+    let cx = rect.x + rect.w * 0.5
+    let cy = rect.y + rect.h * 0.5
+    s.scene.input_with(mut s.ui, .Move { x: cx, y: cy }, lms.ui.content.draw, lms.ui.content.on)
+    s.scene.input_with(mut s.ui, .Down { x: cx, y: cy }, lms.ui.content.draw, lms.ui.content.on)
+    s.scene.input_with(mut s.ui, .Up { x: cx, y: cy }, lms.ui.content.draw, lms.ui.content.on)
+    content_dst_step_scene(mut s)
+    true
+}
+
+priv fn content_dst_activate_control(mut s: ContentDstState, action_key: str) {
+    s.scene.input_with(
+        mut s.ui,
+        .Activate { id: lms.ui.content.control_id(action_key) },
+        lms.ui.content.draw,
+        lms.ui.content.on,
+    )
+    content_dst_step_scene(mut s)
+}
+
+priv fn content_dst_press_key(mut s: ContentDstState, key: ui.KeyIn, mods: ui.Mods) {
+    s.scene.input_with(mut s.ui, .Key { key, mods }, lms.ui.content.draw, lms.ui.content.on)
+    content_dst_step_scene(mut s)
+}
+
+priv fn content_dst_dispatch_on(mut s: ContentDstState, move msg: lms.ui.content.ContentUiMsg) {
+    let _ = lms.ui.content.on(mut s.ui, move msg, ui.Cmds.new<lms.ui.content.ContentUiMsg>())
+    s.scene.invalidate()
+    content_dst_step_scene(mut s)
+}
+
+priv fn content_dst_record_fault(mut s: ContentDstState, marker: str) {
+    if !s.faults_hit.contains(marker) {
+        s.faults_hit.push(marker.clone())
+        s.faults_hit.sort()
+    }
+}
+
+priv fn content_dst_advance(mut s: ContentDstState, dt: i64) {
+    s.step += 1u64
+    s.vtime += dt
+    s.ui.now = s.vtime
+    s.delivery_order += 1u64
+}
+
+priv fn content_dst_step_input(key: str, msg: str, role: str) -> ContentDstStepInput {
+    ContentDstStepInput {
+        key: key.clone(),
+        msg: msg.clone(),
+        role: role.clone(),
+    }
+}
+
+priv fn content_dst_markup_has_xss(html: str) -> bool {
+    let lower = std.text.ascii_lower_str(html)
+    lower.contains("<script") ||
+        lower.contains("<iframe") ||
+        lower.contains("<svg") ||
+        lower.contains("<object") ||
+        lower.contains("<embed") ||
+        lower.contains("<style") ||
+        lower.contains("javascript:") ||
+        lower.contains("vbscript:") ||
+        lower.contains("data:") ||
+        lower.contains("onerror=") ||
+        lower.contains("onload=") ||
+        lower.contains("onclick=") ||
+        lower.contains("onmouseover=")
+}
+
+priv fn content_dst_compute_state_digest(s: ContentDstState) -> str {
+    let items_list = s.ui.store.list_items()
+    let items_acc = ""
+    for i in 0u64..items_list.len() {
+        let it = items_list[i]
+        let btag = content_dst_blake3_tag(it.body_sanitized)
+        items_acc.push("${it.id}:v${it.version}:${lms.content.content_status_name(it.status)}:${btag[7u64..15u64]},")
+    }
+    let pkgs = s.ui.store.list_h5p_packages()
+    let pkgs_acc = ""
+    for i in 0u64..pkgs.len() {
+        let p = pkgs[i]
+        let pv = p.version()
+        pkgs_acc.push("${p.id}:${pv.major}.${pv.minor}.${pv.patch}:${p.contenthash[0u64..8u64]},")
+    }
+    let stmts = s.ui.store.list_xapi_statements()
+    let stmts_acc = ""
+    for i in 0u64..stmts.len() {
+        let st = stmts[i]
+        let sc_str = match st.result_score {
+            .Some(v) => "$v",
+            .None => "none",
+        }
+        stmts_acc.push("${st.statement_id}@v${st.version_snapshot}:$sc_str,")
+    }
+    let prev_flag = if s.ui.preview_open { "1" } else { "0" }
+    let flt_flag = if s.ui.filters_enabled { "1" } else { "0" }
+    let buf = "base=${s.fixture.base_id}|vtime=${s.vtime}|step=${s.step}|deliv=${s.delivery_order}|st=${lms.content.content_status_name(s.ui.status)}|prev=$prev_flag|flt=$flt_flag|role=${lms.ui_model.role_name(s.ui.role)}|loc=${s.fixture.locale}|mot=${s.fixture.motion}|ic=${s.ui.store.item_count()}|hc=${s.ui.store.h5p_count()}|xc=${s.ui.store.xapi_count()}|sv=${s.ui.save_count}|pt=${s.ui.preview_toggle_count}|pb=${s.ui.publish_count}|ar=${s.ui.archive_count}|hp=${s.ui.h5p_play_count}|xe=${s.ui.xapi_emit_count}|ft=${s.ui.filter_toggle_count}|blk=${s.ui.blocked_count}|rd=${s.ui.role_denied_count}|stl=${s.ui.stale_save_count}|ulb=${s.ui.unsafe_link_blocked_count}|xcf=${s.ui.xapi_conflict_count}|foc=${content_dst_current_focus_key(s)}|a11y=${s.scene.a11y_count()}|items=$items_acc|pkgs=$pkgs_acc|stmts=$stmts_acc"
+    content_dst_blake3_tag(buf)
+}
+
+priv fn content_dst_check_invariants(
+    s: ContentDstState,
+    control_key: str,
+    flags: ContentStepCheckFlags,
+) -> (ContentDstInvariants, ContentDstSnapshot, str, str, str) {
+    let archived_ok = flags.archived_ok
+    let links_ok = flags.links_ok
+    let h5p_ok = flags.h5p_ok
+    let markup_ok = flags.markup_ok
+    let stale_ok = flags.stale_ok
+    let role_ok = flags.role_ok
+    let xapi_ok = flags.xapi_ok
+
+    // 1. Inspect every stored ContentItem for sanitization, clean file links, version monotonicity.
+    let all_items = s.ui.store.list_items()
+    if s.ui.store.item_count() != s.oracle.expected_item_count || all_items.len() != s.oracle.expected_item_count {
+        stale_ok = false
+    }
+    for i in 0u64..all_items.len() {
+        let it = all_items[i]
+        // markup_always_sanitized: idempotent under sanitize_markup and free of dangerous vectors.
+        if lms.content.sanitize_markup(it.body_sanitized) != it.body_sanitized ||
+            content_dst_markup_has_xss(it.body_sanitized) {
+            markup_ok = false
+        }
+
+        // file_links_always_clean: every linked_file_id must exist, be Clean, have blob, and pass validate_item_links.
+        for li in 0u64..it.linked_file_ids.len() {
+            let fid = it.linked_file_ids[li]
+            match s.ui.files.get_file(fid) {
+                .Some(f) => {
+                    if f.status != lms.files.ScanStatus.Clean || !s.ui.files.has_blob(f.contenthash) {
+                        links_ok = false
+                    }
+                }
+                .None => {
+                    links_ok = false
+                }
+            }
+        }
+        let val_res: Result<(), lms.content.ContentError> = try {
+            s.ui.store.validate_item_links(it.id, s.ui.files)?
+        }
+        if !val_res.is_ok() {
+            links_ok = false
+        }
+        let pf_res: Result<Vec<i64>, lms.content.ContentError> = try {
+            lms.content.resolve_pluginfile_links(it.body_sanitized, it.context_id, s.ui.files)?
+        }
+        if !pf_res.is_ok() {
+            links_ok = false
+        }
+
+        // no_stale_overwrite: version >= 1 and exact match with oracle expected_versions.
+        if it.version < 1u64 {
+            stale_ok = false
+        }
+        match s.oracle.expected_versions.lookup(it.id) {
+            .Some(exp_ver) => {
+                if it.version != exp_ver {
+                    stale_ok = false
+                }
+            }
+            .None => {
+                stale_ok = false
+            }
+        }
+    }
+
+    // Check rendered UI HTML is also free of XSS vectors.
+    if !s.ui.last_rendered_html.is_empty() && content_dst_markup_has_xss(s.ui.last_rendered_html) {
+        markup_ok = false
+    }
+
+    // Probe resolve_pluginfile_links rejects quarantined, unscanned, and path-traversal references.
+    let bad_pf_q: Result<Vec<i64>, lms.content.ContentError> = try {
+        lms.content.resolve_pluginfile_links(
+            "<img src=\"@@PLUGINFILE@@/${s.fixture.quarantined_name}\">",
+            W6_CTX_COURSE,
+            s.ui.files,
+        )?
+    }
+    let bad_pf_u: Result<Vec<i64>, lms.content.ContentError> = try {
+        lms.content.resolve_pluginfile_links(
+            "<img src=\"@@PLUGINFILE@@/${s.fixture.unscanned_name}\">",
+            W6_CTX_COURSE,
+            s.ui.files,
+        )?
+    }
+    let bad_pf_t: Result<Vec<i64>, lms.content.ContentError> = try {
+        lms.content.resolve_pluginfile_links(
+            "<img src=\"@@PLUGINFILE@@/../etc/passwd\">",
+            W6_CTX_COURSE,
+            s.ui.files,
+        )?
+    }
+    if bad_pf_q != .Err(lms.content.ContentError.BrokenOrUnsafeFileLink) ||
+        bad_pf_u != .Err(lms.content.ContentError.BrokenOrUnsafeFileLink) ||
+        bad_pf_t != .Err(lms.content.ContentError.BrokenOrUnsafeFileLink) {
+        links_ok = false
+    }
+
+    // 2. archived_immutable: every archived snapshot must remain byte-for-byte unchanged,
+    //    and Archived UI state must never expose mutating controls.
+    for i in 0u64..s.oracle.archived_snapshots.len() {
+        let snap_a = s.oracle.archived_snapshots[i]
+        match s.ui.store.get_item(snap_a.item_id) {
+            .Some(cur) => {
+                if cur.status != lms.content.ContentStatus.Archived ||
+                    cur.version != snap_a.version ||
+                    cur.body_sanitized != snap_a.body_sanitized ||
+                    cur.linked_file_ids != snap_a.linked_file_ids ||
+                    cur.timemodified != snap_a.timemodified {
+                    archived_ok = false
+                }
+            }
+            .None => {
+                archived_ok = false
+            }
+        }
+    }
+    if s.ui.active_item_id.is_some() && s.ui.status == .Archived {
+        if lms.ui.content.control_visible(s.scene, lms.ui.content.KEY_EDIT_SAVE) ||
+            lms.ui.content.control_visible(s.scene, lms.ui.content.KEY_PUBLISH) ||
+            lms.ui.content.control_visible(s.scene, lms.ui.content.KEY_ARCHIVE) ||
+            lms.ui.content.control_visible(s.scene, lms.ui.content.KEY_H5P_PLAY) ||
+            lms.ui.content.control_visible(s.scene, lms.ui.content.KEY_XAPI_EMIT) ||
+            lms.ui.content.control_visible(s.scene, lms.ui.content.KEY_FILTER_TOGGLE) {
+            archived_ok = false
+        }
+        if s.ui.role != .Admin &&
+            lms.ui.content.control_visible(s.scene, lms.ui.content.KEY_PREVIEW_TOGGLE) {
+            archived_ok = false
+        }
+    }
+
+    // 3. h5p_version_monotonic: every registered H5P package version >= oracle high-water mark,
+    //    and contenthash points to an existing blob.
+    let all_pkgs = s.ui.store.list_h5p_packages()
+    if s.ui.store.h5p_count() != s.oracle.expected_h5p_count || all_pkgs.len() != s.oracle.expected_h5p_count {
+        h5p_ok = false
+    }
+    for i in 0u64..all_pkgs.len() {
+        let pkg = all_pkgs[i]
+        if s.ui.store.get_h5p(pkg.id) != .Some(pkg.clone()) {
+            h5p_ok = false
+        }
+        if pkg.contenthash.is_empty() || !s.ui.files.has_blob(pkg.contenthash) {
+            h5p_ok = false
+        }
+        match s.oracle.h5p_high_water.lookup(pkg.id) {
+            .Some(hw) => {
+                if lms.content.H5pVersion.cmp(pkg.version(), hw) == Ordering.Less {
+                    h5p_ok = false
+                }
+            }
+            .None => {
+                h5p_ok = false
+            }
+        }
+    }
+
+    // 4. role_edit_enforced: domain ACL checks + live UI_ACTIONS gate parity across all 7 keys.
+    if lms.content.can_edit_content(s.oracle.student_id, .Student, s.oracle.owner_id) ||
+        lms.content.can_edit_content(0i64, .Guest, s.oracle.owner_id) ||
+        lms.content.can_edit_content(s.oracle.other_teacher_id, .Teacher, s.oracle.owner_id) ||
+        !lms.content.can_edit_content(s.oracle.owner_id, .Teacher, s.oracle.owner_id) ||
+        !lms.content.can_edit_content(s.oracle.admin_id, .Admin, s.oracle.owner_id) {
+        role_ok = false
+    }
+    if s.ui.active_item_id.is_some() {
+        let req = lms.ui.content.required_actions(s.ui.status, s.ui.role, s.ui.is_owner(), s.ui.preview_open)
+        let forb = lms.ui.content.forbidden_actions(s.ui.status, s.ui.role, s.ui.is_owner(), s.ui.preview_open)
+        if req.len() + forb.len() != lms.ui.content.all_action_keys().len() {
+            role_ok = false
+        }
+        for i in 0u64..req.len() {
+            let k = req[i]
+            if !lms.ui.content.control_visible(s.scene, k) ||
+                !lms.ui.content.control_enabled(s.scene, k) ||
+                lms.ui.content.a11y_role_for(k).is_empty() ||
+                lms.ui.content.a11y_name_for(k).is_empty() {
+                role_ok = false
+            }
+        }
+        for i in 0u64..forb.len() {
+            let k = forb[i]
+            if lms.ui.content.control_visible(s.scene, k) ||
+                lms.ui.content.control_enabled(s.scene, k) {
+                role_ok = false
+            }
+        }
+    } else {
+        let all_k = lms.ui.content.all_action_keys()
+        for i in 0u64..all_k.len() {
+            let k = all_k[i]
+            if lms.ui.content.control_visible(s.scene, k) ||
+                lms.ui.content.control_enabled(s.scene, k) {
+                role_ok = false
+            }
+        }
+    }
+    if s.scene.a11y_count() == 0u64 ||
+        lms.ui.content.control_key_path(control_key).is_empty() ||
+        lms.ui.content.a11y_role_for(control_key).is_empty() ||
+        lms.ui.content.a11y_name_for(control_key).is_empty() {
+        role_ok = false
+    }
+
+    // 5. xapi_no_duplicates: strict uniqueness by statement_id, exact count, no overwrite.
+    let all_stmts = s.ui.store.list_xapi_statements()
+    if s.ui.store.xapi_count() != s.oracle.expected_xapi_count || all_stmts.len() != s.oracle.expected_xapi_count {
+        xapi_ok = false
+    }
+    let seen_sids: Set<str> = Set.new()
+    for i in 0u64..all_stmts.len() {
+        let st = all_stmts[i]
+        if !seen_sids.insert(st.statement_id.clone()) {
+            xapi_ok = false
+        }
+        if st.actor_id <= 0i64 || st.version_snapshot < 1u64 {
+            xapi_ok = false
+        }
+        if s.ui.store.get_xapi_statement(st.statement_id) != .Some(st.clone()) {
+            xapi_ok = false
+        }
+        match s.oracle.xapi_snapshots.lookup(st.statement_id) {
+            .Some(exp_st) => {
+                if exp_st != st {
+                    xapi_ok = false
+                }
+            }
+            .None => {
+                xapi_ok = false
+            }
+        }
+    }
+
+    let inv = ContentDstInvariants {
+        archived_immutable: archived_ok,
+        file_links_always_clean: links_ok,
+        h5p_version_monotonic: h5p_ok,
+        markup_always_sanitized: markup_ok,
+        no_stale_overwrite: stale_ok,
+        role_edit_enforced: role_ok,
+        xapi_no_duplicates: xapi_ok,
+    }
+
+    let snap = ContentDstSnapshot {
+        h5p_packages: s.ui.store.h5p_count(),
+        items: s.ui.store.item_count(),
+        preview_open: s.ui.preview_open,
+        status: lms.content.content_status_name(s.ui.status),
+        version: s.ui.item_version,
+        xapi_count: s.ui.store.xapi_count(),
+        state_digest: content_dst_compute_state_digest(s),
+    }
+
+    let first_div = ""
+    let exp_msg = ""
+    let obs_msg = "ok"
+    if !archived_ok {
+        first_div = "invariant:archived_immutable"
+        exp_msg = "archived content items reject all mutations and expose no mutating controls"
+        obs_msg = "archived item mutated or mutating control visible"
+    } else if !links_ok {
+        first_div = "invariant:file_links_always_clean"
+        exp_msg = "all linked files and pluginfile references are Clean with live blobs"
+        obs_msg = "unsafe, missing, or quarantined file link accepted"
+    } else if !h5p_ok {
+        first_div = "invariant:h5p_version_monotonic"
+        exp_msg = "h5p package versions never downgrade and contenthash references a live blob"
+        obs_msg = "h5p version downgraded or package metadata inconsistent"
+    } else if !markup_ok {
+        first_div = "invariant:markup_always_sanitized"
+        exp_msg = "stored and rendered markup is strictly sanitized and XSS-free"
+        obs_msg = "unsanitized markup or XSS vector detected"
+    } else if !stale_ok {
+        first_div = "invariant:no_stale_overwrite"
+        exp_msg = "stale expected_version saves are rejected without mutating stored item"
+        obs_msg = "stale overwrite occurred or item version diverged from oracle"
+    } else if !role_ok {
+        first_div = "invariant:role_edit_enforced"
+        exp_msg = "only Admin or owner Teacher may edit and UI_ACTIONS gate matches scene"
+        obs_msg = "role ACL violated or UI_ACTIONS visibility/enabled mismatch"
+    } else if !xapi_ok {
+        first_div = "invariant:xapi_no_duplicates"
+        exp_msg = "xAPI statements are deduplicated by statement_id without conflict overwrites"
+        obs_msg = "duplicate or overwritten xAPI statement detected"
+    }
+
+    (inv, snap, first_div, exp_msg, obs_msg)
+}
+
+priv fn content_dst_write_header(s: ContentDstState) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("actor_budget", DST_W6_ACTOR_BUDGET)
+    w.field_str("blood_version", DST_W6_BLOOD_VERSION)
+    w.field_str("fixture_hash", s.fixture.fixture_hash)
+    w.field_str("fonts", DST_W6_FONTS)
+    w.field_str("format_version", DST_W6_FORMAT_VERSION)
+    w.field_str("locale", s.fixture.locale)
+    w.field_str("moodle_version", DST_W6_MOODLE_VERSION)
+    w.field_str("motion", s.fixture.motion)
+    w.field_str("profile", DST_W6_PROFILE)
+    w.field_str("record", "header")
+    w.field_str("revision", s.revision)
+    w.field_f64("scale", s.fixture.scale)
+    w.field_str("scenario", DST_W6_SCENARIO)
+    w.field_i64("seed", s.seed)
+    w.field_u64("step_budget", DST_W6_STEP_BUDGET)
+    w.field_str("theme", s.fixture.theme)
+    w.field_u64("viewport_h", s.fixture.viewport_h)
+    w.field_u64("viewport_w", s.fixture.viewport_w)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn content_dst_write_step(
+    s: ContentDstState,
+    meta: ContentDstStepMeta,
+    inp: ContentDstStepInput,
+    inv: ContentDstInvariants,
+    snap: ContentDstSnapshot,
+) -> str {
+    let a11y_name = lms.ui.content.a11y_name_for(meta.control_key)
+    let a11y_role = lms.ui.content.a11y_role_for(meta.control_key)
+    let action_enabled = lms.ui.content.control_enabled(s.scene, meta.control_key)
+    let action_visible = lms.ui.content.control_visible(s.scene, meta.control_key)
+    let key_path = lms.ui.content.control_key_path(meta.control_key)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("a11y_name", a11y_name)
+    w.field_str("a11y_role", a11y_role)
+    w.field_str("action", meta.action)
+    w.field_bool("action_enabled", action_enabled)
+    w.field_bool("action_visible", action_visible)
+    w.field_u64("actor", meta.actor)
+    w.field_u64("delivery_order", s.delivery_order)
+    w.field_str("fault", meta.fault)
+    w.field_str("focus_after", meta.focus_after)
+    w.field_str("focus_before", meta.focus_before)
+    w.field_object("input") { mut iw =>
+        iw.field_str("key", inp.key)
+        iw.field_str("msg", inp.msg)
+        iw.field_str("role", inp.role)
+    }
+    w.field_str("input_kind", meta.input_kind)
+    w.field_object("invariants") { mut ivw =>
+        ivw.field_bool("archived_immutable", inv.archived_immutable)
+        ivw.field_bool("file_links_always_clean", inv.file_links_always_clean)
+        ivw.field_bool("h5p_version_monotonic", inv.h5p_version_monotonic)
+        ivw.field_bool("markup_always_sanitized", inv.markup_always_sanitized)
+        ivw.field_bool("no_stale_overwrite", inv.no_stale_overwrite)
+        ivw.field_bool("role_edit_enforced", inv.role_edit_enforced)
+        ivw.field_bool("xapi_no_duplicates", inv.xapi_no_duplicates)
+    }
+    w.field_str("key_path", key_path)
+    w.field_str("observed", meta.observed)
+    w.field_str("record", "step")
+    w.field_object("state") { mut sw =>
+        sw.field_u64("h5p_packages", snap.h5p_packages)
+        sw.field_u64("items", snap.items)
+        sw.field_bool("preview_open", snap.preview_open)
+        sw.field_str("status", snap.status)
+        sw.field_u64("version", snap.version)
+        sw.field_u64("xapi_count", snap.xapi_count)
+    }
+    w.field_u64("step", s.step)
+    w.field_i64("vtime", s.vtime)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn content_dst_write_summary(
+    s: ContentDstState,
+    state_digest: str,
+    verdict: ContentDstVerdict,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("expected", verdict.expected)
+    w.field_array("faults_hit") { mut fw =>
+        for i in 0u64..s.faults_hit.len() {
+            fw.str(s.faults_hit[i])
+        }
+    }
+    w.field_str("first_divergence", verdict.first_divergence)
+    w.field_str("observed", verdict.observed)
+    w.field_str("record", "summary")
+    w.field_str("replay_cmd", "DST_MODE=w6 DST_SEED=${s.seed} ./scripts/dst")
+    w.field_i64("seed", s.seed)
+    w.field_str("state_digest", state_digest)
+    w.field_str("status", verdict.status)
+    w.field_u64("steps", s.step)
+    w.field_i64("vtime", s.vtime)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn content_dst_finish_step(
+    mut s: ContentDstState,
+    actor: u64,
+    action: str,
+    control_key: str,
+    input_kind: str,
+    inp: ContentDstStepInput,
+    fault: str,
+    focus_before: str,
+    observed: str,
+    flags: ContentStepCheckFlags,
+) -> (bool, ContentDstSnapshot, str, str, str) {
+    let focus_after = content_dst_current_focus_key(s)
+    let (inv, snap, div, exp_m, obs_m) = content_dst_check_invariants(s, control_key, flags)
+    let meta = ContentDstStepMeta {
+        actor,
+        action: action.clone(),
+        control_key: control_key.clone(),
+        input_kind: input_kind.clone(),
+        fault: fault.clone(),
+        focus_before: focus_before.clone(),
+        focus_after,
+        observed: observed.clone(),
+    }
+    s.trace.push(content_dst_write_step(s, meta, inp, inv, snap))
+    if !inv.all_ok() {
+        return (false, snap, div, exp_m, obs_m)
+    }
+    (true, snap, "", "", "ok")
+}
+
+priv fn content_dst_fail_trace(
+    mut s: ContentDstState,
+    snap: ContentDstSnapshot,
+    div: str,
+    exp_m: str,
+    obs_m: str,
+) -> str {
+    let v = ContentDstVerdict {
+        status: "FAIL",
+        first_divergence: div.clone(),
+        expected: exp_m.clone(),
+        observed: obs_m.clone(),
+    }
+    s.trace.push(content_dst_write_summary(s, snap.state_digest, v))
+    s.trace.clone()
+}
+
+priv fn content_dst_has_all_mandatory_faults(hits: [str]) -> (bool, str) {
+    let required = [
+        "h5p_downgrade_blocked",
+        "stale_save_rejected",
+        "unauthorized_edit_denied",
+        "unsafe_file_link_blocked",
+        "xapi_conflict_rejected",
+        "xapi_duplicate_idempotent",
+        "xss_markup_sanitized",
+    ]
+    for i in 0u64..required.len() {
+        let req = required[i]
+        let present = false
+        for j in 0u64..hits.len() {
+            if hits[j] == req {
+                present = true
+            }
+        }
+        if !present {
+            return (false, req.clone())
+        }
+    }
+    (true, "")
+}
+
+priv fn content_dst_upload_clean_published(
+    mut files: lms.files.FileStore,
+    upload_id: str,
+    owner_id: i64,
+    filename: str,
+    bytes: [u8],
+    itemid: i64,
+    now: i64,
+) -> i64 fails { lms.files.FileError } {
+    let draft = files.upload_draft(
+        upload_id,
+        owner_id,
+        "/",
+        filename,
+        bytes,
+        "cc-by",
+        false,
+        now,
+        W6_CTX_COURSE,
+    )?
+    let clean = files.scan_file(draft.id, lms.files.ScanStatus.Clean, now + 1i64)?
+    let pub_f = files.publish_draft(
+        clean.id,
+        lms.files.FileArea {
+            context_id: W6_CTX_COURSE,
+            component: "contentbank",
+            filearea: "public",
+            itemid,
+        },
+        owner_id,
+        true,
+        now + 2i64,
+    )?
+    pub_f.id
+}
+
+priv fn content_dst_init_state(seed: i64, revision: str) -> Result<(ContentDstState, std.rand.Rng), str> {
+    let rng = std.rand.seeded(seed.to_u64())
+    let fixture = content_dst_build_fixture(seed, mut rng)
+
+    let rbac = lms.auth.RbacStore.new()
+    let users = lms.auth.UserStore.new(1i64)
+    let auth_res: Result<(i64, i64, i64, i64, i64), lms.auth.AuthError> = try {
+        let _ = rbac.add_context(W6_CTX_COURSE, .Course, fixture.base_id, .Some(lms.auth.SYSTEM_CONTEXT_ID))?
+        rbac.register_capability(lms.files.CAP_FILES_DOWNLOAD)?
+
+        let _ = rbac.create_role(W6_ROLE_ADMIN, "admin", "Administrator")?
+        let _ = rbac.create_role(W6_ROLE_TEACHER, "teacher", "Teacher")?
+        let _ = rbac.create_role(W6_ROLE_STUDENT, "student", "Student")?
+        let _ = rbac.create_role(W6_ROLE_GUEST, "guest", "Guest")?
+
+        rbac.set_role_permission(W6_ROLE_ADMIN, lms.files.CAP_FILES_DOWNLOAD, .Allow)?
+        rbac.set_role_permission(W6_ROLE_TEACHER, lms.files.CAP_FILES_DOWNLOAD, .Allow)?
+        rbac.set_role_permission(W6_ROLE_STUDENT, lms.files.CAP_FILES_DOWNLOAD, .Allow)?
+
+        let admin_rec = users.create_user(
+            lms.auth.NewUser {
+                username: "w6_admin_${fixture.base_id}",
+                email: "w6_admin_${fixture.base_id}@lms.example",
+                firstname: "Admin",
+                lastname: "Content",
+                password_hash: "placeholder_admin",
+                auth_plugin: "manual",
+            },
+            fixture.init_now,
+        )?
+        let owner_rec = users.create_user(
+            lms.auth.NewUser {
+                username: "w6_owner_${fixture.base_id}",
+                email: "w6_owner_${fixture.base_id}@lms.example",
+                firstname: "Teacher",
+                lastname: "Owner",
+                password_hash: "placeholder_owner",
+                auth_plugin: "manual",
+            },
+            fixture.init_now,
+        )?
+        let other_teacher_rec = users.create_user(
+            lms.auth.NewUser {
+                username: "w6_other_${fixture.base_id}",
+                email: "w6_other_${fixture.base_id}@lms.example",
+                firstname: "Teacher",
+                lastname: "Other",
+                password_hash: "placeholder_other",
+                auth_plugin: "manual",
+            },
+            fixture.init_now,
+        )?
+        let student_rec = users.create_user(
+            lms.auth.NewUser {
+                username: "w6_student_${fixture.base_id}",
+                email: "w6_student_${fixture.base_id}@lms.example",
+                firstname: "Student",
+                lastname: "Learner",
+                password_hash: "placeholder_student",
+                auth_plugin: "manual",
+            },
+            fixture.init_now,
+        )?
+        let outsider_rec = users.create_user(
+            lms.auth.NewUser {
+                username: "w6_outsider_${fixture.base_id}",
+                email: "w6_outsider_${fixture.base_id}@lms.example",
+                firstname: "Guest",
+                lastname: "Outsider",
+                password_hash: "placeholder_outsider",
+                auth_plugin: "manual",
+            },
+            fixture.init_now,
+        )?
+
+        rbac.assign_role(admin_rec.id, W6_ROLE_ADMIN, lms.auth.SYSTEM_CONTEXT_ID)?
+        rbac.assign_role(owner_rec.id, W6_ROLE_TEACHER, W6_CTX_COURSE)?
+        rbac.assign_role(other_teacher_rec.id, W6_ROLE_TEACHER, W6_CTX_COURSE)?
+        rbac.assign_role(student_rec.id, W6_ROLE_STUDENT, W6_CTX_COURSE)?
+        rbac.assign_role(outsider_rec.id, W6_ROLE_GUEST, W6_CTX_COURSE)?
+
+        (admin_rec.id, owner_rec.id, other_teacher_rec.id, student_rec.id, outsider_rec.id)
+    }
+    let (admin_id, owner_id, other_teacher_id, student_id, outsider_id) = match auth_res {
+        .Ok(ids) => ids,
+        .Err(_) => return .Err("auth_init_failed"),
+    }
+
+    let files = lms.files.FileStore.new(1i64)
+    let files_res: Result<(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64), lms.files.FileError> = try {
+        let img_id = content_dst_upload_clean_published(
+            mut files, "w6_img_${fixture.base_id}", owner_id,
+            fixture.clean_img_name, fixture.clean_img_bytes.view_of(), fixture.base_id, fixture.init_now,
+        )?
+        let mp4_id = content_dst_upload_clean_published(
+            mut files, "w6_mp4_${fixture.base_id}", owner_id,
+            fixture.clean_mp4_name, fixture.clean_mp4_bytes.view_of(), fixture.base_id, fixture.init_now + 3i64,
+        )?
+        let pdf_id = content_dst_upload_clean_published(
+            mut files, "w6_pdf_${fixture.base_id}", owner_id,
+            fixture.clean_pdf_name, fixture.clean_pdf_bytes.view_of(), fixture.base_id, fixture.init_now + 6i64,
+        )?
+        let txt_id = content_dst_upload_clean_published(
+            mut files, "w6_txt_${fixture.base_id}", owner_id,
+            fixture.clean_txt_name, fixture.clean_txt_bytes.view_of(), fixture.base_id, fixture.init_now + 9i64,
+        )?
+        let h1_id = content_dst_upload_clean_published(
+            mut files, "w6_h1_${fixture.base_id}", owner_id,
+            fixture.h5p_v1_name, fixture.h5p_v1_bytes.view_of(), fixture.base_id, fixture.init_now + 12i64,
+        )?
+        let h2_id = content_dst_upload_clean_published(
+            mut files, "w6_h2_${fixture.base_id}", owner_id,
+            fixture.h5p_v2_name, fixture.h5p_v2_bytes.view_of(), fixture.base_id, fixture.init_now + 15i64,
+        )?
+        let h3_id = content_dst_upload_clean_published(
+            mut files, "w6_h3_${fixture.base_id}", owner_id,
+            fixture.h5p_v3_name, fixture.h5p_v3_bytes.view_of(), fixture.base_id, fixture.init_now + 18i64,
+        )?
+        let hc_id = content_dst_upload_clean_published(
+            mut files, "w6_hc_${fixture.base_id}", owner_id,
+            fixture.h5p_conflict_name, fixture.h5p_conflict_bytes.view_of(), fixture.base_id, fixture.init_now + 21i64,
+        )?
+        let q_draft = files.upload_draft(
+            "w6_q_${fixture.base_id}", owner_id, "/",
+            fixture.quarantined_name, fixture.quarantined_bytes.view_of(),
+            "cc-by", false, fixture.init_now + 24i64, W6_CTX_COURSE,
+        )?
+        let q_file = files.scan_file(
+            q_draft.id,
+            lms.files.ScanStatus.Quarantined("EICAR-W6"),
+            fixture.init_now + 25i64,
+        )?
+        let u_draft = files.upload_draft(
+            "w6_u_${fixture.base_id}", owner_id, "/",
+            fixture.unscanned_name, fixture.unscanned_bytes.view_of(),
+            "cc-by", false, fixture.init_now + 26i64, W6_CTX_COURSE,
+        )?
+        (img_id, mp4_id, pdf_id, txt_id, h1_id, h2_id, h3_id, hc_id, q_file.id, u_draft.id)
+    }
+    let (
+        clean_img_id, clean_mp4_id, clean_pdf_id, clean_txt_id,
+        h5p_v1_file_id, h5p_v2_file_id, h5p_v3_file_id, h5p_conflict_file_id,
+        quarantined_file_id, unscanned_file_id,
+    ) = match files_res {
+        .Ok(fids) => fids,
+        .Err(_) => return .Err("files_init_failed"),
+    }
+
+    let store = lms.content.ContentStore.new(1i64)
+    let vtime = fixture.init_now + 30i64
+    let ui_state = lms.ui.content.ContentUiState.with_stores(
+        .Teacher,
+        owner_id,
+        W6_CTX_COURSE,
+        move store,
+        move files,
+        vtime,
+    )
+    ui_state.locale = fixture.locale_enum
+    ui_state.motion = fixture.motion_enum
+
+    let scene = ui.Scene.open<lms.ui.content.ContentUiMsg>(256u64, fixture.viewport_wf, fixture.viewport_hf)
+    scene.set_pixel_scale(fixture.scale_f32)
+    lms.ui.content.sync_motion_pref(mut scene, ui_state.motion)
+    let shell = ui.FakeShell {}
+
+    let oracle = ContentDstOracle {
+        admin_id,
+        owner_id,
+        other_teacher_id,
+        student_id,
+        outsider_id,
+        clean_img_id,
+        clean_mp4_id,
+        clean_pdf_id,
+        clean_txt_id,
+        h5p_v1_file_id,
+        h5p_v2_file_id,
+        h5p_v3_file_id,
+        h5p_conflict_file_id,
+        quarantined_file_id,
+        unscanned_file_id,
+        expected_item_count: 0u64,
+        expected_h5p_count: 0u64,
+        expected_xapi_count: 0u64,
+        expected_versions: Map.new(),
+        h5p_high_water: Map.new(),
+        archived_snapshots: [],
+        xapi_snapshots: Map.new(),
+    }
+
+    let s = ContentDstState {
+        seed,
+        revision: revision.clone(),
+        fixture,
+        ui: move ui_state,
+        rbac: move rbac,
+        users: move users,
+        scene: move scene,
+        shell: move shell,
+        oracle,
+        vtime,
+        step: 0u64,
+        delivery_order: 0u64,
+        faults_hit: [],
+        trace: "",
+    }
+    content_dst_step_scene(mut s)
+    .Ok((move s, move rng))
+}
+
+priv fn simulate_content_inner(seed: i64, revision: str) -> str {
+    let init_res = content_dst_init_state(seed, revision)
+    let (s, rng) = match init_res {
+        .Ok(pair) => pair,
+        .Err(msg) => return "FAIL init content DST state seed=$seed err=$msg\n",
+    }
+
+    s.trace.push(content_dst_write_header(s))
+
+    let last_snap = ContentDstSnapshot {
+        h5p_packages: 0u64,
+        items: 0u64,
+        preview_open: false,
+        status: "Draft",
+        version: 0u64,
+        xapi_count: 0u64,
+        state_digest: "",
+    }
+    let no_mods = ui.Mods {}
+    let shift_mods = ui.Mods { shift: true }
+
+    // -------------------------------------------------------------------------
+    // Step 1: Empty Guest ContentUiState.new + motion pref Reduced/Instant +
+    //         create primary ContentItem with XSS vectors -> xss_markup_sanitized
+    // -------------------------------------------------------------------------
+    content_dst_advance(mut s, 2i64)
+    let fb1 = content_dst_current_focus_key(s)
+    let fl1 = content_checks_all_true()
+
+    // Exercise ContentUiState.new, sync_motion_pref (.Reduced / .Instant), and redraw stability (d2 == d1).
+    let guest_ui = lms.ui.content.ContentUiState.new(.Guest, 0i64, s.vtime)
+    let guest_scene = ui.Scene.open<lms.ui.content.ContentUiMsg>(128u64, s.fixture.viewport_wf, s.fixture.viewport_hf)
+    lms.ui.content.sync_motion_pref(mut guest_scene, .Reduced)
+    let guest_shell = ui.FakeShell {}
+    let _ = guest_scene.step_with(guest_ui, mut guest_shell, ui.OutlineText {}, lms.ui.content.draw)
+    let g_a11y_1 = guest_scene.a11y_count()
+    lms.ui.content.sync_motion_pref(mut guest_scene, .Instant)
+    let _ = guest_scene.step_with(guest_ui, mut guest_shell, ui.OutlineText {}, lms.ui.content.draw)
+    let g_a11y_2 = guest_scene.a11y_count()
+    if g_a11y_1 == 0u64 || g_a11y_1 != g_a11y_2 ||
+        lms.ui.content.control_visible(guest_scene, lms.ui.content.KEY_EDIT_SAVE) {
+        fl1.role_ok = false
+    }
+
+    // Create primary ContentItem containing aggressive XSS payloads + valid @@PLUGINFILE@@ image + multilang/math/url.
+    let raw_xss_1 = "<p>Unit ${s.fixture.base_id} <script>alert(1)</script><iframe src=\"https://evil.invalid\"></iframe><img src=\"@@PLUGINFILE@@/${s.fixture.clean_img_name}\" alt=\"diagram\" onerror=\"alert(2)\"><a href=\"&#106;avascript:alert(3)\">badlink</a> <a href=\"https://example.org/demo_${s.fixture.base_id}.mp4\">Video</a> {mlang en}English{mlang}{mlang ru}Russian{mlang}{mlang ar}Arabic{mlang} $$$$a^2+b^2=c^2$$$$</p>"
+    let linked1: Vec<i64> = [s.oracle.clean_img_id]
+    let c1_res: Result<lms.content.ContentItem, lms.content.ContentError> = try {
+        s.ui.store.create_item(
+            W6_CTX_COURSE,
+            s.oracle.owner_id,
+            s.oracle.owner_id,
+            .Teacher,
+            "Lesson ${s.fixture.base_id}",
+            raw_xss_1,
+            linked1.view_of(),
+            s.ui.files,
+            s.vtime,
+        )?
+    }
+    let item1_id: i64 = match c1_res {
+        .Ok(it) => {
+            s.oracle.expected_item_count += 1u64
+            s.oracle.expected_versions.insert(it.id, it.version)
+            if content_dst_markup_has_xss(it.body_sanitized) ||
+                !it.body_sanitized.contains("@@PLUGINFILE@@/${s.fixture.clean_img_name}") {
+                fl1.markup_ok = false
+            }
+            it.id
+        }
+        .Err(_) => {
+            fl1.markup_ok = false
+            0i64
+        }
+    }
+    if item1_id > 0i64 {
+        s.ui.select_item(.Some(item1_id))
+        s.scene.invalidate()
+        content_dst_step_scene(mut s)
+    }
+    content_dst_record_fault(mut s, "xss_markup_sanitized")
+    let inp1 = content_dst_step_input(lms.ui.content.KEY_ROOT, "CreateItemXssSanitized", lms.ui_model.role_name(s.ui.role))
+    let (ok1, snap1, div1, exp1, obs1) = content_dst_finish_step(
+        mut s, 1u64, "create_item_xss_sanitized", lms.ui.content.KEY_ROOT, "api",
+        inp1, "xss_markup_sanitized", fb1, "xss_stripped_pluginfile_clean", fl1,
+    )
+    last_snap = snap1
+    if !ok1 {
+        return content_dst_fail_trace(mut s, last_snap, div1, exp1, obs1)
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 2: Filter pipeline (sanitize_markup -> apply_filters) + wf_w6_filter_toggle
+    //         + resolve_media ACL, Clean scan, and MIME checks
+    // -------------------------------------------------------------------------
+    content_dst_advance(mut s, 2i64)
+    let fb2 = content_dst_current_focus_key(s)
+    let fl2 = content_checks_all_true()
+
+    let html_with_filters = s.ui.last_rendered_html.clone()
+    if !html_with_filters.contains("[math]") || !html_with_filters.contains("[media:video]") {
+        fl2.markup_ok = false
+    }
+    if !content_dst_click_control(mut s, lms.ui.content.KEY_FILTER_TOGGLE) {
+        fl2.role_ok = false
+    }
+    if s.ui.filters_enabled || s.ui.last_rendered_html.contains("[math]") {
+        fl2.markup_ok = false
+    }
+    // Re-enable filters via click and confirm apply_filters parity.
+    if !content_dst_click_control(mut s, lms.ui.content.KEY_FILTER_TOGGLE) {
+        fl2.role_ok = false
+    }
+    if s.ui.store.get_item(item1_id) is .Some(it1) {
+        let direct_filtered = lms.content.apply_filters(
+            it1.body_sanitized,
+            s.ui.active_filters.view_of(),
+            s.ui.locale,
+        )
+        if direct_filtered != s.ui.last_rendered_html {
+            fl2.markup_ok = false
+        }
+    } else {
+        fl2.markup_ok = false
+    }
+
+    // Exercise resolve_media: Clean video/pdf/image allowed for authorized actors, denied for outsider/guest,
+    // blocked for quarantined/unscanned, rejected for unsupported MIME (.txt).
+    let rm_mp4: Result<lms.content.MediaDescriptor, lms.content.ContentError> = try {
+        lms.content.resolve_media(s.oracle.clean_mp4_id, s.ui.files, s.rbac, s.users, s.oracle.student_id, false)?
+    }
+    let rm_pdf: Result<lms.content.MediaDescriptor, lms.content.ContentError> = try {
+        lms.content.resolve_media(s.oracle.clean_pdf_id, s.ui.files, s.rbac, s.users, s.oracle.admin_id, true)?
+    }
+    let rm_txt: Result<lms.content.MediaDescriptor, lms.content.ContentError> = try {
+        lms.content.resolve_media(s.oracle.clean_txt_id, s.ui.files, s.rbac, s.users, s.oracle.owner_id, false)?
+    }
+    let rm_out: Result<lms.content.MediaDescriptor, lms.content.ContentError> = try {
+        lms.content.resolve_media(s.oracle.clean_mp4_id, s.ui.files, s.rbac, s.users, s.oracle.outsider_id, false)?
+    }
+    let rm_q: Result<lms.content.MediaDescriptor, lms.content.ContentError> = try {
+        lms.content.resolve_media(s.oracle.quarantined_file_id, s.ui.files, s.rbac, s.users, s.oracle.admin_id, true)?
+    }
+    let rm_u: Result<lms.content.MediaDescriptor, lms.content.ContentError> = try {
+        lms.content.resolve_media(s.oracle.unscanned_file_id, s.ui.files, s.rbac, s.users, s.oracle.admin_id, true)?
+    }
+    match rm_mp4 {
+        .Ok(d) => {
+            if d.media_kind != "video" || d.file_id != s.oracle.clean_mp4_id {
+                fl2.links_ok = false
+            }
+        }
+        .Err(_) => {
+            fl2.links_ok = false
+        }
+    }
+    match rm_pdf {
+        .Ok(d) => {
+            if d.media_kind != "pdf" {
+                fl2.links_ok = false
+            }
+        }
+        .Err(_) => {
+            fl2.links_ok = false
+        }
+    }
+    if rm_txt != .Err(lms.content.ContentError.UnsupportedMediaType) ||
+        rm_out != .Err(lms.content.ContentError.AccessDenied) ||
+        rm_q != .Err(lms.content.ContentError.BrokenOrUnsafeFileLink) ||
+        rm_u != .Err(lms.content.ContentError.BrokenOrUnsafeFileLink) {
+        fl2.links_ok = false
+    }
+
+    let inp2 = content_dst_step_input(lms.ui.content.KEY_FILTER_TOGGLE, "FilterToggleAndResolveMedia", lms.ui_model.role_name(s.ui.role))
+    let (ok2, snap2, div2, exp2, obs2) = content_dst_finish_step(
+        mut s, 1u64, "filter_pipeline_and_resolve_media", lms.ui.content.KEY_FILTER_TOGGLE, "pointer",
+        inp2, "none", fb2, "filters_and_media_acl_verified", fl2,
+    )
+    last_snap = snap2
+    if !ok2 {
+        return content_dst_fail_trace(mut s, last_snap, div2, exp2, obs2)
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 3: Unauthorized edit denied (Non-Owner Teacher, Student, Guest) -> unauthorized_edit_denied
+    // -------------------------------------------------------------------------
+    content_dst_advance(mut s, 2i64)
+    let fb3 = content_dst_current_focus_key(s)
+    let fl3 = content_checks_all_true()
+
+    // Switch UI actor to Non-Owner Teacher and attempt EditSave via on() + domain save_item/publish_item.
+    s.ui.set_actor(.Teacher, s.oracle.other_teacher_id)
+    s.scene.invalidate()
+    content_dst_step_scene(mut s)
+    let prev_denied = s.ui.role_denied_count
+    s.ui.set_pending_edit(1u64, "<p>Hijack by other teacher</p>", linked1.view_of())
+    content_dst_dispatch_on(mut s, .EditSave)
+    if s.ui.last_error != "access_denied" || s.ui.role_denied_count != prev_denied + 1u64 {
+        fl3.role_ok = false
+    }
+
+    // Domain ACL probes for Non-Owner Teacher, Student, Guest.
+    let d_other: Result<lms.content.ContentItem, lms.content.ContentError> = try {
+        s.ui.store.save_item(item1_id, 1u64, "<p>Other</p>", linked1.view_of(), s.oracle.other_teacher_id, .Teacher, s.ui.files, s.vtime)?
+    }
+    let d_stud: Result<lms.content.ContentItem, lms.content.ContentError> = try {
+        s.ui.store.save_item(item1_id, 1u64, "<p>Stud</p>", linked1.view_of(), s.oracle.student_id, .Student, s.ui.files, s.vtime)?
+    }
+    let d_guest: Result<lms.content.ContentItem, lms.content.ContentError> = try {
+        s.ui.store.save_item(item1_id, 1u64, "<p>Guest</p>", linked1.view_of(), 0i64, .Guest, s.ui.files, s.vtime)?
+    }
+    if d_other != .Err(lms.content.ContentError.AccessDenied) ||
+        d_stud != .Err(lms.content.ContentError.AccessDenied) ||
+        d_guest != .Err(lms.content.ContentError.AccessDenied) {
+        fl3.role_ok = false
+    }
+
+    // Switch to Student in Draft and verify UI exposes 0 actions, then restore Owner Teacher.
+    s.ui.set_actor(.Student, s.oracle.student_id)
+    s.scene.invalidate()
+    content_dst_step_scene(mut s)
+    if lms.ui.content.control_visible(s.scene, lms.ui.content.KEY_EDIT_SAVE) ||
+        lms.ui.content.control_visible(s.scene, lms.ui.content.KEY_PUBLISH) {
+        fl3.role_ok = false
+    }
+    s.ui.set_actor(.Teacher, s.oracle.owner_id)
+    s.scene.invalidate()
+    content_dst_step_scene(mut s)
+
+    content_dst_record_fault(mut s, "unauthorized_edit_denied")
+    let inp3 = content_dst_step_input(lms.ui.content.KEY_EDIT_SAVE, "UnauthorizedEditDenied", lms.ui_model.role_name(s.ui.role))
+    let (ok3, snap3, div3, exp3, obs3) = content_dst_finish_step(
+        mut s, 2u64, "unauthorized_edit_denied", lms.ui.content.KEY_EDIT_SAVE, "api",
+        inp3, "unauthorized_edit_denied", fb3, "non_owner_student_guest_denied", fl3,
+    )
+    last_snap = snap3
+    if !ok3 {
+        return content_dst_fail_trace(mut s, last_snap, div3, exp3, obs3)
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 4: Unsafe file link blocked (quarantined, unscanned, traversal) -> unsafe_file_link_blocked
+    // -------------------------------------------------------------------------
+    content_dst_advance(mut s, 2i64)
+    let fb4 = content_dst_current_focus_key(s)
+    let fl4 = content_checks_all_true()
+
+    let bad_q_links: Vec<i64> = [s.oracle.quarantined_file_id]
+    let prev_ulb = s.ui.unsafe_link_blocked_count
+    s.ui.set_pending_edit(1u64, "<p>Attach malware</p>", bad_q_links.view_of())
+    if !content_dst_click_control(mut s, lms.ui.content.KEY_EDIT_SAVE) {
+        fl4.role_ok = false
+    }
+    if s.ui.last_error != "broken_or_unsafe_file_link" || s.ui.unsafe_link_blocked_count != prev_ulb + 1u64 {
+        fl4.links_ok = false
+    }
+
+    let bad_u_links: Vec<i64> = [s.oracle.unscanned_file_id]
+    s.ui.set_pending_edit(1u64, "<p>Attach unscanned</p>", bad_u_links.view_of())
+    if !content_dst_click_control(mut s, lms.ui.content.KEY_EDIT_SAVE) {
+        fl4.role_ok = false
+    }
+    if s.ui.last_error != "broken_or_unsafe_file_link" || s.ui.unsafe_link_blocked_count != prev_ulb + 2u64 {
+        fl4.links_ok = false
+    }
+
+    s.ui.set_pending_edit(1u64, "<p><img src=\"@@PLUGINFILE@@/../secret.png\" alt=\"x\"></p>", linked1.view_of())
+    if !content_dst_click_control(mut s, lms.ui.content.KEY_EDIT_SAVE) {
+        fl4.role_ok = false
+    }
+    if s.ui.last_error != "broken_or_unsafe_file_link" || s.ui.unsafe_link_blocked_count != prev_ulb + 3u64 {
+        fl4.links_ok = false
+    }
+
+    content_dst_record_fault(mut s, "unsafe_file_link_blocked")
+    let inp4 = content_dst_step_input(lms.ui.content.KEY_EDIT_SAVE, "UnsafeFileLinkBlocked", lms.ui_model.role_name(s.ui.role))
+    let (ok4, snap4, div4, exp4, obs4) = content_dst_finish_step(
+        mut s, 1u64, "unsafe_file_link_blocked", lms.ui.content.KEY_EDIT_SAVE, "pointer",
+        inp4, "unsafe_file_link_blocked", fb4, "quarantined_unscanned_traversal_blocked", fl4,
+    )
+    last_snap = snap4
+    if !ok4 {
+        return content_dst_fail_trace(mut s, last_snap, div4, exp4, obs4)
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 5: Keyboard edit save (v1 -> v2) + Stale save rejected -> stale_save_rejected
+    // -------------------------------------------------------------------------
+    content_dst_advance(mut s, 2i64)
+    let fb5 = content_dst_current_focus_key(s)
+    let fl5 = content_checks_all_true()
+
+    let body_v2_raw = "<p>Revised v2 <svg onload=\"alert(9)\"></svg><img src=\"@@PLUGINFILE@@/${s.fixture.clean_img_name}\" alt=\"v2\"> {mlang en}V2 EN{mlang}{mlang ru}V2 RU{mlang}{mlang ar}V2 AR{mlang}</p>"
+    s.ui.set_pending_edit(1u64, body_v2_raw, linked1.view_of())
+    s.scene.input_with(
+        mut s.ui,
+        .Focus { id: lms.ui.content.control_id(lms.ui.content.KEY_EDIT_SAVE) },
+        lms.ui.content.draw,
+        lms.ui.content.on,
+    )
+    content_dst_step_scene(mut s)
+    content_dst_press_key(mut s, .Enter, no_mods)
+    if s.ui.item_version != 2u64 || !s.ui.last_error.is_empty() {
+        fl5.stale_ok = false
+    } else {
+        s.oracle.expected_versions.insert(item1_id, 2u64)
+    }
+
+    // Attempt stale save with outdated expected_version 1u64 -> must be rejected with StaleVersion.
+    let prev_stale = s.ui.stale_save_count
+    s.ui.set_pending_edit(1u64, "<p>Stale overwrite must fail</p>", linked1.view_of())
+    if !content_dst_click_control(mut s, lms.ui.content.KEY_EDIT_SAVE) {
+        fl5.role_ok = false
+    }
+    if s.ui.last_error != "stale_version" || s.ui.stale_save_count != prev_stale + 1u64 || s.ui.item_version != 2u64 {
+        fl5.stale_ok = false
+    }
+
+    content_dst_record_fault(mut s, "stale_save_rejected")
+    let inp5 = content_dst_step_input(lms.ui.content.KEY_EDIT_SAVE, "SaveAndStaleReject", lms.ui_model.role_name(s.ui.role))
+    let (ok5, snap5, div5, exp5, obs5) = content_dst_finish_step(
+        mut s, 1u64, "edit_save_and_stale_rejected", lms.ui.content.KEY_EDIT_SAVE, "keyboard",
+        inp5, "stale_save_rejected", fb5, "v2_saved_and_stale_v1_rejected", fl5,
+    )
+    last_snap = snap5
+    if !ok5 {
+        return content_dst_fail_trace(mut s, last_snap, div5, exp5, obs5)
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 6: H5P register/upgrade/idempotent/conflict/downgrade + Draft preview_open + wf_w6_h5p_play
+    //         -> h5p_downgrade_blocked
+    // -------------------------------------------------------------------------
+    content_dst_advance(mut s, 2i64)
+    let fb6 = content_dst_current_focus_key(s)
+    let fl6 = content_checks_all_true()
+
+    let v120 = lms.content.H5pVersion { major: 1u32, minor: 2u32, patch: 0u32 }
+    let v130 = lms.content.H5pVersion { major: 1u32, minor: 3u32, patch: 0u32 }
+    let reg_res: Result<lms.content.H5pPackage, lms.content.ContentError> = try {
+        s.ui.store.register_h5p(
+            item1_id,
+            "H5P.InteractiveVideo",
+            v120,
+            s.oracle.h5p_v1_file_id,
+            s.oracle.owner_id,
+            .Teacher,
+            s.ui.files,
+            s.vtime,
+        )?
+    }
+    let h5p1_id: i64 = match reg_res {
+        .Ok(pkg) => {
+            s.oracle.expected_h5p_count += 1u64
+            s.oracle.h5p_high_water.insert(pkg.id, pkg.version())
+            pkg.id
+        }
+        .Err(_) => {
+            fl6.h5p_ok = false
+            0i64
+        }
+    }
+    if h5p1_id > 0i64 {
+        // Upgrade 1.2.0 -> 1.3.0
+        let upg_res: Result<lms.content.H5pPackage, lms.content.ContentError> = try {
+            s.ui.store.upgrade_h5p(
+                h5p1_id,
+                v130,
+                s.oracle.h5p_v2_file_id,
+                s.oracle.owner_id,
+                .Teacher,
+                s.ui.files,
+                s.vtime,
+            )?
+        }
+        match upg_res {
+            .Ok(up) => {
+                if up.version() != v130 {
+                    fl6.h5p_ok = false
+                }
+                s.oracle.h5p_high_water.insert(up.id, up.version())
+            }
+            .Err(_) => {
+                fl6.h5p_ok = false
+            }
+        }
+
+        // Same version + same contenthash -> idempotent no-op
+        let idem_res: Result<lms.content.H5pPackage, lms.content.ContentError> = try {
+            s.ui.store.upgrade_h5p(
+                h5p1_id,
+                v130,
+                s.oracle.h5p_v2_file_id,
+                s.oracle.owner_id,
+                .Teacher,
+                s.ui.files,
+                s.vtime,
+            )?
+        }
+        if !idem_res.is_ok() {
+            fl6.h5p_ok = false
+        }
+
+        // Same version + different contenthash -> H5pVersionConflict
+        let conf_res: Result<lms.content.H5pPackage, lms.content.ContentError> = try {
+            s.ui.store.upgrade_h5p(
+                h5p1_id,
+                v130,
+                s.oracle.h5p_conflict_file_id,
+                s.oracle.owner_id,
+                .Teacher,
+                s.ui.files,
+                s.vtime,
+            )?
+        }
+        if conf_res != .Err(lms.content.ContentError.H5pVersionConflict) {
+            fl6.h5p_ok = false
+        }
+
+        // Downgrade 1.3.0 -> 1.2.0 via upgrade_h5p and register_h5p -> H5pDowngradeBlocked
+        let down_u: Result<lms.content.H5pPackage, lms.content.ContentError> = try {
+            s.ui.store.upgrade_h5p(
+                h5p1_id,
+                v120,
+                s.oracle.h5p_v1_file_id,
+                s.oracle.owner_id,
+                .Teacher,
+                s.ui.files,
+                s.vtime,
+            )?
+        }
+        let down_r: Result<lms.content.H5pPackage, lms.content.ContentError> = try {
+            s.ui.store.register_h5p(
+                item1_id,
+                "H5P.InteractiveVideo",
+                v120,
+                s.oracle.h5p_v1_file_id,
+                s.oracle.owner_id,
+                .Teacher,
+                s.ui.files,
+                s.vtime,
+            )?
+        }
+        if down_u != .Err(lms.content.ContentError.H5pDowngradeBlocked) ||
+            down_r != .Err(lms.content.ContentError.H5pDowngradeBlocked) {
+            fl6.h5p_ok = false
+        }
+
+        // Student cannot register/upgrade H5P; quarantined file rejected.
+        let stud_h5p: Result<lms.content.H5pPackage, lms.content.ContentError> = try {
+            s.ui.store.upgrade_h5p(
+                h5p1_id,
+                lms.content.H5pVersion { major: 2u32, minor: 0u32, patch: 0u32 },
+                s.oracle.h5p_v3_file_id,
+                s.oracle.student_id,
+                .Student,
+                s.ui.files,
+                s.vtime,
+            )?
+        }
+        let q_h5p: Result<lms.content.H5pPackage, lms.content.ContentError> = try {
+            s.ui.store.upgrade_h5p(
+                h5p1_id,
+                lms.content.H5pVersion { major: 2u32, minor: 0u32, patch: 0u32 },
+                s.oracle.quarantined_file_id,
+                s.oracle.owner_id,
+                .Teacher,
+                s.ui.files,
+                s.vtime,
+            )?
+        }
+        if stud_h5p != .Err(lms.content.ContentError.AccessDenied) ||
+            q_h5p != .Err(lms.content.ContentError.BrokenOrUnsafeFileLink) {
+            fl6.h5p_ok = false
+        }
+        if s.ui.store.list_h5p_for_item(item1_id).len() != 1u64 {
+            fl6.h5p_ok = false
+        }
+    }
+
+    // Toggle Draft preview_open -> wf_w6_edit_save hides, wf_w6_h5p_play becomes visible and playable.
+    s.scene.invalidate()
+    content_dst_step_scene(mut s)
+    if !content_dst_click_control(mut s, lms.ui.content.KEY_PREVIEW_TOGGLE) {
+        fl6.role_ok = false
+    }
+    if !s.ui.preview_open ||
+        lms.ui.content.control_visible(s.scene, lms.ui.content.KEY_EDIT_SAVE) ||
+        !lms.ui.content.control_visible(s.scene, lms.ui.content.KEY_H5P_PLAY) {
+        fl6.role_ok = false
+    }
+    if !content_dst_click_control(mut s, lms.ui.content.KEY_H5P_PLAY) {
+        fl6.role_ok = false
+    }
+    if s.ui.last_h5p_played_id != .Some(h5p1_id) || s.ui.h5p_play_count != 1u64 {
+        fl6.h5p_ok = false
+    }
+
+    content_dst_record_fault(mut s, "h5p_downgrade_blocked")
+    let inp6 = content_dst_step_input(lms.ui.content.KEY_H5P_PLAY, "H5pUpgradeDowngradeBlocked", lms.ui_model.role_name(s.ui.role))
+    let (ok6, snap6, div6, exp6, obs6) = content_dst_finish_step(
+        mut s, 1u64, "h5p_monotonic_and_draft_preview_play", lms.ui.content.KEY_H5P_PLAY, "pointer",
+        inp6, "h5p_downgrade_blocked", fb6, "h5p_1_3_0_downgrade_blocked_and_played", fl6,
+    )
+    last_snap = snap6
+    if !ok6 {
+        return content_dst_fail_trace(mut s, last_snap, div6, exp6, obs6)
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 7: Publish Draft -> Published via .Activate + Guest/Student Published gate check
+    // -------------------------------------------------------------------------
+    content_dst_advance(mut s, 2i64)
+    let fb7 = content_dst_current_focus_key(s)
+    let fl7 = content_checks_all_true()
+
+    // xAPI before Published must fail with InvalidState.
+    let pre_pub_xapi: Result<lms.content.XapiStatement, lms.content.ContentError> = try {
+        s.ui.store.record_xapi_statement(
+            "prepub_${s.fixture.base_id}",
+            s.oracle.student_id,
+            .Student,
+            "http://adlnet.gov/expapi/verbs/attempted",
+            item1_id,
+            .Some(10i64),
+            s.vtime,
+        )?
+    }
+    if pre_pub_xapi != .Err(lms.content.ContentError.InvalidState) {
+        fl7.xapi_ok = false
+    }
+
+    content_dst_activate_control(mut s, lms.ui.content.KEY_PUBLISH)
+    if s.ui.status != .Published || s.ui.publish_count != 1u64 {
+        fl7.role_ok = false
+    }
+
+    // Check Guest in Published: only wf_w6_h5p_play visible; XapiEmit denied.
+    s.ui.set_actor(.Guest, 0i64)
+    s.scene.invalidate()
+    content_dst_step_scene(mut s)
+    if !lms.ui.content.control_visible(s.scene, lms.ui.content.KEY_H5P_PLAY) ||
+        lms.ui.content.control_visible(s.scene, lms.ui.content.KEY_XAPI_EMIT) {
+        fl7.role_ok = false
+    }
+    content_dst_dispatch_on(mut s, .XapiEmit)
+    if s.ui.last_error != "access_denied" {
+        fl7.role_ok = false
+    }
+
+    // Switch to Student in Published for xAPI steps.
+    s.ui.set_actor(.Student, s.oracle.student_id)
+    s.scene.invalidate()
+    content_dst_step_scene(mut s)
+
+    let inp7 = content_dst_step_input(lms.ui.content.KEY_H5P_PLAY, "PublishAndGuestGate", lms.ui_model.role_name(s.ui.role))
+    let (ok7, snap7, div7, exp7, obs7) = content_dst_finish_step(
+        mut s, 1u64, "publish_item_and_role_gates", lms.ui.content.KEY_H5P_PLAY, "activate",
+        inp7, "none", fb7, "published_guest_xapi_denied_student_ready", fl7,
+    )
+    last_snap = snap7
+    if !ok7 {
+        return content_dst_fail_trace(mut s, last_snap, div7, exp7, obs7)
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 8: xAPI emit + exact duplicate idempotent -> xapi_duplicate_idempotent
+    // -------------------------------------------------------------------------
+    content_dst_advance(mut s, 2i64)
+    let fb8 = content_dst_current_focus_key(s)
+    let fl8 = content_checks_all_true()
+
+    let stmt1_id = "xapi_w6_${s.fixture.base_id}_1"
+    let verb_done = "http://adlnet.gov/expapi/verbs/completed"
+    s.ui.set_pending_xapi(stmt1_id, verb_done, .Some(95i64))
+    if !content_dst_click_control(mut s, lms.ui.content.KEY_XAPI_EMIT) {
+        fl8.role_ok = false
+    }
+    if s.ui.store.xapi_count() != 1u64 || s.ui.last_xapi_statement_id != stmt1_id {
+        fl8.xapi_ok = false
+    } else {
+        s.oracle.expected_xapi_count = 1u64
+        if s.ui.store.get_xapi_statement(stmt1_id) is .Some(st1) {
+            s.oracle.xapi_snapshots.insert(stmt1_id.clone(), st1)
+        }
+    }
+
+    // Replay identical xAPI statement -> idempotent no-op, count remains 1.
+    if !content_dst_click_control(mut s, lms.ui.content.KEY_XAPI_EMIT) {
+        fl8.role_ok = false
+    }
+    if s.ui.store.xapi_count() != 1u64 || !s.ui.last_error.is_empty() {
+        fl8.xapi_ok = false
+    }
+
+    content_dst_record_fault(mut s, "xapi_duplicate_idempotent")
+    let inp8 = content_dst_step_input(lms.ui.content.KEY_XAPI_EMIT, "XapiDuplicateIdempotent", lms.ui_model.role_name(s.ui.role))
+    let (ok8, snap8, div8, exp8, obs8) = content_dst_finish_step(
+        mut s, 3u64, "xapi_emit_and_duplicate_idempotent", lms.ui.content.KEY_XAPI_EMIT, "pointer",
+        inp8, "xapi_duplicate_idempotent", fb8, "duplicate_statement_idempotent", fl8,
+    )
+    last_snap = snap8
+    if !ok8 {
+        return content_dst_fail_trace(mut s, last_snap, div8, exp8, obs8)
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 9: xAPI payload conflict & version_snapshot mismatch -> xapi_conflict_rejected
+    // -------------------------------------------------------------------------
+    content_dst_advance(mut s, 2i64)
+    let fb9 = content_dst_current_focus_key(s)
+    let fl9 = content_checks_all_true()
+
+    // Same statement_id, different score -> XapiConflict!
+    let prev_xcf = s.ui.xapi_conflict_count
+    s.ui.set_pending_xapi(stmt1_id, verb_done, .Some(42i64))
+    if !content_dst_click_control(mut s, lms.ui.content.KEY_XAPI_EMIT) {
+        fl9.role_ok = false
+    }
+    if s.ui.last_error != "xapi_conflict" || s.ui.xapi_conflict_count != prev_xcf + 1u64 {
+        fl9.xapi_ok = false
+    }
+
+    // Owner updates Published item v2 -> v3, then Student replays stmt1_id with original score 95 ->
+    // version_snapshot mismatch (3 != 2) -> XapiConflict!
+    s.ui.set_actor(.Teacher, s.oracle.owner_id)
+    s.scene.invalidate()
+    content_dst_step_scene(mut s)
+    if s.ui.preview_open {
+        if !content_dst_click_control(mut s, lms.ui.content.KEY_PREVIEW_TOGGLE) {
+            fl9.role_ok = false
+        }
+    }
+    s.ui.set_pending_edit(2u64, "<p>Published v3 <img src=\"@@PLUGINFILE@@/${s.fixture.clean_img_name}\" alt=\"v3\"></p>", linked1.view_of())
+    if !content_dst_click_control(mut s, lms.ui.content.KEY_EDIT_SAVE) {
+        fl9.role_ok = false
+    }
+    if s.ui.item_version != 3u64 {
+        fl9.stale_ok = false
+    } else {
+        s.oracle.expected_versions.insert(item1_id, 3u64)
+    }
+
+    s.ui.set_actor(.Student, s.oracle.student_id)
+    s.scene.invalidate()
+    content_dst_step_scene(mut s)
+    s.ui.set_pending_xapi(stmt1_id, verb_done, .Some(95i64))
+    if !content_dst_click_control(mut s, lms.ui.content.KEY_XAPI_EMIT) {
+        fl9.role_ok = false
+    }
+    if s.ui.last_error != "xapi_conflict" || s.ui.xapi_conflict_count != prev_xcf + 2u64 {
+        fl9.xapi_ok = false
+    }
+
+    content_dst_record_fault(mut s, "xapi_conflict_rejected")
+    let inp9 = content_dst_step_input(lms.ui.content.KEY_XAPI_EMIT, "XapiConflictRejected", lms.ui_model.role_name(s.ui.role))
+    let (ok9, snap9, div9, exp9, obs9) = content_dst_finish_step(
+        mut s, 3u64, "xapi_conflict_score_and_version_rejected", lms.ui.content.KEY_XAPI_EMIT, "pointer",
+        inp9, "xapi_conflict_rejected", fb9, "xapi_conflict_preserved_original", fl9,
+    )
+    last_snap = snap9
+    if !ok9 {
+        return content_dst_fail_trace(mut s, last_snap, div9, exp9, obs9)
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 10: Archive Published -> Archived + Admin read-only preview_open +
+    //          Archived immutability across domain & UI
+    // -------------------------------------------------------------------------
+    content_dst_advance(mut s, 2i64)
+    let fb10 = content_dst_current_focus_key(s)
+    let fl10 = content_checks_all_true()
+
+    s.ui.set_actor(.Admin, s.oracle.admin_id)
+    s.scene.invalidate()
+    content_dst_step_scene(mut s)
+    if !content_dst_click_control(mut s, lms.ui.content.KEY_ARCHIVE) {
+        fl10.role_ok = false
+    }
+    if s.ui.status != .Archived || s.ui.archive_count != 1u64 {
+        fl10.archived_ok = false
+    }
+    if s.ui.store.get_item(item1_id) is .Some(arch_item) {
+        s.oracle.archived_snapshots.push(ArchivedItemSnapshot {
+            item_id: arch_item.id,
+            version: arch_item.version,
+            body_sanitized: arch_item.body_sanitized.clone(),
+            linked_file_ids: arch_item.linked_file_ids.clone(),
+            timemodified: arch_item.timemodified,
+        })
+    } else {
+        fl10.archived_ok = false
+    }
+
+    // Admin read-only preview toggle on Archived: preview_open toggles while Archived remains immutable.
+    if !content_dst_click_control(mut s, lms.ui.content.KEY_PREVIEW_TOGGLE) {
+        fl10.archived_ok = false
+    }
+    if !s.ui.preview_open || s.ui.status != .Archived {
+        fl10.archived_ok = false
+    }
+
+    // Domain immutability probes on Archived item even as Admin.
+    let a_save: Result<lms.content.ContentItem, lms.content.ContentError> = try {
+        s.ui.store.save_item(item1_id, 3u64, "<p>Mutate archived</p>", linked1.view_of(), s.oracle.admin_id, .Admin, s.ui.files, s.vtime)?
+    }
+    let a_pub: Result<lms.content.ContentItem, lms.content.ContentError> = try {
+        s.ui.store.publish_item(item1_id, s.oracle.admin_id, .Admin, s.ui.files, s.vtime)?
+    }
+    let a_arch: Result<lms.content.ContentItem, lms.content.ContentError> = try {
+        s.ui.store.archive_item(item1_id, s.oracle.admin_id, .Admin, s.vtime)?
+    }
+    let a_h5p: Result<lms.content.H5pPackage, lms.content.ContentError> = try {
+        s.ui.store.upgrade_h5p(
+            h5p1_id,
+            lms.content.H5pVersion { major: 2u32, minor: 0u32, patch: 0u32 },
+            s.oracle.h5p_v3_file_id,
+            s.oracle.admin_id,
+            .Admin,
+            s.ui.files,
+            s.vtime,
+        )?
+    }
+    let a_xapi: Result<lms.content.XapiStatement, lms.content.ContentError> = try {
+        s.ui.store.record_xapi_statement(
+            "xapi_arch_${s.fixture.base_id}",
+            s.oracle.student_id,
+            .Student,
+            verb_done,
+            item1_id,
+            .Some(100i64),
+            s.vtime,
+        )?
+    }
+    if a_save != .Err(lms.content.ContentError.ArchivedImmutable) ||
+        a_pub != .Err(lms.content.ContentError.ArchivedImmutable) ||
+        a_arch != .Err(lms.content.ContentError.ArchivedImmutable) ||
+        a_h5p != .Err(lms.content.ContentError.ArchivedImmutable) ||
+        a_xapi != .Err(lms.content.ContentError.InvalidState) {
+        fl10.archived_ok = false
+    }
+
+    // UI on() dispatch probes on Archived item.
+    content_dst_dispatch_on(mut s, .EditSave)
+    if s.ui.last_error != "archived_immutable" {
+        fl10.archived_ok = false
+    }
+    content_dst_dispatch_on(mut s, .Publish)
+    if s.ui.last_error != "archived_immutable" {
+        fl10.archived_ok = false
+    }
+    content_dst_dispatch_on(mut s, .Archive)
+    if s.ui.last_error != "archived_immutable" {
+        fl10.archived_ok = false
+    }
+
+    let inp10 = content_dst_step_input(lms.ui.content.KEY_PREVIEW_TOGGLE, "ArchiveAndAdminPreview", lms.ui_model.role_name(s.ui.role))
+    let (ok10, snap10, div10, exp10, obs10) = content_dst_finish_step(
+        mut s, 0u64, "archive_immutable_and_admin_preview", lms.ui.content.KEY_PREVIEW_TOGGLE, "pointer",
+        inp10, "none", fb10, "archived_immutable_enforced", fl10,
+    )
+    last_snap = snap10
+    if !ok10 {
+        return content_dst_fail_trace(mut s, last_snap, div10, exp10, obs10)
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 11: Create & publish second active ContentItem + H5P for seed-driven loop
+    // -------------------------------------------------------------------------
+    content_dst_advance(mut s, 2i64)
+    let fb11 = content_dst_current_focus_key(s)
+    let fl11 = content_checks_all_true()
+
+    s.ui.set_actor(.Teacher, s.oracle.owner_id)
+    let c2_res: Result<lms.content.ContentItem, lms.content.ContentError> = try {
+        s.ui.store.create_item(
+            W6_CTX_COURSE,
+            s.oracle.owner_id,
+            s.oracle.owner_id,
+            .Teacher,
+            "Module ${s.fixture.base_id}",
+            "<p>Module body <img src=\"@@PLUGINFILE@@/${s.fixture.clean_img_name}\" alt=\"mod\"></p>",
+            linked1.view_of(),
+            s.ui.files,
+            s.vtime,
+        )?
+    }
+    let item2_id: i64 = match c2_res {
+        .Ok(it2) => {
+            s.oracle.expected_item_count += 1u64
+            s.oracle.expected_versions.insert(it2.id, it2.version)
+            it2.id
+        }
+        .Err(_) => {
+            fl11.stale_ok = false
+            0i64
+        }
+    }
+    let h5p2_id: i64 = 0i64
+    let h5p2_patch: u32 = 0u32
+    if item2_id > 0i64 {
+        let r2: Result<lms.content.H5pPackage, lms.content.ContentError> = try {
+            s.ui.store.register_h5p(
+                item2_id,
+                "H5P.CoursePresentation",
+                lms.content.H5pVersion { major: 1u32, minor: 0u32, patch: 0u32 },
+                s.oracle.h5p_v1_file_id,
+                s.oracle.owner_id,
+                .Teacher,
+                s.ui.files,
+                s.vtime,
+            )?
+        }
+        match r2 {
+            .Ok(p2) => {
+                h5p2_id = p2.id
+                s.oracle.expected_h5p_count += 1u64
+                s.oracle.h5p_high_water.insert(p2.id, p2.version())
+            }
+            .Err(_) => {
+                fl11.h5p_ok = false
+            }
+        }
+        s.ui.select_item(.Some(item2_id))
+        s.scene.invalidate()
+        content_dst_step_scene(mut s)
+        content_dst_activate_control(mut s, lms.ui.content.KEY_PUBLISH)
+        if s.ui.status != .Published {
+            fl11.role_ok = false
+        }
+    }
+
+    let inp11 = content_dst_step_input(lms.ui.content.KEY_EDIT_SAVE, "CreatePublishItem2", lms.ui_model.role_name(s.ui.role))
+    let (ok11, snap11, div11, exp11, obs11) = content_dst_finish_step(
+        mut s, 1u64, "create_and_publish_second_item", lms.ui.content.KEY_EDIT_SAVE, "activate",
+        inp11, "none", fb11, "item2_published_ready", fl11,
+    )
+    last_snap = snap11
+    if !ok11 {
+        return content_dst_fail_trace(mut s, last_snap, div11, exp11, obs11)
+    }
+
+    // -------------------------------------------------------------------------
+    // Seed-driven randomized Content/UI DST tail (6..12 steps, distinct per seed)
+    // -------------------------------------------------------------------------
+    let extra_iters = 6u64 + rng.below(7u64)
+    let item2_ver: u64 = 1u64
+    for iter in 0u64..extra_iters {
+        let dt = 1i64 + rng.below(9u64).to_i64()
+        content_dst_advance(mut s, dt)
+        let fb = content_dst_current_focus_key(s)
+        let actor = rng.below(DST_W6_ACTOR_BUDGET)
+        let op = rng.below(6u64)
+        let fl = content_checks_all_true()
+
+        // Ensure Owner Teacher with preview closed at start of each op.
+        s.ui.set_actor(.Teacher, s.oracle.owner_id)
+        if s.ui.preview_open {
+            s.ui.preview_open = false
+        }
+        content_dst_sync_and_step(mut s)
+
+        if op == 0u64 {
+            // Randomized XSS save + stale version probe.
+            let xss_body = "<p>Rand $iter <script>x($seed)</script><a href=\"vbscript:bad($iter)\">v</a> <img src=\"@@PLUGINFILE@@/${s.fixture.clean_img_name}\" alt=\"r$iter\"></p>"
+            s.ui.set_pending_edit(item2_ver, xss_body, linked1.view_of())
+            if !content_dst_click_control(mut s, lms.ui.content.KEY_EDIT_SAVE) {
+                fl.role_ok = false
+            }
+            item2_ver += 1u64
+            s.oracle.expected_versions.insert(item2_id, item2_ver)
+            if s.ui.item_version != item2_ver {
+                fl.stale_ok = false
+            }
+            // Stale probe with old version.
+            s.ui.set_pending_edit(item2_ver - 1u64, "<p>Late stale $iter</p>", linked1.view_of())
+            if !content_dst_click_control(mut s, lms.ui.content.KEY_EDIT_SAVE) {
+                fl.role_ok = false
+            }
+            if s.ui.last_error != "stale_version" || s.ui.item_version != item2_ver {
+                fl.stale_ok = false
+            }
+            let inp = content_dst_step_input(lms.ui.content.KEY_EDIT_SAVE, "RandXssAndStale_$iter", lms.ui_model.role_name(s.ui.role))
+            let (ok, snap, div, exp_m, obs_m) = content_dst_finish_step(
+                mut s, actor, "rand_xss_save_and_stale_probe", lms.ui.content.KEY_EDIT_SAVE, "pointer",
+                inp, "stale_save_rejected", fb, "rand_v${item2_ver}_stale_rejected", fl,
+            )
+            last_snap = snap
+            if !ok {
+                return content_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        } else if op == 1u64 {
+            // Randomized unsafe file link probe (quarantined / unscanned / traversal).
+            let variant = rng.below(3u64)
+            if variant == 0u64 {
+                let q_arr: Vec<i64> = [s.oracle.quarantined_file_id]
+                s.ui.set_pending_edit(item2_ver, "<p>Bad q $iter</p>", q_arr.view_of())
+            } else if variant == 1u64 {
+                let u_arr: Vec<i64> = [s.oracle.unscanned_file_id]
+                s.ui.set_pending_edit(item2_ver, "<p>Bad u $iter</p>", u_arr.view_of())
+            } else {
+                s.ui.set_pending_edit(item2_ver, "<p><img src=\"@@PLUGINFILE@@/../../bad_$iter.png\"></p>", linked1.view_of())
+            }
+            if !content_dst_click_control(mut s, lms.ui.content.KEY_EDIT_SAVE) {
+                fl.role_ok = false
+            }
+            if s.ui.last_error != "broken_or_unsafe_file_link" || s.ui.item_version != item2_ver {
+                fl.links_ok = false
+            }
+            let inp = content_dst_step_input(lms.ui.content.KEY_EDIT_SAVE, "RandUnsafeLink_$iter", lms.ui_model.role_name(s.ui.role))
+            let (ok, snap, div, exp_m, obs_m) = content_dst_finish_step(
+                mut s, actor, "rand_unsafe_file_link_probe", lms.ui.content.KEY_EDIT_SAVE, "pointer",
+                inp, "unsafe_file_link_blocked", fb, "rand_unsafe_link_blocked", fl,
+            )
+            last_snap = snap
+            if !ok {
+                return content_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        } else if op == 2u64 {
+            // Randomized H5P monotonic upgrade + downgrade probe.
+            let old_ver = lms.content.H5pVersion { major: 1u32, minor: 0u32, patch: h5p2_patch }
+            h5p2_patch += 1u32
+            let next_ver = lms.content.H5pVersion { major: 1u32, minor: 0u32, patch: h5p2_patch }
+            let pkg_file = if (h5p2_patch % 2u32) == 0u32 { s.oracle.h5p_v2_file_id } else { s.oracle.h5p_v3_file_id }
+            let up_r: Result<lms.content.H5pPackage, lms.content.ContentError> = try {
+                s.ui.store.upgrade_h5p(h5p2_id, next_ver, pkg_file, s.oracle.owner_id, .Teacher, s.ui.files, s.vtime)?
+            }
+            match up_r {
+                .Ok(up) => {
+                    s.oracle.h5p_high_water.insert(up.id, up.version())
+                }
+                .Err(_) => {
+                    fl.h5p_ok = false
+                }
+            }
+            let dn_r: Result<lms.content.H5pPackage, lms.content.ContentError> = try {
+                s.ui.store.upgrade_h5p(h5p2_id, old_ver, s.oracle.h5p_v1_file_id, s.oracle.owner_id, .Teacher, s.ui.files, s.vtime)?
+            }
+            if dn_r != .Err(lms.content.ContentError.H5pDowngradeBlocked) {
+                fl.h5p_ok = false
+            }
+            content_dst_sync_and_step(mut s)
+            if !content_dst_click_control(mut s, lms.ui.content.KEY_H5P_PLAY) {
+                fl.role_ok = false
+            }
+            let inp = content_dst_step_input(lms.ui.content.KEY_H5P_PLAY, "RandH5pUpgrade_$iter", lms.ui_model.role_name(s.ui.role))
+            let (ok, snap, div, exp_m, obs_m) = content_dst_finish_step(
+                mut s, actor, "rand_h5p_upgrade_and_downgrade_probe", lms.ui.content.KEY_H5P_PLAY, "pointer",
+                inp, "h5p_downgrade_blocked", fb, "rand_h5p_1_0_${h5p2_patch}_ok", fl,
+            )
+            last_snap = snap
+            if !ok {
+                return content_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        } else if op == 3u64 {
+            // Randomized xAPI emit + duplicate idempotent + conflict probe.
+            let score_val = 50i64 + rng.below(50u64).to_i64()
+            let r_sid = "xapi_rand_${s.fixture.base_id}_${iter}"
+            s.ui.set_actor(.Student, s.oracle.student_id)
+            content_dst_sync_and_step(mut s)
+            s.ui.set_pending_xapi(r_sid, verb_done, .Some(score_val))
+            if !content_dst_click_control(mut s, lms.ui.content.KEY_XAPI_EMIT) {
+                fl.role_ok = false
+            }
+            s.oracle.expected_xapi_count += 1u64
+            if s.ui.store.get_xapi_statement(r_sid) is .Some(rst) {
+                s.oracle.xapi_snapshots.insert(r_sid.clone(), rst)
+            } else {
+                fl.xapi_ok = false
+            }
+            // Exact duplicate -> idempotent.
+            if !content_dst_click_control(mut s, lms.ui.content.KEY_XAPI_EMIT) {
+                fl.role_ok = false
+            }
+            if s.ui.store.xapi_count() != s.oracle.expected_xapi_count {
+                fl.xapi_ok = false
+            }
+            // Conflict with mutated score -> XapiConflict.
+            s.ui.set_pending_xapi(r_sid, verb_done, .Some(score_val + 1i64))
+            if !content_dst_click_control(mut s, lms.ui.content.KEY_XAPI_EMIT) {
+                fl.role_ok = false
+            }
+            if s.ui.last_error != "xapi_conflict" {
+                fl.xapi_ok = false
+            }
+            let inp = content_dst_step_input(lms.ui.content.KEY_XAPI_EMIT, "RandXapiIdemConflict_$iter", lms.ui_model.role_name(s.ui.role))
+            let (ok, snap, div, exp_m, obs_m) = content_dst_finish_step(
+                mut s, actor, "rand_xapi_idempotent_and_conflict", lms.ui.content.KEY_XAPI_EMIT, "pointer",
+                inp, "xapi_conflict_rejected", fb, "rand_xapi_score_${score_val}_dedup_conflict", fl,
+            )
+            last_snap = snap
+            if !ok {
+                return content_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        } else if op == 4u64 {
+            // Randomized unauthorized edit denial (Non-Owner Teacher or Student) + resolve_media check.
+            let try_student = (rng.below(2u64) == 0u64)
+            let bad_r: Result<lms.content.ContentItem, lms.content.ContentError> = if try_student {
+                try {
+                    s.ui.store.save_item(item2_id, item2_ver, "<p>Unauth</p>", linked1.view_of(), s.oracle.student_id, .Student, s.ui.files, s.vtime)?
+                }
+            } else {
+                try {
+                    s.ui.store.save_item(item2_id, item2_ver, "<p>Unauth</p>", linked1.view_of(), s.oracle.other_teacher_id, .Teacher, s.ui.files, s.vtime)?
+                }
+            }
+            if bad_r != .Err(lms.content.ContentError.AccessDenied) {
+                fl.role_ok = false
+            }
+            let rm_chk: Result<lms.content.MediaDescriptor, lms.content.ContentError> = try {
+                lms.content.resolve_media(s.oracle.clean_img_id, s.ui.files, s.rbac, s.users, s.oracle.owner_id, false)?
+            }
+            if !rm_chk.is_ok() {
+                fl.links_ok = false
+            }
+            let inp = content_dst_step_input(lms.ui.content.KEY_EDIT_SAVE, "RandUnauthorizedEdit_$iter", lms.ui_model.role_name(s.ui.role))
+            let (ok, snap, div, exp_m, obs_m) = content_dst_finish_step(
+                mut s, actor, "rand_unauthorized_edit_probe", lms.ui.content.KEY_EDIT_SAVE, "api",
+                inp, "unauthorized_edit_denied", fb, "rand_acl_denied_media_ok", fl,
+            )
+            last_snap = snap
+            if !ok {
+                return content_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        } else {
+            // Randomized keyboard Tab / Shift+Tab focus traversal + redraw stability + archived re-check.
+            s.scene.input_with(
+                mut s.ui,
+                .Focus { id: lms.ui.content.control_id(lms.ui.content.KEY_EDIT_SAVE) },
+                lms.ui.content.draw,
+                lms.ui.content.on,
+            )
+            content_dst_step_scene(mut s)
+            content_dst_press_key(mut s, .Tab, no_mods)
+            if s.scene.focused() != lms.ui.content.control_id(lms.ui.content.KEY_PREVIEW_TOGGLE) {
+                fl.role_ok = false
+            }
+            content_dst_press_key(mut s, .Tab, shift_mods)
+            if s.scene.focused() != lms.ui.content.control_id(lms.ui.content.KEY_EDIT_SAVE) {
+                fl.role_ok = false
+            }
+            let a1 = s.scene.a11y_count()
+            content_dst_step_scene(mut s)
+            let a2 = s.scene.a11y_count()
+            if a1 != a2 {
+                fl.role_ok = false
+            }
+            // Re-probe Archived item1 immutability.
+            let arch_probe: Result<lms.content.ContentItem, lms.content.ContentError> = try {
+                s.ui.store.save_item(item1_id, 3u64, "<p>Late arch</p>", linked1.view_of(), s.oracle.admin_id, .Admin, s.ui.files, s.vtime)?
+            }
+            if arch_probe != .Err(lms.content.ContentError.ArchivedImmutable) {
+                fl.archived_ok = false
+            }
+            let inp = content_dst_step_input(lms.ui.content.KEY_EDIT_SAVE, "RandKeyboardFocus_$iter", lms.ui_model.role_name(s.ui.role))
+            let (ok, snap, div, exp_m, obs_m) = content_dst_finish_step(
+                mut s, actor, "rand_keyboard_focus_and_redraw", lms.ui.content.KEY_EDIT_SAVE, "keyboard",
+                inp, "none", fb, "focus_traversal_redraw_stable", fl,
+            )
+            last_snap = snap
+            if !ok {
+                return content_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        }
+    }
+
+    // Post-run checks: all 7 mandatory fault markers hit and step budget respected.
+    let (all_faults, missing_fault) = content_dst_has_all_mandatory_faults(s.faults_hit.view_of())
+    if !all_faults {
+        return content_dst_fail_trace(mut s, last_snap, "post:mandatory_fault_missing", missing_fault, "missing")
+    }
+    if s.step == 0u64 || s.step > DST_W6_STEP_BUDGET {
+        return content_dst_fail_trace(mut s, last_snap, "post:step_budget", "1..=$DST_W6_STEP_BUDGET", "${s.step}")
+    }
+
+    let ok_v = ContentDstVerdict {
+        status: "PASS",
+        first_divergence: "",
+        expected: "",
+        observed: "ok",
+    }
+    s.trace.push(content_dst_write_summary(s, last_snap.state_digest, ok_v))
+    s.trace
+}
+
+/// Run the W6 Content/UI DST simulation for `seed`, returning a canonical JSONL trace
+/// conforming to `docs/DST_PROTOCOL.md` and `docs/WAVE6_PLAN.md` (`w6-jsonl-1`).
+pub fn simulate_content_jsonl(seed: i64) -> str {
+    simulate_content_jsonl_with_rev(seed, DST_W6_REVISION)
+}
+
+/// Run the W6 Content/UI DST simulation with an explicit revision tag.
+pub fn simulate_content_jsonl_with_rev(seed: i64, revision: str) -> str {
+    simulate_content_inner(seed, revision)
+}
+
+/// Run a multi-seed sweep (`start_seed .. start_seed + count`), executing each seed twice
+/// and verifying byte-identical JSONL determinism, PASS status, and unique digest count.
+pub fn sweep_content_dst(start_seed: i64, count: u64) -> ContentSweepSummary {
+    let digests: Vec<str> = Vec.with_capacity<str>(count)
+    let seen_digests: Set<str> = Set.new()
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+    let deterministic = true
+    let first_error = ""
+
+    for offset in 0u64..count {
+        let seed = start_seed + offset.to_i64()
+        let first = simulate_content_jsonl(seed)
+        let second = simulate_content_jsonl(seed)
+        if first != second {
+            deterministic = false
+            failed += 1u64
+            if first_error.is_empty() {
+                first_error = "nondeterminism profile=content-ui seed=$seed"
+            }
+        } else if !first.contains("\"status\":\"PASS\"") || first.contains("\"status\":\"FAIL\"") {
+            failed += 1u64
+            if first_error.is_empty() {
+                first_error = "failed profile=content-ui seed=$seed"
+            }
+        } else {
+            passed += 1u64
+            let tag = content_dst_blake3_tag(first)
+            let _ = seen_digests.insert(tag.clone())
+            digests.push(move tag)
+        }
+    }
+
+    ContentSweepSummary {
+        start_seed,
+        count,
+        passed,
+        failed,
+        unique_digests: seen_digests.len(),
+        deterministic,
+        digests: move digests,
+        first_error,
+    }
+}
+
+/// Public dispatcher for `main.blood` CLI integration:
+/// - `mode == "w6-sweep"`: runs 100 seeds (`seed .. seed + 100`) x 2 runs, checks byte-identical
+///   determinism and >= 90 unique digests, and emits TSV `seed\tdigest` + `PASS ...` (or `FAIL ...`).
+/// - `mode == "w6"`: emits canonical `w6-jsonl-1` JSONL trace for `seed`.
+/// - any other mode: fail-closed `FAIL unknown content DST mode '...'`.
+pub fn dst_run_content_mode(mode: str, seed: i64) -> str {
+    if mode == "w6-sweep" {
+        let sum = sweep_content_dst(seed, DST_W6_SWEEP_COUNT)
+        let out = "seed\tdigest\n"
+        for i in 0u64..sum.digests.len() {
+            let s = seed + i.to_i64()
+            out.push("$s\t${sum.digests[i]}\n")
+        }
+        if !sum.deterministic || sum.failed > 0u64 {
+            out.push("FAIL ${sum.first_error}\n")
+        } else if sum.unique_digests < DST_W6_MIN_UNIQUE_DIGESTS {
+            out.push("FAIL unique_digests=${sum.unique_digests} < $DST_W6_MIN_UNIQUE_DIGESTS\n")
+        } else {
+            out.push("PASS profile=content-ui passed=${sum.passed} unique=${sum.unique_digests} deterministic=true\n")
+        }
+        return out
+    }
+    if mode == "w6" {
+        return simulate_content_jsonl(seed)
+    }
+    "FAIL unknown content DST mode '$mode'\n"
+}

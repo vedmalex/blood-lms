@@ -1,0 +1,556 @@
+namespace lms.content
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some((b - 48u8).to_u32())
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some((b - 55u8).to_u32())
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some((b - 87u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn push_codepoint_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp == 0u32 {
+        return
+    }
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp >= 0xD800u32 && cp <= 0xDFFFu32 {
+        // Surrogate code points are invalid UTF-8; skip safely.
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn decode_html_entities(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b != 38u8 {
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        // Numeric entity: &#... or &#x... / &#X...
+        if i + 2u64 < n && s.byte(i + 1u64) == 35u8 {
+            let next = s.byte(i + 2u64)
+            if next == 120u8 || next == 88u8 {
+                let j = i + 3u64
+                let acc: u32 = 0u32
+                let digits: u64 = 0u64
+                while j < n && digits < 8u64 {
+                    if hex_val(s.byte(j)) is .Some(v) {
+                        acc = if acc <= 0x10FFFFu32 { (acc << 4u32) | v } else { 0x110000u32 }
+                        digits += 1u64
+                        j += 1u64
+                    } else {
+                        break
+                    }
+                }
+                if digits > 0u64 {
+                    while j < n && hex_val(s.byte(j)).is_some() {
+                        acc = 0x110000u32
+                        j += 1u64
+                    }
+                    if j < n && s.byte(j) == 59u8 {
+                        j += 1u64
+                    }
+                    push_codepoint_utf8(mut out, acc)
+                    i = j
+                    continue
+                }
+            } else if is_ascii_digit(next) {
+                let j = i + 2u64
+                let acc: u32 = 0u32
+                let digits: u64 = 0u64
+                while j < n && is_ascii_digit(s.byte(j)) {
+                    let v = (s.byte(j) - 48u8).to_u32()
+                    acc = if acc <= 0x10FFFFu32 { acc * 10u32 + v } else { 0x110000u32 }
+                    digits += 1u64
+                    j += 1u64
+                }
+                if digits > 0u64 {
+                    if j < n && s.byte(j) == 59u8 {
+                        j += 1u64
+                    }
+                    push_codepoint_utf8(mut out, acc)
+                    i = j
+                    continue
+                }
+            }
+        }
+        // Common named entities (case-insensitive).
+        if starts_with_ascii_ci(s, i, "&amp;") {
+            out.push_byte(38u8)
+            i += 5u64
+        } else if starts_with_ascii_ci(s, i, "&lt;") {
+            out.push_byte(60u8)
+            i += 4u64
+        } else if starts_with_ascii_ci(s, i, "&gt;") {
+            out.push_byte(62u8)
+            i += 4u64
+        } else if starts_with_ascii_ci(s, i, "&quot;") {
+            out.push_byte(34u8)
+            i += 6u64
+        } else if starts_with_ascii_ci(s, i, "&apos;") {
+            out.push_byte(39u8)
+            i += 6u64
+        } else if starts_with_ascii_ci(s, i, "&colon;") {
+            out.push_byte(58u8)
+            i += 7u64
+        } else if starts_with_ascii_ci(s, i, "&tab;") {
+            out.push_byte(9u8)
+            i += 5u64
+        } else if starts_with_ascii_ci(s, i, "&newline;") {
+            out.push_byte(10u8)
+            i += 9u64
+        } else {
+            out.push_byte(38u8)
+            i += 1u64
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn sanitize_url(raw_val: str) -> Option<str> {
+    let decoded = decode_html_entities(raw_val)
+    let trimmed = decoded.trim()
+    if trimmed.is_empty() || has_control_char(trimmed) || has_null_byte(trimmed) {
+        return .None
+    }
+
+    // Build compact lowercase probe with whitespace and control bytes stripped to defeat scheme obfuscation.
+    let probe_buf = std.bytes.Bytes.new()
+    let n = decoded.len()
+    for i in 0u64..n {
+        let b = decoded.byte(i)
+        if b > 32u8 && b != 127u8 {
+            probe_buf.push_byte(ascii_lower_byte(b))
+        }
+    }
+    let probe = probe_buf.to_str() ?? ""
+
+    if starts_with_ascii_ci(probe, 0u64, "https://") &&
+        starts_with_ascii_ci(trimmed, 0u64, "https://") &&
+        trimmed.len() > 8u64 {
+        let rest = trimmed[8u64..trimmed.len()].clone()
+        return .Some("https://$rest")
+    }
+    if starts_with_ascii_ci(probe, 0u64, "http://") &&
+        starts_with_ascii_ci(trimmed, 0u64, "http://") &&
+        trimmed.len() > 7u64 {
+        let rest = trimmed[7u64..trimmed.len()].clone()
+        return .Some("http://$rest")
+    }
+    if starts_with_ascii_ci(probe, 0u64, "@@pluginfile@@/") &&
+        starts_with_ascii_ci(trimmed, 0u64, "@@pluginfile@@/") &&
+        trimmed.len() > 15u64 {
+        let rest = trimmed[15u64..trimmed.len()].clone()
+        return .Some("@@PLUGINFILE@@/$rest")
+    }
+    .None
+}
+
+priv fn sanitize_alt(raw_val: str) -> str {
+    let decoded = decode_html_entities(raw_val)
+    escape_html_attr(decoded)
+}
+
+priv fn is_allowed_tag(tag: str) -> bool {
+    match tag {
+        "p" | "b" | "i" | "a" | "img" | "ul" | "li" => true,
+        _ => false,
+    }
+}
+
+priv fn is_strip_body_tag(tag: str) -> bool {
+    match tag {
+        "script" | "style" | "iframe" | "object" | "svg" => true,
+        _ => false,
+    }
+}
+
+priv fn is_tag_name_byte(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 45u8 || b == 58u8 || b == 95u8
+}
+
+priv fn find_tag_end(s: str, start: u64) -> Option<u64> {
+    let n = s.len()
+    let i = start
+    let quote: u8 = 0u8
+    while i < n {
+        let b = s.byte(i)
+        if quote != 0u8 {
+            if b == quote {
+                quote = 0u8
+            }
+        } else if b == 34u8 || b == 39u8 {
+            quote = b
+        } else if b == 62u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_closing_raw_tag(s: str, from: u64, tag_lower: str) -> u64 {
+    let n = s.len()
+    let tlen = tag_lower.len()
+    let i = from
+    while i < n {
+        if s.byte(i) == 60u8 && i + 2u64 + tlen <= n && s.byte(i + 1u64) == 47u8 {
+            if starts_with_ascii_ci(s, i + 2u64, tag_lower) {
+                let after = i + 2u64 + tlen
+                if after < n && (is_ascii_ws(s.byte(after)) || s.byte(after) == 62u8 || s.byte(after) == 47u8) {
+                    if find_tag_end(s, after) is .Some(end_gt) {
+                        return end_gt + 1u64
+                    }
+                    return n
+                }
+            }
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn is_self_closing_tag(s: str, tag_start: u64, tag_end: u64) -> bool {
+    if tag_end <= tag_start + 1u64 {
+        return false
+    }
+    let j = tag_end - 1u64
+    while j > tag_start && is_ascii_ws(s.byte(j)) {
+        j -= 1u64
+    }
+    s.byte(j) == 47u8
+}
+
+priv struct ParsedAttrs {
+    href: Option<str>,
+    src: Option<str>,
+    alt: Option<str>,
+}
+
+priv fn parse_safe_attrs(s: str, attr_start: u64, tag_end: u64, tag: str) -> ParsedAttrs {
+    let href: Option<str> = .None
+    let src: Option<str> = .None
+    let alt: Option<str> = .None
+
+    let i = attr_start
+    while i < tag_end {
+        while i < tag_end && (is_ascii_ws(s.byte(i)) || s.byte(i) == 47u8) {
+            i += 1u64
+        }
+        if i >= tag_end {
+            break
+        }
+        let name_start = i
+        while i < tag_end && !is_ascii_ws(s.byte(i)) && s.byte(i) != 61u8 && s.byte(i) != 47u8 {
+            i += 1u64
+        }
+        let name_end = i
+        if name_end <= name_start {
+            i += 1u64
+            continue
+        }
+        let attr_name = std.text.ascii_lower_str(s[name_start..name_end].clone())
+
+        while i < tag_end && is_ascii_ws(s.byte(i)) {
+            i += 1u64
+        }
+        let has_val = false
+        let raw_val = ""
+        if i < tag_end && s.byte(i) == 61u8 {
+            has_val = true
+            i += 1u64
+            while i < tag_end && is_ascii_ws(s.byte(i)) {
+                i += 1u64
+            }
+            if i < tag_end && (s.byte(i) == 34u8 || s.byte(i) == 39u8) {
+                let q = s.byte(i)
+                i += 1u64
+                let v_start = i
+                while i < tag_end && s.byte(i) != q {
+                    i += 1u64
+                }
+                raw_val = s[v_start..i].clone()
+                if i < tag_end && s.byte(i) == q {
+                    i += 1u64
+                }
+            } else {
+                let v_start = i
+                while i < tag_end && !is_ascii_ws(s.byte(i)) {
+                    i += 1u64
+                }
+                raw_val = s[v_start..i].clone()
+            }
+        }
+
+        if has_val {
+            if tag == "a" && attr_name == "href" && href.is_none() {
+                href = sanitize_url(raw_val)
+            } else if tag == "img" && attr_name == "src" && src.is_none() {
+                src = sanitize_url(raw_val)
+            } else if tag == "img" && attr_name == "alt" && alt.is_none() {
+                alt = .Some(sanitize_alt(raw_val))
+            }
+        }
+    }
+
+    ParsedAttrs { href, src, alt }
+}
+
+pub fn sanitize_markup(raw_html: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let open_tags: Vec<str> = []
+    let n = raw_html.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        let b = raw_html.byte(i)
+        if b == 0u8 || (b < 32u8 && b != 9u8 && b != 10u8 && b != 13u8) || b == 127u8 {
+            i += 1u64
+            continue
+        }
+
+        if b == 60u8 {
+            // HTML comment: <!-- ... -->
+            if starts_with_ascii_ci(raw_html, i, "<!--") {
+                let j = i + 4u64
+                let found_end = false
+                while j + 2u64 < n {
+                    if raw_html.byte(j) == 45u8 && raw_html.byte(j + 1u64) == 45u8 && raw_html.byte(j + 2u64) == 62u8 {
+                        i = j + 3u64
+                        found_end = true
+                        break
+                    }
+                    j += 1u64
+                }
+                if !found_end {
+                    i = n
+                }
+                continue
+            }
+
+            if i + 1u64 < n {
+                let next_b = raw_html.byte(i + 1u64)
+                let starts_tag = is_ascii_alpha(next_b) || next_b == 47u8 || next_b == 33u8 || next_b == 63u8
+                if starts_tag {
+                    let .Some(tag_end) = find_tag_end(raw_html, i + 1u64) else {
+                        // Drop unclosed tag through EOF.
+                        i = n
+                        continue
+                    }
+
+                    let p = i + 1u64
+                    let is_closing = false
+                    if p < tag_end && raw_html.byte(p) == 47u8 {
+                        is_closing = true
+                        p += 1u64
+                    }
+                    while p < tag_end && is_ascii_ws(raw_html.byte(p)) {
+                        p += 1u64
+                    }
+                    let name_start = p
+                    while p < tag_end && is_tag_name_byte(raw_html.byte(p)) {
+                        p += 1u64
+                    }
+                    let tag_name = if p > name_start {
+                        std.text.ascii_lower_str(raw_html[name_start..p].clone())
+                    } else {
+                        ""
+                    }
+
+                    if !is_closing && is_strip_body_tag(tag_name) {
+                        if (tag_name == "svg" || tag_name == "iframe" || tag_name == "object") &&
+                            is_self_closing_tag(raw_html, i, tag_end) {
+                            i = tag_end + 1u64
+                        } else {
+                            i = find_closing_raw_tag(raw_html, tag_end + 1u64, tag_name)
+                        }
+                        continue
+                    }
+
+                    if is_allowed_tag(tag_name) {
+                        if is_closing {
+                            if tag_name != "img" {
+                                // Only emit closing tag if matching open tag exists on stack.
+                                let match_idx: Option<u64> = .None
+                                let k = open_tags.len()
+                                while k > 0u64 {
+                                    k -= 1u64
+                                    if open_tags[k] == tag_name {
+                                        match_idx = .Some(k)
+                                        break
+                                    }
+                                }
+                                if match_idx is .Some(idx) {
+                                    while open_tags.len() > idx {
+                                        if (try open_tags.pop()) is .Ok(popped) {
+                                            out.push_str("</")
+                                            out.push_str(popped)
+                                            out.push_str(">")
+                                        } else {
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                        } else if tag_name == "a" {
+                            let attrs = parse_safe_attrs(raw_html, p, tag_end, "a")
+                            out.push_str("<a")
+                            if attrs.href is .Some(u) {
+                                out.push_str(" href=\"")
+                                out.push_str(escape_html_attr(u))
+                                out.push_str("\"")
+                            }
+                            out.push_str(">")
+                            open_tags.push("a")
+                        } else if tag_name == "img" {
+                            let attrs = parse_safe_attrs(raw_html, p, tag_end, "img")
+                            out.push_str("<img")
+                            if attrs.src is .Some(u) {
+                                out.push_str(" src=\"")
+                                out.push_str(escape_html_attr(u))
+                                out.push_str("\"")
+                            }
+                            if attrs.alt is .Some(a) {
+                                out.push_str(" alt=\"")
+                                out.push_str(a)
+                                out.push_str("\"")
+                            }
+                            out.push_str(">")
+                        } else {
+                            out.push_str("<")
+                            out.push_str(tag_name)
+                            out.push_str(">")
+                            open_tags.push(tag_name)
+                        }
+                    }
+
+                    i = tag_end + 1u64
+                    continue
+                }
+            }
+
+            // Lone '<' in text: escape safely.
+            out.push_str("&lt;")
+            i += 1u64
+            continue
+        }
+
+        if b == 62u8 {
+            out.push_str("&gt;")
+            i += 1u64
+            continue
+        }
+
+        out.push_byte(b)
+        i += 1u64
+    }
+
+    while open_tags.len() > 0u64 {
+        if (try open_tags.pop()) is .Ok(popped) {
+            out.push_str("</")
+            out.push_str(popped)
+            out.push_str(">")
+        } else {
+            break
+        }
+    }
+
+    out.to_str() ?? ""
+}
+
+priv fn is_pluginfile_delim(b: u8) -> bool {
+    b == 34u8 || b == 39u8 || b == 60u8 || b == 62u8 ||
+        is_ascii_ws(b) || b == 41u8 || b == 63u8 || b == 35u8
+}
+
+priv fn vec_contains_i64(xs: [i64], target: i64) -> bool {
+    for i in 0u64..xs.len {
+        if xs[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+pub fn resolve_pluginfile_links(
+    markup: str,
+    context_id: i64,
+    file_store: lms.files.FileStore,
+) -> Vec<i64> fails { ContentError } {
+    if context_id <= 0i64 {
+        fail ContentError.InvalidInput
+    }
+    let resolved: Vec<i64> = []
+    let all_files = file_store.list_files()
+    let n = markup.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        if starts_with_ascii_ci(markup, i, "@@pluginfile@@") {
+            let after_marker = i + 14u64
+            if after_marker >= n || markup.byte(after_marker) != 47u8 {
+                fail ContentError.BrokenOrUnsafeFileLink
+            }
+            let name_start = after_marker + 1u64
+            let j = name_start
+            while j < n && !is_pluginfile_delim(markup.byte(j)) {
+                j += 1u64
+            }
+            let raw_name = markup[name_start..j].clone()
+            let norm_name = lms.files.validate_filename(raw_name) catch {
+                _ => fail ContentError.BrokenOrUnsafeFileLink
+            }
+
+            let found_published: Option<i64> = .None
+            let found_any: Option<i64> = .None
+            for f in all_files {
+                if f.contextid == context_id &&
+                    f.filename == norm_name &&
+                    f.status == lms.files.ScanStatus.Clean &&
+                    file_store.has_blob(f.contenthash) {
+                    if !f.is_draft() && found_published.is_none() {
+                        found_published = .Some(f.id)
+                    }
+                    if found_any.is_none() {
+                        found_any = .Some(f.id)
+                    }
+                }
+            }
+            let chosen = if found_published is .Some(pid) {
+                pid
+            } else if found_any is .Some(aid) {
+                aid
+            } else {
+                fail ContentError.BrokenOrUnsafeFileLink
+            }
+            if !vec_contains_i64(resolved.view_of(), chosen) {
+                resolved.push(chosen)
+            }
+            i = j
+        } else {
+            i += 1u64
+        }
+    }
+
+    resolved
+}

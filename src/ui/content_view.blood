@@ -1,0 +1,1012 @@
+namespace lms.ui.content
+
+pub const KEY_ROOT: str = "wf_w6_root"
+pub const KEY_EDIT_SAVE: str = "wf_w6_edit_save"
+pub const KEY_PREVIEW_TOGGLE: str = "wf_w6_preview_toggle"
+pub const KEY_PUBLISH: str = "wf_w6_publish"
+pub const KEY_ARCHIVE: str = "wf_w6_archive"
+pub const KEY_H5P_PLAY: str = "wf_w6_h5p_play"
+pub const KEY_XAPI_EMIT: str = "wf_w6_xapi_emit"
+pub const KEY_FILTER_TOGGLE: str = "wf_w6_filter_toggle"
+
+@derive(Copy, Eq, Show)
+pub enum ContentUiMsg {
+    EditSave,
+    PreviewToggle,
+    Publish,
+    Archive,
+    H5pPlay,
+    XapiEmit,
+    FilterToggle,
+}
+
+pub struct ContentUiState {
+    pub active_item_id: Option<i64>,
+    pub status: lms.content.ContentStatus,
+    pub item_owner_id: i64,
+    pub item_version: u64,
+    pub role: lms.ui_model.Role,
+    pub actor_id: i64,
+    pub context_id: i64,
+    pub preview_open: bool,
+    pub filters_enabled: bool,
+    pub active_filters: Vec<lms.content.FilterKind>,
+    pub locale: lms.ui_model.Locale,
+    pub motion: lms.ui_model.MotionPref,
+    pub now: i64,
+    pub pending_body: str,
+    pub pending_expected_version: u64,
+    pub pending_linked_file_ids: Vec<i64>,
+    pub pending_xapi_statement_id: str,
+    pub pending_xapi_verb: str,
+    pub pending_xapi_score: Option<i64>,
+    pub xapi_seq: u64,
+    pub focus_key: str,
+    pub last_error: str,
+    pub last_rendered_html: str,
+    pub last_h5p_played_id: Option<i64>,
+    pub last_xapi_statement_id: str,
+    pub save_count: u64,
+    pub preview_toggle_count: u64,
+    pub publish_count: u64,
+    pub archive_count: u64,
+    pub h5p_play_count: u64,
+    pub xapi_emit_count: u64,
+    pub filter_toggle_count: u64,
+    pub blocked_count: u64,
+    pub role_denied_count: u64,
+    pub stale_save_count: u64,
+    pub unsafe_link_blocked_count: u64,
+    pub xapi_conflict_count: u64,
+    pub store: lms.content.ContentStore,
+    pub files: lms.files.FileStore,
+}
+
+pub fn all_action_keys() -> Vec<str> {
+    [
+        KEY_EDIT_SAVE,
+        KEY_PREVIEW_TOGGLE,
+        KEY_PUBLISH,
+        KEY_ARCHIVE,
+        KEY_H5P_PLAY,
+        KEY_XAPI_EMIT,
+        KEY_FILTER_TOGGLE,
+    ]
+}
+
+priv fn to_ui_motion_pref(pref: lms.ui_model.MotionPref) -> ui.MotionPref {
+    match pref {
+        .Full => .Full,
+        .Reduced => .Reduced,
+        .Instant => .Instant,
+    }
+}
+
+pub fn sync_motion_pref(mut w: ui.Scene<ContentUiMsg>, pref: lms.ui_model.MotionPref) {
+    w.prefer(to_ui_motion_pref(pref))
+}
+
+priv fn can_edit_role(role: lms.ui_model.Role, is_owner: bool) -> bool {
+    role == .Admin || (role == .Teacher && is_owner)
+}
+
+pub fn action_allowed(
+    status: lms.content.ContentStatus,
+    role: lms.ui_model.Role,
+    is_owner: bool,
+    preview_open: bool,
+    action_key: str,
+) -> bool {
+    let can_edit = can_edit_role(role, is_owner)
+    match status {
+        .Draft => {
+            if !can_edit {
+                return false
+            }
+            match action_key {
+                "wf_w6_edit_save" => !preview_open,
+                "wf_w6_preview_toggle" | "wf_w6_publish" | "wf_w6_filter_toggle" => true,
+                "wf_w6_h5p_play" => preview_open,
+                _ => false,
+            }
+        }
+        .Published => {
+            match action_key {
+                "wf_w6_edit_save" => can_edit && !preview_open,
+                "wf_w6_preview_toggle" | "wf_w6_archive" | "wf_w6_filter_toggle" => can_edit,
+                "wf_w6_h5p_play" => true,
+                "wf_w6_xapi_emit" => role != .Guest,
+                _ => false,
+            }
+        }
+        .Archived => {
+            role == .Admin && action_key == KEY_PREVIEW_TOGGLE
+        }
+    }
+}
+
+pub fn required_actions(
+    status: lms.content.ContentStatus,
+    role: lms.ui_model.Role,
+    is_owner: bool,
+    preview_open: bool,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in all_action_keys() {
+        if action_allowed(status, role, is_owner, preview_open, k) {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+pub fn forbidden_actions(
+    status: lms.content.ContentStatus,
+    role: lms.ui_model.Role,
+    is_owner: bool,
+    preview_open: bool,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in all_action_keys() {
+        if !action_allowed(status, role, is_owner, preview_open, k) {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+pub fn render_body(
+    body_or_raw: str,
+    filters_enabled: bool,
+    filters: [lms.content.FilterKind],
+    locale: lms.ui_model.Locale,
+) -> str {
+    if filters_enabled {
+        lms.content.render_safe_content(body_or_raw, filters, locale)
+    } else {
+        lms.content.sanitize_markup(body_or_raw)
+    }
+}
+
+priv fn default_focus_key(
+    has_item: bool,
+    status: lms.content.ContentStatus,
+    role: lms.ui_model.Role,
+    is_owner: bool,
+    preview_open: bool,
+) -> str {
+    if !has_item {
+        return KEY_ROOT
+    }
+    let ordered: Vec<str> = [
+        KEY_EDIT_SAVE,
+        KEY_PREVIEW_TOGGLE,
+        KEY_FILTER_TOGGLE,
+        KEY_PUBLISH,
+        KEY_ARCHIVE,
+        KEY_H5P_PLAY,
+        KEY_XAPI_EMIT,
+    ]
+    for k in ordered {
+        if action_allowed(status, role, is_owner, preview_open, k) {
+            return k.clone()
+        }
+    }
+    KEY_ROOT
+}
+
+pub fn ContentUiState.with_stores(
+    role: lms.ui_model.Role,
+    actor_id: i64,
+    context_id: i64,
+    move store: lms.content.ContentStore,
+    move files: lms.files.FileStore,
+    now: i64,
+) -> ContentUiState {
+    ContentUiState {
+        active_item_id: .None,
+        status: .Draft,
+        item_owner_id: 0i64,
+        item_version: 0u64,
+        role,
+        actor_id,
+        context_id,
+        preview_open: false,
+        filters_enabled: true,
+        active_filters: [
+            lms.content.FilterKind.Multilang,
+            lms.content.FilterKind.AutoLink,
+            lms.content.FilterKind.MathJax,
+            lms.content.FilterKind.MediaPlayer,
+        ],
+        locale: lms.ui_model.Locale.En,
+        motion: lms.ui_model.MotionPref.Full,
+        now,
+        pending_body: "<p>Initial content</p>",
+        pending_expected_version: 1u64,
+        pending_linked_file_ids: [],
+        pending_xapi_statement_id: "",
+        pending_xapi_verb: "http://adlnet.gov/expapi/verbs/completed",
+        pending_xapi_score: .Some(100i64),
+        xapi_seq: 0u64,
+        focus_key: KEY_ROOT,
+        last_error: "",
+        last_rendered_html: "",
+        last_h5p_played_id: .None,
+        last_xapi_statement_id: "",
+        save_count: 0u64,
+        preview_toggle_count: 0u64,
+        publish_count: 0u64,
+        archive_count: 0u64,
+        h5p_play_count: 0u64,
+        xapi_emit_count: 0u64,
+        filter_toggle_count: 0u64,
+        blocked_count: 0u64,
+        role_denied_count: 0u64,
+        stale_save_count: 0u64,
+        unsafe_link_blocked_count: 0u64,
+        xapi_conflict_count: 0u64,
+        store,
+        files,
+    }
+}
+
+pub fn ContentUiState.new(role: lms.ui_model.Role, actor_id: i64, now: i64) -> ContentUiState {
+    ContentUiState.with_stores(
+        role,
+        actor_id,
+        lms.auth.SYSTEM_CONTEXT_ID,
+        lms.content.ContentStore.new(1i64),
+        lms.files.FileStore.new(1i64),
+        now,
+    )
+}
+
+pub fn ContentUiState.is_owner(s: ContentUiState) -> bool {
+    s.actor_id > 0i64 && s.item_owner_id > 0i64 && s.actor_id == s.item_owner_id
+}
+
+pub fn ContentUiState.sync_from_store(mut s: ContentUiState) {
+    match s.active_item_id {
+        .Some(item_id) => {
+            match s.store.get_item(item_id) {
+                .Some(item) => {
+                    s.status = item.status
+                    s.item_owner_id = item.owner_id
+                    s.item_version = item.version
+                    s.pending_expected_version = item.version
+                    s.last_rendered_html = render_body(
+                        item.body_sanitized,
+                        s.filters_enabled,
+                        s.active_filters.view_of(),
+                        s.locale,
+                    )
+                    s.focus_key = default_focus_key(
+                        true,
+                        s.status,
+                        s.role,
+                        s.is_owner(),
+                        s.preview_open,
+                    )
+                }
+                .None => {
+                    s.active_item_id = .None
+                    s.status = .Draft
+                    s.item_owner_id = 0i64
+                    s.item_version = 0u64
+                    s.preview_open = false
+                    s.last_rendered_html = ""
+                    s.focus_key = KEY_ROOT
+                }
+            }
+        }
+        .None => {
+            s.status = .Draft
+            s.item_owner_id = 0i64
+            s.item_version = 0u64
+            s.preview_open = false
+            s.last_rendered_html = ""
+            s.focus_key = KEY_ROOT
+        }
+    }
+}
+
+pub fn ContentUiState.select_item(mut s: ContentUiState, item_id: Option<i64>) {
+    s.active_item_id = item_id
+    s.preview_open = false
+    s.last_error = ""
+    s.sync_from_store()
+}
+
+pub fn ContentUiState.set_actor(mut s: ContentUiState, role: lms.ui_model.Role, actor_id: i64) {
+    s.role = role
+    s.actor_id = actor_id
+    s.focus_key = default_focus_key(
+        s.active_item_id.is_some(),
+        s.status,
+        s.role,
+        s.is_owner(),
+        s.preview_open,
+    )
+}
+
+pub fn ContentUiState.set_pending_edit(
+    mut s: ContentUiState,
+    expected_version: u64,
+    raw_body: str,
+    linked_file_ids: [i64],
+) {
+    s.pending_expected_version = expected_version
+    s.pending_body = raw_body.clone()
+    s.pending_linked_file_ids = linked_file_ids.to_vec()
+}
+
+pub fn ContentUiState.set_pending_xapi(
+    mut s: ContentUiState,
+    statement_id: str,
+    verb: str,
+    score: Option<i64>,
+) {
+    s.pending_xapi_statement_id = statement_id.clone()
+    s.pending_xapi_verb = verb.clone()
+    s.pending_xapi_score = score
+}
+
+pub fn control_id(action_key: str) -> ui.Id {
+    let root = ui.key(KEY_ROOT)
+    let scroll = root.child("content_scroll")
+    match action_key {
+        "wf_w6_root" => root,
+        "wf_w6_edit_save" => scroll.child("editor_section").child(KEY_EDIT_SAVE),
+        "wf_w6_preview_toggle" => scroll.child("editor_section").child(KEY_PREVIEW_TOGGLE),
+        "wf_w6_filter_toggle" => scroll.child("editor_section").child(KEY_FILTER_TOGGLE),
+        "wf_w6_publish" => scroll.child("lifecycle_section").child(KEY_PUBLISH),
+        "wf_w6_archive" => scroll.child("lifecycle_section").child(KEY_ARCHIVE),
+        "wf_w6_h5p_play" => scroll.child("interactive_section").child(KEY_H5P_PLAY),
+        "wf_w6_xapi_emit" => scroll.child("interactive_section").child(KEY_XAPI_EMIT),
+        _ => ui.Id.none(),
+    }
+}
+
+pub fn control_key_path(action_key: str) -> str {
+    match action_key {
+        "wf_w6_root" => "wf_w6_root",
+        "wf_w6_edit_save" => "wf_w6_root/content_scroll/editor_section/wf_w6_edit_save",
+        "wf_w6_preview_toggle" => "wf_w6_root/content_scroll/editor_section/wf_w6_preview_toggle",
+        "wf_w6_filter_toggle" => "wf_w6_root/content_scroll/editor_section/wf_w6_filter_toggle",
+        "wf_w6_publish" => "wf_w6_root/content_scroll/lifecycle_section/wf_w6_publish",
+        "wf_w6_archive" => "wf_w6_root/content_scroll/lifecycle_section/wf_w6_archive",
+        "wf_w6_h5p_play" => "wf_w6_root/content_scroll/interactive_section/wf_w6_h5p_play",
+        "wf_w6_xapi_emit" => "wf_w6_root/content_scroll/interactive_section/wf_w6_xapi_emit",
+        _ => "",
+    }
+}
+
+pub fn control_key_from_id(id: ui.Id) -> str {
+    if id == ui.Id.none() {
+        return ""
+    }
+    if control_id(KEY_ROOT) == id {
+        return KEY_ROOT
+    }
+    for k in all_action_keys() {
+        if control_id(k) == id {
+            return k.clone()
+        }
+    }
+    ""
+}
+
+pub fn a11y_role_for(action_key: str) -> str {
+    match action_key {
+        "wf_w6_root" => "region",
+        "wf_w6_edit_save"
+        | "wf_w6_preview_toggle"
+        | "wf_w6_publish"
+        | "wf_w6_archive"
+        | "wf_w6_h5p_play"
+        | "wf_w6_xapi_emit"
+        | "wf_w6_filter_toggle" => "button",
+        _ => "",
+    }
+}
+
+pub fn a11y_name_for(action_key: str) -> str {
+    match action_key {
+        "wf_w6_root" => "Content bank, editors, filters, H5P and xAPI",
+        "wf_w6_edit_save" => "Save content",
+        "wf_w6_preview_toggle" => "Toggle preview",
+        "wf_w6_publish" => "Publish content",
+        "wf_w6_archive" => "Archive content",
+        "wf_w6_h5p_play" => "Play H5P",
+        "wf_w6_xapi_emit" => "Emit xAPI statement",
+        "wf_w6_filter_toggle" => "Toggle filters",
+        _ => "",
+    }
+}
+
+pub fn control_visible(w: ui.Scene<ContentUiMsg>, action_key: str) -> bool {
+    let id = control_id(action_key)
+    if id == ui.Id.none() {
+        return false
+    }
+    w.rect_of(id).is_some()
+}
+
+pub fn control_enabled(w: ui.Scene<ContentUiMsg>, action_key: str) -> bool {
+    let id = control_id(action_key)
+    if id == ui.Id.none() {
+        return false
+    }
+    w.control(id).is_some()
+}
+
+priv fn content_error_code(err: lms.content.ContentError) -> str {
+    match err {
+        .NotFound => "not_found",
+        .AccessDenied => "access_denied",
+        .StaleVersion => "stale_version",
+        .ArchivedImmutable => "archived_immutable",
+        .BrokenOrUnsafeFileLink => "broken_or_unsafe_file_link",
+        .UnsupportedMediaType => "unsupported_media_type",
+        .H5pDowngradeBlocked => "h5p_downgrade_blocked",
+        .H5pVersionConflict => "h5p_version_conflict",
+        .XapiConflict => "xapi_conflict",
+        .InvalidState => "invalid_state",
+        .InvalidInput => "invalid_input",
+    }
+}
+
+pub fn draw(s: ContentUiState, mut v: ui.View<ContentUiMsg>) {
+    let bg = ui.Color.srgb(248u8, 250u8, 252u8, 1.0)
+    let panel_bg = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let fg = ui.Color.srgb(15u8, 23u8, 42u8, 1.0)
+    let muted = ui.Color.srgb(71u8, 85u8, 105u8, 1.0)
+    let err_color = ui.Color.srgb(185u8, 28u8, 28u8, 1.0)
+    let border = ui.Color.srgb(203u8, 213u8, 225u8, 1.0)
+    let btn_bg = ui.Color.srgb(226u8, 232u8, 240u8, 1.0)
+    let btn_hover = ui.Color.srgb(203u8, 213u8, 225u8, 1.0)
+    let btn_pressed = ui.Color.srgb(148u8, 163u8, 184u8, 1.0)
+    let primary_bg = ui.Color.srgb(37u8, 99u8, 235u8, 1.0)
+    let primary_hover = ui.Color.srgb(29u8, 78u8, 216u8, 1.0)
+    let primary_pressed = ui.Color.srgb(30u8, 64u8, 175u8, 1.0)
+    let primary_fg = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let danger_bg = ui.Color.srgb(220u8, 38u8, 38u8, 1.0)
+    let danger_hover = ui.Color.srgb(185u8, 28u8, 28u8, 1.0)
+    let danger_pressed = ui.Color.srgb(153u8, 27u8, 27u8, 1.0)
+
+    let root_style = v.style(ui.Style {
+        pad: ui.Insets { left: 12.0, top: 12.0, right: 12.0, bottom: 12.0, specified: true },
+        bg: .Some(bg),
+        color: .Some(fg),
+    })
+    let section_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0, specified: true },
+        radius: 6.0,
+        border_w: 1.0,
+        bg: .Some(panel_bg),
+        border: .Some(border),
+        color: .Some(fg),
+    })
+    let text_style = v.style(ui.Style { color: .Some(fg) })
+    let muted_style = v.style(ui.Style { color: .Some(muted) })
+    let error_style = v.style(ui.Style { color: .Some(err_color) })
+    let btn_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true },
+        radius: 4.0,
+        border_w: 1.0,
+        bg: .Some(btn_bg),
+        hover_bg: .Some(btn_hover),
+        pressed_bg: .Some(btn_pressed),
+        border: .Some(border),
+        color: .Some(fg),
+    })
+    let primary_btn_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true },
+        radius: 4.0,
+        border_w: 1.0,
+        bg: .Some(primary_bg),
+        hover_bg: .Some(primary_hover),
+        pressed_bg: .Some(primary_pressed),
+        border: .Some(border),
+        color: .Some(primary_fg),
+    })
+    let danger_btn_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true },
+        radius: 4.0,
+        border_w: 1.0,
+        bg: .Some(danger_bg),
+        hover_bg: .Some(danger_hover),
+        pressed_bg: .Some(danger_pressed),
+        border: .Some(border),
+        color: .Some(primary_fg),
+    })
+
+    let has_item = s.active_item_id.is_some()
+    let eff_status = s.status
+    let eff_owner_id = s.item_owner_id
+    let eff_version = s.item_version
+    let eff_title = ""
+    let eff_body = ""
+
+    if s.active_item_id is .Some(item_id) {
+        if s.store.get_item(item_id) is .Some(item) {
+            eff_status = item.status
+            eff_owner_id = item.owner_id
+            eff_version = item.version
+            eff_title = item.title
+            eff_body = item.body_sanitized
+        }
+    }
+
+    let eff_is_owner = s.actor_id > 0i64 && eff_owner_id > 0i64 && s.actor_id == eff_owner_id
+    let can_edit_save = has_item && action_allowed(eff_status, s.role, eff_is_owner, s.preview_open, KEY_EDIT_SAVE)
+    let can_preview = has_item && action_allowed(eff_status, s.role, eff_is_owner, s.preview_open, KEY_PREVIEW_TOGGLE)
+    let can_filter = has_item && action_allowed(eff_status, s.role, eff_is_owner, s.preview_open, KEY_FILTER_TOGGLE)
+    let can_publish = has_item && action_allowed(eff_status, s.role, eff_is_owner, s.preview_open, KEY_PUBLISH)
+    let can_archive = has_item && action_allowed(eff_status, s.role, eff_is_owner, s.preview_open, KEY_ARCHIVE)
+    let can_h5p = has_item && action_allowed(eff_status, s.role, eff_is_owner, s.preview_open, KEY_H5P_PLAY)
+    let can_xapi = has_item && action_allowed(eff_status, s.role, eff_is_owner, s.preview_open, KEY_XAPI_EMIT)
+    let any_action = can_edit_save ||
+        can_preview ||
+        can_filter ||
+        can_publish ||
+        can_archive ||
+        can_h5p ||
+        can_xapi
+
+    v.col(KEY_ROOT, ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: root_style }) { mut v =>
+        v.describe_label(a11y_name_for(KEY_ROOT))
+        v.describe_locale(lms.ui_model.locale_code(s.locale))
+
+        v.scroll("content_scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+            v.col("status_section", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: section_style }) { mut v =>
+                let heading = if has_item {
+                    "Content State: ${lms.content.content_status_name(eff_status)}"
+                } else {
+                    "Content State: Empty"
+                }
+                v.text("content_heading", heading, text_style)
+                v.describe_heading()
+                v.describe_live_polite()
+
+                let item_str = match s.active_item_id {
+                    .Some(id) => "$id",
+                    .None => "none",
+                }
+                let prev_str = if s.preview_open { "open" } else { "closed" }
+                let flt_str = if s.filters_enabled { "on" } else { "off" }
+                let owner_str = if eff_is_owner { "yes" } else { "no" }
+                v.text(
+                    "content_meta",
+                    "Role: ${lms.ui_model.role_name(s.role)} | Owner: $owner_str | Item: $item_str | Ver: $eff_version | Preview: $prev_str | Filters: $flt_str | Motion: ${lms.ui_model.motion_name(s.motion)} | Items: ${s.store.item_count()} | H5P: ${s.store.h5p_count()} | xAPI: ${s.store.xapi_count()} | Blocked: ${s.blocked_count}",
+                    muted_style,
+                )
+                if !s.last_error.is_empty() {
+                    v.text("content_error", "Error: ${s.last_error}", error_style)
+                    v.describe_live_polite()
+                }
+            }
+
+            if !has_item {
+                v.col("content_empty_section", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: section_style }) { mut v =>
+                    v.text("content_empty_notice", "No active content item selected.", muted_style)
+                }
+            } else {
+                let rendered = render_body(
+                    eff_body,
+                    s.filters_enabled,
+                    s.active_filters.view_of(),
+                    s.locale,
+                )
+                v.col("content_body_section", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: section_style }) { mut v =>
+                    if !eff_title.is_empty() {
+                        v.text("content_title", "Title: $eff_title", text_style)
+                    }
+                    let body_label = if s.preview_open {
+                        if eff_status == .Archived {
+                            "Archived Preview (read-only): $rendered"
+                        } else {
+                            "Preview: $rendered"
+                        }
+                    } else {
+                        "Body: $rendered"
+                    }
+                    v.text("content_body", body_label, muted_style)
+                }
+            }
+
+            if can_edit_save || can_preview || can_filter {
+                v.row("editor_section", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: section_style }) { mut v =>
+                    if can_edit_save {
+                        v.button_styled(
+                            KEY_EDIT_SAVE,
+                            a11y_name_for(KEY_EDIT_SAVE),
+                            primary_btn_style,
+                            .EditSave,
+                        )
+                    }
+                    if can_preview {
+                        v.button_styled(
+                            KEY_PREVIEW_TOGGLE,
+                            a11y_name_for(KEY_PREVIEW_TOGGLE),
+                            btn_style,
+                            .PreviewToggle,
+                        )
+                    }
+                    if can_filter {
+                        v.button_styled(
+                            KEY_FILTER_TOGGLE,
+                            a11y_name_for(KEY_FILTER_TOGGLE),
+                            btn_style,
+                            .FilterToggle,
+                        )
+                    }
+                }
+            }
+
+            if can_publish || can_archive {
+                v.row("lifecycle_section", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: section_style }) { mut v =>
+                    if can_publish {
+                        v.button_styled(
+                            KEY_PUBLISH,
+                            a11y_name_for(KEY_PUBLISH),
+                            primary_btn_style,
+                            .Publish,
+                        )
+                    }
+                    if can_archive {
+                        v.button_styled(
+                            KEY_ARCHIVE,
+                            a11y_name_for(KEY_ARCHIVE),
+                            danger_btn_style,
+                            .Archive,
+                        )
+                    }
+                }
+            }
+
+            if can_h5p || can_xapi {
+                v.row("interactive_section", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: section_style }) { mut v =>
+                    if can_h5p {
+                        v.button_styled(
+                            KEY_H5P_PLAY,
+                            a11y_name_for(KEY_H5P_PLAY),
+                            primary_btn_style,
+                            .H5pPlay,
+                        )
+                    }
+                    if can_xapi {
+                        v.button_styled(
+                            KEY_XAPI_EMIT,
+                            a11y_name_for(KEY_XAPI_EMIT),
+                            btn_style,
+                            .XapiEmit,
+                        )
+                    }
+                }
+            }
+
+            if has_item && !any_action {
+                v.col("readonly_section", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: section_style }) { mut v =>
+                    v.text(
+                        "readonly_notice",
+                        "No content actions available for current role and state.",
+                        muted_style,
+                    )
+                }
+            }
+        }
+    }
+}
+
+pub fn on(
+    mut s: ContentUiState,
+    move msg: ContentUiMsg,
+    move cmds: ui.Cmds<ContentUiMsg>,
+) -> ui.Cmds<ContentUiMsg> {
+    let .Some(item_id) = s.active_item_id else {
+        s.blocked_count += 1u64
+        s.last_error = "not_found"
+        return cmds
+    }
+    let .Some(item) = s.store.get_item(item_id) else {
+        s.blocked_count += 1u64
+        s.last_error = "not_found"
+        return cmds
+    }
+
+    let prev_status = item.status
+    let prev_preview = s.preview_open
+    s.status = item.status
+    s.item_owner_id = item.owner_id
+    s.item_version = item.version
+    let is_owner = s.actor_id > 0i64 && item.owner_id > 0i64 && s.actor_id == item.owner_id
+
+    match msg {
+        .EditSave => {
+            if !action_allowed(item.status, s.role, is_owner, s.preview_open, KEY_EDIT_SAVE) {
+                s.blocked_count += 1u64
+                if item.status == .Archived {
+                    s.last_error = "archived_immutable"
+                } else if !can_edit_role(s.role, is_owner) {
+                    s.role_denied_count += 1u64
+                    s.last_error = "access_denied"
+                } else {
+                    s.last_error = "preview_open_read_only"
+                }
+            } else {
+                let body = s.pending_body.clone()
+                let linked = s.pending_linked_file_ids.clone()
+                let res: Result<lms.content.ContentItem, lms.content.ContentError> = try {
+                    s.store.save_item(
+                        item_id,
+                        s.pending_expected_version,
+                        body,
+                        linked.view_of(),
+                        s.actor_id,
+                        s.role,
+                        s.files,
+                        s.now,
+                    )?
+                }
+                match res {
+                    .Ok(updated) => {
+                        s.status = updated.status
+                        s.item_version = updated.version
+                        s.pending_expected_version = updated.version
+                        s.save_count += 1u64
+                        s.last_error = ""
+                        s.last_rendered_html = render_body(
+                            updated.body_sanitized,
+                            s.filters_enabled,
+                            s.active_filters.view_of(),
+                            s.locale,
+                        )
+                    }
+                    .Err(err) => {
+                        s.blocked_count += 1u64
+                        s.last_error = content_error_code(err)
+                        if err == .AccessDenied {
+                            s.role_denied_count += 1u64
+                        } else if err == .StaleVersion {
+                            s.stale_save_count += 1u64
+                        } else if err == .BrokenOrUnsafeFileLink {
+                            s.unsafe_link_blocked_count += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        .PreviewToggle => {
+            if !action_allowed(item.status, s.role, is_owner, s.preview_open, KEY_PREVIEW_TOGGLE) {
+                s.blocked_count += 1u64
+                s.role_denied_count += 1u64
+                s.last_error = "access_denied"
+            } else {
+                s.preview_open = !s.preview_open
+                s.preview_toggle_count += 1u64
+                s.last_error = ""
+                s.last_rendered_html = render_body(
+                    item.body_sanitized,
+                    s.filters_enabled,
+                    s.active_filters.view_of(),
+                    s.locale,
+                )
+            }
+        }
+        .Publish => {
+            if !action_allowed(item.status, s.role, is_owner, s.preview_open, KEY_PUBLISH) {
+                s.blocked_count += 1u64
+                if item.status == .Archived {
+                    s.last_error = "archived_immutable"
+                } else if !can_edit_role(s.role, is_owner) {
+                    s.role_denied_count += 1u64
+                    s.last_error = "access_denied"
+                } else {
+                    s.last_error = "invalid_state"
+                }
+            } else {
+                let res: Result<lms.content.ContentItem, lms.content.ContentError> = try {
+                    s.store.publish_item(
+                        item_id,
+                        s.actor_id,
+                        s.role,
+                        s.files,
+                        s.now,
+                    )?
+                }
+                match res {
+                    .Ok(published) => {
+                        s.status = published.status
+                        s.item_version = published.version
+                        s.publish_count += 1u64
+                        s.last_error = ""
+                        s.last_rendered_html = render_body(
+                            published.body_sanitized,
+                            s.filters_enabled,
+                            s.active_filters.view_of(),
+                            s.locale,
+                        )
+                    }
+                    .Err(err) => {
+                        s.blocked_count += 1u64
+                        s.last_error = content_error_code(err)
+                        if err == .AccessDenied {
+                            s.role_denied_count += 1u64
+                        } else if err == .BrokenOrUnsafeFileLink {
+                            s.unsafe_link_blocked_count += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        .Archive => {
+            if !action_allowed(item.status, s.role, is_owner, s.preview_open, KEY_ARCHIVE) {
+                s.blocked_count += 1u64
+                if item.status == .Archived {
+                    s.last_error = "archived_immutable"
+                } else if !can_edit_role(s.role, is_owner) {
+                    s.role_denied_count += 1u64
+                    s.last_error = "access_denied"
+                } else {
+                    s.last_error = "invalid_state"
+                }
+            } else {
+                let res: Result<lms.content.ContentItem, lms.content.ContentError> = try {
+                    s.store.archive_item(
+                        item_id,
+                        s.actor_id,
+                        s.role,
+                        s.now,
+                    )?
+                }
+                match res {
+                    .Ok(archived) => {
+                        s.status = archived.status
+                        s.item_version = archived.version
+                        s.archive_count += 1u64
+                        s.last_error = ""
+                    }
+                    .Err(err) => {
+                        s.blocked_count += 1u64
+                        s.last_error = content_error_code(err)
+                        if err == .AccessDenied {
+                            s.role_denied_count += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        .H5pPlay => {
+            if !action_allowed(item.status, s.role, is_owner, s.preview_open, KEY_H5P_PLAY) {
+                s.blocked_count += 1u64
+                if item.status == .Archived {
+                    s.last_error = "archived_immutable"
+                } else if item.status == .Draft && !can_edit_role(s.role, is_owner) {
+                    s.role_denied_count += 1u64
+                    s.last_error = "access_denied"
+                } else {
+                    s.last_error = "invalid_state"
+                }
+            } else {
+                let link_res: Result<(), lms.content.ContentError> = try {
+                    s.store.validate_item_links(item_id, s.files)?
+                }
+                match link_res {
+                    .Ok(_) => {
+                        let pkgs = s.store.list_h5p_for_item(item_id)
+                        if pkgs.is_empty() {
+                            s.last_h5p_played_id = .None
+                            s.h5p_play_count += 1u64
+                            s.last_error = ""
+                        } else {
+                            let chosen: Option<i64> = .None
+                            for pkg in pkgs {
+                                if pkg.enabled && chosen.is_none() {
+                                    chosen = .Some(pkg.id)
+                                }
+                            }
+                            if chosen is .Some(pid) {
+                                s.last_h5p_played_id = .Some(pid)
+                                s.h5p_play_count += 1u64
+                                s.last_error = ""
+                            } else {
+                                s.blocked_count += 1u64
+                                s.last_error = "invalid_state"
+                            }
+                        }
+                    }
+                    .Err(err) => {
+                        s.blocked_count += 1u64
+                        s.last_error = content_error_code(err)
+                        if err == .BrokenOrUnsafeFileLink {
+                            s.unsafe_link_blocked_count += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        .XapiEmit => {
+            if !action_allowed(item.status, s.role, is_owner, s.preview_open, KEY_XAPI_EMIT) {
+                s.blocked_count += 1u64
+                if item.status == .Archived {
+                    s.last_error = "archived_immutable"
+                } else if s.role == .Guest {
+                    s.role_denied_count += 1u64
+                    s.last_error = "access_denied"
+                } else {
+                    s.last_error = "invalid_state"
+                }
+            } else {
+                let auto_id = s.pending_xapi_statement_id.is_empty()
+                let sid = if auto_id {
+                    "xapi_${s.xapi_seq + 1u64}"
+                } else {
+                    s.pending_xapi_statement_id.clone()
+                }
+                let verb = s.pending_xapi_verb.clone()
+                let res: Result<lms.content.XapiStatement, lms.content.ContentError> = try {
+                    s.store.record_xapi_statement(
+                        sid,
+                        s.actor_id,
+                        s.role,
+                        verb,
+                        item_id,
+                        s.pending_xapi_score,
+                        s.now,
+                    )?
+                }
+                match res {
+                    .Ok(stmt) => {
+                        if auto_id {
+                            s.xapi_seq += 1u64
+                        }
+                        s.last_xapi_statement_id = stmt.statement_id
+                        s.xapi_emit_count += 1u64
+                        s.last_error = ""
+                    }
+                    .Err(err) => {
+                        s.blocked_count += 1u64
+                        s.last_error = content_error_code(err)
+                        if err == .AccessDenied {
+                            s.role_denied_count += 1u64
+                        } else if err == .XapiConflict {
+                            s.xapi_conflict_count += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        .FilterToggle => {
+            if !action_allowed(item.status, s.role, is_owner, s.preview_open, KEY_FILTER_TOGGLE) {
+                s.blocked_count += 1u64
+                if item.status == .Archived {
+                    s.last_error = "archived_immutable"
+                } else {
+                    s.role_denied_count += 1u64
+                    s.last_error = "access_denied"
+                }
+            } else {
+                s.filters_enabled = !s.filters_enabled
+                s.filter_toggle_count += 1u64
+                s.last_error = ""
+                s.last_rendered_html = render_body(
+                    item.body_sanitized,
+                    s.filters_enabled,
+                    s.active_filters.view_of(),
+                    s.locale,
+                )
+            }
+        }
+    }
+
+    if s.status != prev_status || s.preview_open != prev_preview {
+        s.focus_key = default_focus_key(true, s.status, s.role, is_owner, s.preview_open)
+        let target = control_id(s.focus_key)
+        if target != ui.Id.none() {
+            cmds.focus(target)
+        }
+    }
+    cmds
+}

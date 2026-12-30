@@ -1,0 +1,712 @@
+namespace lms.ui.content
+
+priv const TEST_CTX_ID: i64 = 10i64
+priv const TEST_ADMIN_ID: i64 = 1i64
+priv const TEST_OWNER_TEACHER_ID: i64 = 10i64
+priv const TEST_OTHER_TEACHER_ID: i64 = 11i64
+priv const TEST_STUDENT_ID: i64 = 20i64
+priv const TEST_GUEST_ID: i64 = 0i64
+
+priv fn step_scene(
+    mut w: ui.Scene<ContentUiMsg>,
+    s: ContentUiState,
+    mut sh: ui.FakeShell,
+) {
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+}
+
+priv fn click_control(
+    mut w: ui.Scene<ContentUiMsg>,
+    mut s: ContentUiState,
+    mut sh: ui.FakeShell,
+    action_key: str,
+) {
+    let id = control_id(action_key)
+    let .Some(rect) = w.rect_of(id) else {
+        assert false
+        return
+    }
+    let cx = rect.x + rect.w * 0.5
+    let cy = rect.y + rect.h * 0.5
+    w.input_with(mut s, .Move { x: cx, y: cy }, draw, on)
+    w.input_with(mut s, .Down { x: cx, y: cy }, draw, on)
+    w.input_with(mut s, .Up { x: cx, y: cy }, draw, on)
+    step_scene(mut w, s, mut sh)
+}
+
+priv fn activate_control(
+    mut w: ui.Scene<ContentUiMsg>,
+    mut s: ContentUiState,
+    mut sh: ui.FakeShell,
+    action_key: str,
+) {
+    w.input_with(mut s, .Activate { id: control_id(action_key) }, draw, on)
+    step_scene(mut w, s, mut sh)
+}
+
+priv fn press_key(
+    mut w: ui.Scene<ContentUiMsg>,
+    mut s: ContentUiState,
+    mut sh: ui.FakeShell,
+    key: ui.KeyIn,
+    mods: ui.Mods,
+) {
+    w.input_with(mut s, .Key { key, mods }, draw, on)
+    step_scene(mut w, s, mut sh)
+}
+
+priv fn assert_ui_actions_gate(
+    w: ui.Scene<ContentUiMsg>,
+    status: lms.content.ContentStatus,
+    role: lms.ui_model.Role,
+    is_owner: bool,
+    preview_open: bool,
+) {
+    let req = required_actions(status, role, is_owner, preview_open)
+    let forb = forbidden_actions(status, role, is_owner, preview_open)
+    let all = all_action_keys()
+    assert req.len() + forb.len() == all.len()
+    for key in req {
+        assert !forb.contains(key)
+        assert control_visible(w, key)
+        assert control_enabled(w, key)
+        assert !a11y_role_for(key).is_empty()
+        assert !a11y_name_for(key).is_empty()
+    }
+    for key in forb {
+        assert !req.contains(key)
+        assert !control_visible(w, key)
+        assert !control_enabled(w, key)
+    }
+}
+
+priv fn make_clean_file(
+    mut files: lms.files.FileStore,
+    upload_id: str,
+    owner_id: i64,
+    filename: str,
+    bytes: [u8],
+    now: i64,
+) -> i64 fails { lms.files.FileError } {
+    let draft = files.upload_draft(
+        upload_id,
+        owner_id,
+        "/",
+        filename,
+        bytes,
+        "cc-by",
+        false,
+        now,
+        TEST_CTX_ID,
+    )?
+    let clean = files.scan_file(draft.id, lms.files.ScanStatus.Clean, now + 1i64)?
+    let published = files.publish_draft(
+        clean.id,
+        lms.files.FileArea {
+            context_id: TEST_CTX_ID,
+            component: "contentbank",
+            filearea: "public",
+            itemid: 1i64,
+        },
+        owner_id,
+        true,
+        now + 2i64,
+    )?
+    published.id
+}
+
+priv fn build_fixture_state(
+    role: lms.ui_model.Role,
+    actor_id: i64,
+    now: i64,
+) -> (ContentUiState, i64, i64, i64, i64) fails { lms.files.FileError, lms.content.ContentError } {
+    let files = lms.files.FileStore.new(1i64)
+    let store = lms.content.ContentStore.new(1i64)
+
+    let png_bytes: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    let clean_img_id = make_clean_file(
+        mut files,
+        "u-diagram",
+        TEST_OWNER_TEACHER_ID,
+        "diagram.png",
+        png_bytes.view_of(),
+        now,
+    )?
+
+    let zip_bytes: Vec<u8> = [0x50u8, 0x4Bu8, 0x03u8, 0x04u8, 0x14u8, 0x00u8, 0x00u8, 0x00u8]
+    let h5p_file_id = make_clean_file(
+        mut files,
+        "u-h5p-pkg",
+        TEST_OWNER_TEACHER_ID,
+        "quiz.zip",
+        zip_bytes.view_of(),
+        now + 5i64,
+    )?
+
+    let bad_draft = files.upload_draft(
+        "u-bad",
+        TEST_OWNER_TEACHER_ID,
+        "/",
+        "bad.png",
+        png_bytes.view_of(),
+        "cc-by",
+        false,
+        now + 10i64,
+        TEST_CTX_ID,
+    )?
+    let bad_file = files.scan_file(
+        bad_draft.id,
+        lms.files.ScanStatus.Quarantined("EICAR"),
+        now + 11i64,
+    )?
+
+    let linked: Vec<i64> = [clean_img_id]
+    let item = store.create_item(
+        TEST_CTX_ID,
+        TEST_OWNER_TEACHER_ID,
+        TEST_OWNER_TEACHER_ID,
+        lms.ui_model.Role.Teacher,
+        "Lesson 1",
+        "<p>Initial {mlang en}English{mlang}{mlang ru}Russian{mlang}</p>",
+        linked.view_of(),
+        files,
+        now + 20i64,
+    )?
+
+    let h5p_pkg = store.register_h5p(
+        item.id,
+        "H5P.MultiChoice",
+        lms.content.H5pVersion { major: 1u32, minor: 16u32, patch: 0u32 },
+        h5p_file_id,
+        TEST_OWNER_TEACHER_ID,
+        lms.ui_model.Role.Teacher,
+        files,
+        now + 21i64,
+    )?
+
+    let s = ContentUiState.with_stores(
+        role,
+        actor_id,
+        TEST_CTX_ID,
+        move store,
+        move files,
+        now + 30i64,
+    )
+    s.select_item(.Some(item.id))
+    (s, item.id, clean_img_id, bad_file.id, h5p_pkg.id)
+}
+
+test "w6 ui actions matrix all statuses preview_open roles and non owner teacher denial" {
+    let statuses: Vec<lms.content.ContentStatus> = [.Draft, .Published, .Archived]
+    let previews: Vec<bool> = [false, true]
+    let roles: Vec<lms.ui_model.Role> = [.Admin, .Teacher, .Student, .Guest]
+    let ownerships: Vec<bool> = [true, false]
+
+    for st in statuses {
+        for prev in previews {
+            for r in roles {
+                for is_own in ownerships {
+                    let actor_id = match r {
+                        .Admin => if is_own { TEST_OWNER_TEACHER_ID } else { TEST_ADMIN_ID },
+                        .Teacher => if is_own { TEST_OWNER_TEACHER_ID } else { TEST_OTHER_TEACHER_ID },
+                        .Student => if is_own { TEST_OWNER_TEACHER_ID } else { TEST_STUDENT_ID },
+                        .Guest => TEST_GUEST_ID,
+                    }
+                    let (s, item_id, _, _, _) = build_fixture_state(r, actor_id, 1000i64)?
+                    if st == .Published || st == .Archived {
+                        let _ = s.store.publish_item(
+                            item_id,
+                            TEST_OWNER_TEACHER_ID,
+                            lms.ui_model.Role.Teacher,
+                            s.files,
+                            1040i64,
+                        )?
+                    }
+                    if st == .Archived {
+                        let _ = s.store.archive_item(
+                            item_id,
+                            TEST_OWNER_TEACHER_ID,
+                            lms.ui_model.Role.Teacher,
+                            1050i64,
+                        )?
+                    }
+                    s.sync_from_store()
+                    s.preview_open = prev
+
+                    let w = ui.Scene.open<ContentUiMsg>(256u64, 960.0, 640.0)
+                    let sh = ui.FakeShell {}
+                    step_scene(mut w, s, mut sh)
+
+                    let eff_owner = s.is_owner()
+                    assert_ui_actions_gate(w, st, r, eff_owner, prev)
+
+                    let req = required_actions(st, r, eff_owner, prev)
+                    let can_edit = r == .Admin || (r == .Teacher && eff_owner)
+                    match st {
+                        .Draft => {
+                            if can_edit {
+                                assert req.contains(KEY_PREVIEW_TOGGLE)
+                                assert req.contains(KEY_PUBLISH)
+                                assert req.contains(KEY_FILTER_TOGGLE)
+                                assert !req.contains(KEY_ARCHIVE)
+                                assert !req.contains(KEY_XAPI_EMIT)
+                                if prev {
+                                    assert !req.contains(KEY_EDIT_SAVE)
+                                    assert req.contains(KEY_H5P_PLAY)
+                                    assert req.len() == 4u64
+                                } else {
+                                    assert req.contains(KEY_EDIT_SAVE)
+                                    assert !req.contains(KEY_H5P_PLAY)
+                                    assert req.len() == 4u64
+                                }
+                            } else {
+                                assert req.is_empty()
+                            }
+                        }
+                        .Published => {
+                            if can_edit {
+                                assert req.contains(KEY_PREVIEW_TOGGLE)
+                                assert req.contains(KEY_ARCHIVE)
+                                assert req.contains(KEY_H5P_PLAY)
+                                assert req.contains(KEY_XAPI_EMIT)
+                                assert req.contains(KEY_FILTER_TOGGLE)
+                                assert !req.contains(KEY_PUBLISH)
+                                if prev {
+                                    assert !req.contains(KEY_EDIT_SAVE)
+                                    assert req.len() == 5u64
+                                } else {
+                                    assert req.contains(KEY_EDIT_SAVE)
+                                    assert req.len() == 6u64
+                                }
+                            } else if r == .Guest {
+                                assert req.len() == 1u64
+                                assert req.contains(KEY_H5P_PLAY)
+                                assert !req.contains(KEY_XAPI_EMIT)
+                            } else {
+                                // Student or non-owner Teacher
+                                assert req.len() == 2u64
+                                assert req.contains(KEY_H5P_PLAY)
+                                assert req.contains(KEY_XAPI_EMIT)
+                                assert !req.contains(KEY_EDIT_SAVE)
+                                assert !req.contains(KEY_PREVIEW_TOGGLE)
+                                assert !req.contains(KEY_PUBLISH)
+                                assert !req.contains(KEY_ARCHIVE)
+                                assert !req.contains(KEY_FILTER_TOGGLE)
+                            }
+                        }
+                        .Archived => {
+                            if r == .Admin {
+                                assert req.len() == 1u64
+                                assert req.contains(KEY_PREVIEW_TOGGLE)
+                                assert !req.contains(KEY_EDIT_SAVE)
+                                assert !req.contains(KEY_PUBLISH)
+                                assert !req.contains(KEY_ARCHIVE)
+                                assert !req.contains(KEY_H5P_PLAY)
+                                assert !req.contains(KEY_XAPI_EMIT)
+                                assert !req.contains(KEY_FILTER_TOGGLE)
+                            } else {
+                                assert req.is_empty()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Explicit non-owner Teacher denial on Draft: direct dispatch of all 7 messages yields 0 mutations
+    let (s_non, item_id, _, _, _) = build_fixture_state(
+        lms.ui_model.Role.Teacher,
+        TEST_OTHER_TEACHER_ID,
+        1500i64,
+    )?
+    assert !s_non.is_owner()
+    let _ = on(mut s_non, .EditSave, ui.Cmds.new<ContentUiMsg>())
+    let _ = on(mut s_non, .PreviewToggle, ui.Cmds.new<ContentUiMsg>())
+    let _ = on(mut s_non, .Publish, ui.Cmds.new<ContentUiMsg>())
+    let _ = on(mut s_non, .Archive, ui.Cmds.new<ContentUiMsg>())
+    let _ = on(mut s_non, .H5pPlay, ui.Cmds.new<ContentUiMsg>())
+    let _ = on(mut s_non, .XapiEmit, ui.Cmds.new<ContentUiMsg>())
+    let _ = on(mut s_non, .FilterToggle, ui.Cmds.new<ContentUiMsg>())
+
+    let .Some(item_after) = s_non.store.get_item(item_id) else {
+        assert false
+        return
+    }
+    assert item_after.status == .Draft
+    assert item_after.version == 1u64
+    assert s_non.save_count == 0u64
+    assert s_non.preview_toggle_count == 0u64
+    assert s_non.publish_count == 0u64
+    assert s_non.archive_count == 0u64
+    assert s_non.h5p_play_count == 0u64
+    assert s_non.xapi_emit_count == 0u64
+    assert s_non.filter_toggle_count == 0u64
+    assert s_non.blocked_count == 7u64
+    assert s_non.role_denied_count >= 5u64
+}
+
+test "w6 ui full lifecycle draft preview edit save xss stale publish h5p xapi archive immutable" {
+    let (s, item_id, clean_img_id, bad_file_id, h5p_pkg_id) = build_fixture_state(
+        lms.ui_model.Role.Teacher,
+        TEST_OWNER_TEACHER_ID,
+        2000i64,
+    )?
+    let w = ui.Scene.open<ContentUiMsg>(256u64, 960.0, 640.0)
+    let sh = ui.FakeShell {}
+    step_scene(mut w, s, mut sh)
+
+    assert s.status == .Draft
+    assert !s.preview_open
+    assert_ui_actions_gate(w, .Draft, .Teacher, true, false)
+
+    // 1. PreviewToggle in Draft: hides EditSave, reveals H5pPlay
+    click_control(mut w, mut s, mut sh, KEY_PREVIEW_TOGGLE)
+    assert s.status == .Draft
+    assert s.preview_open
+    assert s.preview_toggle_count == 1u64
+    assert !control_visible(w, KEY_EDIT_SAVE)
+    assert control_visible(w, KEY_H5P_PLAY)
+    assert_ui_actions_gate(w, .Draft, .Teacher, true, true)
+
+    // Direct EditSave while preview_open == true fails closed
+    let blocked_before = s.blocked_count
+    let _ = on(mut s, .EditSave, ui.Cmds.new<ContentUiMsg>())
+    assert s.blocked_count == blocked_before + 1u64
+    assert s.save_count == 0u64
+
+    // Play H5P in Draft preview
+    click_control(mut w, mut s, mut sh, KEY_H5P_PLAY)
+    assert s.h5p_play_count == 1u64
+    assert s.last_h5p_played_id == .Some(h5p_pkg_id)
+    assert s.last_error.is_empty()
+
+    // Close preview -> EditSave returns
+    click_control(mut w, mut s, mut sh, KEY_PREVIEW_TOGGLE)
+    assert !s.preview_open
+    assert control_visible(w, KEY_EDIT_SAVE)
+    assert !control_visible(w, KEY_H5P_PLAY)
+
+    // 2. EditSave with XSS payload + valid @@PLUGINFILE@@ + multilang filter
+    let xss_body = "<p>Safe {mlang en}Hello{mlang}{mlang ru}Privet{mlang}</p><script>alert(1)</script><a href=\"&#106;avascript:alert(1)\" onclick=\"evil()\">link</a><img src=\"@@PLUGINFILE@@/diagram.png\" alt=\"chart\">"
+    let ok_links: Vec<i64> = [clean_img_id]
+    s.set_pending_edit(1u64, xss_body, ok_links.view_of())
+    s.now = 2100i64
+    click_control(mut w, mut s, mut sh, KEY_EDIT_SAVE)
+
+    assert s.save_count == 1u64
+    assert s.item_version == 2u64
+    assert s.last_error.is_empty()
+    let .Some(saved_item) = s.store.get_item(item_id) else {
+        assert false
+        return
+    }
+    assert saved_item.version == 2u64
+    assert !saved_item.body_sanitized.contains("<script")
+    assert !saved_item.body_sanitized.contains("javascript:")
+    assert !saved_item.body_sanitized.contains("onclick")
+    assert saved_item.body_sanitized.contains("@@PLUGINFILE@@/diagram.png")
+    assert s.last_rendered_html.contains("Hello")
+    assert !s.last_rendered_html.contains("Privet")
+
+    // Toggle filters off -> raw sanitized multilang markers appear without filtering
+    click_control(mut w, mut s, mut sh, KEY_FILTER_TOGGLE)
+    assert !s.filters_enabled
+    assert s.filter_toggle_count == 1u64
+    assert s.last_rendered_html.contains("{mlang en}")
+    click_control(mut w, mut s, mut sh, KEY_FILTER_TOGGLE)
+    assert s.filters_enabled
+    assert s.last_rendered_html.contains("Hello")
+    assert !s.last_rendered_html.contains("{mlang en}")
+
+    // 3. StaleVersion EditSave fails closed without mutating store
+    s.set_pending_edit(1u64, "<p>Stale overwrite attempt</p>", ok_links.view_of())
+    click_control(mut w, mut s, mut sh, KEY_EDIT_SAVE)
+    assert s.last_error == "stale_version"
+    assert s.stale_save_count == 1u64
+    assert s.save_count == 1u64
+    let .Some(after_stale) = s.store.get_item(item_id) else {
+        assert false
+        return
+    }
+    assert after_stale.version == 2u64
+    assert !after_stale.body_sanitized.contains("Stale overwrite")
+
+    // 4. Unsafe/quarantined file link fails closed
+    let bad_links: Vec<i64> = [bad_file_id]
+    s.set_pending_edit(2u64, "<p>Bad link</p>", bad_links.view_of())
+    click_control(mut w, mut s, mut sh, KEY_EDIT_SAVE)
+    assert s.last_error == "broken_or_unsafe_file_link"
+    assert s.unsafe_link_blocked_count == 1u64
+    assert s.save_count == 1u64
+
+    // 5. Publish -> Published
+    s.now = 2200i64
+    click_control(mut w, mut s, mut sh, KEY_PUBLISH)
+    assert s.status == .Published
+    assert s.publish_count == 1u64
+    assert s.last_error.is_empty()
+    assert_ui_actions_gate(w, .Published, .Teacher, true, false)
+
+    // 6. H5pPlay in Published
+    click_control(mut w, mut s, mut sh, KEY_H5P_PLAY)
+    assert s.h5p_play_count == 2u64
+    assert s.last_h5p_played_id == .Some(h5p_pkg_id)
+
+    // 7. XapiEmit in Published: record, idempotent duplicate, conflict fail-closed
+    s.set_pending_xapi("stmt-w6-1", "http://adlnet.gov/expapi/verbs/completed", .Some(95i64))
+    s.now = 2300i64
+    click_control(mut w, mut s, mut sh, KEY_XAPI_EMIT)
+    assert s.xapi_emit_count == 1u64
+    assert s.store.xapi_count() == 1u64
+    assert s.last_xapi_statement_id == "stmt-w6-1"
+    assert s.last_error.is_empty()
+
+    // Idempotent re-emit of identical statement
+    activate_control(mut w, mut s, mut sh, KEY_XAPI_EMIT)
+    assert s.xapi_emit_count == 2u64
+    assert s.store.xapi_count() == 1u64
+    assert s.last_error.is_empty()
+
+    // Conflicting score with same statement_id -> fail-closed XapiConflict
+    s.set_pending_xapi("stmt-w6-1", "http://adlnet.gov/expapi/verbs/completed", .Some(50i64))
+    activate_control(mut w, mut s, mut sh, KEY_XAPI_EMIT)
+    assert s.last_error == "xapi_conflict"
+    assert s.xapi_conflict_count == 1u64
+    assert s.store.xapi_count() == 1u64
+
+    // 8. Archive -> Archived
+    s.now = 2400i64
+    activate_control(mut w, mut s, mut sh, KEY_ARCHIVE)
+    assert s.status == .Archived
+    assert s.archive_count == 1u64
+    assert s.last_error.is_empty()
+    // Teacher now has ZERO actions in Archived
+    assert_ui_actions_gate(w, .Archived, .Teacher, true, false)
+
+    // 9. Switch to Admin in Archived: PreviewToggle works, ArchivedImmutable blocks all mutations even when preview_open == true!
+    s.set_actor(lms.ui_model.Role.Admin, TEST_ADMIN_ID)
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    assert_ui_actions_gate(w, .Archived, .Admin, false, false)
+
+    click_control(mut w, mut s, mut sh, KEY_PREVIEW_TOGGLE)
+    assert s.preview_open
+    assert s.status == .Archived
+    assert_ui_actions_gate(w, .Archived, .Admin, false, true)
+    assert control_visible(w, KEY_PREVIEW_TOGGLE)
+    assert !control_visible(w, KEY_EDIT_SAVE)
+    assert !control_visible(w, KEY_PUBLISH)
+    assert !control_visible(w, KEY_ARCHIVE)
+    assert !control_visible(w, KEY_H5P_PLAY)
+    assert !control_visible(w, KEY_XAPI_EMIT)
+    assert !control_visible(w, KEY_FILTER_TOGGLE)
+
+    // Direct dispatch of every mutating/play/xapi message in Archived + preview_open == true fails closed
+    let saves_before = s.save_count
+    let pubs_before = s.publish_count
+    let archs_before = s.archive_count
+    let plays_before = s.h5p_play_count
+    let xapis_before = s.xapi_emit_count
+    let flts_before = s.filter_toggle_count
+
+    let _ = on(mut s, .EditSave, ui.Cmds.new<ContentUiMsg>())
+    assert s.last_error == "archived_immutable"
+    let _ = on(mut s, .Publish, ui.Cmds.new<ContentUiMsg>())
+    assert s.last_error == "archived_immutable"
+    let _ = on(mut s, .Archive, ui.Cmds.new<ContentUiMsg>())
+    assert s.last_error == "archived_immutable"
+    let _ = on(mut s, .H5pPlay, ui.Cmds.new<ContentUiMsg>())
+    assert s.last_error == "archived_immutable"
+    let _ = on(mut s, .XapiEmit, ui.Cmds.new<ContentUiMsg>())
+    assert s.last_error == "archived_immutable"
+    let _ = on(mut s, .FilterToggle, ui.Cmds.new<ContentUiMsg>())
+    assert s.last_error == "archived_immutable"
+
+    assert s.status == .Archived
+    assert s.save_count == saves_before
+    assert s.publish_count == pubs_before
+    assert s.archive_count == archs_before
+    assert s.h5p_play_count == plays_before
+    assert s.xapi_emit_count == xapis_before
+    assert s.filter_toggle_count == flts_before
+}
+
+test "w6 ui empty error states motion pref and non owner published read only" {
+    // 1. Empty state (active_item_id == .None): zero action controls, fail-closed dispatch
+    let empty_s = ContentUiState.new(lms.ui_model.Role.Admin, TEST_ADMIN_ID, 3000i64)
+    assert empty_s.active_item_id.is_none()
+    let w_empty = ui.Scene.open<ContentUiMsg>(256u64, 960.0, 640.0)
+    let sh_empty = ui.FakeShell {}
+    step_scene(mut w_empty, empty_s, mut sh_empty)
+    let empty_sec_id = ui.key(KEY_ROOT).child("content_scroll").child("content_empty_section")
+    let err_txt_id = ui.key(KEY_ROOT).child("content_scroll").child("status_section").child("content_error")
+    assert w_empty.rect_of(empty_sec_id).is_some()
+    assert w_empty.rect_of(err_txt_id).is_none()
+    for k in all_action_keys() {
+        assert !control_visible(w_empty, k)
+        assert !control_enabled(w_empty, k)
+    }
+    let _ = on(mut empty_s, .EditSave, ui.Cmds.new<ContentUiMsg>())
+    assert empty_s.last_error == "not_found"
+    assert empty_s.blocked_count == 1u64
+    // Redraw with error state present
+    w_empty.invalidate()
+    step_scene(mut w_empty, empty_s, mut sh_empty)
+    assert sh_empty.presented >= 2u64
+    assert w_empty.rect_of(empty_sec_id).is_some()
+    assert w_empty.rect_of(err_txt_id).is_some()
+
+    // 2. Reduced and Instant motion pref synced via sync_motion_pref
+    let (s, item_id, _, _, _) = build_fixture_state(
+        lms.ui_model.Role.Admin,
+        TEST_ADMIN_ID,
+        3100i64,
+    )?
+    let w = ui.Scene.open<ContentUiMsg>(256u64, 960.0, 640.0)
+    let sh = ui.FakeShell {}
+
+    s.motion = lms.ui_model.MotionPref.Reduced
+    sync_motion_pref(mut w, s.motion)
+    step_scene(mut w, s, mut sh)
+    assert s.motion == .Reduced
+    click_control(mut w, mut s, mut sh, KEY_PREVIEW_TOGGLE)
+    assert s.preview_open
+
+    s.motion = lms.ui_model.MotionPref.Instant
+    sync_motion_pref(mut w, s.motion)
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    assert s.motion == .Instant
+    click_control(mut w, mut s, mut sh, KEY_PREVIEW_TOGGLE)
+    assert !s.preview_open
+
+    // 3. Published item viewed by non-owner Teacher vs Guest
+    click_control(mut w, mut s, mut sh, KEY_PUBLISH)
+    assert s.status == .Published
+
+    s.set_actor(lms.ui_model.Role.Teacher, TEST_OTHER_TEACHER_ID)
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    assert !s.is_owner()
+    assert_ui_actions_gate(w, .Published, .Teacher, false, false)
+    assert control_visible(w, KEY_H5P_PLAY)
+    assert control_visible(w, KEY_XAPI_EMIT)
+    assert !control_visible(w, KEY_EDIT_SAVE)
+    assert !control_visible(w, KEY_ARCHIVE)
+    click_control(mut w, mut s, mut sh, KEY_XAPI_EMIT)
+    assert s.store.xapi_count() == 1u64
+
+    // Non-owner Teacher cannot archive or edit Published item
+    let _ = on(mut s, .Archive, ui.Cmds.new<ContentUiMsg>())
+    assert s.last_error == "access_denied"
+    assert s.status == .Published
+    let .Some(still_pub) = s.store.get_item(item_id) else {
+        assert false
+        return
+    }
+    assert still_pub.status == .Published
+
+    // Guest in Published can play H5P, cannot emit xAPI
+    s.set_actor(lms.ui_model.Role.Guest, TEST_GUEST_ID)
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    assert_ui_actions_gate(w, .Published, .Guest, false, false)
+    click_control(mut w, mut s, mut sh, KEY_H5P_PLAY)
+    assert s.h5p_play_count == 1u64
+    let _ = on(mut s, .XapiEmit, ui.Cmds.new<ContentUiMsg>())
+    assert s.last_error == "access_denied"
+    assert s.store.xapi_count() == 1u64
+}
+
+test "w6 ui keyboard tab navigation a11y metadata and redraw allocation stability" {
+    let (s, _, _, _, _) = build_fixture_state(
+        lms.ui_model.Role.Admin,
+        TEST_ADMIN_ID,
+        4000i64,
+    )?
+    let w = ui.Scene.open<ContentUiMsg>(256u64, 960.0, 640.0)
+    let sh = ui.FakeShell {}
+    sync_motion_pref(mut w, s.motion)
+    step_scene(mut w, s, mut sh)
+
+    // Verify canonical control_id, control_key_path, reverse lookup, a11y role and name
+    assert control_id(KEY_ROOT) != ui.Id.none()
+    assert control_key_from_id(control_id(KEY_ROOT)) == KEY_ROOT
+    assert control_key_path(KEY_ROOT) == KEY_ROOT
+    assert a11y_role_for(KEY_ROOT) == "region"
+    assert !a11y_name_for(KEY_ROOT).is_empty()
+
+    for key in all_action_keys() {
+        let id = control_id(key)
+        assert id != ui.Id.none()
+        assert control_key_from_id(id) == key
+        let kp = control_key_path(key)
+        assert kp.starts_with(KEY_ROOT)
+        assert kp.ends_with(key)
+        assert a11y_role_for(key) == "button"
+        assert !a11y_name_for(key).is_empty()
+    }
+    assert control_id("unknown_w6_key") == ui.Id.none()
+    assert control_key_from_id(ui.Id.none()) == ""
+    assert control_key_path("unknown_w6_key") == ""
+    assert a11y_role_for("unknown_w6_key") == ""
+    assert a11y_name_for("unknown_w6_key") == ""
+
+    // Keyboard Tab / Shift+Tab traversal in Draft (!preview_open):
+    // wf_w6_edit_save -> wf_w6_preview_toggle -> wf_w6_filter_toggle -> wf_w6_publish
+    let no_mods = ui.Mods {}
+    let shift_mods = ui.Mods { shift: true }
+
+    press_key(mut w, mut s, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(KEY_EDIT_SAVE)
+    assert w.focus_visible()
+
+    press_key(mut w, mut s, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(KEY_PREVIEW_TOGGLE)
+
+    press_key(mut w, mut s, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(KEY_FILTER_TOGGLE)
+
+    press_key(mut w, mut s, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(KEY_PUBLISH)
+
+    press_key(mut w, mut s, mut sh, .Tab, shift_mods)
+    assert w.focused() == control_id(KEY_FILTER_TOGGLE)
+
+    // Activate Publish via keyboard Enter -> transitions to Published and moves focus to EditSave
+    press_key(mut w, mut s, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(KEY_PUBLISH)
+    press_key(mut w, mut s, mut sh, .Enter, no_mods)
+    assert s.status == .Published
+    assert w.focused() == control_id(KEY_EDIT_SAVE)
+
+    // Tab through Published controls: edit_save -> preview_toggle -> filter_toggle -> archive -> h5p_play -> xapi_emit
+    press_key(mut w, mut s, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(KEY_PREVIEW_TOGGLE)
+    press_key(mut w, mut s, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(KEY_FILTER_TOGGLE)
+    press_key(mut w, mut s, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(KEY_ARCHIVE)
+    press_key(mut w, mut s, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(KEY_H5P_PLAY)
+    press_key(mut w, mut s, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(KEY_XAPI_EMIT)
+
+    // Warm 2 frames and assert identical redraw allocation deltas (d2 == d1)
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+
+    let presented_before = sh.presented
+    let a0 = std.perf.heap_allocs()
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    let a1 = std.perf.heap_allocs()
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    let a2 = std.perf.heap_allocs()
+    assert sh.presented == presented_before + 2u64
+    assert (a2 - a1) == (a1 - a0)
+}

@@ -1,0 +1,28 @@
+name: Blood LMS
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Blood
+        run: |
+          cd "$RUNNER_TEMP"
+          archive=blood-0.0.27-linux-x86_64.tar.gz
+          curl --retry 3 -fsSLO "https://github.com/anomalyco/blood/releases/download/v0.0.27/$archive"
+          echo "cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a  $archive" | sha256sum -c -
+          mkdir blood-cli
+          tar xzf "$archive" -C blood-cli
+          echo "$RUNNER_TEMP/blood-cli" >> "$GITHUB_PATH"
+      - run: ./scripts/check
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: w1-evidence
+          path: |
+            build/*.log
+            build/*.tsv
+            build/sweep.*

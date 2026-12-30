@@ -1,0 +1,118 @@
+namespace lms.ui_model
+
+pub fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+pub fn days_in_month(year: i32, month: u8) -> u8 {
+    match month {
+        1u8 | 3u8 | 5u8 | 7u8 | 8u8 | 10u8 | 12u8 => 31u8,
+        4u8 | 6u8 | 9u8 | 11u8 => 30u8,
+        2u8 => if is_leap_year(year) { 29u8 } else { 28u8 },
+        _ => 0u8,
+    }
+}
+
+priv fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
+    let m: i64 = month.to_i64()
+    let d: i64 = day.to_i64()
+    let y: i64 = year.to_i64() - (if m <= 2i64 { 1i64 } else { 0i64 })
+    let era: i64 = (if y >= 0i64 { y } else { y - 399i64 }) / 400i64
+    let yoe: i64 = y - era * 400i64
+    let mp: i64 = m + (if m > 2i64 { -3i64 } else { 9i64 })
+    let doy: i64 = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+priv fn weekday_sun0(year: i32, month: u8, day: u8) -> u8 {
+    let days = days_from_civil(year, month, day)
+    let w = ((days % 7i64) + 7i64 + 4i64) % 7i64
+    w.to_u8()
+}
+
+pub fn nth_sunday_of_month(year: i32, month: u8, n: u8) -> u8 {
+    if n == 0u8 || month < 1u8 || month > 12u8 {
+        return 0u8
+    }
+    let first_w = weekday_sun0(year, month, 1u8)
+    let first_sun = if first_w == 0u8 { 1u8 } else { 1u8 + (7u8 - first_w) }
+    let offset = (n - 1u8) * 7u8
+    let day = first_sun + offset
+    if day > days_in_month(year, month) {
+        0u8
+    } else {
+        day
+    }
+}
+
+pub fn resolve_utc_offset_minutes(tz: TimeZone, dt: LocalDateTime) -> i64 fails { TzError } {
+    if dt.year < 1 || dt.year > 9999 {
+        fail .InvalidDateTime
+    }
+    if dt.month < 1u8 || dt.month > 12u8 {
+        fail .InvalidDateTime
+    }
+    let max_day = days_in_month(dt.year, dt.month)
+    if dt.day < 1u8 || dt.day > max_day {
+        fail .InvalidDateTime
+    }
+    if dt.hour > 23u8 || dt.minute > 59u8 || dt.fold > 1u8 {
+        fail .InvalidDateTime
+    }
+
+    match tz {
+        .Utc => 0i64,
+        .EuropeMoscow => 180i64,
+        .AmericaNewYork => {
+            let spring_day = nth_sunday_of_month(dt.year, 3u8, 2u8)
+            let fall_day = nth_sunday_of_month(dt.year, 11u8, 1u8)
+            if dt.month < 3u8 || dt.month > 11u8 {
+                -300i64
+            } else if dt.month > 3u8 && dt.month < 11u8 {
+                -240i64
+            } else if dt.month == 3u8 {
+                if dt.day < spring_day {
+                    -300i64
+                } else if dt.day > spring_day {
+                    -240i64
+                } else if dt.hour < 2u8 {
+                    -300i64
+                } else if dt.hour == 2u8 {
+                    fail .DstNonExistentLocalTime
+                } else {
+                    -240i64
+                }
+            } else {
+                // November fall-back transition (1st Sunday, 01:00..01:59 repeated).
+                if dt.day < fall_day {
+                    -240i64
+                } else if dt.day > fall_day {
+                    -300i64
+                } else if dt.hour < 1u8 {
+                    -240i64
+                } else if dt.hour == 1u8 {
+                    if dt.fold == 0u8 { -240i64 } else { -300i64 }
+                } else {
+                    -300i64
+                }
+            }
+        }
+    }
+}
+
+priv fn pad2(v: i64) -> str {
+    if v < 10i64 {
+        "0$v"
+    } else {
+        "$v"
+    }
+}
+
+pub fn format_utc_offset(offset_minutes: i64) -> str {
+    let sign = if offset_minutes < 0i64 { "-" } else { "+" }
+    let abs_mins = if offset_minutes < 0i64 { -offset_minutes } else { offset_minutes }
+    let hh = pad2(abs_mins / 60i64)
+    let mm = pad2(abs_mins % 60i64)
+    "UTC$sign$hh:$mm"
+}

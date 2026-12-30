@@ -1,0 +1,463 @@
+namespace lms.ui
+
+priv struct ThemePalette {
+    priv bg: ui.Color,
+    priv panel_bg: ui.Color,
+    priv fg: ui.Color,
+    priv muted: ui.Color,
+    priv error: ui.Color,
+    priv border: ui.Color,
+    priv border_w: f32,
+    priv btn_bg: ui.Color,
+    priv btn_hover: ui.Color,
+    priv btn_pressed: ui.Color,
+    priv btn_fg: ui.Color,
+    priv primary_bg: ui.Color,
+    priv primary_hover: ui.Color,
+    priv primary_pressed: ui.Color,
+    priv primary_fg: ui.Color,
+    priv field_bg: ui.Color,
+    priv row_bg: ui.Color,
+}
+
+priv fn theme_palette(theme: lms.ui_model.Theme) -> ThemePalette {
+    match theme {
+        .Light => ThemePalette {
+            bg: ui.Color.srgb(248u8, 250u8, 252u8, 1.0),
+            panel_bg: ui.Color.srgb(255u8, 255u8, 255u8, 1.0),
+            fg: ui.Color.srgb(15u8, 23u8, 42u8, 1.0),
+            muted: ui.Color.srgb(71u8, 85u8, 105u8, 1.0),
+            error: ui.Color.srgb(185u8, 28u8, 28u8, 1.0),
+            border: ui.Color.srgb(203u8, 213u8, 225u8, 1.0),
+            border_w: 1.0,
+            btn_bg: ui.Color.srgb(226u8, 232u8, 240u8, 1.0),
+            btn_hover: ui.Color.srgb(203u8, 213u8, 225u8, 1.0),
+            btn_pressed: ui.Color.srgb(148u8, 163u8, 184u8, 1.0),
+            btn_fg: ui.Color.srgb(15u8, 23u8, 42u8, 1.0),
+            primary_bg: ui.Color.srgb(37u8, 99u8, 235u8, 1.0),
+            primary_hover: ui.Color.srgb(29u8, 78u8, 216u8, 1.0),
+            primary_pressed: ui.Color.srgb(30u8, 64u8, 175u8, 1.0),
+            primary_fg: ui.Color.srgb(255u8, 255u8, 255u8, 1.0),
+            field_bg: ui.Color.srgb(255u8, 255u8, 255u8, 1.0),
+            row_bg: ui.Color.srgb(241u8, 245u8, 249u8, 1.0),
+        },
+        .Dark => ThemePalette {
+            bg: ui.Color.srgb(15u8, 23u8, 42u8, 1.0),
+            panel_bg: ui.Color.srgb(30u8, 41u8, 59u8, 1.0),
+            fg: ui.Color.srgb(241u8, 245u8, 249u8, 1.0),
+            muted: ui.Color.srgb(148u8, 163u8, 184u8, 1.0),
+            error: ui.Color.srgb(248u8, 113u8, 113u8, 1.0),
+            border: ui.Color.srgb(71u8, 85u8, 105u8, 1.0),
+            border_w: 1.0,
+            btn_bg: ui.Color.srgb(51u8, 65u8, 85u8, 1.0),
+            btn_hover: ui.Color.srgb(71u8, 85u8, 105u8, 1.0),
+            btn_pressed: ui.Color.srgb(100u8, 116u8, 139u8, 1.0),
+            btn_fg: ui.Color.srgb(248u8, 250u8, 252u8, 1.0),
+            primary_bg: ui.Color.srgb(59u8, 130u8, 246u8, 1.0),
+            primary_hover: ui.Color.srgb(37u8, 99u8, 235u8, 1.0),
+            primary_pressed: ui.Color.srgb(29u8, 78u8, 216u8, 1.0),
+            primary_fg: ui.Color.srgb(255u8, 255u8, 255u8, 1.0),
+            field_bg: ui.Color.srgb(15u8, 23u8, 42u8, 1.0),
+            row_bg: ui.Color.srgb(30u8, 41u8, 59u8, 1.0),
+        },
+        .HighContrast => ThemePalette {
+            bg: ui.Color.srgb(0u8, 0u8, 0u8, 1.0),
+            panel_bg: ui.Color.srgb(0u8, 0u8, 0u8, 1.0),
+            fg: ui.Color.srgb(255u8, 255u8, 255u8, 1.0),
+            muted: ui.Color.srgb(255u8, 255u8, 0u8, 1.0),
+            error: ui.Color.srgb(255u8, 102u8, 102u8, 1.0),
+            border: ui.Color.srgb(255u8, 255u8, 255u8, 1.0),
+            border_w: 2.0,
+            btn_bg: ui.Color.srgb(0u8, 0u8, 0u8, 1.0),
+            btn_hover: ui.Color.srgb(38u8, 38u8, 38u8, 1.0),
+            btn_pressed: ui.Color.srgb(255u8, 255u8, 0u8, 1.0),
+            btn_fg: ui.Color.srgb(255u8, 255u8, 255u8, 1.0),
+            primary_bg: ui.Color.srgb(255u8, 255u8, 0u8, 1.0),
+            primary_hover: ui.Color.srgb(255u8, 230u8, 0u8, 1.0),
+            primary_pressed: ui.Color.srgb(255u8, 255u8, 255u8, 1.0),
+            primary_fg: ui.Color.srgb(0u8, 0u8, 0u8, 1.0),
+            field_bg: ui.Color.srgb(0u8, 0u8, 0u8, 1.0),
+            row_bg: ui.Color.srgb(17u8, 17u8, 17u8, 1.0),
+        },
+    }
+}
+
+pub fn to_ui_motion_pref(pref: lms.ui_model.MotionPref) -> ui.MotionPref {
+    match pref {
+        .Full => .Full,
+        .Reduced => .Reduced,
+        .Instant => .Instant,
+    }
+}
+
+pub fn to_ui_direction(dir: lms.ui_model.Direction) -> ui.Direction {
+    match dir {
+        .Ltr => .LeftToRight,
+        .Rtl => .RightToLeft,
+    }
+}
+
+pub fn sync_motion_pref(mut w: ui.Scene<lms.ui_model.UiMsg>, pref: lms.ui_model.MotionPref) {
+    w.prefer(to_ui_motion_pref(pref))
+}
+
+pub fn control_id(action_key: str) -> ui.Id {
+    let root = ui.key(lms.ui_model.KEY_ROOT)
+    let scroll = root.child("scroll_container")
+    match action_key {
+        "wf_w3_root" => root,
+        "wf_w3_theme_next" => scroll.child("toolbar").child(lms.ui_model.KEY_THEME_NEXT),
+        "wf_w3_locale_next" => scroll.child("toolbar").child(lms.ui_model.KEY_LOCALE_NEXT),
+        "wf_w3_motion_next" => scroll.child("toolbar").child(lms.ui_model.KEY_MOTION_NEXT),
+        "wf_w3_help_toggle" => scroll.child("toolbar").child(lms.ui_model.KEY_HELP_TOGGLE),
+        "wf_w3_profile_retry" => scroll.child("profile_section").child(lms.ui_model.KEY_PROFILE_RETRY),
+        "wf_w3_form_field_title" => scroll.child("form_section").child(lms.ui_model.KEY_FORM_FIELD_TITLE),
+        "wf_w3_form_field_email" => scroll.child("form_section").child(lms.ui_model.KEY_FORM_FIELD_EMAIL),
+        "wf_w3_form_submit" => scroll.child("form_section").child(lms.ui_model.KEY_FORM_SUBMIT),
+        "wf_w3_admin_mutate" => scroll.child("admin_section").child(lms.ui_model.KEY_ADMIN_MUTATE),
+        "wf_w3_table_sort" => scroll.child("table_section").child("table_controls").child(lms.ui_model.KEY_TABLE_SORT),
+        "wf_w3_table_prev_page" => scroll.child("table_section").child("table_controls").child(lms.ui_model.KEY_TABLE_PREV_PAGE),
+        "wf_w3_table_next_page" => scroll.child("table_section").child("table_controls").child(lms.ui_model.KEY_TABLE_NEXT_PAGE),
+        _ => ui.Id.none(),
+    }
+}
+
+pub fn control_key_path(action_key: str) -> str {
+    match action_key {
+        "wf_w3_root" => "wf_w3_root",
+        "wf_w3_theme_next" => "wf_w3_root/scroll_container/toolbar/wf_w3_theme_next",
+        "wf_w3_locale_next" => "wf_w3_root/scroll_container/toolbar/wf_w3_locale_next",
+        "wf_w3_motion_next" => "wf_w3_root/scroll_container/toolbar/wf_w3_motion_next",
+        "wf_w3_help_toggle" => "wf_w3_root/scroll_container/toolbar/wf_w3_help_toggle",
+        "wf_w3_profile_retry" => "wf_w3_root/scroll_container/profile_section/wf_w3_profile_retry",
+        "wf_w3_form_field_title" => "wf_w3_root/scroll_container/form_section/wf_w3_form_field_title",
+        "wf_w3_form_field_email" => "wf_w3_root/scroll_container/form_section/wf_w3_form_field_email",
+        "wf_w3_form_submit" => "wf_w3_root/scroll_container/form_section/wf_w3_form_submit",
+        "wf_w3_admin_mutate" => "wf_w3_root/scroll_container/admin_section/wf_w3_admin_mutate",
+        "wf_w3_table_sort" => "wf_w3_root/scroll_container/table_section/table_controls/wf_w3_table_sort",
+        "wf_w3_table_prev_page" => "wf_w3_root/scroll_container/table_section/table_controls/wf_w3_table_prev_page",
+        "wf_w3_table_next_page" => "wf_w3_root/scroll_container/table_section/table_controls/wf_w3_table_next_page",
+        _ => "",
+    }
+}
+
+pub fn control_key_from_id(id: ui.Id) -> str {
+    if id == ui.Id.none() {
+        return ""
+    }
+    let keys: Vec<str> = [
+        lms.ui_model.KEY_ROOT,
+        lms.ui_model.KEY_THEME_NEXT,
+        lms.ui_model.KEY_LOCALE_NEXT,
+        lms.ui_model.KEY_MOTION_NEXT,
+        lms.ui_model.KEY_HELP_TOGGLE,
+        lms.ui_model.KEY_PROFILE_RETRY,
+        lms.ui_model.KEY_FORM_FIELD_TITLE,
+        lms.ui_model.KEY_FORM_FIELD_EMAIL,
+        lms.ui_model.KEY_FORM_SUBMIT,
+        lms.ui_model.KEY_ADMIN_MUTATE,
+        lms.ui_model.KEY_TABLE_SORT,
+        lms.ui_model.KEY_TABLE_PREV_PAGE,
+        lms.ui_model.KEY_TABLE_NEXT_PAGE,
+    ]
+    for k in keys {
+        if control_id(k) == id {
+            return k.clone()
+        }
+    }
+    ""
+}
+
+pub fn a11y_role_for(action_key: str) -> str {
+    match action_key {
+        "wf_w3_root" => "region",
+        "wf_w3_form_field_title" | "wf_w3_form_field_email" => "textbox",
+        "wf_w3_theme_next"
+        | "wf_w3_locale_next"
+        | "wf_w3_motion_next"
+        | "wf_w3_help_toggle"
+        | "wf_w3_profile_retry"
+        | "wf_w3_form_submit"
+        | "wf_w3_admin_mutate"
+        | "wf_w3_table_sort"
+        | "wf_w3_table_prev_page"
+        | "wf_w3_table_next_page" => "button",
+        _ => "",
+    }
+}
+
+pub fn a11y_name_for(s: lms.ui_model.UiAppState, action_key: str) -> str {
+    lms.ui_model.translate(s.locale, action_key)
+}
+
+pub fn control_visible(w: ui.Scene<lms.ui_model.UiMsg>, action_key: str) -> bool {
+    let id = control_id(action_key)
+    if id == ui.Id.none() {
+        return false
+    }
+    w.rect_of(id).is_some()
+}
+
+pub fn control_enabled(w: ui.Scene<lms.ui_model.UiMsg>, action_key: str) -> bool {
+    let id = control_id(action_key)
+    if id == ui.Id.none() {
+        return false
+    }
+    w.control(id).is_some()
+}
+
+pub fn draw(s: lms.ui_model.UiAppState, mut v: ui.View<lms.ui_model.UiMsg>) {
+    let pal = theme_palette(s.theme)
+    let dir = lms.ui_model.locale_direction(s.locale)
+    let ui_dir = to_ui_direction(dir)
+    let loc_code = lms.ui_model.locale_code(s.locale)
+
+    let root_style = v.style(ui.Style {
+        direction: ui_dir,
+        pad: ui.Insets { left: 12.0, top: 12.0, right: 12.0, bottom: 12.0, specified: true },
+        bg: .Some(pal.bg),
+        color: .Some(pal.fg),
+    })
+    let section_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0, specified: true },
+        radius: 6.0,
+        border_w: pal.border_w,
+        bg: .Some(pal.panel_bg),
+        border: .Some(pal.border),
+        color: .Some(pal.fg),
+    })
+    let text_style = v.style(ui.Style {
+        color: .Some(pal.fg),
+    })
+    let muted_style = v.style(ui.Style {
+        color: .Some(pal.muted),
+    })
+    let error_style = v.style(ui.Style {
+        color: .Some(pal.error),
+    })
+    let btn_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true },
+        radius: 4.0,
+        border_w: pal.border_w,
+        bg: .Some(pal.btn_bg),
+        hover_bg: .Some(pal.btn_hover),
+        pressed_bg: .Some(pal.btn_pressed),
+        border: .Some(pal.border),
+        color: .Some(pal.btn_fg),
+    })
+    let primary_btn_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true },
+        radius: 4.0,
+        border_w: pal.border_w,
+        bg: .Some(pal.primary_bg),
+        hover_bg: .Some(pal.primary_hover),
+        pressed_bg: .Some(pal.primary_pressed),
+        border: .Some(pal.border),
+        color: .Some(pal.primary_fg),
+    })
+    let field_style = v.style(ui.Style {
+        pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 6.0, specified: true },
+        radius: 4.0,
+        border_w: pal.border_w,
+        bg: .Some(pal.field_bg),
+        border: .Some(pal.border),
+        color: .Some(pal.fg),
+    })
+    let row_style = v.style(ui.Style {
+        pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0, specified: true },
+        radius: 4.0,
+        bg: .Some(pal.row_bg),
+        color: .Some(pal.fg),
+    })
+
+    v.col(lms.ui_model.KEY_ROOT, ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: root_style }) { mut v =>
+        v.describe_locale(loc_code)
+        v.describe_label(lms.ui_model.translate(s.locale, lms.ui_model.KEY_ROOT))
+
+        v.scroll("scroll_container", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+            // Toolbar: theme, locale/RTL, motion, help
+            v.row("toolbar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                if lms.ui_model.action_allowed(s.profile, s.role, lms.ui_model.KEY_THEME_NEXT) {
+                    v.button_styled(
+                        lms.ui_model.KEY_THEME_NEXT,
+                        lms.ui_model.translate(s.locale, lms.ui_model.KEY_THEME_NEXT),
+                        btn_style,
+                        .NextTheme,
+                    )
+                }
+                if lms.ui_model.action_allowed(s.profile, s.role, lms.ui_model.KEY_LOCALE_NEXT) {
+                    v.button_styled(
+                        lms.ui_model.KEY_LOCALE_NEXT,
+                        lms.ui_model.translate(s.locale, lms.ui_model.KEY_LOCALE_NEXT),
+                        btn_style,
+                        .NextLocale,
+                    )
+                }
+                if lms.ui_model.action_allowed(s.profile, s.role, lms.ui_model.KEY_MOTION_NEXT) {
+                    v.button_styled(
+                        lms.ui_model.KEY_MOTION_NEXT,
+                        lms.ui_model.translate(s.locale, lms.ui_model.KEY_MOTION_NEXT),
+                        btn_style,
+                        .NextMotion,
+                    )
+                }
+                if lms.ui_model.action_allowed(s.profile, s.role, lms.ui_model.KEY_HELP_TOGGLE) {
+                    v.button_styled(
+                        lms.ui_model.KEY_HELP_TOGGLE,
+                        lms.ui_model.translate(s.locale, lms.ui_model.KEY_HELP_TOGGLE),
+                        btn_style,
+                        .ToggleHelp,
+                    )
+                }
+            }
+
+            // Profile diagnostics & shell metadata
+            v.col("profile_section", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: section_style }) { mut v =>
+                v.text("profile_status", lms.ui_model.profile_status_text(s.profile, s.locale), text_style)
+                v.describe_heading()
+                v.describe_live_polite()
+
+                let meta = "Theme: ${lms.ui_model.theme_name(s.theme)} | Locale: $loc_code (${lms.ui_model.direction_name(dir)}) | Motion: ${lms.ui_model.motion_name(s.motion)} | Role: ${lms.ui_model.role_name(s.role)}"
+                v.text("shell_meta", meta, muted_style)
+
+                if lms.ui_model.action_allowed(s.profile, s.role, lms.ui_model.KEY_PROFILE_RETRY) {
+                    v.button_styled(
+                        lms.ui_model.KEY_PROFILE_RETRY,
+                        lms.ui_model.translate(s.locale, lms.ui_model.KEY_PROFILE_RETRY),
+                        primary_btn_style,
+                        .ProfileRetry,
+                    )
+                }
+            }
+
+            // Contextual help panel
+            if s.help_open {
+                v.col("help_section", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: section_style }) { mut v =>
+                    v.text("help_general", lms.ui_model.help_text(s.locale, "general"), muted_style)
+                    v.text("help_form", lms.ui_model.help_text(s.locale, "form"), muted_style)
+                    v.text("help_profile", lms.ui_model.help_text(s.locale, "profile"), muted_style)
+                }
+            }
+
+            // Course entry form (visible/enabled only when profile == Ready and role is Admin or Teacher)
+            if lms.ui_model.action_allowed(s.profile, s.role, lms.ui_model.KEY_FORM_SUBMIT) {
+                v.col("form_section", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: section_style }) { mut v =>
+                    let fspec = ui.FieldSpec { style: field_style }
+                    v.field(
+                        lms.ui_model.KEY_FORM_FIELD_TITLE,
+                        lms.ui_model.translate(s.locale, lms.ui_model.KEY_FORM_FIELD_TITLE),
+                        s.form.title,
+                        fspec,
+                        { move val => lms.ui_model.UiMsg.SetFormTitle(move val) },
+                    )
+                    if !s.form.title_error.is_empty() {
+                        v.text("form_title_error", s.form.title_error, error_style)
+                        v.describe_live_polite()
+                    }
+                    v.field(
+                        lms.ui_model.KEY_FORM_FIELD_EMAIL,
+                        lms.ui_model.translate(s.locale, lms.ui_model.KEY_FORM_FIELD_EMAIL),
+                        s.form.email,
+                        fspec,
+                        { move val => lms.ui_model.UiMsg.SetFormEmail(move val) },
+                    )
+                    if !s.form.email_error.is_empty() {
+                        v.text("form_email_error", s.form.email_error, error_style)
+                        v.describe_live_polite()
+                    }
+                    v.button_styled(
+                        lms.ui_model.KEY_FORM_SUBMIT,
+                        lms.ui_model.translate(s.locale, lms.ui_model.KEY_FORM_SUBMIT),
+                        primary_btn_style,
+                        .SubmitForm,
+                    )
+                    v.text("form_submitted_info", "Submitted: ${s.form.submitted_count}", muted_style)
+                }
+            }
+
+            // Admin-only mutation control (visible/enabled only for Admin when Ready)
+            if lms.ui_model.action_allowed(s.profile, s.role, lms.ui_model.KEY_ADMIN_MUTATE) {
+                v.row("admin_section", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: section_style }) { mut v =>
+                    v.button_styled(
+                        lms.ui_model.KEY_ADMIN_MUTATE,
+                        lms.ui_model.translate(s.locale, lms.ui_model.KEY_ADMIN_MUTATE),
+                        primary_btn_style,
+                        .AdminMutate,
+                    )
+                    v.text("admin_count_info", "Admin mutations: ${s.admin_mutate_count}", muted_style)
+                }
+            }
+
+            // Data table with deterministic sort, pagination, and role-aware empty state
+            v.col("table_section", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: section_style }) { mut v =>
+                v.row("table_controls", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    if lms.ui_model.action_allowed(s.profile, s.role, lms.ui_model.KEY_TABLE_SORT) {
+                        v.button_styled(
+                            lms.ui_model.KEY_TABLE_SORT,
+                            lms.ui_model.translate(s.locale, lms.ui_model.KEY_TABLE_SORT),
+                            btn_style,
+                            .ToggleTableSort,
+                        )
+                    }
+                    if !s.table_rows.is_empty() {
+                        if lms.ui_model.action_allowed(s.profile, s.role, lms.ui_model.KEY_TABLE_PREV_PAGE) {
+                            v.button_styled(
+                                lms.ui_model.KEY_TABLE_PREV_PAGE,
+                                lms.ui_model.translate(s.locale, lms.ui_model.KEY_TABLE_PREV_PAGE),
+                                btn_style,
+                                .TablePrevPage,
+                            )
+                        }
+                        if lms.ui_model.action_allowed(s.profile, s.role, lms.ui_model.KEY_TABLE_NEXT_PAGE) {
+                            v.button_styled(
+                                lms.ui_model.KEY_TABLE_NEXT_PAGE,
+                                lms.ui_model.translate(s.locale, lms.ui_model.KEY_TABLE_NEXT_PAGE),
+                                btn_style,
+                                .TableNextPage,
+                            )
+                        }
+                    }
+                }
+
+                if s.table_rows.is_empty() {
+                    let empty_key = if lms.ui_model.empty_state_cta_allowed(s.profile, s.role) {
+                        "empty_state_cta"
+                    } else {
+                        "empty_state_readonly"
+                    }
+                    v.text("table_empty_state", lms.ui_model.translate(s.locale, empty_key), muted_style)
+                } else {
+                    let slice = lms.ui_model.sorted_page(s.table_rows.view_of(), s.sort_dir, s.page, s.page_size)
+                    v.text(
+                        "table_page_info",
+                        "Page ${slice.page + 1u64}/${slice.total_pages} (${slice.total_rows})",
+                        muted_style,
+                    )
+                    for row in slice.rows {
+                        v.row("row_${row.id}", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: row_style }) { mut v =>
+                            v.text("id", "#${row.id}", muted_style)
+                            v.text("title", row.title, text_style)
+                            v.text("score", "${row.score}", text_style)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn on(
+    mut s: lms.ui_model.UiAppState,
+    move msg: lms.ui_model.UiMsg,
+    move cmds: ui.Cmds<lms.ui_model.UiMsg>,
+) -> ui.Cmds<lms.ui_model.UiMsg> {
+    let wants_focus_sync = msg is .SetFocus(_)
+    let outcome = lms.ui_model.reduce(mut s, move msg)
+    if outcome == .ValidationFailed || wants_focus_sync {
+        let target = control_id(s.focus_key)
+        if target != ui.Id.none() {
+            cmds.focus(target)
+        }
+    }
+    cmds
+}

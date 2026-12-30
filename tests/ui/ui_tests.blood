@@ -1,0 +1,511 @@
+namespace lms.ui
+
+priv fn sample_rows() -> Vec<lms.ui_model.TableRow> {
+    [
+        lms.ui_model.TableRow { id: 30i64, title: "Gamma", score: 80i64 },
+        lms.ui_model.TableRow { id: 10i64, title: "Alpha", score: 80i64 },
+        lms.ui_model.TableRow { id: 20i64, title: "Beta", score: 95i64 },
+        lms.ui_model.TableRow { id: 40i64, title: "Delta", score: 60i64 },
+        lms.ui_model.TableRow { id: 50i64, title: "Epsilon", score: 95i64 },
+    ]
+}
+
+priv fn step_scene(
+    mut w: ui.Scene<lms.ui_model.UiMsg>,
+    s: lms.ui_model.UiAppState,
+    mut sh: ui.FakeShell,
+) {
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+}
+
+priv fn click_control(
+    mut w: ui.Scene<lms.ui_model.UiMsg>,
+    mut s: lms.ui_model.UiAppState,
+    mut sh: ui.FakeShell,
+    action_key: str,
+) {
+    let id = control_id(action_key)
+    let .Some(rect) = w.rect_of(id) else {
+        assert false
+        return
+    }
+    let cx = rect.x + rect.w * 0.5
+    let cy = rect.y + rect.h * 0.5
+    w.input_with(mut s, .Move { x: cx, y: cy }, draw, on)
+    w.input_with(mut s, .Down { x: cx, y: cy }, draw, on)
+    w.input_with(mut s, .Up { x: cx, y: cy }, draw, on)
+    step_scene(mut w, s, mut sh)
+}
+
+priv fn activate_control(
+    mut w: ui.Scene<lms.ui_model.UiMsg>,
+    mut s: lms.ui_model.UiAppState,
+    mut sh: ui.FakeShell,
+    action_key: str,
+) {
+    w.input_with(mut s, .Activate { id: control_id(action_key) }, draw, on)
+    step_scene(mut w, s, mut sh)
+}
+
+priv fn press_key(
+    mut w: ui.Scene<lms.ui_model.UiMsg>,
+    mut s: lms.ui_model.UiAppState,
+    mut sh: ui.FakeShell,
+    key: ui.KeyIn,
+    mods: ui.Mods,
+) {
+    w.input_with(mut s, .Key { key, mods }, draw, on)
+    step_scene(mut w, s, mut sh)
+}
+
+priv fn assert_ui_actions_gate(
+    w: ui.Scene<lms.ui_model.UiMsg>,
+    s: lms.ui_model.UiAppState,
+) {
+    let req = lms.ui_model.required_actions(s.profile, s.role)
+    for key in req {
+        assert control_visible(w, key)
+        assert control_enabled(w, key)
+        assert !a11y_role_for(key).is_empty()
+        assert !a11y_name_for(s, key).is_empty()
+    }
+    let forb = lms.ui_model.forbidden_actions(s.profile, s.role)
+    for key in forb {
+        assert !control_visible(w, key)
+        assert !control_enabled(w, key)
+    }
+}
+
+// Sequence 1: Installing -> Incompatible -> wf_w3_profile_retry -> Ready + post-transition re-check
+test "seq1 profile lifecycle installing incompatible retry ready" {
+    let s = lms.ui_model.UiAppState.new(.Installing(40u64), .Admin, [])
+    let w = ui.Scene.open<lms.ui_model.UiMsg>(256u64, 960.0, 640.0)
+    let sh = ui.FakeShell {}
+    step_scene(mut w, s, mut sh)
+
+    // Installing: mutations and retry must be blocked even for Admin; help is available.
+    assert_ui_actions_gate(w, s)
+    assert !control_visible(w, lms.ui_model.KEY_PROFILE_RETRY)
+    assert !control_visible(w, lms.ui_model.KEY_FORM_SUBMIT)
+    assert !control_visible(w, lms.ui_model.KEY_ADMIN_MUTATE)
+    assert w.a11y_count() > 0u64
+
+    // Direct activation attempts against hidden/blocked mutating controls must not mutate state.
+    activate_control(mut w, mut s, mut sh, lms.ui_model.KEY_FORM_SUBMIT)
+    activate_control(mut w, mut s, mut sh, lms.ui_model.KEY_ADMIN_MUTATE)
+    assert s.form.submitted_count == 0u64
+    assert s.admin_mutate_count == 0u64
+
+    // Transition Installing -> Incompatible
+    let _ = lms.ui_model.reduce(mut s, .SetProfile(.Incompatible("schema_mismatch")))
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+
+    assert_ui_actions_gate(w, s)
+    assert control_visible(w, lms.ui_model.KEY_PROFILE_RETRY)
+    assert control_enabled(w, lms.ui_model.KEY_PROFILE_RETRY)
+    assert !control_visible(w, lms.ui_model.KEY_FORM_SUBMIT)
+    assert !control_visible(w, lms.ui_model.KEY_ADMIN_MUTATE)
+
+    // Activate wf_w3_profile_retry via scene: transitions Incompatible -> Installing(0)
+    activate_control(mut w, mut s, mut sh, lms.ui_model.KEY_PROFILE_RETRY)
+    assert s.profile_retry_count == 1u64
+    assert s.profile == .Installing(0u64)
+    assert_ui_actions_gate(w, s)
+    assert !control_visible(w, lms.ui_model.KEY_PROFILE_RETRY)
+    assert !control_visible(w, lms.ui_model.KEY_ADMIN_MUTATE)
+
+    // Progress Installing(0) -> Installing(90) -> Ready
+    let _ = lms.ui_model.reduce(mut s, .SetProfile(.Installing(90u64)))
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    assert_ui_actions_gate(w, s)
+    assert !control_visible(w, lms.ui_model.KEY_PROFILE_RETRY)
+    assert !control_visible(w, lms.ui_model.KEY_ADMIN_MUTATE)
+
+    let _ = lms.ui_model.reduce(mut s, .SetProfile(.Ready))
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+
+    // Post-transition re-check: all Ready/Admin actions appear, retry disappears.
+    assert_ui_actions_gate(w, s)
+    assert !control_visible(w, lms.ui_model.KEY_PROFILE_RETRY)
+    assert control_visible(w, lms.ui_model.KEY_FORM_SUBMIT)
+    assert control_visible(w, lms.ui_model.KEY_ADMIN_MUTATE)
+
+    activate_control(mut w, mut s, mut sh, lms.ui_model.KEY_ADMIN_MUTATE)
+    assert s.admin_mutate_count == 1u64
+}
+
+// Sequence 2: Keyboard navigation (Tab / Shift+Tab / Enter), theme, locale/RTL layout, motion pref
+test "seq2 keyboard shell theme locale rtl and motion pref" {
+    let s = lms.ui_model.UiAppState.new(.Ready, .Admin, [])
+    let w = ui.Scene.open<lms.ui_model.UiMsg>(256u64, 960.0, 640.0)
+    let sh = ui.FakeShell {}
+    sync_motion_pref(mut w, s.motion)
+    step_scene(mut w, s, mut sh)
+
+    let no_mods = ui.Mods {}
+    let shift_mods = ui.Mods { shift: true }
+
+    // Tab forward through toolbar: theme -> locale -> motion -> help
+    press_key(mut w, mut s, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(lms.ui_model.KEY_THEME_NEXT)
+    assert w.focus_visible()
+    assert control_key_from_id(w.focused()) == lms.ui_model.KEY_THEME_NEXT
+
+    // Activate theme twice via Enter: Light -> Dark -> HighContrast
+    press_key(mut w, mut s, mut sh, .Enter, no_mods)
+    assert s.theme == .Dark
+    press_key(mut w, mut s, mut sh, .Space, no_mods)
+    assert s.theme == .HighContrast
+
+    // LTR geometry check before switching to Arabic: theme button is left of locale button
+    let .Some(r_theme_ltr) = w.rect_of(control_id(lms.ui_model.KEY_THEME_NEXT)) else {
+        assert false
+        return
+    }
+    let .Some(r_locale_ltr) = w.rect_of(control_id(lms.ui_model.KEY_LOCALE_NEXT)) else {
+        assert false
+        return
+    }
+    assert r_theme_ltr.x < r_locale_ltr.x
+
+    // Tab to locale button and cycle En -> Ru -> Ar (RTL)
+    press_key(mut w, mut s, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(lms.ui_model.KEY_LOCALE_NEXT)
+    press_key(mut w, mut s, mut sh, .Enter, no_mods)
+    assert s.locale == .Ru
+    assert lms.ui_model.locale_direction(s.locale) == .Ltr
+    press_key(mut w, mut s, mut sh, .Enter, no_mods)
+    assert s.locale == .Ar
+    assert lms.ui_model.locale_direction(s.locale) == .Rtl
+    assert to_ui_direction(lms.ui_model.locale_direction(s.locale)) == .RightToLeft
+
+    // RTL geometry check: in Arabic RTL, toolbar row places first item (theme) to the right of locale
+    let .Some(r_theme_rtl) = w.rect_of(control_id(lms.ui_model.KEY_THEME_NEXT)) else {
+        assert false
+        return
+    }
+    let .Some(r_locale_rtl) = w.rect_of(control_id(lms.ui_model.KEY_LOCALE_NEXT)) else {
+        assert false
+        return
+    }
+    assert r_theme_rtl.x > r_locale_rtl.x
+
+    // Tab to motion button and cycle Full -> Reduced -> Instant, syncing scene preference
+    press_key(mut w, mut s, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(lms.ui_model.KEY_MOTION_NEXT)
+    press_key(mut w, mut s, mut sh, .Enter, no_mods)
+    assert s.motion == .Reduced
+    sync_motion_pref(mut w, s.motion)
+    step_scene(mut w, s, mut sh)
+
+    press_key(mut w, mut s, mut sh, .Enter, no_mods)
+    assert s.motion == .Instant
+    sync_motion_pref(mut w, s.motion)
+    step_scene(mut w, s, mut sh)
+
+    // Shift+Tab moves focus backward from motion to locale
+    press_key(mut w, mut s, mut sh, .Tab, shift_mods)
+    assert w.focused() == control_id(lms.ui_model.KEY_LOCALE_NEXT)
+
+    // Toggle help via toolbar button
+    activate_control(mut w, mut s, mut sh, lms.ui_model.KEY_HELP_TOGGLE)
+    assert s.help_open
+    activate_control(mut w, mut s, mut sh, lms.ui_model.KEY_HELP_TOGGLE)
+    assert !s.help_open
+}
+
+// Sequence 3 (form_spec): empty submit -> error & focus return to title -> email error & focus -> valid submit
+test "seq3 form validation focus return and valid submit pointer and keyboard" {
+    let s = lms.ui_model.UiAppState.new(.Ready, .Teacher, [])
+    let w = ui.Scene.open<lms.ui_model.UiMsg>(256u64, 960.0, 640.0)
+    let sh = ui.FakeShell {}
+    step_scene(mut w, s, mut sh)
+
+    assert control_visible(w, lms.ui_model.KEY_FORM_FIELD_TITLE)
+    assert control_visible(w, lms.ui_model.KEY_FORM_FIELD_EMAIL)
+    assert control_visible(w, lms.ui_model.KEY_FORM_SUBMIT)
+
+    // Pointer click on Submit with empty fields -> validation fails and focus returns to title field.
+    click_control(mut w, mut s, mut sh, lms.ui_model.KEY_FORM_SUBMIT)
+    assert s.form.submitted_count == 0u64
+    assert !s.form.title_error.is_empty()
+    assert s.form.focus_field == lms.ui_model.KEY_FORM_FIELD_TITLE
+    assert s.focus_key == lms.ui_model.KEY_FORM_FIELD_TITLE
+    assert w.focused() == control_id(lms.ui_model.KEY_FORM_FIELD_TITLE)
+    assert w.focus_visible()
+
+    // Type valid title via text Commit into the now-focused title field!
+    w.input_with(mut s, .Commit { text: "Calculus 101" }, draw, on)
+    step_scene(mut w, s, mut sh)
+    assert s.form.title == "Calculus 101"
+
+    // Submit again with missing email -> focus moves to email field (error_focus_priority 2).
+    activate_control(mut w, mut s, mut sh, lms.ui_model.KEY_FORM_SUBMIT)
+    assert s.form.submitted_count == 0u64
+    assert s.form.title_error.is_empty()
+    assert !s.form.email_error.is_empty()
+    assert s.form.focus_field == lms.ui_model.KEY_FORM_FIELD_EMAIL
+    assert s.focus_key == lms.ui_model.KEY_FORM_FIELD_EMAIL
+    assert w.focused() == control_id(lms.ui_model.KEY_FORM_FIELD_EMAIL)
+    assert w.focus_visible()
+
+    // Type valid email into focused email field and submit via keyboard (Tab to submit + Enter).
+    w.input_with(mut s, .Commit { text: "teacher@lms.org" }, draw, on)
+    step_scene(mut w, s, mut sh)
+    assert s.form.email == "teacher@lms.org"
+
+    let no_mods = ui.Mods {}
+    press_key(mut w, mut s, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(lms.ui_model.KEY_FORM_SUBMIT)
+    press_key(mut w, mut s, mut sh, .Enter, no_mods)
+
+    assert s.form.submitted_count == 1u64
+    assert s.form.title_error.is_empty()
+    assert s.form.email_error.is_empty()
+}
+
+// Sequence 4: role fail-closed matrix across Admin, Teacher, Student, Guest
+test "seq4 role fail closed matrix and denied mutations" {
+    let roles: Vec<lms.ui_model.Role> = [.Admin, .Teacher, .Student, .Guest]
+    let profiles: Vec<lms.ui_model.ProfileDiag> = [
+        .Ready,
+        .Installing(55u64),
+        .Incompatible("missing_table"),
+    ]
+    for profile in profiles {
+        for role in roles {
+            let s = lms.ui_model.UiAppState.new(profile, role, [])
+            let w = ui.Scene.open<lms.ui_model.UiMsg>(256u64, 960.0, 640.0)
+            let sh = ui.FakeShell {}
+            step_scene(mut w, s, mut sh)
+            assert_ui_actions_gate(w, s)
+        }
+    }
+
+    // Student denied on admin_mutate and form_submit (both scene Activate and direct on)
+    let st = lms.ui_model.UiAppState.new(.Ready, .Student, sample_rows())
+    st.form.title = "Valid Title"
+    st.form.email = "student@lms.org"
+    let ws = ui.Scene.open<lms.ui_model.UiMsg>(256u64, 960.0, 640.0)
+    let shs = ui.FakeShell {}
+    step_scene(mut ws, st, mut shs)
+
+    assert !control_visible(ws, lms.ui_model.KEY_FORM_SUBMIT)
+    assert !control_visible(ws, lms.ui_model.KEY_ADMIN_MUTATE)
+    activate_control(mut ws, mut st, mut shs, lms.ui_model.KEY_FORM_SUBMIT)
+    activate_control(mut ws, mut st, mut shs, lms.ui_model.KEY_ADMIN_MUTATE)
+    assert st.form.submitted_count == 0u64
+    assert st.admin_mutate_count == 0u64
+
+    let c1 = on(mut st, .AdminMutate, ui.Cmds.new<lms.ui_model.UiMsg>())
+    let _ = c1
+    let c2 = on(mut st, .SubmitForm, ui.Cmds.new<lms.ui_model.UiMsg>())
+    let _ = c2
+    assert st.admin_mutate_count == 0u64
+    assert st.form.submitted_count == 0u64
+    assert st.role_denied_count == 2u64
+
+    // Guest denied on admin_mutate, form_submit, motion, and table actions without mutating state
+    let gs = lms.ui_model.UiAppState.new(.Ready, .Guest, sample_rows())
+    gs.form.title = "Valid Title"
+    gs.form.email = "guest@lms.org"
+    let wg = ui.Scene.open<lms.ui_model.UiMsg>(256u64, 960.0, 640.0)
+    let shg = ui.FakeShell {}
+    step_scene(mut wg, gs, mut shg)
+
+    assert_ui_actions_gate(wg, gs)
+    assert !control_visible(wg, lms.ui_model.KEY_FORM_SUBMIT)
+    assert !control_visible(wg, lms.ui_model.KEY_ADMIN_MUTATE)
+    assert !control_visible(wg, lms.ui_model.KEY_MOTION_NEXT)
+    assert !control_visible(wg, lms.ui_model.KEY_TABLE_SORT)
+    assert !control_visible(wg, lms.ui_model.KEY_TABLE_NEXT_PAGE)
+    assert !control_visible(wg, lms.ui_model.KEY_TABLE_PREV_PAGE)
+    let c3 = on(mut gs, .AdminMutate, ui.Cmds.new<lms.ui_model.UiMsg>())
+    let _ = c3
+    let c4 = on(mut gs, .SubmitForm, ui.Cmds.new<lms.ui_model.UiMsg>())
+    let _ = c4
+    let c5 = on(mut gs, .NextMotion, ui.Cmds.new<lms.ui_model.UiMsg>())
+    let _ = c5
+    let c6 = on(mut gs, .ToggleTableSort, ui.Cmds.new<lms.ui_model.UiMsg>())
+    let _ = c6
+    assert gs.admin_mutate_count == 0u64
+    assert gs.form.submitted_count == 0u64
+    assert gs.motion == .Full
+    assert gs.sort_dir == .Asc
+    assert gs.role_denied_count == 4u64
+}
+
+// Sequence 5: empty state rules + populated table sort/pagination + resize 320x160 -> 1024x768 + redraw alloc check
+test "seq5 empty state table sort pagination resize and redraw" {
+    // Empty table: Admin/Teacher have CTA + form_submit (and admin_mutate for Admin); pagination hidden.
+    let s_admin = lms.ui_model.UiAppState.new(.Ready, .Admin, [])
+    let w_admin = ui.Scene.open<lms.ui_model.UiMsg>(256u64, 960.0, 640.0)
+    let sh_admin = ui.FakeShell {}
+    step_scene(mut w_admin, s_admin, mut sh_admin)
+    assert lms.ui_model.empty_state_cta_allowed(s_admin.profile, s_admin.role)
+    assert control_visible(w_admin, lms.ui_model.KEY_FORM_SUBMIT)
+    assert control_visible(w_admin, lms.ui_model.KEY_ADMIN_MUTATE)
+    assert !control_visible(w_admin, lms.ui_model.KEY_TABLE_NEXT_PAGE)
+    assert !control_visible(w_admin, lms.ui_model.KEY_TABLE_PREV_PAGE)
+
+    let s_teacher = lms.ui_model.UiAppState.new(.Ready, .Teacher, [])
+    let w_teacher = ui.Scene.open<lms.ui_model.UiMsg>(256u64, 960.0, 640.0)
+    let sh_teacher = ui.FakeShell {}
+    step_scene(mut w_teacher, s_teacher, mut sh_teacher)
+    assert lms.ui_model.empty_state_cta_allowed(s_teacher.profile, s_teacher.role)
+    assert control_visible(w_teacher, lms.ui_model.KEY_FORM_SUBMIT)
+    assert !control_visible(w_teacher, lms.ui_model.KEY_ADMIN_MUTATE)
+    assert !control_visible(w_teacher, lms.ui_model.KEY_TABLE_NEXT_PAGE)
+    assert !control_visible(w_teacher, lms.ui_model.KEY_TABLE_PREV_PAGE)
+
+    let s_student = lms.ui_model.UiAppState.new(.Ready, .Student, [])
+    let w_student = ui.Scene.open<lms.ui_model.UiMsg>(256u64, 960.0, 640.0)
+    let sh_student = ui.FakeShell {}
+    step_scene(mut w_student, s_student, mut sh_student)
+    assert !lms.ui_model.empty_state_cta_allowed(s_student.profile, s_student.role)
+    assert !control_visible(w_student, lms.ui_model.KEY_FORM_SUBMIT)
+    assert !control_visible(w_student, lms.ui_model.KEY_ADMIN_MUTATE)
+    assert !control_visible(w_student, lms.ui_model.KEY_TABLE_NEXT_PAGE)
+    assert !control_visible(w_student, lms.ui_model.KEY_TABLE_PREV_PAGE)
+
+    let s_guest = lms.ui_model.UiAppState.new(.Ready, .Guest, [])
+    let w_guest = ui.Scene.open<lms.ui_model.UiMsg>(256u64, 960.0, 640.0)
+    let sh_guest = ui.FakeShell {}
+    step_scene(mut w_guest, s_guest, mut sh_guest)
+    assert !lms.ui_model.empty_state_cta_allowed(s_guest.profile, s_guest.role)
+    assert !control_visible(w_guest, lms.ui_model.KEY_FORM_SUBMIT)
+    assert !control_visible(w_guest, lms.ui_model.KEY_ADMIN_MUTATE)
+    assert !control_visible(w_guest, lms.ui_model.KEY_TABLE_NEXT_PAGE)
+    assert !control_visible(w_guest, lms.ui_model.KEY_TABLE_PREV_PAGE)
+
+    // Populated table (5 rows, page_size = 2 -> 3 pages), start at small viewport 320x160
+    let s = lms.ui_model.UiAppState.new(.Ready, .Student, sample_rows())
+    let w = ui.Scene.open<lms.ui_model.UiMsg>(256u64, 320.0, 160.0)
+    let sh = ui.FakeShell {}
+    step_scene(mut w, s, mut sh)
+    assert w.vp().w == 320.0
+    assert w.vp().h == 160.0
+    assert control_visible(w, lms.ui_model.KEY_TABLE_SORT)
+    assert control_visible(w, lms.ui_model.KEY_TABLE_NEXT_PAGE)
+    assert control_visible(w, lms.ui_model.KEY_TABLE_PREV_PAGE)
+
+    // Resize 320x160 -> 1024x768
+    w.input_with(mut s, .Resize { width: 1024.0, height: 768.0 }, draw, on)
+    step_scene(mut w, s, mut sh)
+    assert w.vp().w == 1024.0
+    assert w.vp().h == 768.0
+    assert w.a11y_count() > 0u64
+
+    // Click sort button with pointer: Asc -> Desc, tie-breaker by id asc (id 20 before id 50 both score 95)
+    assert s.sort_dir == .Asc
+    click_control(mut w, mut s, mut sh, lms.ui_model.KEY_TABLE_SORT)
+    assert s.sort_dir == .Desc
+    let p0 = lms.ui_model.sorted_page(s.table_rows.view_of(), s.sort_dir, s.page, s.page_size)
+    assert p0.rows.len() == 2u64
+    assert p0.rows[0].id == 20i64
+    assert p0.rows[1].id == 50i64
+
+    // Pagination forward via pointer click and Activate
+    click_control(mut w, mut s, mut sh, lms.ui_model.KEY_TABLE_NEXT_PAGE)
+    assert s.page == 1u64
+    activate_control(mut w, mut s, mut sh, lms.ui_model.KEY_TABLE_NEXT_PAGE)
+    assert s.page == 2u64
+    // Clamp at last page
+    activate_control(mut w, mut s, mut sh, lms.ui_model.KEY_TABLE_NEXT_PAGE)
+    assert s.page == 2u64
+
+    // Pagination backward
+    click_control(mut w, mut s, mut sh, lms.ui_model.KEY_TABLE_PREV_PAGE)
+    assert s.page == 1u64
+    activate_control(mut w, mut s, mut sh, lms.ui_model.KEY_TABLE_PREV_PAGE)
+    assert s.page == 0u64
+    // Clamp at first page
+    activate_control(mut w, mut s, mut sh, lms.ui_model.KEY_TABLE_PREV_PAGE)
+    assert s.page == 0u64
+
+    // Toggle sort back Desc -> Asc
+    activate_control(mut w, mut s, mut sh, lms.ui_model.KEY_TABLE_SORT)
+    assert s.sort_dir == .Asc
+    let p_asc = lms.ui_model.sorted_page(s.table_rows.view_of(), s.sort_dir, s.page, s.page_size)
+    assert p_asc.rows[0].id == 40i64
+    assert p_asc.rows[1].id == 10i64
+
+    // Redraw stability check: warm 2 full redraw frames, then verify identical
+    // allocation deltas across two consecutive identical redraw frames.
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+
+    let presented_before = sh.presented
+    let a0 = std.perf.heap_allocs()
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    let a1 = std.perf.heap_allocs()
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    let a2 = std.perf.heap_allocs()
+    assert sh.presented == presented_before + 2u64
+    let d1 = a1 - a0
+    let d2 = a2 - a1
+    assert d2 == d1
+}
+
+// Sequence 6: pointer-only shell controls, key paths, a11y metadata across locales, and SetFocus sync
+test "seq6 pointer shell controls key paths a11y labels and focus sync" {
+    let s = lms.ui_model.UiAppState.new(.Ready, .Admin, [])
+    let w = ui.Scene.open<lms.ui_model.UiMsg>(256u64, 960.0, 640.0)
+    let sh = ui.FakeShell {}
+    step_scene(mut w, s, mut sh)
+
+    // Pointer-only click traversal on toolbar controls (separate from keyboard test in seq2)
+    click_control(mut w, mut s, mut sh, lms.ui_model.KEY_THEME_NEXT)
+    assert s.theme == .Dark
+    click_control(mut w, mut s, mut sh, lms.ui_model.KEY_LOCALE_NEXT)
+    assert s.locale == .Ru
+    click_control(mut w, mut s, mut sh, lms.ui_model.KEY_MOTION_NEXT)
+    assert s.motion == .Reduced
+    sync_motion_pref(mut w, s.motion)
+    click_control(mut w, mut s, mut sh, lms.ui_model.KEY_HELP_TOGGLE)
+    assert s.help_open
+
+    // Verify SetFocus message synchronizes scene focus to the requested control
+    w.input_with(mut s, .Focus { id: control_id(lms.ui_model.KEY_FORM_FIELD_EMAIL) }, draw, on)
+    step_scene(mut w, s, mut sh)
+    assert w.focused() == control_id(lms.ui_model.KEY_FORM_FIELD_EMAIL)
+    assert control_key_from_id(w.focused()) == lms.ui_model.KEY_FORM_FIELD_EMAIL
+
+    // Verify canonical key paths and a11y roles/names for all wf_w3_* keys across En/Ru/Ar
+    let all_keys: Vec<str> = [
+        lms.ui_model.KEY_ROOT,
+        lms.ui_model.KEY_THEME_NEXT,
+        lms.ui_model.KEY_LOCALE_NEXT,
+        lms.ui_model.KEY_MOTION_NEXT,
+        lms.ui_model.KEY_HELP_TOGGLE,
+        lms.ui_model.KEY_PROFILE_RETRY,
+        lms.ui_model.KEY_FORM_FIELD_TITLE,
+        lms.ui_model.KEY_FORM_FIELD_EMAIL,
+        lms.ui_model.KEY_FORM_SUBMIT,
+        lms.ui_model.KEY_ADMIN_MUTATE,
+        lms.ui_model.KEY_TABLE_SORT,
+        lms.ui_model.KEY_TABLE_PREV_PAGE,
+        lms.ui_model.KEY_TABLE_NEXT_PAGE,
+    ]
+    for key in all_keys {
+        let id = control_id(key)
+        assert id != ui.Id.none()
+        assert control_key_from_id(id) == key
+        let kp = control_key_path(key)
+        assert kp.starts_with(lms.ui_model.KEY_ROOT)
+        assert kp.ends_with(key)
+        assert !a11y_role_for(key).is_empty()
+        assert !a11y_name_for(s, key).is_empty()
+    }
+    assert control_id("unknown_key") == ui.Id.none()
+    assert control_key_from_id(ui.Id.none()) == ""
+    assert control_key_path("unknown_key") == ""
+    assert a11y_role_for("unknown_key") == ""
+}

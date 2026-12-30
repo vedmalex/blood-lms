@@ -1,0 +1,447 @@
+namespace lms.ui_model
+
+priv fn saturating_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a > std.i64.MAX - b {
+        std.i64.MAX
+    } else if b < 0i64 && a < std.i64.MIN - b {
+        std.i64.MIN
+    } else {
+        a + b
+    }
+}
+
+pub fn DoubleActivateGuard.new() -> DoubleActivateGuard {
+    DoubleActivateGuard {
+        in_flight_key: "",
+        blocked_count: 0u64,
+    }
+}
+
+pub fn DoubleActivateGuard.try_acquire(mut guard: DoubleActivateGuard, key: str) -> bool {
+    if key.is_empty() {
+        return false
+    }
+    if !guard.in_flight_key.is_empty() && guard.in_flight_key == key {
+        guard.blocked_count += 1u64
+        return false
+    }
+    guard.in_flight_key = key.clone()
+    true
+}
+
+pub fn DoubleActivateGuard.is_blocked(guard: DoubleActivateGuard, key: str) -> bool {
+    !key.is_empty() && guard.in_flight_key == key
+}
+
+pub fn DoubleActivateGuard.record_blocked(mut guard: DoubleActivateGuard) {
+    guard.blocked_count += 1u64
+}
+
+pub fn DoubleActivateGuard.release(mut guard: DoubleActivateGuard, key: str) {
+    if guard.in_flight_key == key {
+        guard.in_flight_key = ""
+    }
+}
+
+pub fn DoubleActivateGuard.clear(mut guard: DoubleActivateGuard) {
+    guard.in_flight_key = ""
+}
+
+pub fn profile_is_ready(profile: ProfileDiag) -> bool {
+    profile is .Ready
+}
+
+pub fn is_mutating_action(action_key: str) -> bool {
+    action_key == KEY_FORM_SUBMIT || action_key == KEY_ADMIN_MUTATE
+}
+
+pub fn empty_state_cta_allowed(profile: ProfileDiag, role: Role) -> bool {
+    if !profile_is_ready(profile) {
+        return false
+    }
+    role == .Admin || role == .Teacher
+}
+
+pub fn action_allowed(profile: ProfileDiag, role: Role, action_key: str) -> bool {
+    if !profile_is_ready(profile) && is_mutating_action(action_key) {
+        return false
+    }
+    match profile {
+        .Installing(_) => match action_key {
+            "wf_w3_help_toggle" => true,
+            _ => false,
+        },
+        .Incompatible(_) => match action_key {
+            "wf_w3_help_toggle" | "wf_w3_profile_retry" => true,
+            _ => false,
+        },
+        .Ready => match action_key {
+            "wf_w3_theme_next" | "wf_w3_locale_next" | "wf_w3_help_toggle" => true,
+            "wf_w3_motion_next" | "wf_w3_table_sort" | "wf_w3_table_next_page" | "wf_w3_table_prev_page" => role != .Guest,
+            "wf_w3_form_submit" => role == .Admin || role == .Teacher,
+            "wf_w3_admin_mutate" => role == .Admin,
+            _ => false,
+        },
+    }
+}
+
+pub fn action_allowed_by_name(profile: ProfileDiag, role_name_str: str, action_key: str) -> bool {
+    match parse_role(role_name_str) {
+        .Some(role) => action_allowed(profile, role, action_key),
+        .None => false,
+    }
+}
+
+pub fn required_actions(profile: ProfileDiag, role: Role) -> Vec<str> {
+    match profile {
+        .Installing(_) => [KEY_HELP_TOGGLE],
+        .Incompatible(_) => [KEY_PROFILE_RETRY, KEY_HELP_TOGGLE],
+        .Ready => match role {
+            .Admin => [
+                KEY_THEME_NEXT,
+                KEY_LOCALE_NEXT,
+                KEY_MOTION_NEXT,
+                KEY_FORM_SUBMIT,
+                KEY_TABLE_SORT,
+                KEY_ADMIN_MUTATE,
+                KEY_HELP_TOGGLE,
+            ],
+            .Teacher => [
+                KEY_THEME_NEXT,
+                KEY_LOCALE_NEXT,
+                KEY_MOTION_NEXT,
+                KEY_FORM_SUBMIT,
+                KEY_TABLE_SORT,
+                KEY_HELP_TOGGLE,
+            ],
+            .Student => [
+                KEY_THEME_NEXT,
+                KEY_LOCALE_NEXT,
+                KEY_MOTION_NEXT,
+                KEY_TABLE_SORT,
+                KEY_HELP_TOGGLE,
+            ],
+            .Guest => [
+                KEY_THEME_NEXT,
+                KEY_LOCALE_NEXT,
+                KEY_HELP_TOGGLE,
+            ],
+        },
+    }
+}
+
+pub fn forbidden_actions(profile: ProfileDiag, role: Role) -> Vec<str> {
+    match profile {
+        .Installing(_) => [
+            KEY_THEME_NEXT,
+            KEY_LOCALE_NEXT,
+            KEY_MOTION_NEXT,
+            KEY_TABLE_SORT,
+            KEY_TABLE_NEXT_PAGE,
+            KEY_TABLE_PREV_PAGE,
+            KEY_FORM_SUBMIT,
+            KEY_ADMIN_MUTATE,
+            KEY_PROFILE_RETRY,
+        ],
+        .Incompatible(_) => [
+            KEY_THEME_NEXT,
+            KEY_LOCALE_NEXT,
+            KEY_MOTION_NEXT,
+            KEY_TABLE_SORT,
+            KEY_TABLE_NEXT_PAGE,
+            KEY_TABLE_PREV_PAGE,
+            KEY_FORM_SUBMIT,
+            KEY_ADMIN_MUTATE,
+        ],
+        .Ready => match role {
+            .Admin => [KEY_PROFILE_RETRY],
+            .Teacher => [KEY_ADMIN_MUTATE, KEY_PROFILE_RETRY],
+            .Student => [KEY_FORM_SUBMIT, KEY_ADMIN_MUTATE, KEY_PROFILE_RETRY],
+            .Guest => [
+                KEY_MOTION_NEXT,
+                KEY_TABLE_SORT,
+                KEY_TABLE_NEXT_PAGE,
+                KEY_TABLE_PREV_PAGE,
+                KEY_FORM_SUBMIT,
+                KEY_ADMIN_MUTATE,
+                KEY_PROFILE_RETRY,
+            ],
+        },
+    }
+}
+
+pub fn apply_wheel_notch(mut scroll: ScrollState, delta_y: i64, motion: MotionPref) {
+    let raw_target = saturating_add_i64(scroll.target_y, delta_y)
+    scroll.target_y = if raw_target < 0i64 { 0i64 } else { raw_target }
+
+    let diff = scroll.target_y - scroll.current_y
+    if diff == 0i64 {
+        scroll.velocity = 0i64
+        return
+    }
+
+    match motion {
+        .Reduced | .Instant => {
+            scroll.current_y = scroll.target_y
+            scroll.velocity = 0i64
+        }
+        .Full => {
+            let abs_diff = if diff < 0i64 { -diff } else { diff }
+            if abs_diff == 1i64 {
+                scroll.velocity = diff
+            } else {
+                let raw_step = diff / 4i64
+                let step = if raw_step != 0i64 {
+                    raw_step
+                } else if diff > 0i64 {
+                    1i64
+                } else {
+                    -1i64
+                }
+                scroll.current_y = saturating_add_i64(scroll.current_y, step)
+                scroll.velocity = scroll.target_y - scroll.current_y
+            }
+        }
+    }
+}
+
+pub fn settle_scroll_step(mut scroll: ScrollState, motion: MotionPref) {
+    let diff = scroll.target_y - scroll.current_y
+    if diff == 0i64 {
+        scroll.velocity = 0i64
+        return
+    }
+    match motion {
+        .Reduced | .Instant => {
+            scroll.current_y = scroll.target_y
+            scroll.velocity = 0i64
+        }
+        .Full => {
+            let abs_diff = if diff < 0i64 { -diff } else { diff }
+            if abs_diff <= 2i64 {
+                scroll.current_y = scroll.target_y
+                scroll.velocity = 0i64
+            } else {
+                let step = diff / 2i64
+                scroll.current_y = saturating_add_i64(scroll.current_y, step)
+                scroll.velocity = scroll.target_y - scroll.current_y
+            }
+        }
+    }
+}
+
+pub fn UiAppState.new(profile: ProfileDiag, role: Role, move table_rows: Vec<TableRow>) -> UiAppState {
+    UiAppState {
+        theme: .Light,
+        locale: .En,
+        motion: .Full,
+        profile: profile.clone(),
+        role,
+        form: FormState.new(),
+        table_rows: move table_rows,
+        sort_dir: .Asc,
+        page: 0u64,
+        page_size: 2u64,
+        scroll: ScrollState.new(),
+        focus_key: KEY_ROOT,
+        help_open: false,
+        role_denied_count: 0u64,
+        last_applied_seq: 0u64,
+        last_response_value: "",
+        double_activate: DoubleActivateGuard.new(),
+        admin_mutate_count: 0u64,
+        profile_retry_count: 0u64,
+        timezone: .Utc,
+        last_tz_offset_minutes: .None,
+        last_tz_error: .None,
+    }
+}
+
+pub fn reduce(mut state: UiAppState, move msg: UiMsg) -> ReduceOutcome {
+    match msg {
+        .NextTheme => {
+            if !action_allowed(state.profile, state.role, KEY_THEME_NEXT) {
+                state.role_denied_count += 1u64
+                return .Denied
+            }
+            state.theme = next_theme(state.theme)
+            state.focus_key = KEY_THEME_NEXT
+            .Applied
+        }
+        .NextLocale => {
+            if !action_allowed(state.profile, state.role, KEY_LOCALE_NEXT) {
+                state.role_denied_count += 1u64
+                return .Denied
+            }
+            state.locale = next_locale(state.locale)
+            state.focus_key = KEY_LOCALE_NEXT
+            .Applied
+        }
+        .NextMotion => {
+            if !action_allowed(state.profile, state.role, KEY_MOTION_NEXT) {
+                state.role_denied_count += 1u64
+                return .Denied
+            }
+            state.motion = next_motion(state.motion)
+            state.focus_key = KEY_MOTION_NEXT
+            .Applied
+        }
+        .ToggleHelp => {
+            if !action_allowed(state.profile, state.role, KEY_HELP_TOGGLE) {
+                state.role_denied_count += 1u64
+                return .Denied
+            }
+            state.help_open = !state.help_open
+            state.focus_key = KEY_HELP_TOGGLE
+            .Applied
+        }
+        .SetRole(role) => {
+            state.role = role
+            .Applied
+        }
+        .SetProfile(profile) => {
+            state.profile = profile
+            .Applied
+        }
+        .SetFocus(key) => {
+            state.focus_key = key
+            .Applied
+        }
+        .SetFormTitle(title) => {
+            state.form.title = title
+            .Applied
+        }
+        .SetFormEmail(email) => {
+            state.form.email = email
+            .Applied
+        }
+        .SubmitForm => {
+            if !action_allowed(state.profile, state.role, KEY_FORM_SUBMIT) {
+                state.role_denied_count += 1u64
+                return .Denied
+            }
+            if state.double_activate.is_blocked(KEY_FORM_SUBMIT) {
+                state.double_activate.record_blocked()
+                return .DuplicateBlocked
+            }
+            if validate_and_submit(mut state.form) {
+                state.focus_key = KEY_FORM_SUBMIT
+                .Applied
+            } else {
+                state.focus_key = state.form.focus_field.clone()
+                .ValidationFailed
+            }
+        }
+        .ToggleTableSort => {
+            if !action_allowed(state.profile, state.role, KEY_TABLE_SORT) {
+                state.role_denied_count += 1u64
+                return .Denied
+            }
+            state.sort_dir = toggle_sort_dir(state.sort_dir)
+            state.table_rows = sort_rows(state.table_rows.view_of(), state.sort_dir)
+            state.page = clamp_page(state.page, state.table_rows.len(), state.page_size)
+            state.focus_key = KEY_TABLE_SORT
+            .Applied
+        }
+        .TableNextPage => {
+            if !action_allowed(state.profile, state.role, KEY_TABLE_NEXT_PAGE) {
+                state.role_denied_count += 1u64
+                return .Denied
+            }
+            state.focus_key = KEY_TABLE_NEXT_PAGE
+            let tp = total_pages(state.table_rows.len(), state.page_size)
+            if tp == 0u64 {
+                state.page = 0u64
+                .NoOp
+            } else if state.page + 1u64 < tp {
+                state.page += 1u64
+                .Applied
+            } else {
+                state.page = tp - 1u64
+                .NoOp
+            }
+        }
+        .TablePrevPage => {
+            if !action_allowed(state.profile, state.role, KEY_TABLE_PREV_PAGE) {
+                state.role_denied_count += 1u64
+                return .Denied
+            }
+            state.focus_key = KEY_TABLE_PREV_PAGE
+            if state.page > 0u64 {
+                state.page -= 1u64
+                .Applied
+            } else {
+                .NoOp
+            }
+        }
+        .ProfileRetry => {
+            if !action_allowed(state.profile, state.role, KEY_PROFILE_RETRY) {
+                state.role_denied_count += 1u64
+                return .Denied
+            }
+            state.profile = .Installing(0u64)
+            state.profile_retry_count += 1u64
+            state.focus_key = KEY_PROFILE_RETRY
+            .Applied
+        }
+        .AdminMutate => {
+            if !action_allowed(state.profile, state.role, KEY_ADMIN_MUTATE) {
+                state.role_denied_count += 1u64
+                return .Denied
+            }
+            if state.double_activate.is_blocked(KEY_ADMIN_MUTATE) {
+                state.double_activate.record_blocked()
+                return .DuplicateBlocked
+            }
+            state.admin_mutate_count += 1u64
+            state.focus_key = KEY_ADMIN_MUTATE
+            .Applied
+        }
+        .WheelScroll(delta_y) => {
+            apply_wheel_notch(mut state.scroll, delta_y, state.motion)
+            .Applied
+        }
+        .SettleScroll => {
+            settle_scroll_step(mut state.scroll, state.motion)
+            .Applied
+        }
+        .CheckTimeZone { tz, dt } => {
+            state.timezone = tz
+            try {
+                let offset = resolve_utc_offset_minutes(tz, dt)?
+                state.last_tz_offset_minutes = .Some(offset)
+                state.last_tz_error = .None
+                .Applied
+            } catch {
+                err => {
+                    state.last_tz_offset_minutes = .None
+                    state.last_tz_error = .Some(err)
+                    .TzFailed(err)
+                }
+            }
+        }
+        .ApplyResponse { seq, value } => {
+            if seq < state.last_applied_seq {
+                return .StaleResponseDropped
+            }
+            state.last_applied_seq = seq
+            state.last_response_value = value
+            state.double_activate.clear()
+            .Applied
+        }
+        .BeginGuardedAction(action_key) => {
+            if !action_allowed(state.profile, state.role, action_key) {
+                state.role_denied_count += 1u64
+                return .Denied
+            }
+            if !state.double_activate.try_acquire(action_key) {
+                return .DuplicateBlocked
+            }
+            .Applied
+        }
+        .CompleteGuardedAction(action_key) => {
+            state.double_activate.release(action_key)
+            .Applied
+        }
+    }
+}

@@ -1,0 +1,291 @@
+namespace lms
+
+priv fn ui_test_assert_keys_in_order(json_line: str, keys: [str]) fails { std.NotFound } {
+    let prev: u64 = 0u64
+    for i in 0u64..keys.len() {
+        let pos = json_line.find(keys[i])?
+        if i > 0u64 {
+            assert pos > prev
+        }
+        prev = pos
+    }
+}
+
+priv fn ui_test_assert_valid_jsonl(trace: str, seed: i64) fails { std.json.Bad, std.NotFound } {
+    let lines = trace.trim().split("\n")
+    assert lines.len() >= 15u64
+
+    // Validate header fields and strict alphabetical key ordering.
+    let header = lines[0]
+    let hc = std.json.Cursor.new(std.bytes.of_str(header).view_of())
+    assert hc.field("record")?.as_str()? == "header"
+    assert hc.field("format_version")?.as_str()? == "w3-jsonl-1"
+    assert hc.field("blood_version")?.as_str()? == "0.0.28"
+    assert hc.field("moodle_version")?.as_str()? == "2026100502.02"
+    assert hc.field("profile")?.as_str()? == "ui"
+    assert hc.field("scenario")?.as_str()? == "w3-ui-dst"
+    assert hc.field("seed")?.as_i64()? == seed
+    assert hc.field("actor_budget")?.as_u64()? == DST_W3_ACTOR_BUDGET
+    assert hc.field("step_budget")?.as_u64()? == DST_W3_STEP_BUDGET
+    assert hc.field("fonts")?.as_str()? == DST_W3_FONTS
+    let sc_val = hc.field("scale")?.as_f64()?
+    assert sc_val == 1.0 || sc_val == 2.0
+    assert hc.field("viewport_w")?.as_u64()? >= 800u64
+    assert hc.field("viewport_h")?.as_u64()? >= 600u64
+    assert header.contains("\"fixture_hash\":\"blake3:")
+
+    let header_keys = [
+        "\"actor_budget\":",
+        "\"blood_version\":",
+        "\"fixture_hash\":",
+        "\"fonts\":",
+        "\"format_version\":",
+        "\"locale\":",
+        "\"moodle_version\":",
+        "\"motion\":",
+        "\"profile\":",
+        "\"record\":",
+        "\"revision\":",
+        "\"scale\":",
+        "\"scenario\":",
+        "\"seed\":",
+        "\"step_budget\":",
+        "\"theme\":",
+        "\"viewport_h\":",
+        "\"viewport_w\":",
+    ]
+    ui_test_assert_keys_in_order(header, header_keys)?
+
+    // Validate every JSONL line parses cleanly and contains no memory addresses or wall-clock timestamps.
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        assert !line.is_empty()
+        assert !line.contains("0x")
+        assert !line.contains("T00:")
+        assert !line.contains("Z\"")
+        let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+        let rec = cur.field("record")?.as_str()?
+        assert rec == "header" || rec == "step" || rec == "summary"
+    }
+
+    // Validate step key ordering (top-level + nested input/invariants/state) and all 7 invariants on every step.
+    let step_keys = [
+        "\"a11y_name\":",
+        "\"a11y_role\":",
+        "\"action\":",
+        "\"action_enabled\":",
+        "\"action_visible\":",
+        "\"actor\":",
+        "\"delivery_order\":",
+        "\"fault\":",
+        "\"focus_after\":",
+        "\"focus_before\":",
+        "\"input\":",
+        "\"input_kind\":",
+        "\"invariants\":",
+        "\"key_path\":",
+        "\"observed\":",
+        "\"record\":",
+        "\"state\":",
+        "\"step\":",
+        "\"vtime\":",
+    ]
+    let input_keys = ["\"control\":", "\"detail\":", "\"now\":", "\"seq\":", "\"value\":"]
+    let inv_keys = [
+        "\"dst_timezone_exact\":",
+        "\"focus_and_a11y_valid\":",
+        "\"latest_request_wins\":",
+        "\"profile_compat_gate\":",
+        "\"role_guard_fail_closed\":",
+        "\"rtl_direction_consistent\":",
+        "\"scroll_motion_policy\":",
+    ]
+    let state_keys = [
+        "\"admin_mutates\":",
+        "\"direction\":",
+        "\"form_submits\":",
+        "\"last_seq\":",
+        "\"locale\":",
+        "\"motion\":",
+        "\"page\":",
+        "\"profile\":",
+        "\"role\":",
+        "\"role_denied\":",
+        "\"scroll_y\":",
+        "\"state_digest\":",
+        "\"theme\":",
+    ]
+    for si in 1u64..(lines.len() - 1u64) {
+        let sline = lines[si]
+        ui_test_assert_keys_in_order(sline, step_keys)?
+        ui_test_assert_keys_in_order(sline, input_keys)?
+        ui_test_assert_keys_in_order(sline, inv_keys)?
+        ui_test_assert_keys_in_order(sline, state_keys)?
+        assert sline.contains("\"dst_timezone_exact\":true")
+        assert sline.contains("\"focus_and_a11y_valid\":true")
+        assert sline.contains("\"latest_request_wins\":true")
+        assert sline.contains("\"profile_compat_gate\":true")
+        assert sline.contains("\"role_guard_fail_closed\":true")
+        assert sline.contains("\"rtl_direction_consistent\":true")
+        assert sline.contains("\"scroll_motion_policy\":true")
+    }
+
+    // Validate summary fields, sorted keys, replay_cmd, and all 7 mandatory fault markers.
+    let summary = lines[lines.len() - 1u64]
+    let sc = std.json.Cursor.new(std.bytes.of_str(summary).view_of())
+    assert sc.field("record")?.as_str()? == "summary"
+    assert sc.field("status")?.as_str()? == "PASS"
+    assert sc.field("seed")?.as_i64()? == seed
+    assert sc.field("replay_cmd")?.as_str()? == "DST_MODE=w3 DST_SEED=$seed ./scripts/dst"
+    assert summary.contains("\"state_digest\":\"blake3:")
+
+    let summary_keys = [
+        "\"expected\":",
+        "\"faults_hit\":",
+        "\"first_divergence\":",
+        "\"observed\":",
+        "\"record\":",
+        "\"replay_cmd\":",
+        "\"seed\":",
+        "\"state_digest\":",
+        "\"status\":",
+        "\"steps\":",
+        "\"vtime\":",
+    ]
+    ui_test_assert_keys_in_order(summary, summary_keys)?
+
+    let required_faults = [
+        "out_of_order_response",
+        "dst_spring_forward",
+        "dst_fall_back",
+        "wheel_scroll_retarget",
+        "double_activate",
+        "role_denied",
+        "profile_incompatible",
+    ]
+    for i in 0u64..required_faults.len() {
+        let marker = required_faults[i]
+        assert summary.contains("\"$marker\"")
+        assert trace.contains("\"fault\":\"$marker\"")
+    }
+}
+
+test "w3 ui dst determinism, all 7 fault markers, all 7 invariants, sorted jsonl and protocol" {
+    let first = simulate_ui_jsonl(42i64)
+    let second = simulate_ui_jsonl(42i64)
+    assert first == second
+    assert first != simulate_ui_jsonl(43i64)
+
+    ui_test_assert_valid_jsonl(first, 42i64)?
+
+    // Verify all core UI DST phases and real lms.ui / lms.ui_model actions are present.
+    assert first.contains("\"action\":\"profile_incompatible_gate\"")
+    assert first.contains("\"action\":\"profile_ready_and_catalogs\"")
+    assert first.contains("\"action\":\"keyboard_rtl_navigation\"")
+    assert first.contains("\"action\":\"pointer_shell_and_resize\"")
+    assert first.contains("\"action\":\"form_validation_focus_return\"")
+    assert first.contains("\"action\":\"role_denied_fail_closed\"")
+    assert first.contains("\"action\":\"double_activate_guard\"")
+    assert first.contains("\"action\":\"out_of_order_response_drop\"")
+    assert first.contains("\"action\":\"timezone_dst_spring_forward\"")
+    assert first.contains("\"action\":\"timezone_dst_fall_back\"")
+    assert first.contains("\"action\":\"wheel_scroll_full_retarget\"")
+    assert first.contains("\"action\":\"wheel_scroll_reduced_instant_snap\"")
+    assert first.contains("\"action\":\"table_sort_and_paginate\"")
+
+    // Public dispatcher w3 mode matches simulate_ui_jsonl byte-for-byte; unknown mode fails closed.
+    assert dst_run_ui_mode("w3", 42i64) == first
+    assert dst_run_ui_mode("unknown-mode", 42i64).starts_with("FAIL ")
+}
+
+test "w3 ui dst seeded property holds deterministically across seeds" (seed: u64) {
+    let sim_seed = (seed % 1000u64).to_i64() + 1i64
+    let first = simulate_ui_jsonl(sim_seed)
+    let second = simulate_ui_jsonl(sim_seed)
+    assert first == second
+    ui_test_assert_valid_jsonl(first, sim_seed)?
+}
+
+test "w3 ui dst 100-seed sweep is deterministic with at least 90 unique digests" {
+    let sum = sweep_ui_dst(1i64, 100u64)
+    assert sum.deterministic
+    assert sum.failed == 0u64
+    assert sum.passed == 100u64
+    assert sum.digests.len() == 100u64
+    assert sum.unique_digests >= 90u64
+    assert sum.unique_digests == 100u64
+    assert sum.digests[0] != sum.digests[1]
+
+    // Verify public w3-sweep dispatcher TSV output format and PASS trailer.
+    let tsv = dst_run_ui_mode("w3-sweep", 1i64)
+    let tsv_lines = tsv.trim().split("\n")
+    assert tsv_lines.len() == 102u64
+    assert tsv_lines[0] == "seed\tdigest"
+    assert tsv.contains("1\tblake3:")
+    assert tsv.contains("100\tblake3:")
+    assert tsv_lines[101] == "PASS profile=ui passed=100 unique=100 deterministic=true"
+    assert !tsv.contains("FAIL ")
+}
+
+test "w3 ui dst invariant checker detects corrupted state on latest_request_wins and scroll_motion_policy" {
+    let rng = std.rand.seeded(42u64)
+    let (fixture, init_rows) = ui_dst_build_fixture(mut rng)
+    let app = lms.ui_model.UiAppState.new(.Ready, .Admin, move init_rows)
+    let scene = ui.Scene.open<lms.ui_model.UiMsg>(256u64, 960.0, 640.0)
+    let shell = ui.FakeShell {}
+    let oracle = UiDstOracle {
+        expected_last_seq: 10u64,
+        expected_response_value: "v10",
+        expected_admin_mutates: 0u64,
+        expected_form_submits: 0u64,
+    }
+    app.last_applied_seq = 10u64
+    app.last_response_value = "v10"
+    let s = UiDstState {
+        seed: 42i64,
+        revision: DST_W3_REVISION,
+        fixture,
+        app: move app,
+        scene: move scene,
+        shell: move shell,
+        oracle,
+        vtime: 100i64,
+        step: 1u64,
+        delivery_order: 1u64,
+        faults_hit: [],
+        trace: "",
+    }
+    ui_dst_step_scene(mut s)
+
+    // Baseline passes all 7 invariants.
+    let (inv_ok, _, div_ok, _, _) = ui_dst_check_invariants(
+        s, lms.ui_model.KEY_ROOT, true, true, true, true, true, true, true,
+    )
+    assert inv_ok.dst_timezone_exact &&
+        inv_ok.focus_and_a11y_valid &&
+        inv_ok.latest_request_wins &&
+        inv_ok.profile_compat_gate &&
+        inv_ok.role_guard_fail_closed &&
+        inv_ok.rtl_direction_consistent &&
+        inv_ok.scroll_motion_policy
+    assert div_ok == ""
+
+    // Corrupt last_response_value -> latest_request_wins must fail.
+    s.app.last_response_value = "stale_overwrite"
+    let (inv_bad_seq, _, div_bad_seq, _, _) = ui_dst_check_invariants(
+        s, lms.ui_model.KEY_ROOT, true, true, true, true, true, true, true,
+    )
+    assert !inv_bad_seq.latest_request_wins
+    assert div_bad_seq == "invariant:latest_request_wins"
+    s.app.last_response_value = "v10"
+
+    // Corrupt scroll velocity -> scroll_motion_policy must fail.
+    s.app.scroll.target_y = 100i64
+    s.app.scroll.current_y = 100i64
+    s.app.scroll.velocity = 15i64
+    let (inv_bad_sc, _, div_bad_sc, _, _) = ui_dst_check_invariants(
+        s, lms.ui_model.KEY_ROOT, true, true, true, true, true, true, true,
+    )
+    assert !inv_bad_sc.scroll_motion_policy
+    assert div_bad_sc == "invariant:scroll_motion_policy"
+}

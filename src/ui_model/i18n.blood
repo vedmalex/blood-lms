@@ -1,0 +1,248 @@
+namespace lms.ui_model
+
+priv fn translate_en(key: str) -> str {
+    match key {
+        "wf_w3_root" => "Blood LMS Workspace",
+        "wf_w3_theme_next" => "Switch theme",
+        "wf_w3_locale_next" => "Switch language",
+        "wf_w3_motion_next" => "Motion preference",
+        "wf_w3_form_submit" => "Submit",
+        "wf_w3_form_field_title" => "Course title",
+        "wf_w3_form_field_email" => "Contact email",
+        "wf_w3_table_sort" => "Sort table",
+        "wf_w3_table_next_page" => "Next page",
+        "wf_w3_table_prev_page" => "Previous page",
+        "wf_w3_profile_retry" => "Retry profile check",
+        "wf_w3_help_toggle" => "Contextual help",
+        "wf_w3_admin_mutate" => "Admin action",
+        "empty_state_cta" => "Create first entry",
+        "empty_state_readonly" => "No records available",
+        "profile_ready" => "Database profile ready",
+        "profile_installing" => "Installing database profile",
+        "profile_incompatible" => "Incompatible database profile",
+        _ => if key.is_empty() { "?" } else { key.clone() },
+    }
+}
+
+priv fn translate_ru(key: str) -> str {
+    match key {
+        "wf_w3_root" => "Рабочее пространство Blood LMS",
+        "wf_w3_theme_next" => "Сменить тему",
+        "wf_w3_locale_next" => "Сменить язык",
+        "wf_w3_motion_next" => "Режим движения",
+        "wf_w3_form_submit" => "Отправить",
+        "wf_w3_form_field_title" => "Название курса",
+        "wf_w3_form_field_email" => "Контактный email",
+        "wf_w3_table_sort" => "Сортировать таблицу",
+        "wf_w3_table_next_page" => "Следующая страница",
+        "wf_w3_table_prev_page" => "Предыдущая страница",
+        "wf_w3_profile_retry" => "Повторить проверку профиля",
+        "wf_w3_help_toggle" => "Контекстная справка",
+        "wf_w3_admin_mutate" => "Действие администратора",
+        "empty_state_cta" => "Создать первую запись",
+        "empty_state_readonly" => "Записей пока нет",
+        "profile_ready" => "Профиль БД готов",
+        "profile_installing" => "Установка профиля БД",
+        "profile_incompatible" => "Несовместимый профиль БД",
+        _ => translate_en(key),
+    }
+}
+
+priv fn translate_ar(key: str) -> str {
+    match key {
+        "wf_w3_root" => "مساحة عمل Blood LMS",
+        "wf_w3_theme_next" => "تغيير السمة",
+        "wf_w3_locale_next" => "تغيير اللغة",
+        "wf_w3_motion_next" => "تفضيل الحركة",
+        "wf_w3_form_submit" => "إرسال",
+        "wf_w3_form_field_title" => "عنوان المقرر",
+        "wf_w3_form_field_email" => "البريد الإلكتروني",
+        "wf_w3_table_sort" => "فرز الجدول",
+        "wf_w3_table_next_page" => "الصفحة التالية",
+        "wf_w3_table_prev_page" => "الصفحة السابقة",
+        "wf_w3_profile_retry" => "إعادة فحص الملف",
+        "wf_w3_help_toggle" => "المساعدة السياقية",
+        "wf_w3_admin_mutate" => "إجراء المسؤول",
+        "empty_state_cta" => "إنشاء أول سجل",
+        "empty_state_readonly" => "لا توجد سجلات متاحة",
+        "profile_ready" => "ملف قاعدة البيانات جاهز",
+        "profile_installing" => "جارٍ تثبيت ملف قاعدة البيانات",
+        "profile_incompatible" => "ملف قاعدة البيانات غير متوافق",
+        _ => translate_en(key),
+    }
+}
+
+pub fn translate(locale: Locale, key: str) -> str {
+    match locale {
+        .En => translate_en(key),
+        .Ru => translate_ru(key),
+        .Ar => translate_ar(key),
+    }
+}
+
+pub fn help_text(locale: Locale, topic: str) -> str {
+    let norm = std.text.ascii_lower_str(topic.trim())
+    match locale {
+        .En => match norm {
+            "form" => "Enter at least 3 characters for the title and a valid email address. Focus moves to the first invalid field on error.",
+            "table" => "Toggle sort direction by score with deterministic ID tie-breaking and navigate pages safely.",
+            "profile" => "Mutations stay locked until the database profile check reports Ready.",
+            "timezone" => "Non-existent DST spring-forward times fail closed; ambiguous fall-back hours use fold 0 (EDT) or 1 (EST).",
+            "shortcuts" => "Use Tab and Shift+Tab to move keyboard focus and Enter or Space to activate controls.",
+            _ => "Use the toolbar to switch theme, language (including Arabic RTL), motion mode, and contextual help.",
+        },
+        .Ru => match norm {
+            "form" => "Введите название длиной не менее 3 символов и корректный email. При ошибке фокус переходит на первое ошибочное поле.",
+            "table" => "Переключайте сортировку по баллам с детерминированным разрешением равенства по ID и листайте страницы.",
+            "profile" => "Любые изменения заблокированы до готовности профиля базы данных.",
+            "timezone" => "Несуществующий час перехода на летнее время отклоняется; неоднозначный час различается по fold 0 (EDT) и 1 (EST).",
+            "shortcuts" => "Используйте Tab и Shift+Tab для перемещения фокуса клавиатуры и Enter или Пробел для активации.",
+            _ => "Используйте панель для смены темы, языка (включая арабский RTL), режима движения и справки.",
+        },
+        .Ar => match norm {
+            "form" => "أدخل عنواناً لا يقل عن 3 أحرف وبريداً إلكترونياً صالحاً. ينتقل التركيز إلى أول حقل غير صالح عند الخطأ.",
+            "table" => "بدّل اتجاه الفرز حسب الدرجة مع حسم التعادل عبر المعرّف وتنقل بين الصفحات بأمان.",
+            "profile" => "تبقى التعديلات مغلقة حتى يصبح ملف قاعدة البيانات جاهزاً.",
+            "timezone" => "يتم رفض الوقت غير الموجود عند التوقيت الصيفي، ويُميّز الوقت الملتبس عبر fold 0 أو 1.",
+            "shortcuts" => "استخدم Tab وShift+Tab للتنقل بلوحة المفاتيح وEnter للتفعيل.",
+            _ => "استخدم شريط الأدوات لتغيير السمة واللغة واتجاه RTL وتفضيل الحركة والمساعدة.",
+        },
+    }
+}
+
+pub fn lookup_country(code: str) -> Option<str> {
+    let norm = std.text.ascii_upper_str(code.trim())
+    match norm {
+        "AE" => .Some("United Arab Emirates"),
+        "AU" => .Some("Australia"),
+        "BR" => .Some("Brazil"),
+        "CA" => .Some("Canada"),
+        "CN" => .Some("China"),
+        "DE" => .Some("Germany"),
+        "EG" => .Some("Egypt"),
+        "ES" => .Some("Spain"),
+        "FR" => .Some("France"),
+        "GB" => .Some("United Kingdom"),
+        "IN" => .Some("India"),
+        "IT" => .Some("Italy"),
+        "JP" => .Some("Japan"),
+        "KR" => .Some("Republic of Korea"),
+        "RU" => .Some("Russian Federation"),
+        "SA" => .Some("Saudi Arabia"),
+        "TR" => .Some("Turkey"),
+        "US" => .Some("United States"),
+        _ => .None,
+    }
+}
+
+pub fn lookup_currency(code: str) -> Option<str> {
+    let norm = std.text.ascii_upper_str(code.trim())
+    match norm {
+        "AED" => .Some("UAE Dirham"),
+        "AUD" => .Some("Australian Dollar"),
+        "BRL" => .Some("Brazilian Real"),
+        "CAD" => .Some("Canadian Dollar"),
+        "CHF" => .Some("Swiss Franc"),
+        "CNY" => .Some("Yuan Renminbi"),
+        "EUR" => .Some("Euro"),
+        "GBP" => .Some("Pound Sterling"),
+        "INR" => .Some("Indian Rupee"),
+        "JPY" => .Some("Yen"),
+        "RUB" => .Some("Russian Ruble"),
+        "SAR" => .Some("Saudi Riyal"),
+        "TRY" => .Some("Turkish Lira"),
+        "USD" => .Some("US Dollar"),
+        _ => .None,
+    }
+}
+
+pub fn lookup_iso6392(code: str) -> Option<str> {
+    let norm = std.text.ascii_lower_str(code.trim())
+    match norm {
+        "ara" => .Some("Arabic"),
+        "deu" => .Some("German"),
+        "eng" => .Some("English"),
+        "fra" => .Some("French"),
+        "hin" => .Some("Hindi"),
+        "ita" => .Some("Italian"),
+        "jpn" => .Some("Japanese"),
+        "kor" => .Some("Korean"),
+        "por" => .Some("Portuguese"),
+        "rus" => .Some("Russian"),
+        "spa" => .Some("Spanish"),
+        "tur" => .Some("Turkish"),
+        "zho" => .Some("Chinese"),
+        _ => .None,
+    }
+}
+
+pub fn lookup_edufield(code: str) -> Option<str> {
+    let norm = code.trim()
+    match norm {
+        "00" => .Some("Generic programmes and qualifications"),
+        "01" => .Some("Education"),
+        "02" => .Some("Arts and humanities"),
+        "03" => .Some("Social sciences, journalism and information"),
+        "04" => .Some("Business, administration and law"),
+        "05" => .Some("Natural sciences, mathematics and statistics"),
+        "06" => .Some("Information and Communication Technologies"),
+        "07" => .Some("Engineering, manufacturing and construction"),
+        "08" => .Some("Agriculture, forestry, fisheries and veterinary"),
+        "09" => .Some("Health and welfare"),
+        "10" => .Some("Services"),
+        _ => .None,
+    }
+}
+
+pub fn lookup_langconfig(locale: Locale) -> LangConfig {
+    match locale {
+        .En => LangConfig {
+            locale: .En,
+            direction: .Ltr,
+            decimal_sep: ".",
+            thousands_sep: ",",
+            first_day_of_week: 0u8,
+            date_format: "%Y-%m-%d",
+        },
+        .Ru => LangConfig {
+            locale: .Ru,
+            direction: .Ltr,
+            decimal_sep: ",",
+            thousands_sep: " ",
+            first_day_of_week: 1u8,
+            date_format: "%d.%m.%Y",
+        },
+        .Ar => LangConfig {
+            locale: .Ar,
+            direction: .Rtl,
+            decimal_sep: ".",
+            thousands_sep: ",",
+            first_day_of_week: 6u8,
+            date_format: "%Y/%m/%d",
+        },
+    }
+}
+
+pub fn lookup_langconfig_by_code(code: str) -> Option<LangConfig> {
+    let norm = std.text.ascii_lower_str(code.trim())
+    match norm {
+        "en" => .Some(lookup_langconfig(.En)),
+        "ru" => .Some(lookup_langconfig(.Ru)),
+        "ar" => .Some(lookup_langconfig(.Ar)),
+        _ => .None,
+    }
+}
+
+pub fn profile_status_text(profile: ProfileDiag, locale: Locale) -> str {
+    match profile {
+        .Ready => translate(locale, "profile_ready"),
+        .Installing(pct) => {
+            let label = translate(locale, "profile_installing")
+            "$label ($pct%)"
+        }
+        .Incompatible(detail) => {
+            let label = translate(locale, "profile_incompatible")
+            "$label: $detail"
+        }
+    }
+}

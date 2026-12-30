@@ -34,3 +34,9 @@ if [[ -f docs/evidence/w2.2-replay.tsv ]]; then
     cmp docs/evidence/w2.2-replay.tsv build/w22-replay.tsv
     echo "PASS: W2.2 100 seeds core DST baseline match"
 fi
+if [[ -f docs/evidence/w3-replay.tsv ]]; then
+    DST_MODE=w3-sweep DST_SEED=1 ./build/dst > build/w3-raw.tsv
+    { printf "seed\tdigest\n"; awk -F'\t' 'NR>1 && NF==2 {print $1"\t"$2}' build/w3-raw.tsv; } > build/w3-replay.tsv
+    cmp docs/evidence/w3-replay.tsv build/w3-replay.tsv
+    echo "PASS: W3 100 seeds UI DST baseline match"
+fi

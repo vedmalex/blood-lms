@@ -95,5 +95,17 @@ DA/LV Luna первоначально отметил неполный охват
 - Независимый `DA_GATE` (`Gemini Helium High`) после устранения HIGH #1 и MEDIUM #2 выдал **`PASS`** (0 CRITICAL/HIGH/MEDIUM). Advisory LOW зафиксированы как follow-up (fail-closed в `audit-moodle-w2` при `active > 0`, сверка `events/hooks/messages/caches` с TSV, проверка `canonical_rows_sha256` и негативный FK-тест в `rehearsal-restore`, `executed == picked` в `scripts/check`).
 - Финальная регрессия: `./scripts/check` (`39/39` Blood тестов, W1/W2.1/W2.2 baseline match), `38/38` Python-тестов `test_check_xmldb.py`, `git diff --check` OK. Волна **W2 (W2.1 + W2.2 + W2.3)** полностью завершена и переведена в `ARCHIVED`. Следующий этап — **W3** (нативный `pkg/ui`, UI DST, `ui-workflow-qa`, `actor-workflow-da`).
 
+## 2026-12-30 · Интеграция и архивация W3 (нативный `pkg/ui`, декларативные UI-воркфлоу и UI DST)
+
+- База `ad5ea7e`. `PLAN_GATE` W3 (`docs/WAVE3_PLAN.md`) пройден с вердиктом `PASS` (`Gemini Helium High`, `revise_count: 1`).
+- Создана декларативная спецификация UI-воркфлоу `docs/domain/workflows/{ENTITIES,GUARDS,UI_ACTIONS,01-profile-and-ui-shell}.md` (включая `form_spec` и `element_dependencies`).
+- В Фазе 0 подключена зависимость `ui` в корневой `package.blood` (`21 verified dependencies`).
+- Реализованы и интегрированы 3 трека (`W3-A → W3-B → W3-C`):
+  - **W3-A** (`src/ui_model/{types,i18n,timezones,form,table,state}.blood`, `tests/ui_model/ui_model_tests.blood`): темы (`Light`/`Dark`/`HighContrast`), локализация (`en`/`ru`/`ar` RTL), справочники/справка, зоны времени с DST (`America/New_York` `DstNonExistentLocalTime` + `fold=0/1`), формы с валидацией и возвратом фокуса, таблицы со стабильной сортировкой и пагинацией, `UI_ACTIONS` для 4 ролей × 3 статусов профиля, `request_seq`, `DoubleActivateGuard`, smooth wheel scroll (`Full` vs `Reduced`/`Instant`), 15/15 тестов RED → GREEN.
+  - **W3-B** (`src/ui/app.blood`, `tests/ui/ui_tests.blood`): чистый нативный `pkg/ui` MVU-интерфейс со стабильными ключами `wf_w3_*`, 6/6 headless Level 1 `ui-workflow-qa` + `blood-ui-testing` тестов (`ui.Scene.open`, клавиатура + указатель, RTL-геометрия, resize, `d2 == d1` на прогретых redraw-кадрах).
+  - **W3-C** (`src/dst/ui_sim.blood`, `tests/dst/ui_sim_tests.blood`): нативный UI DST поверх реальных `lms.ui.*` + `lms.ui_model.*`, 7 fault-маркеров, 7 шаговых инвариантов, канонический JSONL `w3-jsonl-1` (`std.json.Writer`), RED → GREEN с `blood test --replay 'bt1_66_...'`, 100 seeds × 2 прогона (`100` уникальных дайджестов, `docs/evidence/w3-replay.tsv`).
+- Независимый `DA_GATE` (`Gemini Helium High`): код, тесты и `w3-replay.tsv` получили **`PASS`** (0 CRITICAL/HIGH/MEDIUM); финальное `LOW` замечание по copy-paste в `docs/domain/workflows/UI_ACTIONS.md` исправлено. Advisory follow-up на W4+: strict zero-alloc redraw (`d1 == 0`), связь `Scene.Wheel` → `UiMsg.WheelScroll`, корреляция `ApplyResponse` по ключу.
+- Финальная регрессия: `./scripts/check` (`64/64` тестов passed, 0 lint warnings, W1 + W2.1 + W2.2 + W3 100-seed baseline match), `git diff --check` OK. Волна **W3** переведена в `ARCHIVED`.
+
 ## 2026-12-30 — Workflow Update (`v1.3.0`)
 - Обновлён workflow до `v1.3.0` (`WORKFLOW_TEMPLATE.md`, `workflows/`, 16 upstream `skills/` включая `actor-workflow-da`, `ui-workflow-qa` и `GENERAL_SPEED_CHECKLIST.md`, `AGENTS.md`).

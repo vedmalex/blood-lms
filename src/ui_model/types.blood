@@ -1,0 +1,322 @@
+namespace lms.ui_model
+
+pub const THEME_BOOST_VERSION: str = "2026100500"
+
+pub const KEY_ROOT: str = "wf_w3_root"
+pub const KEY_THEME_NEXT: str = "wf_w3_theme_next"
+pub const KEY_LOCALE_NEXT: str = "wf_w3_locale_next"
+pub const KEY_MOTION_NEXT: str = "wf_w3_motion_next"
+pub const KEY_FORM_SUBMIT: str = "wf_w3_form_submit"
+pub const KEY_FORM_FIELD_TITLE: str = "wf_w3_form_field_title"
+pub const KEY_FORM_FIELD_EMAIL: str = "wf_w3_form_field_email"
+pub const KEY_TABLE_SORT: str = "wf_w3_table_sort"
+pub const KEY_TABLE_NEXT_PAGE: str = "wf_w3_table_next_page"
+pub const KEY_TABLE_PREV_PAGE: str = "wf_w3_table_prev_page"
+pub const KEY_PROFILE_RETRY: str = "wf_w3_profile_retry"
+pub const KEY_HELP_TOGGLE: str = "wf_w3_help_toggle"
+pub const KEY_ADMIN_MUTATE: str = "wf_w3_admin_mutate"
+
+@derive(Copy, Eq, Show)
+pub enum Theme {
+    Light,
+    Dark,
+    HighContrast,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Locale {
+    En,
+    Ru,
+    Ar,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Direction {
+    Ltr,
+    Rtl,
+}
+
+@derive(Copy, Eq, Show)
+pub enum TimeZone {
+    Utc,
+    EuropeMoscow,
+    AmericaNewYork,
+}
+
+@derive(Copy, Eq, Show)
+pub struct LocalDateTime {
+    pub year: i32,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub fold: u8,
+}
+
+@derive(Copy, Eq, Show)
+pub enum TzError {
+    DstNonExistentLocalTime,
+    InvalidDateTime,
+}
+
+@derive(Eq, Show)
+pub struct LangConfig {
+    pub locale: Locale,
+    pub direction: Direction,
+    pub decimal_sep: str,
+    pub thousands_sep: str,
+    pub first_day_of_week: u8,
+    pub date_format: str,
+}
+
+@derive(Eq, Show)
+pub struct FormState {
+    pub title: str,
+    pub email: str,
+    pub title_error: str,
+    pub email_error: str,
+    pub focus_field: str,
+    pub submitted_count: u64,
+}
+
+@derive(Eq, Show)
+pub struct TableRow {
+    pub id: i64,
+    pub title: str,
+    pub score: i64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SortDir {
+    Asc,
+    Desc,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SortColumn {
+    Score,
+    Title,
+    Id,
+}
+
+@derive(Eq, Show)
+pub struct PageSlice {
+    pub rows: Vec<TableRow>,
+    pub page: u64,
+    pub page_size: u64,
+    pub total_rows: u64,
+    pub total_pages: u64,
+}
+
+@derive(Eq, Show)
+pub enum ProfileDiag {
+    Ready,
+    Installing(u64),
+    Incompatible(str),
+}
+
+@derive(Copy, Eq, Show)
+pub enum Role {
+    Admin,
+    Teacher,
+    Student,
+    Guest,
+}
+
+@derive(Copy, Eq, Show)
+pub enum MotionPref {
+    Full,
+    Reduced,
+    Instant,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScrollState {
+    pub current_y: i64,
+    pub target_y: i64,
+    pub velocity: i64,
+}
+
+@derive(Eq, Show)
+pub struct DoubleActivateGuard {
+    pub in_flight_key: str,
+    pub blocked_count: u64,
+}
+
+@derive(Eq, Show)
+pub struct UiAppState {
+    pub theme: Theme,
+    pub locale: Locale,
+    pub motion: MotionPref,
+    pub profile: ProfileDiag,
+    pub role: Role,
+    pub form: FormState,
+    pub table_rows: Vec<TableRow>,
+    pub sort_dir: SortDir,
+    pub page: u64,
+    pub page_size: u64,
+    pub scroll: ScrollState,
+    pub focus_key: str,
+    pub help_open: bool,
+    pub role_denied_count: u64,
+    pub last_applied_seq: u64,
+    pub last_response_value: str,
+    pub double_activate: DoubleActivateGuard,
+    pub admin_mutate_count: u64,
+    pub profile_retry_count: u64,
+    pub timezone: TimeZone,
+    pub last_tz_offset_minutes: Option<i64>,
+    pub last_tz_error: Option<TzError>,
+}
+
+@derive(Eq, Show)
+pub enum UiMsg {
+    NextTheme,
+    NextLocale,
+    NextMotion,
+    ToggleHelp,
+    SetRole(Role),
+    SetProfile(ProfileDiag),
+    SetFocus(str),
+    SetFormTitle(str),
+    SetFormEmail(str),
+    SubmitForm,
+    ToggleTableSort,
+    TableNextPage,
+    TablePrevPage,
+    ProfileRetry,
+    AdminMutate,
+    WheelScroll(i64),
+    SettleScroll,
+    CheckTimeZone { tz: TimeZone, dt: LocalDateTime },
+    ApplyResponse { seq: u64, value: str },
+    BeginGuardedAction(str),
+    CompleteGuardedAction(str),
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReduceOutcome {
+    Applied,
+    ValidationFailed,
+    Denied,
+    StaleResponseDropped,
+    DuplicateBlocked,
+    TzFailed(TzError),
+    NoOp,
+}
+
+pub fn FormState.new() -> FormState {
+    FormState {
+        title: "",
+        email: "",
+        title_error: "",
+        email_error: "",
+        focus_field: "",
+        submitted_count: 0u64,
+    }
+}
+
+pub fn ScrollState.new() -> ScrollState {
+    ScrollState {
+        current_y: 0i64,
+        target_y: 0i64,
+        velocity: 0i64,
+    }
+}
+
+pub fn next_theme(theme: Theme) -> Theme {
+    match theme {
+        .Light => .Dark,
+        .Dark => .HighContrast,
+        .HighContrast => .Light,
+    }
+}
+
+pub fn theme_name(theme: Theme) -> str {
+    match theme {
+        .Light => "light",
+        .Dark => "dark",
+        .HighContrast => "high_contrast",
+    }
+}
+
+pub fn next_locale(locale: Locale) -> Locale {
+    match locale {
+        .En => .Ru,
+        .Ru => .Ar,
+        .Ar => .En,
+    }
+}
+
+pub fn locale_code(locale: Locale) -> str {
+    match locale {
+        .En => "en",
+        .Ru => "ru",
+        .Ar => "ar",
+    }
+}
+
+pub fn locale_direction(locale: Locale) -> Direction {
+    match locale {
+        .Ar => .Rtl,
+        .En | .Ru => .Ltr,
+    }
+}
+
+pub fn direction_name(dir: Direction) -> str {
+    match dir {
+        .Ltr => "ltr",
+        .Rtl => "rtl",
+    }
+}
+
+pub fn next_motion(motion: MotionPref) -> MotionPref {
+    match motion {
+        .Full => .Reduced,
+        .Reduced => .Instant,
+        .Instant => .Full,
+    }
+}
+
+pub fn motion_name(motion: MotionPref) -> str {
+    match motion {
+        .Full => "full",
+        .Reduced => "reduced",
+        .Instant => "instant",
+    }
+}
+
+pub fn role_name(role: Role) -> str {
+    match role {
+        .Admin => "admin",
+        .Teacher => "teacher",
+        .Student => "student",
+        .Guest => "guest",
+    }
+}
+
+pub fn parse_role(name: str) -> Option<Role> {
+    let norm = std.text.ascii_lower_str(name.trim())
+    match norm {
+        "admin" => .Some(.Admin),
+        "teacher" => .Some(.Teacher),
+        "student" => .Some(.Student),
+        "guest" => .Some(.Guest),
+        _ => .None,
+    }
+}
+
+pub fn timezone_name(tz: TimeZone) -> str {
+    match tz {
+        .Utc => "UTC",
+        .EuropeMoscow => "Europe/Moscow",
+        .AmericaNewYork => "America/New_York",
+    }
+}
+
+pub fn toggle_sort_dir(dir: SortDir) -> SortDir {
+    match dir {
+        .Asc => .Desc,
+        .Desc => .Asc,
+    }
+}

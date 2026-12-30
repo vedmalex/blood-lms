@@ -1,0 +1,1645 @@
+namespace lms
+
+pub const DST_W3_FORMAT_VERSION: str = "w3-jsonl-1"
+pub const DST_W3_BLOOD_VERSION: str = "0.0.28"
+pub const DST_W3_MOODLE_VERSION: str = "2026100502.02"
+pub const DST_W3_PROFILE: str = "ui"
+pub const DST_W3_REVISION: str = "ad5ea7e"
+pub const DST_W3_SCENARIO: str = "w3-ui-dst"
+pub const DST_W3_FONTS: str = "outline-deterministic-v1"
+pub const DST_W3_ACTOR_BUDGET: u64 = 4u64
+pub const DST_W3_STEP_BUDGET: u64 = 64u64
+pub const DST_W3_SWEEP_COUNT: u64 = 100u64
+pub const DST_W3_MIN_UNIQUE_DIGESTS: u64 = 90u64
+
+pub struct UiSweepSummary {
+    pub start_seed: i64,
+    pub count: u64,
+    pub passed: u64,
+    pub failed: u64,
+    pub unique_digests: u64,
+    pub deterministic: bool,
+    pub digests: Vec<str>,
+    pub first_error: str,
+}
+
+priv struct UiDstFixture {
+    base_id: i64,
+    viewport_w: u64,
+    viewport_h: u64,
+    viewport_wf: f32,
+    viewport_hf: f32,
+    scale: f64,
+    scale_f32: f32,
+    init_theme: lms.ui_model.Theme,
+    init_locale: lms.ui_model.Locale,
+    init_motion: lms.ui_model.MotionPref,
+    year: i32,
+    minute: u8,
+    course_title: str,
+    contact_email: str,
+    country_code: str,
+    currency_code: str,
+    iso6392_code: str,
+    edufield_code: str,
+    scroll_delta_a: i64,
+    scroll_delta_b: i64,
+    seq_hi: u64,
+    seq_lo: u64,
+    fixture_hash: str,
+}
+
+priv struct UiDstStepInput {
+    control: str,
+    detail: str,
+    now: i64,
+    seq: u64,
+    value: str,
+}
+
+@derive(Copy)
+priv struct UiDstInvariants {
+    dst_timezone_exact: bool,
+    focus_and_a11y_valid: bool,
+    latest_request_wins: bool,
+    profile_compat_gate: bool,
+    role_guard_fail_closed: bool,
+    rtl_direction_consistent: bool,
+    scroll_motion_policy: bool,
+}
+
+priv fn UiDstInvariants.all_ok(inv: UiDstInvariants) -> bool {
+    inv.dst_timezone_exact &&
+        inv.focus_and_a11y_valid &&
+        inv.latest_request_wins &&
+        inv.profile_compat_gate &&
+        inv.role_guard_fail_closed &&
+        inv.rtl_direction_consistent &&
+        inv.scroll_motion_policy
+}
+
+priv struct UiDstSnapshot {
+    admin_mutates: u64,
+    direction: str,
+    form_submits: u64,
+    last_seq: u64,
+    locale: str,
+    motion: str,
+    page: u64,
+    profile: str,
+    role: str,
+    role_denied: u64,
+    scroll_y: i64,
+    state_digest: str,
+    theme: str,
+}
+
+priv struct UiDstVerdict {
+    status: str,
+    first_divergence: str,
+    expected: str,
+    observed: str,
+}
+
+priv struct UiDstOracle {
+    expected_last_seq: u64,
+    expected_response_value: str,
+    expected_admin_mutates: u64,
+    expected_form_submits: u64,
+}
+
+priv struct UiDstState {
+    seed: i64,
+    revision: str,
+    fixture: UiDstFixture,
+    app: lms.ui_model.UiAppState,
+    scene: ui.Scene<lms.ui_model.UiMsg>,
+    shell: ui.FakeShell,
+    oracle: UiDstOracle,
+    vtime: i64,
+    step: u64,
+    delivery_order: u64,
+    faults_hit: Vec<str>,
+    trace: str,
+}
+
+priv fn ui_dst_blake3_tag(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let digest = std.hash.blake3(bytes.view_of())
+    "blake3:${std.enc.hex_32(digest)}"
+}
+
+priv fn ui_dst_profile_tag(profile: lms.ui_model.ProfileDiag) -> str {
+    match profile {
+        .Ready => "ready",
+        .Installing(pct) => "installing:$pct",
+        .Incompatible(detail) => "incompatible:$detail",
+    }
+}
+
+priv fn ui_dst_build_fixture(mut rng: std.rand.Rng) -> (UiDstFixture, Vec<lms.ui_model.TableRow>) {
+    let base_id = rng.range_i64(1000i64, 99999i64)
+    let vp_idx = rng.below(3u64)
+    let (viewport_w, viewport_h, viewport_wf, viewport_hf): (u64, u64, f32, f32) = if vp_idx == 0u64 {
+        (800u64, 600u64, 800.0, 600.0)
+    } else if vp_idx == 1u64 {
+        (960u64, 640u64, 960.0, 640.0)
+    } else {
+        (1024u64, 768u64, 1024.0, 768.0)
+    }
+    let scale_idx = rng.below(2u64)
+    let (scale, scale_f32): (f64, f32) = if scale_idx == 0u64 {
+        (1.0, 1.0)
+    } else {
+        (2.0, 2.0)
+    }
+
+    let t_idx = rng.below(3u64)
+    let init_theme: lms.ui_model.Theme = if t_idx == 0u64 {
+        .Light
+    } else if t_idx == 1u64 {
+        .Dark
+    } else {
+        .HighContrast
+    }
+    let l_idx = rng.below(3u64)
+    let init_locale: lms.ui_model.Locale = if l_idx == 0u64 {
+        .En
+    } else if l_idx == 1u64 {
+        .Ru
+    } else {
+        .Ar
+    }
+    let m_idx = rng.below(3u64)
+    let init_motion: lms.ui_model.MotionPref = if m_idx == 0u64 {
+        .Full
+    } else if m_idx == 1u64 {
+        .Reduced
+    } else {
+        .Instant
+    }
+
+    let year_off = rng.below(7u64).to_i64()
+    let year: i32 = match year_off {
+        0i64 => 2024i32,
+        1i64 => 2025i32,
+        2i64 => 2026i32,
+        3i64 => 2027i32,
+        4i64 => 2028i32,
+        5i64 => 2029i32,
+        _ => 2030i32,
+    }
+    let minute: u8 = (10u64 + rng.below(45u64)).to_u8()
+
+    let countries = ["US", "RU", "AE", "DE", "JP", "GB", "FR", "IN"]
+    let currencies = ["USD", "RUB", "AED", "EUR", "JPY", "GBP", "CHF", "INR"]
+    let iso6392s = ["eng", "rus", "ara", "deu", "jpn", "fra", "hin", "spa"]
+    let edufields = ["01", "02", "04", "05", "06", "07", "09", "10"]
+
+    let country_code = countries[rng.below(countries.len())].clone()
+    let currency_code = currencies[rng.below(currencies.len())].clone()
+    let iso6392_code = iso6392s[rng.below(iso6392s.len())].clone()
+    let edufield_code = edufields[rng.below(edufields.len())].clone()
+
+    let course_title = "Course_$base_id"
+    let contact_email = "faculty_$base_id@lms.example"
+
+    let scroll_delta_a = rng.range_i64(40i64, 120i64)
+    let scroll_delta_b = rng.range_i64(24i64, 72i64)
+    let seq_hi = 10u64 + rng.below(80u64)
+    let seq_gap = 1u64 + rng.below(seq_hi - 1u64)
+    let seq_lo = seq_hi - seq_gap
+
+    let tie_score = rng.range_i64(60i64, 95i64)
+    let s_low = tie_score - rng.range_i64(5i64, 20i64)
+    let s_high = tie_score + rng.range_i64(1i64, 10i64)
+    let rows: Vec<lms.ui_model.TableRow> = [
+        lms.ui_model.TableRow { id: base_id + 30i64, title: "Gamma_$base_id", score: tie_score },
+        lms.ui_model.TableRow { id: base_id + 10i64, title: "Alpha_$base_id", score: tie_score },
+        lms.ui_model.TableRow { id: base_id + 20i64, title: "Beta_$base_id", score: s_high },
+        lms.ui_model.TableRow { id: base_id + 40i64, title: "Delta_$base_id", score: s_low },
+        lms.ui_model.TableRow { id: base_id + 50i64, title: "Epsilon_$base_id", score: s_high },
+    ]
+
+    let canonical = "moodle=$DST_W3_MOODLE_VERSION|profile=$DST_W3_PROFILE|base=$base_id|vp=${viewport_w}x${viewport_h}|sc=$scale|th=${lms.ui_model.theme_name(init_theme)}|loc=${lms.ui_model.locale_code(init_locale)}|mot=${lms.ui_model.motion_name(init_motion)}|y=$year|min=$minute|cc=$country_code|cur=$currency_code|iso=$iso6392_code|edu=$edufield_code|da=$scroll_delta_a|db=$scroll_delta_b|shi=$seq_hi|slo=$seq_lo|ts=$tie_score"
+    let fixture_hash = ui_dst_blake3_tag(canonical)
+
+    let fix = UiDstFixture {
+        base_id,
+        viewport_w,
+        viewport_h,
+        viewport_wf,
+        viewport_hf,
+        scale,
+        scale_f32,
+        init_theme,
+        init_locale,
+        init_motion,
+        year,
+        minute,
+        course_title,
+        contact_email,
+        country_code,
+        currency_code,
+        iso6392_code,
+        edufield_code,
+        scroll_delta_a,
+        scroll_delta_b,
+        seq_hi,
+        seq_lo,
+        fixture_hash,
+    }
+    (fix, move rows)
+}
+
+priv fn ui_dst_step_scene(mut s: UiDstState) {
+    let _ = s.scene.step_with(s.app, mut s.shell, ui.OutlineText {}, lms.ui.draw)
+}
+
+priv fn ui_dst_current_focus_key(s: UiDstState) -> str {
+    let k = lms.ui.control_key_from_id(s.scene.focused())
+    if k.is_empty() {
+        s.app.focus_key.clone()
+    } else {
+        k
+    }
+}
+
+priv fn ui_dst_click_control(mut s: UiDstState, action_key: str) -> bool {
+    let id = lms.ui.control_id(action_key)
+    let .Some(rect) = s.scene.rect_of(id) else {
+        return false
+    }
+    let cx = rect.x + rect.w * 0.5
+    let cy = rect.y + rect.h * 0.5
+    s.scene.input_with(mut s.app, .Move { x: cx, y: cy }, lms.ui.draw, lms.ui.on)
+    s.scene.input_with(mut s.app, .Down { x: cx, y: cy }, lms.ui.draw, lms.ui.on)
+    s.scene.input_with(mut s.app, .Up { x: cx, y: cy }, lms.ui.draw, lms.ui.on)
+    ui_dst_step_scene(mut s)
+    true
+}
+
+priv fn ui_dst_activate_control(mut s: UiDstState, action_key: str) {
+    s.scene.input_with(mut s.app, .Activate { id: lms.ui.control_id(action_key) }, lms.ui.draw, lms.ui.on)
+    ui_dst_step_scene(mut s)
+}
+
+priv fn ui_dst_press_key(mut s: UiDstState, key: ui.KeyIn, mods: ui.Mods) {
+    s.scene.input_with(mut s.app, .Key { key, mods }, lms.ui.draw, lms.ui.on)
+    ui_dst_step_scene(mut s)
+}
+
+priv fn ui_dst_dispatch_on(mut s: UiDstState, move msg: lms.ui_model.UiMsg) {
+    let cmds = lms.ui.on(mut s.app, move msg, ui.Cmds.new<lms.ui_model.UiMsg>())
+    let _ = cmds
+    s.scene.invalidate()
+    ui_dst_step_scene(mut s)
+}
+
+priv fn ui_dst_record_fault(mut s: UiDstState, marker: str) {
+    if !s.faults_hit.contains(marker) {
+        s.faults_hit.push(marker.clone())
+        s.faults_hit.sort()
+    }
+}
+
+priv fn ui_dst_advance(mut s: UiDstState, dt: i64) {
+    s.step += 1u64
+    s.vtime += dt
+    s.delivery_order += 1u64
+}
+
+priv fn ui_dst_step_input(control: str, detail: str, now: i64, seq: u64, value: str) -> UiDstStepInput {
+    UiDstStepInput {
+        control: control.clone(),
+        detail: detail.clone(),
+        now,
+        seq,
+        value: value.clone(),
+    }
+}
+
+priv fn ui_dst_compute_state_digest(s: UiDstState) -> str {
+    let dir = lms.ui_model.locale_direction(s.app.locale)
+    let tz_off = match s.app.last_tz_offset_minutes {
+        .Some(m) => lms.ui_model.format_utc_offset(m),
+        .None => "<none>",
+    }
+    let tz_err = match s.app.last_tz_error {
+        .Some(.DstNonExistentLocalTime) => "DstNonExistentLocalTime",
+        .Some(.InvalidDateTime) => "InvalidDateTime",
+        .None => "<none>",
+    }
+    let help_s = if s.app.help_open { "1" } else { "0" }
+    let sort_s = match s.app.sort_dir {
+        .Asc => "asc",
+        .Desc => "desc",
+    }
+    let buf = "vtime=${s.vtime}|step=${s.step}|deliv=${s.delivery_order}|th=${lms.ui_model.theme_name(s.app.theme)}|loc=${lms.ui_model.locale_code(s.app.locale)}|dir=${lms.ui_model.direction_name(dir)}|mot=${lms.ui_model.motion_name(s.app.motion)}|prof=${ui_dst_profile_tag(s.app.profile)}|role=${lms.ui_model.role_name(s.app.role)}|help=$help_s|sort=$sort_s|pg=${s.app.page}|sc=${s.app.scroll.current_y}/${s.app.scroll.target_y}/${s.app.scroll.velocity}|foc=${ui_dst_current_focus_key(s)}|fsub=${s.app.form.submitted_count}|ft=${s.app.form.title}|fe=${s.app.form.email}|adm=${s.app.admin_mutate_count}|pret=${s.app.profile_retry_count}|rden=${s.app.role_denied_count}|seq=${s.app.last_applied_seq}:${s.app.last_response_value}|dbl=${s.app.double_activate.in_flight_key}:${s.app.double_activate.blocked_count}|tz=${lms.ui_model.timezone_name(s.app.timezone)}:$tz_off:$tz_err|a11y=${s.scene.a11y_count()}"
+    ui_dst_blake3_tag(buf)
+}
+
+priv fn ui_dst_check_invariants(
+    s: UiDstState,
+    control_key: str,
+    step_latest_ok: bool,
+    step_tz_ok: bool,
+    step_scroll_ok: bool,
+    step_role_ok: bool,
+    step_profile_ok: bool,
+    step_rtl_ok: bool,
+    step_focus_ok: bool,
+) -> (UiDstInvariants, UiDstSnapshot, str, str, str) {
+    let latest_ok = step_latest_ok
+    let tz_ok = step_tz_ok
+    let scroll_ok = step_scroll_ok
+    let role_ok = step_role_ok
+    let profile_ok = step_profile_ok
+    let rtl_ok = step_rtl_ok
+    let focus_ok = step_focus_ok
+
+    // 1. latest_request_wins
+    if s.app.last_applied_seq != s.oracle.expected_last_seq {
+        latest_ok = false
+    }
+    if s.app.last_response_value != s.oracle.expected_response_value {
+        latest_ok = false
+    }
+
+    // 2. dst_timezone_exact (consistent option state: never both offset and error)
+    if s.app.last_tz_offset_minutes.is_some() && s.app.last_tz_error.is_some() {
+        tz_ok = false
+    }
+
+    // 3. scroll_motion_policy (velocity invariant + non-negative bounds + ui.MotionPref mapping)
+    if s.app.scroll.current_y < 0i64 || s.app.scroll.target_y < 0i64 {
+        scroll_ok = false
+    }
+    if s.app.scroll.velocity != s.app.scroll.target_y - s.app.scroll.current_y {
+        scroll_ok = false
+    }
+    let ui_mp = lms.ui.to_ui_motion_pref(s.app.motion)
+    let mp_match = match s.app.motion {
+        .Full => ui_mp == .Full,
+        .Reduced => ui_mp == .Reduced,
+        .Instant => ui_mp == .Instant,
+    }
+    if !mp_match {
+        scroll_ok = false
+    }
+
+    // 4 & 5. role_guard_fail_closed & profile_compat_gate across real scene visibility/enabledness
+    let req = lms.ui_model.required_actions(s.app.profile, s.app.role)
+    for i in 0u64..req.len() {
+        let k = req[i]
+        if !lms.ui.control_visible(s.scene, k) || !lms.ui.control_enabled(s.scene, k) {
+            role_ok = false
+            profile_ok = false
+        }
+        if lms.ui.a11y_role_for(k).is_empty() || lms.ui.a11y_name_for(s.app, k).is_empty() {
+            focus_ok = false
+        }
+    }
+    let forb = lms.ui_model.forbidden_actions(s.app.profile, s.app.role)
+    for i in 0u64..forb.len() {
+        let k = forb[i]
+        if lms.ui.control_visible(s.scene, k) || lms.ui.control_enabled(s.scene, k) {
+            role_ok = false
+            profile_ok = false
+        }
+        if lms.ui_model.action_allowed(s.app.profile, s.app.role, k) {
+            role_ok = false
+            profile_ok = false
+        }
+    }
+    if lms.ui_model.action_allowed_by_name(s.app.profile, "unlisted_role", lms.ui_model.KEY_FORM_SUBMIT) ||
+        lms.ui_model.action_allowed_by_name(s.app.profile, "unlisted_role", lms.ui_model.KEY_ADMIN_MUTATE) {
+        role_ok = false
+    }
+    let cur_role_str = lms.ui_model.role_name(s.app.role)
+    if lms.ui_model.action_allowed_by_name(s.app.profile, cur_role_str, lms.ui_model.KEY_ADMIN_MUTATE) !=
+        lms.ui_model.action_allowed(s.app.profile, s.app.role, lms.ui_model.KEY_ADMIN_MUTATE) {
+        role_ok = false
+    }
+    if !lms.ui_model.profile_is_ready(s.app.profile) {
+        if lms.ui_model.action_allowed(s.app.profile, s.app.role, lms.ui_model.KEY_FORM_SUBMIT) ||
+            lms.ui_model.action_allowed(s.app.profile, s.app.role, lms.ui_model.KEY_ADMIN_MUTATE) {
+            profile_ok = false
+        }
+    }
+    if s.app.admin_mutate_count != s.oracle.expected_admin_mutates {
+        role_ok = false
+        profile_ok = false
+    }
+    if s.app.form.submitted_count != s.oracle.expected_form_submits {
+        role_ok = false
+        profile_ok = false
+    }
+
+    // 6. rtl_direction_consistent (model + langconfig + to_ui_direction + real Scene RTL layout geometry)
+    let dir = lms.ui_model.locale_direction(s.app.locale)
+    let expected_dir: lms.ui_model.Direction = if s.app.locale == .Ar { .Rtl } else { .Ltr }
+    if dir != expected_dir {
+        rtl_ok = false
+    }
+    let ui_dir = lms.ui.to_ui_direction(dir)
+    if (dir == .Rtl && ui_dir != .RightToLeft) || (dir == .Ltr && ui_dir != .LeftToRight) {
+        rtl_ok = false
+    }
+    let loc_code = lms.ui_model.locale_code(s.app.locale)
+    match lms.ui_model.lookup_langconfig_by_code(loc_code) {
+        .Some(cfg) => {
+            if cfg.locale != s.app.locale || cfg.direction != dir {
+                rtl_ok = false
+            }
+        }
+        .None => rtl_ok = false,
+    }
+    if s.scene.rect_of(lms.ui.control_id(lms.ui_model.KEY_THEME_NEXT)) is .Some(r_theme) {
+        if s.scene.rect_of(lms.ui.control_id(lms.ui_model.KEY_LOCALE_NEXT)) is .Some(r_locale) {
+            if dir == .Rtl && !(r_theme.x > r_locale.x) {
+                rtl_ok = false
+            }
+            if dir == .Ltr && !(r_theme.x < r_locale.x) {
+                rtl_ok = false
+            }
+        }
+    }
+
+    // 7. focus_and_a11y_valid
+    if s.scene.a11y_count() == 0u64 {
+        focus_ok = false
+    }
+    if lms.ui.a11y_role_for(control_key).is_empty() || lms.ui.a11y_name_for(s.app, control_key).is_empty() {
+        focus_ok = false
+    }
+    if lms.ui.control_key_path(control_key).is_empty() {
+        focus_ok = false
+    }
+    let foc_id = s.scene.focused()
+    if foc_id != ui.Id.none() && lms.ui.control_key_from_id(foc_id).is_empty() {
+        focus_ok = false
+    }
+
+    let inv = UiDstInvariants {
+        dst_timezone_exact: tz_ok,
+        focus_and_a11y_valid: focus_ok,
+        latest_request_wins: latest_ok,
+        profile_compat_gate: profile_ok,
+        role_guard_fail_closed: role_ok,
+        rtl_direction_consistent: rtl_ok,
+        scroll_motion_policy: scroll_ok,
+    }
+
+    let snap = UiDstSnapshot {
+        admin_mutates: s.app.admin_mutate_count,
+        direction: lms.ui_model.direction_name(dir),
+        form_submits: s.app.form.submitted_count,
+        last_seq: s.app.last_applied_seq,
+        locale: loc_code,
+        motion: lms.ui_model.motion_name(s.app.motion),
+        page: s.app.page,
+        profile: ui_dst_profile_tag(s.app.profile),
+        role: cur_role_str,
+        role_denied: s.app.role_denied_count,
+        scroll_y: s.app.scroll.current_y,
+        state_digest: ui_dst_compute_state_digest(s),
+        theme: lms.ui_model.theme_name(s.app.theme),
+    }
+
+    let first_div = ""
+    let exp_msg = ""
+    let obs_msg = "ok"
+    if !latest_ok {
+        first_div = "invariant:latest_request_wins"
+        exp_msg = "seq=${s.oracle.expected_last_seq} value=${s.oracle.expected_response_value}"
+        obs_msg = "seq=${s.app.last_applied_seq} value=${s.app.last_response_value}"
+    } else if !tz_ok {
+        first_div = "invariant:dst_timezone_exact"
+        exp_msg = "spring_forward=DstNonExistentLocalTime fall_back_fold0=-240 fall_back_fold1=-300"
+        obs_msg = "timezone DST rule mismatch"
+    } else if !scroll_ok {
+        first_div = "invariant:scroll_motion_policy"
+        exp_msg = "Full=intermediate+velocity!=0 Reduced/Instant=1step_snap+velocity==0"
+        obs_msg = "motion=${lms.ui_model.motion_name(s.app.motion)} y=${s.app.scroll.current_y} target=${s.app.scroll.target_y} vel=${s.app.scroll.velocity}"
+    } else if !role_ok {
+        first_div = "invariant:role_guard_fail_closed"
+        exp_msg = "forbidden actions hidden/disabled and denied without mutation"
+        obs_msg = "role guard violation for role=${lms.ui_model.role_name(s.app.role)}"
+    } else if !profile_ok {
+        first_div = "invariant:profile_compat_gate"
+        exp_msg = "mutations locked when profile is Installing or Incompatible"
+        obs_msg = "profile compat gate violation for profile=${ui_dst_profile_tag(s.app.profile)}"
+    } else if !rtl_ok {
+        first_div = "invariant:rtl_direction_consistent"
+        exp_msg = "Ar<->Rtl and En/Ru<->Ltr with matching Scene layout geometry"
+        obs_msg = "locale=${lms.ui_model.locale_code(s.app.locale)} direction mismatch"
+    } else if !focus_ok {
+        first_div = "invariant:focus_and_a11y_valid"
+        exp_msg = "valid focus return on error and non-empty a11y_role/a11y_name"
+        obs_msg = "focus=${ui_dst_current_focus_key(s)} a11y_count=${s.scene.a11y_count()}"
+    }
+
+    (inv, snap, first_div, exp_msg, obs_msg)
+}
+
+priv fn ui_dst_write_header(s: UiDstState) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("actor_budget", DST_W3_ACTOR_BUDGET)
+    w.field_str("blood_version", DST_W3_BLOOD_VERSION)
+    w.field_str("fixture_hash", s.fixture.fixture_hash)
+    w.field_str("fonts", DST_W3_FONTS)
+    w.field_str("format_version", DST_W3_FORMAT_VERSION)
+    w.field_str("locale", lms.ui_model.locale_code(s.fixture.init_locale))
+    w.field_str("moodle_version", DST_W3_MOODLE_VERSION)
+    w.field_str("motion", lms.ui_model.motion_name(s.fixture.init_motion))
+    w.field_str("profile", DST_W3_PROFILE)
+    w.field_str("record", "header")
+    w.field_str("revision", s.revision)
+    w.field_f64("scale", s.fixture.scale)
+    w.field_str("scenario", DST_W3_SCENARIO)
+    w.field_i64("seed", s.seed)
+    w.field_u64("step_budget", DST_W3_STEP_BUDGET)
+    w.field_str("theme", lms.ui_model.theme_name(s.fixture.init_theme))
+    w.field_u64("viewport_h", s.fixture.viewport_h)
+    w.field_u64("viewport_w", s.fixture.viewport_w)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv struct UiDstStepMeta {
+    actor: u64,
+    action: str,
+    control_key: str,
+    input_kind: str,
+    fault: str,
+    focus_before: str,
+    focus_after: str,
+    observed: str,
+}
+
+priv fn ui_dst_write_step(
+    s: UiDstState,
+    meta: UiDstStepMeta,
+    inp: UiDstStepInput,
+    inv: UiDstInvariants,
+    snap: UiDstSnapshot,
+) -> str {
+    let a11y_name = lms.ui.a11y_name_for(s.app, meta.control_key)
+    let a11y_role = lms.ui.a11y_role_for(meta.control_key)
+    let action_enabled = lms.ui.control_enabled(s.scene, meta.control_key)
+    let action_visible = lms.ui.control_visible(s.scene, meta.control_key)
+    let key_path = lms.ui.control_key_path(meta.control_key)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("a11y_name", a11y_name)
+    w.field_str("a11y_role", a11y_role)
+    w.field_str("action", meta.action)
+    w.field_bool("action_enabled", action_enabled)
+    w.field_bool("action_visible", action_visible)
+    w.field_u64("actor", meta.actor)
+    w.field_u64("delivery_order", s.delivery_order)
+    w.field_str("fault", meta.fault)
+    w.field_str("focus_after", meta.focus_after)
+    w.field_str("focus_before", meta.focus_before)
+    w.field_object("input") { mut iw =>
+        iw.field_str("control", inp.control)
+        iw.field_str("detail", inp.detail)
+        iw.field_i64("now", inp.now)
+        iw.field_u64("seq", inp.seq)
+        iw.field_str("value", inp.value)
+    }
+    w.field_str("input_kind", meta.input_kind)
+    w.field_object("invariants") { mut ivw =>
+        ivw.field_bool("dst_timezone_exact", inv.dst_timezone_exact)
+        ivw.field_bool("focus_and_a11y_valid", inv.focus_and_a11y_valid)
+        ivw.field_bool("latest_request_wins", inv.latest_request_wins)
+        ivw.field_bool("profile_compat_gate", inv.profile_compat_gate)
+        ivw.field_bool("role_guard_fail_closed", inv.role_guard_fail_closed)
+        ivw.field_bool("rtl_direction_consistent", inv.rtl_direction_consistent)
+        ivw.field_bool("scroll_motion_policy", inv.scroll_motion_policy)
+    }
+    w.field_str("key_path", key_path)
+    w.field_str("observed", meta.observed)
+    w.field_str("record", "step")
+    w.field_object("state") { mut sw =>
+        sw.field_u64("admin_mutates", snap.admin_mutates)
+        sw.field_str("direction", snap.direction)
+        sw.field_u64("form_submits", snap.form_submits)
+        sw.field_u64("last_seq", snap.last_seq)
+        sw.field_str("locale", snap.locale)
+        sw.field_str("motion", snap.motion)
+        sw.field_u64("page", snap.page)
+        sw.field_str("profile", snap.profile)
+        sw.field_str("role", snap.role)
+        sw.field_u64("role_denied", snap.role_denied)
+        sw.field_i64("scroll_y", snap.scroll_y)
+        sw.field_str("state_digest", snap.state_digest)
+        sw.field_str("theme", snap.theme)
+    }
+    w.field_u64("step", s.step)
+    w.field_i64("vtime", s.vtime)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn ui_dst_write_summary(
+    s: UiDstState,
+    state_digest: str,
+    verdict: UiDstVerdict,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("expected", verdict.expected)
+    w.field_array("faults_hit") { mut fw =>
+        for i in 0u64..s.faults_hit.len() {
+            fw.str(s.faults_hit[i])
+        }
+    }
+    w.field_str("first_divergence", verdict.first_divergence)
+    w.field_str("observed", verdict.observed)
+    w.field_str("record", "summary")
+    w.field_str("replay_cmd", "DST_MODE=w3 DST_SEED=${s.seed} ./scripts/dst")
+    w.field_i64("seed", s.seed)
+    w.field_str("state_digest", state_digest)
+    w.field_str("status", verdict.status)
+    w.field_u64("steps", s.step)
+    w.field_i64("vtime", s.vtime)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn ui_dst_finish_step(
+    mut s: UiDstState,
+    actor: u64,
+    action: str,
+    control_key: str,
+    input_kind: str,
+    inp: UiDstStepInput,
+    fault: str,
+    focus_before: str,
+    observed: str,
+    latest_ok: bool,
+    tz_ok: bool,
+    scroll_ok: bool,
+    role_ok: bool,
+    profile_ok: bool,
+    rtl_ok: bool,
+    focus_ok: bool,
+) -> (bool, UiDstSnapshot, str, str, str) {
+    let focus_after = ui_dst_current_focus_key(s)
+    let (inv, snap, div, exp_m, obs_m) = ui_dst_check_invariants(
+        s,
+        control_key,
+        latest_ok,
+        tz_ok,
+        scroll_ok,
+        role_ok,
+        profile_ok,
+        rtl_ok,
+        focus_ok,
+    )
+    let meta = UiDstStepMeta {
+        actor,
+        action: action.clone(),
+        control_key: control_key.clone(),
+        input_kind: input_kind.clone(),
+        fault: fault.clone(),
+        focus_before: focus_before.clone(),
+        focus_after,
+        observed: observed.clone(),
+    }
+    s.trace.push(ui_dst_write_step(s, meta, inp, inv, snap))
+    if !inv.all_ok() {
+        return (false, snap, div, exp_m, obs_m)
+    }
+    (true, snap, "", "", "ok")
+}
+
+priv fn ui_dst_fail_trace(mut s: UiDstState, snap: UiDstSnapshot, div: str, exp_m: str, obs_m: str) -> str {
+    let v = UiDstVerdict {
+        status: "FAIL",
+        first_divergence: div.clone(),
+        expected: exp_m.clone(),
+        observed: obs_m.clone(),
+    }
+    s.trace.push(ui_dst_write_summary(s, snap.state_digest, v))
+    s.trace.clone()
+}
+
+priv fn ui_dst_has_all_mandatory_faults(hits: [str]) -> (bool, str) {
+    let required = [
+        "double_activate",
+        "dst_fall_back",
+        "dst_spring_forward",
+        "out_of_order_response",
+        "profile_incompatible",
+        "role_denied",
+        "wheel_scroll_retarget",
+    ]
+    for i in 0u64..required.len() {
+        let req = required[i]
+        let present = false
+        for j in 0u64..hits.len() {
+            if hits[j] == req {
+                present = true
+            }
+        }
+        if !present {
+            return (false, req.clone())
+        }
+    }
+    (true, "")
+}
+
+priv fn ui_dst_settle_scroll(mut s: UiDstState) -> bool {
+    let steps: u64 = 0u64
+    while (s.app.scroll.current_y != s.app.scroll.target_y || s.app.scroll.velocity != 0i64) && steps < 32u64 {
+        let _ = lms.ui_model.reduce(mut s.app, .SettleScroll)
+        steps += 1u64
+    }
+    s.app.scroll.current_y == s.app.scroll.target_y && s.app.scroll.velocity == 0i64
+}
+
+priv fn simulate_ui_inner(seed: i64, revision: str) -> str {
+    let rng = std.rand.seeded(seed.to_u64())
+    let (fixture, init_rows) = ui_dst_build_fixture(mut rng)
+
+    let app = lms.ui_model.UiAppState.new(
+        .Incompatible("schema_mismatch_${fixture.base_id}"),
+        .Admin,
+        move init_rows,
+    )
+    app.theme = fixture.init_theme
+    app.locale = fixture.init_locale
+    app.motion = fixture.init_motion
+
+    let scene = ui.Scene.open<lms.ui_model.UiMsg>(256u64, fixture.viewport_wf, fixture.viewport_hf)
+    scene.set_pixel_scale(fixture.scale_f32)
+    lms.ui.sync_motion_pref(mut scene, app.motion)
+    let shell = ui.FakeShell {}
+
+    let oracle = UiDstOracle {
+        expected_last_seq: 0u64,
+        expected_response_value: "",
+        expected_admin_mutates: 0u64,
+        expected_form_submits: 0u64,
+    }
+    let s = UiDstState {
+        seed,
+        revision: revision.clone(),
+        fixture,
+        app: move app,
+        scene: move scene,
+        shell: move shell,
+        oracle,
+        vtime: 100i64,
+        step: 0u64,
+        delivery_order: 0u64,
+        faults_hit: [],
+        trace: "",
+    }
+    ui_dst_step_scene(mut s)
+    s.trace.push(ui_dst_write_header(s))
+
+    let last_snap = UiDstSnapshot {
+        admin_mutates: 0u64,
+        direction: "ltr",
+        form_submits: 0u64,
+        last_seq: 0u64,
+        locale: "en",
+        motion: "full",
+        page: 0u64,
+        profile: "incompatible",
+        role: "admin",
+        role_denied: 0u64,
+        scroll_y: 0i64,
+        state_digest: "",
+        theme: "light",
+    }
+
+    // Step 1: Fault profile_incompatible — Incompatible blocks all mutations even for Admin; retry works.
+    ui_dst_advance(mut s, 1i64)
+    let fb1 = ui_dst_current_focus_key(s)
+    let p1_ok = true
+    if lms.ui.control_visible(s.scene, lms.ui_model.KEY_ADMIN_MUTATE) ||
+        lms.ui.control_visible(s.scene, lms.ui_model.KEY_FORM_SUBMIT) ||
+        lms.ui.control_visible(s.scene, lms.ui_model.KEY_THEME_NEXT) ||
+        lms.ui.control_visible(s.scene, lms.ui_model.KEY_LOCALE_NEXT) ||
+        lms.ui.control_visible(s.scene, lms.ui_model.KEY_MOTION_NEXT) ||
+        lms.ui.control_visible(s.scene, lms.ui_model.KEY_TABLE_SORT) ||
+        !lms.ui.control_visible(s.scene, lms.ui_model.KEY_PROFILE_RETRY) {
+        p1_ok = false
+    }
+    if lms.ui_model.profile_status_text(s.app.profile, s.app.locale).is_empty() {
+        p1_ok = false
+    }
+    let denied_before = s.app.role_denied_count
+    ui_dst_activate_control(mut s, lms.ui_model.KEY_ADMIN_MUTATE)
+    ui_dst_activate_control(mut s, lms.ui_model.KEY_FORM_SUBMIT)
+    ui_dst_dispatch_on(mut s, .AdminMutate)
+    ui_dst_dispatch_on(mut s, .SubmitForm)
+    if s.app.admin_mutate_count != 0u64 || s.app.form.submitted_count != 0u64 || s.app.role_denied_count != denied_before + 2u64 {
+        p1_ok = false
+    }
+    ui_dst_activate_control(mut s, lms.ui_model.KEY_PROFILE_RETRY)
+    if s.app.profile_retry_count != 1u64 || s.app.profile != .Installing(0u64) {
+        p1_ok = false
+    }
+    ui_dst_record_fault(mut s, "profile_incompatible")
+    let inp1 = ui_dst_step_input(lms.ui_model.KEY_ADMIN_MUTATE, "incompatible_blocks_admin", s.vtime, 0u64, ui_dst_profile_tag(s.app.profile))
+    let (ok1, snap1, div1, exp1, obs1) = ui_dst_finish_step(
+        mut s, 0u64, "profile_incompatible_gate", lms.ui_model.KEY_ADMIN_MUTATE, "activate",
+        inp1, "profile_incompatible", fb1, "mutations_locked_retry_1",
+        true, true, true, true, p1_ok, true, true,
+    )
+    last_snap = snap1
+    if !ok1 {
+        return ui_dst_fail_trace(mut s, last_snap, div1, exp1, obs1)
+    }
+
+    // Step 2: Profile lifecycle Installing -> Ready + reference catalog lookups.
+    ui_dst_advance(mut s, 2i64)
+    let fb2 = ui_dst_current_focus_key(s)
+    let p2_ok = true
+    ui_dst_dispatch_on(mut s, .SetProfile(.Installing(75u64)))
+    if lms.ui.control_visible(s.scene, lms.ui_model.KEY_ADMIN_MUTATE) ||
+        lms.ui.control_visible(s.scene, lms.ui_model.KEY_FORM_SUBMIT) ||
+        lms.ui.control_visible(s.scene, lms.ui_model.KEY_PROFILE_RETRY) {
+        p2_ok = false
+    }
+    let denied_inst = s.app.role_denied_count
+    ui_dst_dispatch_on(mut s, .AdminMutate)
+    if s.app.admin_mutate_count != 0u64 || s.app.role_denied_count != denied_inst + 1u64 {
+        p2_ok = false
+    }
+    ui_dst_dispatch_on(mut s, .SetProfile(.Ready))
+    if !lms.ui.control_visible(s.scene, lms.ui_model.KEY_ADMIN_MUTATE) ||
+        !lms.ui.control_visible(s.scene, lms.ui_model.KEY_FORM_SUBMIT) ||
+        lms.ui.control_visible(s.scene, lms.ui_model.KEY_PROFILE_RETRY) {
+        p2_ok = false
+    }
+    // Verify real Moodle i18n/reference catalogs (valid + fail-closed invalid lookups).
+    let ref_ok = lms.ui_model.lookup_country(s.fixture.country_code).is_some() &&
+        lms.ui_model.lookup_country("ZZ").is_none() &&
+        lms.ui_model.lookup_currency(s.fixture.currency_code).is_some() &&
+        lms.ui_model.lookup_currency("XXX").is_none() &&
+        lms.ui_model.lookup_iso6392(s.fixture.iso6392_code).is_some() &&
+        lms.ui_model.lookup_iso6392("zzz").is_none() &&
+        lms.ui_model.lookup_edufield(s.fixture.edufield_code).is_some() &&
+        lms.ui_model.lookup_edufield("99").is_none() &&
+        lms.ui_model.lookup_langconfig_by_code("xx").is_none()
+    if !ref_ok {
+        p2_ok = false
+    }
+    let inp2 = ui_dst_step_input(lms.ui_model.KEY_ROOT, "installing_to_ready_catalogs", s.vtime, 0u64, "${s.fixture.country_code}/${s.fixture.currency_code}/${s.fixture.iso6392_code}/${s.fixture.edufield_code}")
+    let (ok2, snap2, div2, exp2, obs2) = ui_dst_finish_step(
+        mut s, 0u64, "profile_ready_and_catalogs", lms.ui_model.KEY_ROOT, "model",
+        inp2, "none", fb2, "profile_ready_catalogs_ok",
+        true, true, true, true, p2_ok, true, true,
+    )
+    last_snap = snap2
+    if !ok2 {
+        return ui_dst_fail_trace(mut s, last_snap, div2, exp2, obs2)
+    }
+
+    // Step 3: Keyboard navigation (Tab / Enter / Shift+Tab) + Theme & Locale/RTL cycle into Arabic RTL.
+    ui_dst_advance(mut s, 2i64)
+    let fb3 = ui_dst_current_focus_key(s)
+    let rtl3_ok = true
+    let foc3_ok = true
+    let no_mods = ui.Mods {}
+    let shift_mods = ui.Mods { shift: true }
+    ui_dst_press_key(mut s, .Tab, no_mods)
+    if s.scene.focused() != lms.ui.control_id(lms.ui_model.KEY_THEME_NEXT) || !s.scene.focus_visible() {
+        foc3_ok = false
+    }
+    let theme_before = s.app.theme
+    ui_dst_press_key(mut s, .Enter, no_mods)
+    if s.app.theme == theme_before {
+        foc3_ok = false
+    }
+    ui_dst_press_key(mut s, .Tab, no_mods)
+    if s.scene.focused() != lms.ui.control_id(lms.ui_model.KEY_LOCALE_NEXT) {
+        foc3_ok = false
+    }
+    // Cycle via keyboard Enter until Arabic (RTL), checking every intermediate locale.
+    let guard_iter: u64 = 0u64
+    while s.app.locale != .Ar && guard_iter < 4u64 {
+        ui_dst_press_key(mut s, .Enter, no_mods)
+        guard_iter += 1u64
+    }
+    if s.app.locale != .Ar || lms.ui_model.locale_direction(s.app.locale) != .Rtl {
+        rtl3_ok = false
+    }
+    // Shift+Tab returns focus to theme button.
+    ui_dst_press_key(mut s, .Tab, shift_mods)
+    if s.scene.focused() != lms.ui.control_id(lms.ui_model.KEY_THEME_NEXT) {
+        foc3_ok = false
+    }
+    let inp3 = ui_dst_step_input(lms.ui_model.KEY_LOCALE_NEXT, "keyboard_tab_enter_rtl", s.vtime, 0u64, lms.ui_model.locale_code(s.app.locale))
+    let (ok3, snap3, div3, exp3, obs3) = ui_dst_finish_step(
+        mut s, 0u64, "keyboard_rtl_navigation", lms.ui_model.KEY_LOCALE_NEXT, "keyboard",
+        inp3, "none", fb3, "ar_rtl_active",
+        true, true, true, true, true, rtl3_ok, foc3_ok,
+    )
+    last_snap = snap3
+    if !ok3 {
+        return ui_dst_fail_trace(mut s, last_snap, div3, exp3, obs3)
+    }
+
+    // Step 4: Pointer shell controls (click locale back to En LTR, toggle contextual help, resize viewport).
+    ui_dst_advance(mut s, 2i64)
+    let fb4 = ui_dst_current_focus_key(s)
+    let rtl4_ok = true
+    let foc4_ok = true
+    if !ui_dst_click_control(mut s, lms.ui_model.KEY_LOCALE_NEXT) {
+        foc4_ok = false
+    }
+    if s.app.locale != .En || lms.ui_model.locale_direction(s.app.locale) != .Ltr {
+        rtl4_ok = false
+    }
+    if !ui_dst_click_control(mut s, lms.ui_model.KEY_HELP_TOGGLE) || !s.app.help_open {
+        foc4_ok = false
+    }
+    s.scene.input_with(mut s.app, .Resize { width: 1024.0, height: 768.0 }, lms.ui.draw, lms.ui.on)
+    ui_dst_step_scene(mut s)
+    if s.scene.vp().w != 1024.0 || s.scene.vp().h != 768.0 {
+        foc4_ok = false
+    }
+    let inp4 = ui_dst_step_input(lms.ui_model.KEY_HELP_TOGGLE, "pointer_ltr_help_resize", s.vtime, 0u64, "1024x768")
+    let (ok4, snap4, div4, exp4, obs4) = ui_dst_finish_step(
+        mut s, 1u64, "pointer_shell_and_resize", lms.ui_model.KEY_HELP_TOGGLE, "pointer",
+        inp4, "none", fb4, "ltr_help_open_resized",
+        true, true, true, true, true, rtl4_ok, foc4_ok,
+    )
+    last_snap = snap4
+    if !ok4 {
+        return ui_dst_fail_trace(mut s, last_snap, div4, exp4, obs4)
+    }
+
+    // Step 5: Form validation + focus return to first invalid field (title -> email -> valid submit as Teacher).
+    ui_dst_advance(mut s, 2i64)
+    let fb5 = ui_dst_current_focus_key(s)
+    let foc5_ok = true
+    ui_dst_dispatch_on(mut s, .SetRole(.Teacher))
+    // 5a. Empty submit -> focus must return to title field.
+    if !ui_dst_click_control(mut s, lms.ui_model.KEY_FORM_SUBMIT) {
+        foc5_ok = false
+    }
+    if s.app.form.submitted_count != 0u64 ||
+        s.app.form.title_error.is_empty() ||
+        s.app.focus_key != lms.ui_model.KEY_FORM_FIELD_TITLE ||
+        s.scene.focused() != lms.ui.control_id(lms.ui_model.KEY_FORM_FIELD_TITLE) ||
+        !s.scene.focus_visible() {
+        foc5_ok = false
+    }
+    // 5b. Commit valid title into focused field, submit with empty email -> focus returns to email field.
+    s.scene.input_with(mut s.app, .Commit { text: s.fixture.course_title.clone() }, lms.ui.draw, lms.ui.on)
+    ui_dst_step_scene(mut s)
+    ui_dst_activate_control(mut s, lms.ui_model.KEY_FORM_SUBMIT)
+    if s.app.form.submitted_count != 0u64 ||
+        !s.app.form.title_error.is_empty() ||
+        s.app.form.email_error.is_empty() ||
+        s.app.focus_key != lms.ui_model.KEY_FORM_FIELD_EMAIL ||
+        s.scene.focused() != lms.ui.control_id(lms.ui_model.KEY_FORM_FIELD_EMAIL) ||
+        !s.scene.focus_visible() {
+        foc5_ok = false
+    }
+    // 5c. Commit valid email and submit via scene Activate -> succeeds!
+    s.scene.input_with(mut s.app, .Commit { text: s.fixture.contact_email.clone() }, lms.ui.draw, lms.ui.on)
+    ui_dst_step_scene(mut s)
+    ui_dst_activate_control(mut s, lms.ui_model.KEY_FORM_SUBMIT)
+    s.oracle.expected_form_submits += 1u64
+    if s.app.form.submitted_count != s.oracle.expected_form_submits ||
+        !s.app.form.title_error.is_empty() ||
+        !s.app.form.email_error.is_empty() {
+        foc5_ok = false
+    }
+    let inp5 = ui_dst_step_input(lms.ui_model.KEY_FORM_SUBMIT, "validate_focus_return_then_submit", s.vtime, 0u64, s.fixture.course_title)
+    let (ok5, snap5, div5, exp5, obs5) = ui_dst_finish_step(
+        mut s, 1u64, "form_validation_focus_return", lms.ui_model.KEY_FORM_SUBMIT, "text",
+        inp5, "none", fb5, "submitted_1_after_focus_return",
+        true, true, true, true, true, true, foc5_ok,
+    )
+    last_snap = snap5
+    if !ok5 {
+        return ui_dst_fail_trace(mut s, last_snap, div5, exp5, obs5)
+    }
+
+    // Step 6: Fault role_denied — Student and Guest denied on AdminMutate & SubmitForm without mutation.
+    ui_dst_advance(mut s, 2i64)
+    let fb6 = ui_dst_current_focus_key(s)
+    let role6_ok = true
+    ui_dst_dispatch_on(mut s, .SetRole(.Student))
+    if lms.ui.control_visible(s.scene, lms.ui_model.KEY_ADMIN_MUTATE) ||
+        lms.ui.control_visible(s.scene, lms.ui_model.KEY_FORM_SUBMIT) {
+        role6_ok = false
+    }
+    let rden_before = s.app.role_denied_count
+    ui_dst_activate_control(mut s, lms.ui_model.KEY_ADMIN_MUTATE)
+    ui_dst_activate_control(mut s, lms.ui_model.KEY_FORM_SUBMIT)
+    ui_dst_dispatch_on(mut s, .AdminMutate)
+    ui_dst_dispatch_on(mut s, .SubmitForm)
+    if s.app.role_denied_count != rden_before + 2u64 {
+        role6_ok = false
+    }
+    // Check Guest too.
+    ui_dst_dispatch_on(mut s, .SetRole(.Guest))
+    if lms.ui.control_visible(s.scene, lms.ui_model.KEY_ADMIN_MUTATE) ||
+        lms.ui.control_visible(s.scene, lms.ui_model.KEY_FORM_SUBMIT) {
+        role6_ok = false
+    }
+    ui_dst_dispatch_on(mut s, .AdminMutate)
+    ui_dst_dispatch_on(mut s, .SubmitForm)
+    if s.app.role_denied_count != rden_before + 4u64 {
+        role6_ok = false
+    }
+    ui_dst_record_fault(mut s, "role_denied")
+    let inp6 = ui_dst_step_input(lms.ui_model.KEY_ADMIN_MUTATE, "student_guest_mutations_denied", s.vtime, 0u64, "denied=4")
+    let (ok6, snap6, div6, exp6, obs6) = ui_dst_finish_step(
+        mut s, 2u64, "role_denied_fail_closed", lms.ui_model.KEY_ADMIN_MUTATE, "activate",
+        inp6, "role_denied", fb6, "student_and_guest_denied",
+        true, true, true, role6_ok, true, true, true,
+    )
+    last_snap = snap6
+    if !ok6 {
+        return ui_dst_fail_trace(mut s, last_snap, div6, exp6, obs6)
+    }
+
+    // Step 7: Fault double_activate — DoubleActivateGuard blocks duplicate in-flight AdminMutate.
+    ui_dst_advance(mut s, 2i64)
+    let fb7 = ui_dst_current_focus_key(s)
+    let role7_ok = true
+    ui_dst_dispatch_on(mut s, .SetRole(.Admin))
+    let g1 = lms.ui_model.reduce(mut s.app, .BeginGuardedAction(lms.ui_model.KEY_ADMIN_MUTATE))
+    let g2 = lms.ui_model.reduce(mut s.app, .BeginGuardedAction(lms.ui_model.KEY_ADMIN_MUTATE))
+    if g1 != .Applied || g2 != .DuplicateBlocked {
+        role7_ok = false
+    }
+    let blocked_before = s.app.double_activate.blocked_count
+    ui_dst_activate_control(mut s, lms.ui_model.KEY_ADMIN_MUTATE)
+    if s.app.admin_mutate_count != s.oracle.expected_admin_mutates ||
+        s.app.double_activate.blocked_count != blocked_before + 1u64 {
+        role7_ok = false
+    }
+    let g3 = lms.ui_model.reduce(mut s.app, .CompleteGuardedAction(lms.ui_model.KEY_ADMIN_MUTATE))
+    if g3 != .Applied {
+        role7_ok = false
+    }
+    ui_dst_activate_control(mut s, lms.ui_model.KEY_ADMIN_MUTATE)
+    s.oracle.expected_admin_mutates += 1u64
+    if s.app.admin_mutate_count != s.oracle.expected_admin_mutates {
+        role7_ok = false
+    }
+    ui_dst_record_fault(mut s, "double_activate")
+    let inp7 = ui_dst_step_input(lms.ui_model.KEY_ADMIN_MUTATE, "duplicate_in_flight_blocked", s.vtime, 0u64, "blocked=${s.app.double_activate.blocked_count}")
+    let (ok7, snap7, div7, exp7, obs7) = ui_dst_finish_step(
+        mut s, 0u64, "double_activate_guard", lms.ui_model.KEY_ADMIN_MUTATE, "activate",
+        inp7, "double_activate", fb7, "duplicate_blocked_then_committed_once",
+        true, true, true, role7_ok, true, true, true,
+    )
+    last_snap = snap7
+    if !ok7 {
+        return ui_dst_fail_trace(mut s, last_snap, div7, exp7, obs7)
+    }
+
+    // Step 8: Fault out_of_order_response — latest_request_wins drops seq < last_applied_seq.
+    ui_dst_advance(mut s, 2i64)
+    let fb8 = ui_dst_current_focus_key(s)
+    let latest8_ok = true
+    let val_hi = "resp_${s.seed}_${s.fixture.seq_hi}"
+    let val_lo = "stale_${s.seed}_${s.fixture.seq_lo}"
+    let r_hi = lms.ui_model.reduce(mut s.app, .ApplyResponse { seq: s.fixture.seq_hi, value: val_hi.clone() })
+    s.oracle.expected_last_seq = s.fixture.seq_hi
+    s.oracle.expected_response_value = val_hi.clone()
+    let r_lo = lms.ui_model.reduce(mut s.app, .ApplyResponse { seq: s.fixture.seq_lo, value: val_lo.clone() })
+    if r_hi != .Applied || r_lo != .StaleResponseDropped {
+        latest8_ok = false
+    }
+    s.scene.invalidate()
+    ui_dst_step_scene(mut s)
+    ui_dst_record_fault(mut s, "out_of_order_response")
+    let inp8 = ui_dst_step_input(lms.ui_model.KEY_ROOT, "apply_hi_then_drop_stale_lo", s.vtime, s.fixture.seq_lo, val_lo)
+    let (ok8, snap8, div8, exp8, obs8) = ui_dst_finish_step(
+        mut s, 0u64, "out_of_order_response_drop", lms.ui_model.KEY_ROOT, "async_response",
+        inp8, "out_of_order_response", fb8, "stale_seq_dropped",
+        latest8_ok, true, true, true, true, true, true,
+    )
+    last_snap = snap8
+    if !ok8 {
+        return ui_dst_fail_trace(mut s, last_snap, div8, exp8, obs8)
+    }
+
+    // Step 9: Fault dst_spring_forward — America/New_York 02:mm fails closed with DstNonExistentLocalTime.
+    ui_dst_advance(mut s, 2i64)
+    let fb9 = ui_dst_current_focus_key(s)
+    let tz9_ok = true
+    let spring_day = lms.ui_model.nth_sunday_of_month(s.fixture.year, 3u8, 2u8)
+    let dt_spring = lms.ui_model.LocalDateTime {
+        year: s.fixture.year,
+        month: 3u8,
+        day: spring_day,
+        hour: 2u8,
+        minute: s.fixture.minute,
+        fold: 0u8,
+    }
+    let tz_res9 = lms.ui_model.reduce(mut s.app, .CheckTimeZone { tz: .AmericaNewYork, dt: dt_spring })
+    if tz_res9 != .TzFailed(.DstNonExistentLocalTime) ||
+        s.app.last_tz_error != .Some(.DstNonExistentLocalTime) ||
+        s.app.last_tz_offset_minutes.is_some() {
+        tz9_ok = false
+    }
+    if lms.ui_model.timezone_name(.AmericaNewYork) != "America/New_York" ||
+        lms.ui_model.timezone_name(.Utc) != "UTC" ||
+        lms.ui_model.timezone_name(.EuropeMoscow) != "Europe/Moscow" ||
+        lms.ui_model.format_utc_offset(0i64) != "UTC+00:00" ||
+        lms.ui_model.format_utc_offset(180i64) != "UTC+03:00" {
+        tz9_ok = false
+    }
+    s.scene.invalidate()
+    ui_dst_step_scene(mut s)
+    ui_dst_record_fault(mut s, "dst_spring_forward")
+    let inp9 = ui_dst_step_input(lms.ui_model.KEY_ROOT, "ny_spring_forward_gap", s.vtime, 0u64, "${s.fixture.year}-03-${spring_day}T02:${s.fixture.minute}")
+    let (ok9, snap9, div9, exp9, obs9) = ui_dst_finish_step(
+        mut s, 3u64, "timezone_dst_spring_forward", lms.ui_model.KEY_ROOT, "model",
+        inp9, "dst_spring_forward", fb9, "DstNonExistentLocalTime",
+        true, tz9_ok, true, true, true, true, true,
+    )
+    last_snap = snap9
+    if !ok9 {
+        return ui_dst_fail_trace(mut s, last_snap, div9, exp9, obs9)
+    }
+
+    // Step 10: Fault dst_fall_back — America/New_York 01:mm distinguishes fold=0 (-240/UTC-04:00) vs fold=1 (-300/UTC-05:00).
+    ui_dst_advance(mut s, 2i64)
+    let fb10 = ui_dst_current_focus_key(s)
+    let tz10_ok = true
+    let fall_day = lms.ui_model.nth_sunday_of_month(s.fixture.year, 11u8, 1u8)
+    let dt_f0 = lms.ui_model.LocalDateTime {
+        year: s.fixture.year,
+        month: 11u8,
+        day: fall_day,
+        hour: 1u8,
+        minute: s.fixture.minute,
+        fold: 0u8,
+    }
+    let dt_f1 = lms.ui_model.LocalDateTime {
+        year: s.fixture.year,
+        month: 11u8,
+        day: fall_day,
+        hour: 1u8,
+        minute: s.fixture.minute,
+        fold: 1u8,
+    }
+    let res_f0 = lms.ui_model.reduce(mut s.app, .CheckTimeZone { tz: .AmericaNewYork, dt: dt_f0 })
+    if res_f0 != .Applied ||
+        s.app.last_tz_offset_minutes != .Some(-240i64) ||
+        lms.ui_model.format_utc_offset(-240i64) != "UTC-04:00" {
+        tz10_ok = false
+    }
+    let res_f1 = lms.ui_model.reduce(mut s.app, .CheckTimeZone { tz: .AmericaNewYork, dt: dt_f1 })
+    if res_f1 != .Applied ||
+        s.app.last_tz_offset_minutes != .Some(-300i64) ||
+        lms.ui_model.format_utc_offset(-300i64) != "UTC-05:00" {
+        tz10_ok = false
+    }
+    s.scene.invalidate()
+    ui_dst_step_scene(mut s)
+    ui_dst_record_fault(mut s, "dst_fall_back")
+    let inp10 = ui_dst_step_input(lms.ui_model.KEY_ROOT, "ny_fall_back_fold_0_vs_1", s.vtime, 0u64, "${s.fixture.year}-11-${fall_day}T01:${s.fixture.minute}")
+    let (ok10, snap10, div10, exp10, obs10) = ui_dst_finish_step(
+        mut s, 3u64, "timezone_dst_fall_back", lms.ui_model.KEY_ROOT, "model",
+        inp10, "dst_fall_back", fb10, "fold0=UTC-04:00,fold1=UTC-05:00",
+        true, tz10_ok, true, true, true, true, true,
+    )
+    last_snap = snap10
+    if !ok10 {
+        return ui_dst_fail_trace(mut s, last_snap, div10, exp10, obs10)
+    }
+
+    // Step 11: Fault wheel_scroll_retarget in Full motion mode (intermediate interpolation + velocity != 0).
+    ui_dst_advance(mut s, 2i64)
+    let fb11 = ui_dst_current_focus_key(s)
+    let scroll11_ok = true
+    let m_guard: u64 = 0u64
+    while s.app.motion != .Full && m_guard < 4u64 {
+        ui_dst_activate_control(mut s, lms.ui_model.KEY_MOTION_NEXT)
+        m_guard += 1u64
+    }
+    lms.ui.sync_motion_pref(mut s.scene, s.app.motion)
+    ui_dst_step_scene(mut s)
+    if s.app.motion != .Full {
+        scroll11_ok = false
+    }
+    let y0 = s.app.scroll.current_y
+    let _ = lms.ui_model.reduce(mut s.app, .WheelScroll(s.fixture.scroll_delta_a))
+    if !(s.app.scroll.current_y > y0 && s.app.scroll.current_y < s.app.scroll.target_y && s.app.scroll.velocity != 0i64) {
+        scroll11_ok = false
+    }
+    // Retarget mid-flight before settling.
+    let target_before = s.app.scroll.target_y
+    let _ = lms.ui_model.reduce(mut s.app, .WheelScroll(s.fixture.scroll_delta_b))
+    if s.app.scroll.target_y != target_before + s.fixture.scroll_delta_b ||
+        !(s.app.scroll.current_y < s.app.scroll.target_y) ||
+        s.app.scroll.velocity == 0i64 {
+        scroll11_ok = false
+    }
+    s.scene.input_with(mut s.app, .Wheel { x: 200.0, y: 200.0, dy: 48.0 }, lms.ui.draw, lms.ui.on)
+    let _ = s.scene.step_motion(16_000_000u64)
+    ui_dst_step_scene(mut s)
+    ui_dst_record_fault(mut s, "wheel_scroll_retarget")
+    let inp11 = ui_dst_step_input(lms.ui_model.KEY_MOTION_NEXT, "full_motion_wheel_retarget", s.vtime, 0u64, "da=${s.fixture.scroll_delta_a},db=${s.fixture.scroll_delta_b}")
+    let (ok11, snap11, div11, exp11, obs11) = ui_dst_finish_step(
+        mut s, 1u64, "wheel_scroll_full_retarget", lms.ui_model.KEY_MOTION_NEXT, "wheel",
+        inp11, "wheel_scroll_retarget", fb11, "interpolated_velocity_nonzero",
+        true, true, scroll11_ok, true, true, true, true,
+    )
+    last_snap = snap11
+    if !ok11 {
+        return ui_dst_fail_trace(mut s, last_snap, div11, exp11, obs11)
+    }
+
+    // Step 12: wheel_scroll_retarget in Reduced and Instant modes (1-step exact snap + velocity == 0).
+    ui_dst_advance(mut s, 2i64)
+    let fb12 = ui_dst_current_focus_key(s)
+    let scroll12_ok = ui_dst_settle_scroll(mut s)
+    // Switch Full -> Reduced.
+    ui_dst_activate_control(mut s, lms.ui_model.KEY_MOTION_NEXT)
+    lms.ui.sync_motion_pref(mut s.scene, s.app.motion)
+    ui_dst_step_scene(mut s)
+    if s.app.motion != .Reduced {
+        scroll12_ok = false
+    }
+    let _ = lms.ui_model.reduce(mut s.app, .WheelScroll(s.fixture.scroll_delta_a))
+    if s.app.scroll.current_y != s.app.scroll.target_y || s.app.scroll.velocity != 0i64 {
+        scroll12_ok = false
+    }
+    let _ = lms.ui_model.reduce(mut s.app, .WheelScroll(-s.fixture.scroll_delta_b))
+    if s.app.scroll.current_y != s.app.scroll.target_y || s.app.scroll.velocity != 0i64 {
+        scroll12_ok = false
+    }
+    s.scene.input_with(mut s.app, .Wheel { x: 200.0, y: 200.0, dy: 32.0 }, lms.ui.draw, lms.ui.on)
+    ui_dst_step_scene(mut s)
+    // Switch Reduced -> Instant.
+    ui_dst_activate_control(mut s, lms.ui_model.KEY_MOTION_NEXT)
+    lms.ui.sync_motion_pref(mut s.scene, s.app.motion)
+    ui_dst_step_scene(mut s)
+    if s.app.motion != .Instant {
+        scroll12_ok = false
+    }
+    let _ = lms.ui_model.reduce(mut s.app, .WheelScroll(s.fixture.scroll_delta_b))
+    if s.app.scroll.current_y != s.app.scroll.target_y || s.app.scroll.velocity != 0i64 {
+        scroll12_ok = false
+    }
+    let inp12 = ui_dst_step_input(lms.ui_model.KEY_MOTION_NEXT, "reduced_and_instant_snap", s.vtime, 0u64, "y=${s.app.scroll.current_y},vel=${s.app.scroll.velocity}")
+    let (ok12, snap12, div12, exp12, obs12) = ui_dst_finish_step(
+        mut s, 1u64, "wheel_scroll_reduced_instant_snap", lms.ui_model.KEY_MOTION_NEXT, "wheel",
+        inp12, "wheel_scroll_retarget", fb12, "snap_1step_velocity_0",
+        true, true, scroll12_ok, true, true, true, true,
+    )
+    last_snap = snap12
+    if !ok12 {
+        return ui_dst_fail_trace(mut s, last_snap, div12, exp12, obs12)
+    }
+
+    // Step 13: Deterministic table sort (Asc -> Desc with ID tie-breaker) and pagination bounds.
+    ui_dst_advance(mut s, 2i64)
+    let fb13 = ui_dst_current_focus_key(s)
+    let tab13_ok = true
+    if !ui_dst_click_control(mut s, lms.ui_model.KEY_TABLE_SORT) {
+        tab13_ok = false
+    }
+    let slice_desc = lms.ui_model.sorted_page(s.app.table_rows.view_of(), s.app.sort_dir, s.app.page, s.app.page_size)
+    if slice_desc.rows.len() != 2u64 ||
+        slice_desc.rows[0].score < slice_desc.rows[1].score ||
+        (slice_desc.rows[0].score == slice_desc.rows[1].score && slice_desc.rows[0].id >= slice_desc.rows[1].id) {
+        tab13_ok = false
+    }
+    ui_dst_activate_control(mut s, lms.ui_model.KEY_TABLE_NEXT_PAGE)
+    if s.app.page != 1u64 {
+        tab13_ok = false
+    }
+    ui_dst_activate_control(mut s, lms.ui_model.KEY_TABLE_PREV_PAGE)
+    if s.app.page != 0u64 {
+        tab13_ok = false
+    }
+    let inp13 = ui_dst_step_input(lms.ui_model.KEY_TABLE_SORT, "sort_desc_tiebreak_paginate", s.vtime, 0u64, "rows=${slice_desc.total_rows}")
+    let (ok13, snap13, div13, exp13, obs13) = ui_dst_finish_step(
+        mut s, 2u64, "table_sort_and_paginate", lms.ui_model.KEY_TABLE_SORT, "pointer",
+        inp13, "none", fb13, "sorted_tiebreak_ok",
+        true, true, true, true, true, true, tab13_ok,
+    )
+    last_snap = snap13
+    if !ok13 {
+        return ui_dst_fail_trace(mut s, last_snap, div13, exp13, obs13)
+    }
+
+    // Randomized seed-driven tail (8 steps across actors 0..4 and 7 UI operations).
+    let next_seq = s.fixture.seq_hi + 1u64
+    for iter in 0u64..8u64 {
+        ui_dst_advance(mut s, 1i64 + rng.below(3u64).to_i64())
+        let actor = rng.below(DST_W3_ACTOR_BUDGET)
+        let op = rng.below(7u64)
+        let fb = ui_dst_current_focus_key(s)
+
+        if op == 0u64 {
+            // Cycle theme + locale and verify RTL/LTR consistency.
+            ui_dst_activate_control(mut s, lms.ui_model.KEY_THEME_NEXT)
+            ui_dst_activate_control(mut s, lms.ui_model.KEY_LOCALE_NEXT)
+            let inp = ui_dst_step_input(lms.ui_model.KEY_LOCALE_NEXT, "rand_theme_locale_$iter", s.vtime, 0u64, lms.ui_model.locale_code(s.app.locale))
+            let (ok, snap, div, exp_m, obs_m) = ui_dst_finish_step(
+                mut s, actor, "rand_theme_locale_cycle", lms.ui_model.KEY_LOCALE_NEXT, "activate",
+                inp, "none", fb, "theme_locale_cycled",
+                true, true, true, true, true, true, true,
+            )
+            last_snap = snap
+            if !ok {
+                return ui_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        } else if op == 1u64 {
+            // Cycle motion + wheel scroll + verify policy.
+            let ok_sc = ui_dst_settle_scroll(mut s)
+            ui_dst_activate_control(mut s, lms.ui_model.KEY_MOTION_NEXT)
+            lms.ui.sync_motion_pref(mut s.scene, s.app.motion)
+            ui_dst_step_scene(mut s)
+            let delta = rng.range_i64(28i64, 96i64)
+            let before_y = s.app.scroll.current_y
+            let _ = lms.ui_model.reduce(mut s.app, .WheelScroll(delta))
+            if s.app.motion == .Full {
+                if !(s.app.scroll.current_y > before_y && s.app.scroll.current_y < s.app.scroll.target_y && s.app.scroll.velocity != 0i64) {
+                    ok_sc = false
+                }
+                if !ui_dst_settle_scroll(mut s) {
+                    ok_sc = false
+                }
+            } else {
+                if s.app.scroll.current_y != s.app.scroll.target_y || s.app.scroll.velocity != 0i64 {
+                    ok_sc = false
+                }
+            }
+            let inp = ui_dst_step_input(lms.ui_model.KEY_MOTION_NEXT, "rand_wheel_$iter", s.vtime, 0u64, "delta=$delta")
+            let (ok, snap, div, exp_m, obs_m) = ui_dst_finish_step(
+                mut s, actor, "rand_wheel_scroll", lms.ui_model.KEY_MOTION_NEXT, "wheel",
+                inp, "wheel_scroll_retarget", fb, "scroll_policy_ok",
+                true, true, ok_sc, true, true, true, true,
+            )
+            last_snap = snap
+            if !ok {
+                return ui_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        } else if op == 2u64 {
+            // Out-of-order response pair.
+            let ok_l = true
+            let fresh_seq = next_seq
+            next_seq += 1u64
+            let stale_seq = fresh_seq - 1u64
+            let v_fresh = "r_${s.seed}_${iter}_$fresh_seq"
+            let r1 = lms.ui_model.reduce(mut s.app, .ApplyResponse { seq: fresh_seq, value: v_fresh.clone() })
+            s.oracle.expected_last_seq = fresh_seq
+            s.oracle.expected_response_value = v_fresh.clone()
+            let r2 = lms.ui_model.reduce(mut s.app, .ApplyResponse { seq: stale_seq, value: "stale_$stale_seq" })
+            if r1 != .Applied || r2 != .StaleResponseDropped {
+                ok_l = false
+            }
+            s.scene.invalidate()
+            ui_dst_step_scene(mut s)
+            let inp = ui_dst_step_input(lms.ui_model.KEY_ROOT, "rand_ooo_$iter", s.vtime, stale_seq, v_fresh)
+            let (ok, snap, div, exp_m, obs_m) = ui_dst_finish_step(
+                mut s, actor, "rand_out_of_order", lms.ui_model.KEY_ROOT, "async_response",
+                inp, "out_of_order_response", fb, "latest_wins",
+                ok_l, true, true, true, true, true, true,
+            )
+            last_snap = snap
+            if !ok {
+                return ui_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        } else if op == 3u64 {
+            // Random role switch + attempted admin mutation.
+            let r_pick = rng.below(4u64)
+            let role: lms.ui_model.Role = if r_pick == 0u64 {
+                .Admin
+            } else if r_pick == 1u64 {
+                .Teacher
+            } else if r_pick == 2u64 {
+                .Student
+            } else {
+                .Guest
+            }
+            ui_dst_dispatch_on(mut s, .SetRole(role))
+            let ok_r = true
+            let fault_tag = "none"
+            let obs_tag = "admin_mutated"
+            if role == .Admin {
+                ui_dst_activate_control(mut s, lms.ui_model.KEY_ADMIN_MUTATE)
+                s.oracle.expected_admin_mutates += 1u64
+            } else {
+                let rd0 = s.app.role_denied_count
+                ui_dst_dispatch_on(mut s, .AdminMutate)
+                if s.app.role_denied_count != rd0 + 1u64 {
+                    ok_r = false
+                }
+                fault_tag = "role_denied"
+                obs_tag = "non_admin_denied"
+            }
+            let inp = ui_dst_step_input(lms.ui_model.KEY_ADMIN_MUTATE, "rand_role_$iter", s.vtime, 0u64, lms.ui_model.role_name(role))
+            let (ok, snap, div, exp_m, obs_m) = ui_dst_finish_step(
+                mut s, actor, "rand_role_guard", lms.ui_model.KEY_ADMIN_MUTATE, "activate",
+                inp, fault_tag, fb, obs_tag,
+                true, true, true, ok_r, true, true, true,
+            )
+            last_snap = snap
+            if !ok {
+                return ui_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        } else if op == 4u64 {
+            // Random timezone check (UTC / Europe/Moscow / America/New_York DST edge).
+            let tz_pick = rng.below(3u64)
+            let ok_tz = true
+            let fault_tag = "none"
+            let obs_tag = "tz_ok"
+            if tz_pick == 0u64 {
+                let dt = lms.ui_model.LocalDateTime { year: s.fixture.year, month: 6u8, day: 15u8, hour: 12u8, minute: s.fixture.minute, fold: 0u8 }
+                let r = lms.ui_model.reduce(mut s.app, .CheckTimeZone { tz: .Utc, dt })
+                if r != .Applied || s.app.last_tz_offset_minutes != .Some(0i64) {
+                    ok_tz = false
+                }
+                obs_tag = "UTC+00:00"
+            } else if tz_pick == 1u64 {
+                let dt = lms.ui_model.LocalDateTime { year: s.fixture.year, month: 1u8, day: 20u8, hour: 9u8, minute: s.fixture.minute, fold: 0u8 }
+                let r = lms.ui_model.reduce(mut s.app, .CheckTimeZone { tz: .EuropeMoscow, dt })
+                if r != .Applied || s.app.last_tz_offset_minutes != .Some(180i64) {
+                    ok_tz = false
+                }
+                obs_tag = "UTC+03:00"
+            } else {
+                let fday = lms.ui_model.nth_sunday_of_month(s.fixture.year, 11u8, 1u8)
+                let fold_v: u8 = rng.below(2u64).to_u8()
+                let want_off: i64 = if fold_v == 0u8 { -240i64 } else { -300i64 }
+                let dt = lms.ui_model.LocalDateTime { year: s.fixture.year, month: 11u8, day: fday, hour: 1u8, minute: s.fixture.minute, fold: fold_v }
+                let r = lms.ui_model.reduce(mut s.app, .CheckTimeZone { tz: .AmericaNewYork, dt })
+                if r != .Applied || s.app.last_tz_offset_minutes != .Some(want_off) {
+                    ok_tz = false
+                }
+                fault_tag = "dst_fall_back"
+                obs_tag = lms.ui_model.format_utc_offset(want_off)
+            }
+            s.scene.invalidate()
+            ui_dst_step_scene(mut s)
+            let inp = ui_dst_step_input(lms.ui_model.KEY_ROOT, "rand_tz_$iter", s.vtime, 0u64, obs_tag)
+            let (ok, snap, div, exp_m, obs_m) = ui_dst_finish_step(
+                mut s, actor, "rand_timezone_check", lms.ui_model.KEY_ROOT, "model",
+                inp, fault_tag, fb, obs_tag,
+                true, ok_tz, true, true, true, true, true,
+            )
+            last_snap = snap
+            if !ok {
+                return ui_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        } else if op == 5u64 {
+            // Table sort or pagination toggle.
+            let act_key = if rng.below(2u64) == 0u64 {
+                lms.ui_model.KEY_TABLE_SORT
+            } else {
+                lms.ui_model.KEY_TABLE_NEXT_PAGE
+            }
+            ui_dst_activate_control(mut s, act_key)
+            let inp = ui_dst_step_input(act_key, "rand_table_$iter", s.vtime, 0u64, "page=${s.app.page}")
+            let (ok, snap, div, exp_m, obs_m) = ui_dst_finish_step(
+                mut s, actor, "rand_table_nav", act_key, "activate",
+                inp, "none", fb, "table_updated",
+                true, true, true, true, true, true, true,
+            )
+            last_snap = snap
+            if !ok {
+                return ui_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        } else {
+            // Invalid email validation & focus return to KEY_FORM_FIELD_EMAIL as Teacher.
+            ui_dst_dispatch_on(mut s, .SetRole(.Teacher))
+            ui_dst_dispatch_on(mut s, .SetFormTitle(s.fixture.course_title.clone()))
+            ui_dst_dispatch_on(mut s, .SetFormEmail("bad-email"))
+            ui_dst_activate_control(mut s, lms.ui_model.KEY_FORM_SUBMIT)
+            let ok_f = s.app.focus_key == lms.ui_model.KEY_FORM_FIELD_EMAIL &&
+                s.scene.focused() == lms.ui.control_id(lms.ui_model.KEY_FORM_FIELD_EMAIL) &&
+                s.scene.focus_visible()
+            let inp = ui_dst_step_input(lms.ui_model.KEY_FORM_SUBMIT, "rand_invalid_email_$iter", s.vtime, 0u64, "bad-email")
+            let (ok, snap, div, exp_m, obs_m) = ui_dst_finish_step(
+                mut s, actor, "rand_form_focus_return", lms.ui_model.KEY_FORM_SUBMIT, "activate",
+                inp, "none", fb, "focus_returned_to_email",
+                true, true, true, true, true, true, ok_f,
+            )
+            last_snap = snap
+            if !ok {
+                return ui_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        }
+    }
+
+    // Post-run checks: all 7 mandatory fault markers hit, step budget respected.
+    let (all_faults, missing_fault) = ui_dst_has_all_mandatory_faults(s.faults_hit.view_of())
+    if !all_faults {
+        return ui_dst_fail_trace(mut s, last_snap, "post:mandatory_fault_missing", missing_fault, "missing")
+    }
+    if s.step == 0u64 || s.step > DST_W3_STEP_BUDGET {
+        return ui_dst_fail_trace(mut s, last_snap, "post:step_budget", "1..=$DST_W3_STEP_BUDGET", "${s.step}")
+    }
+
+    let ok_v = UiDstVerdict {
+        status: "PASS",
+        first_divergence: "",
+        expected: "",
+        observed: "ok",
+    }
+    s.trace.push(ui_dst_write_summary(s, last_snap.state_digest, ok_v))
+    s.trace
+}
+
+/// Run the W3 UI DST simulation for `seed`, returning a canonical JSONL trace
+/// conforming to `docs/DST_PROTOCOL.md` and `docs/WAVE3_PLAN.md` (`w3-jsonl-1`).
+pub fn simulate_ui_jsonl(seed: i64) -> str {
+    simulate_ui_jsonl_with_rev(seed, DST_W3_REVISION)
+}
+
+/// Run the W3 UI DST simulation with an explicit revision tag.
+pub fn simulate_ui_jsonl_with_rev(seed: i64, revision: str) -> str {
+    simulate_ui_inner(seed, revision)
+}
+
+/// Run a multi-seed sweep (`start_seed .. start_seed + count`), executing each seed twice
+/// and verifying byte-identical JSONL determinism, PASS status, and unique digest count.
+pub fn sweep_ui_dst(start_seed: i64, count: u64) -> UiSweepSummary {
+    let digests: Vec<str> = Vec.with_capacity<str>(count)
+    let seen_digests: Set<str> = Set.new()
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+    let deterministic = true
+    let first_error = ""
+
+    for offset in 0u64..count {
+        let seed = start_seed + offset.to_i64()
+        let first = simulate_ui_jsonl(seed)
+        let second = simulate_ui_jsonl(seed)
+        if first != second {
+            deterministic = false
+            failed += 1u64
+            if first_error.is_empty() {
+                first_error = "nondeterminism profile=ui seed=$seed"
+            }
+        } else if !first.contains("\"status\":\"PASS\"") || first.contains("\"status\":\"FAIL\"") {
+            failed += 1u64
+            if first_error.is_empty() {
+                first_error = "failed profile=ui seed=$seed"
+            }
+        } else {
+            passed += 1u64
+            let tag = ui_dst_blake3_tag(first)
+            let _ = seen_digests.insert(tag.clone())
+            digests.push(move tag)
+        }
+    }
+
+    UiSweepSummary {
+        start_seed,
+        count,
+        passed,
+        failed,
+        unique_digests: seen_digests.len(),
+        deterministic,
+        digests: move digests,
+        first_error,
+    }
+}
+
+/// Public dispatcher for `main.blood` CLI integration:
+/// - `mode == "w3-sweep"`: runs 100 seeds (`seed .. seed + 100`) x 2 runs, checks byte-identical
+///   determinism and >= 90 unique digests, and emits TSV `seed\tdigest` + `PASS ...` (or `FAIL ...`).
+/// - `mode == "w3"`: emits canonical `w3-jsonl-1` JSONL trace for `seed`.
+/// - any other mode: fail-closed `FAIL unknown UI DST mode '...'`.
+pub fn dst_run_ui_mode(mode: str, seed: i64) -> str {
+    if mode == "w3-sweep" {
+        let sum = sweep_ui_dst(seed, DST_W3_SWEEP_COUNT)
+        let out = "seed\tdigest\n"
+        for i in 0u64..sum.digests.len() {
+            let s = seed + i.to_i64()
+            out.push("$s\t${sum.digests[i]}\n")
+        }
+        if !sum.deterministic || sum.failed > 0u64 {
+            out.push("FAIL ${sum.first_error}\n")
+        } else if sum.unique_digests < DST_W3_MIN_UNIQUE_DIGESTS {
+            out.push("FAIL unique_digests=${sum.unique_digests} < $DST_W3_MIN_UNIQUE_DIGESTS\n")
+        } else {
+            out.push("PASS profile=ui passed=${sum.passed} unique=${sum.unique_digests} deterministic=true\n")
+        }
+        return out
+    }
+    if mode == "w3" {
+        return simulate_ui_jsonl(seed)
+    }
+    "FAIL unknown UI DST mode '$mode'\n"
+}

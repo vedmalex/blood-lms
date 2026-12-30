@@ -1,0 +1,84 @@
+namespace lms.ui_model
+
+pub fn char_count(s: str) -> u64 {
+    let count: u64 = 0u64
+    let n = s.len()
+    for i in 0u64..n {
+        let b = s.byte(i)
+        // UTF-8 continuation bytes have bit pattern 10xxxxxx (0x80..0xBF).
+        if (b & 192u8) != 128u8 {
+            count += 1u64
+        }
+    }
+    count
+}
+
+pub fn is_valid_email(email: str) -> bool {
+    let em = email.trim()
+    if em.is_empty() || em.contains(" ") || em.contains("\t") || em.contains("\n") || em.contains("\r") {
+        return false
+    }
+    if em.contains("..") {
+        return false
+    }
+    let at_pos: u64 = em.find("@") catch {
+        NotFound => return false
+    }
+    if at_pos == 0u64 {
+        return false
+    }
+    let dom_start = at_pos + 1u64
+    if dom_start >= em.len() {
+        return false
+    }
+    let has_second_at: bool = try {
+        let _ = em.find_from("@", dom_start)?
+        true
+    } catch {
+        NotFound => false
+    }
+    if has_second_at {
+        return false
+    }
+    let dot_pos: u64 = em.find_from(".", dom_start) catch {
+        NotFound => return false
+    }
+    if dot_pos <= dom_start {
+        return false
+    }
+    // Reject trailing dot (ASCII 46 == '.').
+    em.byte(em.len() - 1u64) != 46u8
+}
+
+pub fn validate_and_submit(mut form: FormState) -> bool {
+    let trimmed_title = form.title.trim()
+    let title_len = char_count(trimmed_title)
+    let title_err: str = if title_len == 0u64 {
+        "Title is required"
+    } else if title_len < 3u64 {
+        "Title must be at least 3 characters"
+    } else {
+        ""
+    }
+    let email_err: str = if is_valid_email(form.email) {
+        ""
+    } else {
+        "Valid email address is required"
+    }
+
+    form.title_error = title_err.clone()
+    form.email_error = email_err.clone()
+
+    if !title_err.is_empty() {
+        form.focus_field = KEY_FORM_FIELD_TITLE
+        return false
+    }
+    if !email_err.is_empty() {
+        form.focus_field = KEY_FORM_FIELD_EMAIL
+        return false
+    }
+
+    form.focus_field = ""
+    form.submitted_count += 1u64
+    true
+}

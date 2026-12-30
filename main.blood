@@ -28,7 +28,11 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, std.No
             return run_storage_smoke()?
         }
         let seed = std.num.parse_i64(std.os.env("DST_SEED")?)?
-        if mode == "w2.2" || mode == "w2.2-sweep" {
+        if mode == "w3" || mode == "w3-sweep" {
+            let out = dst_run_ui_mode(mode, seed)
+            std.sys.Stdio.write_out(out)?
+            if out.contains("FAIL ") || out.contains("\"status\":\"FAIL\"") { 1u8 } else { 0u8 }
+        } else if mode == "w2.2" || mode == "w2.2-sweep" {
             let out = dst_run_core_mode(mode, seed)
             std.sys.Stdio.write_out(out)?
             if out.contains("FAIL ") || out.contains("\"status\":\"FAIL\"") { 1u8 } else { 0u8 }

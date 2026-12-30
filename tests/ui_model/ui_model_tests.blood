@@ -1,0 +1,550 @@
+namespace lms.ui_model
+
+test "theme cycling and boost version" {
+    assert THEME_BOOST_VERSION == "2026100500"
+    assert next_theme(.Light) == .Dark
+    assert next_theme(.Dark) == .HighContrast
+    assert next_theme(.HighContrast) == .Light
+    assert theme_name(.Light) == "light"
+    assert theme_name(.Dark) == "dark"
+    assert theme_name(.HighContrast) == "high_contrast"
+}
+
+test "locale cycling direction rtl and translations" {
+    assert next_locale(.En) == .Ru
+    assert next_locale(.Ru) == .Ar
+    assert next_locale(.Ar) == .En
+
+    assert locale_code(.En) == "en"
+    assert locale_code(.Ru) == "ru"
+    assert locale_code(.Ar) == "ar"
+
+    assert locale_direction(.En) == .Ltr
+    assert locale_direction(.Ru) == .Ltr
+    assert locale_direction(.Ar) == .Rtl
+    assert direction_name(.Ltr) == "ltr"
+    assert direction_name(.Rtl) == "rtl"
+
+    let en_submit = translate(.En, KEY_FORM_SUBMIT)
+    let ru_submit = translate(.Ru, KEY_FORM_SUBMIT)
+    let ar_submit = translate(.Ar, KEY_FORM_SUBMIT)
+    assert !en_submit.is_empty()
+    assert !ru_submit.is_empty()
+    assert !ar_submit.is_empty()
+    assert en_submit != ru_submit
+    assert en_submit != ar_submit
+
+    let en_help = help_text(.En, "form")
+    let ru_help = help_text(.Ru, "form")
+    let ar_help = help_text(.Ar, "form")
+    assert !en_help.is_empty()
+    assert !ru_help.is_empty()
+    assert !ar_help.is_empty()
+    assert en_help != ru_help
+    assert en_help != ar_help
+
+    // Unknown translation key falls back cleanly without empty string.
+    assert !translate(.En, "unknown_key_xyz").is_empty()
+}
+
+test "reference lookups countries currencies iso6392 edufields langconfig" {
+    assert lookup_country("US") == .Some("United States")
+    assert lookup_country("ru") == .Some("Russian Federation")
+    assert lookup_country("SA") == .Some("Saudi Arabia")
+    assert lookup_country("ZZ") is .None
+
+    assert lookup_currency("USD") == .Some("US Dollar")
+    assert lookup_currency("rub") == .Some("Russian Ruble")
+    assert lookup_currency("SAR") == .Some("Saudi Riyal")
+    assert lookup_currency("XXX") is .None
+
+    assert lookup_iso6392("eng") == .Some("English")
+    assert lookup_iso6392("RUS") == .Some("Russian")
+    assert lookup_iso6392("ara") == .Some("Arabic")
+    assert lookup_iso6392("zzz") is .None
+
+    assert lookup_edufield("01") == .Some("Education")
+    assert lookup_edufield("06") == .Some("Information and Communication Technologies")
+    assert lookup_edufield("999") is .None
+
+    let cfg_en = lookup_langconfig(.En)
+    assert cfg_en.direction == .Ltr
+    assert cfg_en.decimal_sep == "."
+    assert cfg_en.first_day_of_week == 0u8
+
+    let cfg_ru = lookup_langconfig(.Ru)
+    assert cfg_ru.direction == .Ltr
+    assert cfg_ru.decimal_sep == ","
+    assert cfg_ru.first_day_of_week == 1u8
+
+    let cfg_ar = lookup_langconfig(.Ar)
+    assert cfg_ar.direction == .Rtl
+    assert cfg_ar.first_day_of_week == 6u8
+
+    assert lookup_langconfig_by_code("ar") == .Some(cfg_ar)
+    assert lookup_langconfig_by_code("xx") is .None
+}
+
+test "timezone utc and moscow offsets without dst" {
+    assert timezone_name(.Utc) == "UTC"
+    assert timezone_name(.EuropeMoscow) == "Europe/Moscow"
+    assert timezone_name(.AmericaNewYork) == "America/New_York"
+
+    let winter = LocalDateTime { year: 2026, month: 1u8, day: 15u8, hour: 10u8, minute: 0u8, fold: 0u8 }
+    let summer = LocalDateTime { year: 2026, month: 7u8, day: 15u8, hour: 10u8, minute: 0u8, fold: 0u8 }
+
+    assert resolve_utc_offset_minutes(.Utc, winter)? == 0i64
+    assert resolve_utc_offset_minutes(.Utc, summer)? == 0i64
+    assert resolve_utc_offset_minutes(.EuropeMoscow, winter)? == 180i64
+    assert resolve_utc_offset_minutes(.EuropeMoscow, summer)? == 180i64
+
+    assert format_utc_offset(0i64) == "UTC+00:00"
+    assert format_utc_offset(180i64) == "UTC+03:00"
+    assert format_utc_offset(-240i64) == "UTC-04:00"
+    assert format_utc_offset(-300i64) == "UTC-05:00"
+}
+
+test "timezone america new york dst spring forward and fall back" {
+    // 2026: 2nd Sunday of March is March 8; 1st Sunday of November is November 1.
+    assert nth_sunday_of_month(2026, 3u8, 2u8) == 8u8
+    assert nth_sunday_of_month(2026, 11u8, 1u8) == 1u8
+
+    // Before spring-forward (01:59 EST = UTC-5)
+    let before_spring = LocalDateTime { year: 2026, month: 3u8, day: 8u8, hour: 1u8, minute: 59u8, fold: 0u8 }
+    assert resolve_utc_offset_minutes(.AmericaNewYork, before_spring)? == -300i64
+
+    // Non-existent hour 02:00..02:59 must fail closed with DstNonExistentLocalTime
+    let gap_start = LocalDateTime { year: 2026, month: 3u8, day: 8u8, hour: 2u8, minute: 0u8, fold: 0u8 }
+    let gap_mid = LocalDateTime { year: 2026, month: 3u8, day: 8u8, hour: 2u8, minute: 30u8, fold: 0u8 }
+    let err_start: Option<TzError> = try {
+        let _ = resolve_utc_offset_minutes(.AmericaNewYork, gap_start)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    let err_mid: Option<TzError> = try {
+        let _ = resolve_utc_offset_minutes(.AmericaNewYork, gap_mid)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert err_start == .Some(TzError.DstNonExistentLocalTime)
+    assert err_mid == .Some(TzError.DstNonExistentLocalTime)
+
+    // After spring-forward (03:00 EDT = UTC-4)
+    let after_spring = LocalDateTime { year: 2026, month: 3u8, day: 8u8, hour: 3u8, minute: 0u8, fold: 0u8 }
+    assert resolve_utc_offset_minutes(.AmericaNewYork, after_spring)? == -240i64
+
+    // Fall-back ambiguous hour 01:00..01:59 distinguishes fold=0 (EDT UTC-4) and fold=1 (EST UTC-5)
+    let fall_fold0 = LocalDateTime { year: 2026, month: 11u8, day: 1u8, hour: 1u8, minute: 30u8, fold: 0u8 }
+    let fall_fold1 = LocalDateTime { year: 2026, month: 11u8, day: 1u8, hour: 1u8, minute: 30u8, fold: 1u8 }
+    assert resolve_utc_offset_minutes(.AmericaNewYork, fall_fold0)? == -240i64
+    assert resolve_utc_offset_minutes(.AmericaNewYork, fall_fold1)? == -300i64
+
+    // After fall-back (02:00 EST = UTC-5)
+    let after_fall = LocalDateTime { year: 2026, month: 11u8, day: 1u8, hour: 2u8, minute: 0u8, fold: 0u8 }
+    assert resolve_utc_offset_minutes(.AmericaNewYork, after_fall)? == -300i64
+}
+
+test "timezone invalid datetime fails closed" {
+    let bad_month = LocalDateTime { year: 2026, month: 13u8, day: 1u8, hour: 12u8, minute: 0u8, fold: 0u8 }
+    let bad_leap = LocalDateTime { year: 2026, month: 2u8, day: 29u8, hour: 12u8, minute: 0u8, fold: 0u8 }
+    let ok_leap = LocalDateTime { year: 2024, month: 2u8, day: 29u8, hour: 12u8, minute: 0u8, fold: 0u8 }
+    let bad_fold = LocalDateTime { year: 2026, month: 11u8, day: 1u8, hour: 1u8, minute: 30u8, fold: 2u8 }
+    let bad_hour = LocalDateTime { year: 2026, month: 5u8, day: 10u8, hour: 24u8, minute: 0u8, fold: 0u8 }
+
+    let r1: Option<TzError> = try { let _ = resolve_utc_offset_minutes(.Utc, bad_month)?; .None } catch { e => .Some(e) }
+    let r2: Option<TzError> = try { let _ = resolve_utc_offset_minutes(.Utc, bad_leap)?; .None } catch { e => .Some(e) }
+    let r3: Option<TzError> = try { let _ = resolve_utc_offset_minutes(.AmericaNewYork, bad_fold)?; .None } catch { e => .Some(e) }
+    let r4: Option<TzError> = try { let _ = resolve_utc_offset_minutes(.Utc, bad_hour)?; .None } catch { e => .Some(e) }
+
+    assert r1 == .Some(TzError.InvalidDateTime)
+    assert r2 == .Some(TzError.InvalidDateTime)
+    assert r3 == .Some(TzError.InvalidDateTime)
+    assert r4 == .Some(TzError.InvalidDateTime)
+    assert resolve_utc_offset_minutes(.Utc, ok_leap)? == 0i64
+}
+
+test "form validation errors focus first invalid field and success clears errors" {
+    let f = FormState.new()
+    f.title = "ab"
+    f.email = "not-an-email"
+    assert !validate_and_submit(mut f)
+    assert !f.title_error.is_empty()
+    assert !f.email_error.is_empty()
+    assert f.focus_field == KEY_FORM_FIELD_TITLE
+    assert f.submitted_count == 0u64
+
+    // Fix title (including Cyrillic 3-char title), keep bad email -> focus moves to email field.
+    f.title = "Кур"
+    assert !validate_and_submit(mut f)
+    assert f.title_error.is_empty()
+    assert !f.email_error.is_empty()
+    assert f.focus_field == KEY_FORM_FIELD_EMAIL
+    assert f.submitted_count == 0u64
+
+    // Reject malformed emails with dot before @ or missing TLD.
+    f.email = "user.name@localhost"
+    assert !validate_and_submit(mut f)
+    assert f.focus_field == KEY_FORM_FIELD_EMAIL
+
+    // Valid title and email -> clears errors and increments submitted_count.
+    f.email = "teacher@example.edu"
+    assert validate_and_submit(mut f)
+    assert f.title_error.is_empty()
+    assert f.email_error.is_empty()
+    assert f.focus_field.is_empty()
+    assert f.submitted_count == 1u64
+}
+
+test "table stable sorting with id tie breaker and safe pagination" {
+    let rows: Vec<TableRow> = [
+        TableRow { id: 30i64, title: "Gamma", score: 80i64 },
+        TableRow { id: 10i64, title: "Alpha", score: 80i64 },
+        TableRow { id: 20i64, title: "Beta", score: 95i64 },
+        TableRow { id: 40i64, title: "Delta", score: 60i64 },
+        TableRow { id: 5i64, title: "Epsilon", score: 80i64 },
+    ]
+
+    let asc = sort_rows(rows.view_of(), .Asc)
+    assert asc.len() == 5u64
+    assert asc[0].id == 40i64
+    assert asc[1].id == 5i64
+    assert asc[2].id == 10i64
+    assert asc[3].id == 30i64
+    assert asc[4].id == 20i64
+
+    let desc = sort_rows(rows.view_of(), .Desc)
+    assert desc[0].id == 20i64
+    assert desc[1].id == 5i64
+    assert desc[2].id == 10i64
+    assert desc[3].id == 30i64
+    assert desc[4].id == 40i64
+
+    // Pagination over sorted rows
+    let p0 = sorted_page(rows.view_of(), .Asc, 0u64, 2u64)
+    assert p0.page == 0u64
+    assert p0.page_size == 2u64
+    assert p0.total_rows == 5u64
+    assert p0.total_pages == 3u64
+    assert p0.rows.len() == 2u64
+    assert p0.rows[0].id == 40i64
+    assert p0.rows[1].id == 5i64
+
+    // Out-of-bounds page clamps to last valid page.
+    let p_oob = sorted_page(rows.view_of(), .Asc, 99u64, 2u64)
+    assert p_oob.page == 2u64
+    assert p_oob.rows.len() == 1u64
+    assert p_oob.rows[0].id == 20i64
+
+    // page_size == 0 is safely clamped to 1.
+    let p_zero_sz = sorted_page(rows.view_of(), .Asc, 1u64, 0u64)
+    assert p_zero_sz.page_size == 1u64
+    assert p_zero_sz.total_pages == 5u64
+    assert p_zero_sz.rows.len() == 1u64
+
+    // Empty table pagination.
+    let empty_rows: Vec<TableRow> = []
+    let p_empty = paginate_rows(empty_rows.view_of(), 5u64, 2u64)
+    assert p_empty.page == 0u64
+    assert p_empty.total_rows == 0u64
+    assert p_empty.total_pages == 0u64
+    assert p_empty.rows.is_empty()
+}
+
+test "ui actions role matrix profile gate and fail closed defaults" {
+    // Ready + Admin
+    assert action_allowed(.Ready, .Admin, KEY_ADMIN_MUTATE)
+    assert action_allowed(.Ready, .Admin, KEY_FORM_SUBMIT)
+    assert action_allowed(.Ready, .Admin, KEY_TABLE_SORT)
+    assert action_allowed(.Ready, .Admin, KEY_HELP_TOGGLE)
+    assert !action_allowed(.Ready, .Admin, KEY_PROFILE_RETRY)
+    assert empty_state_cta_allowed(.Ready, .Admin)
+
+    // Ready + Teacher
+    assert !action_allowed(.Ready, .Teacher, KEY_ADMIN_MUTATE)
+    assert action_allowed(.Ready, .Teacher, KEY_FORM_SUBMIT)
+    assert action_allowed(.Ready, .Teacher, KEY_TABLE_SORT)
+    assert empty_state_cta_allowed(.Ready, .Teacher)
+
+    // Ready + Student
+    assert !action_allowed(.Ready, .Student, KEY_ADMIN_MUTATE)
+    assert !action_allowed(.Ready, .Student, KEY_FORM_SUBMIT)
+    assert action_allowed(.Ready, .Student, KEY_TABLE_SORT)
+    assert action_allowed(.Ready, .Student, KEY_MOTION_NEXT)
+    assert !empty_state_cta_allowed(.Ready, .Student)
+
+    // Ready + Guest
+    assert !action_allowed(.Ready, .Guest, KEY_ADMIN_MUTATE)
+    assert !action_allowed(.Ready, .Guest, KEY_FORM_SUBMIT)
+    assert !action_allowed(.Ready, .Guest, KEY_MOTION_NEXT)
+    assert !action_allowed(.Ready, .Guest, KEY_TABLE_SORT)
+    assert !action_allowed(.Ready, .Guest, KEY_TABLE_NEXT_PAGE)
+    assert !action_allowed(.Ready, .Guest, KEY_TABLE_PREV_PAGE)
+    assert !action_allowed(.Ready, .Guest, KEY_PROFILE_RETRY)
+    assert action_allowed(.Ready, .Guest, KEY_THEME_NEXT)
+    assert action_allowed(.Ready, .Guest, KEY_LOCALE_NEXT)
+    assert action_allowed(.Ready, .Guest, KEY_HELP_TOGGLE)
+    assert !empty_state_cta_allowed(.Ready, .Guest)
+
+    // Installing blocks ALL profile-ready actions even for Admin; only help is allowed.
+    assert !action_allowed(.Installing(45u64), .Admin, KEY_ADMIN_MUTATE)
+    assert !action_allowed(.Installing(45u64), .Admin, KEY_FORM_SUBMIT)
+    assert !action_allowed(.Installing(45u64), .Admin, KEY_PROFILE_RETRY)
+    assert !action_allowed(.Installing(45u64), .Admin, KEY_THEME_NEXT)
+    assert !action_allowed(.Installing(45u64), .Admin, KEY_LOCALE_NEXT)
+    assert !action_allowed(.Installing(45u64), .Admin, KEY_MOTION_NEXT)
+    assert !action_allowed(.Installing(45u64), .Admin, KEY_TABLE_SORT)
+    assert !action_allowed(.Installing(45u64), .Admin, KEY_TABLE_NEXT_PAGE)
+    assert !action_allowed(.Installing(45u64), .Admin, KEY_TABLE_PREV_PAGE)
+    assert action_allowed(.Installing(45u64), .Admin, KEY_HELP_TOGGLE)
+
+    // Incompatible blocks ALL profile-ready actions even for Admin; only retry and help are allowed.
+    assert !action_allowed(.Incompatible("schema mismatch"), .Admin, KEY_ADMIN_MUTATE)
+    assert !action_allowed(.Incompatible("schema mismatch"), .Admin, KEY_FORM_SUBMIT)
+    assert !action_allowed(.Incompatible("schema mismatch"), .Admin, KEY_THEME_NEXT)
+    assert !action_allowed(.Incompatible("schema mismatch"), .Admin, KEY_LOCALE_NEXT)
+    assert !action_allowed(.Incompatible("schema mismatch"), .Admin, KEY_MOTION_NEXT)
+    assert !action_allowed(.Incompatible("schema mismatch"), .Admin, KEY_TABLE_SORT)
+    assert !action_allowed(.Incompatible("schema mismatch"), .Admin, KEY_TABLE_NEXT_PAGE)
+    assert !action_allowed(.Incompatible("schema mismatch"), .Admin, KEY_TABLE_PREV_PAGE)
+    assert action_allowed(.Incompatible("schema mismatch"), .Admin, KEY_PROFILE_RETRY)
+    assert action_allowed(.Incompatible("schema mismatch"), .Guest, KEY_PROFILE_RETRY)
+    assert action_allowed(.Incompatible("schema mismatch"), .Admin, KEY_HELP_TOGGLE)
+
+    // Unknown action key and unlisted role fail closed (false).
+    assert !action_allowed(.Ready, .Admin, "wf_w3_unknown_action")
+    assert !action_allowed_by_name(.Ready, "unlisted_role", KEY_ADMIN_MUTATE)
+    assert !action_allowed_by_name(.Ready, "unlisted_role", KEY_FORM_SUBMIT)
+    assert !action_allowed_by_name(.Ready, "unlisted_role", KEY_THEME_NEXT)
+    assert action_allowed_by_name(.Ready, "admin", KEY_ADMIN_MUTATE)
+}
+
+test "smooth wheel scrolling full vs reduced and instant motion" {
+    let s_full = ScrollState.new()
+    apply_wheel_notch(mut s_full, 120i64, .Full)
+    assert s_full.target_y == 120i64
+    assert s_full.current_y > 0i64
+    assert s_full.current_y < 120i64
+    assert s_full.velocity != 0i64
+
+    // Retarget mid-flight preserves non-zero inertia and moves toward new target.
+    apply_wheel_notch(mut s_full, 80i64, .Full)
+    assert s_full.target_y == 200i64
+    assert s_full.current_y < 200i64
+    assert s_full.velocity != 0i64
+
+    // Reduced motion snaps in 1 step with zero residual inertia.
+    let s_red = ScrollState.new()
+    apply_wheel_notch(mut s_red, 120i64, .Reduced)
+    assert s_red.target_y == 120i64
+    assert s_red.current_y == 120i64
+    assert s_red.velocity == 0i64
+
+    // Instant motion snaps in 1 step with zero residual inertia.
+    let s_inst = ScrollState.new()
+    apply_wheel_notch(mut s_inst, 120i64, .Instant)
+    assert s_inst.target_y == 120i64
+    assert s_inst.current_y == 120i64
+    assert s_inst.velocity == 0i64
+}
+
+test "reduce request seq latest wins double activate guard and role profile gating" {
+    let rows: Vec<TableRow> = [
+        TableRow { id: 2i64, title: "B", score: 50i64 },
+        TableRow { id: 1i64, title: "A", score: 90i64 },
+    ]
+    let st = UiAppState.new(.Ready, .Admin, move rows)
+
+    // Latest request wins: seq 5 applies, stale seq 3 drops without mutating state.
+    assert reduce(mut st, .ApplyResponse { seq: 5u64, value: "v5" }) == .Applied
+    assert st.last_applied_seq == 5u64
+    assert st.last_response_value == "v5"
+
+    let snapshot = st.clone()
+    assert reduce(mut st, .ApplyResponse { seq: 3u64, value: "stale-v3" }) == .StaleResponseDropped
+    assert st == snapshot
+
+    // Double activate guard blocks duplicate in-flight activation until response arrives.
+    assert reduce(mut st, .BeginGuardedAction(KEY_ADMIN_MUTATE)) == .Applied
+    assert reduce(mut st, .BeginGuardedAction(KEY_ADMIN_MUTATE)) == .DuplicateBlocked
+    assert reduce(mut st, .AdminMutate) == .DuplicateBlocked
+    assert st.admin_mutate_count == 0u64
+    assert st.double_activate.blocked_count == 2u64
+
+    // Newer response clears in-flight guard and lets AdminMutate proceed.
+    assert reduce(mut st, .ApplyResponse { seq: 6u64, value: "v6" }) == .Applied
+    assert reduce(mut st, .AdminMutate) == .Applied
+    assert st.admin_mutate_count == 1u64
+
+    // Invalid form submit focuses first invalid field in UiAppState.
+    assert reduce(mut st, .SetFormTitle("x")) == .Applied
+    assert reduce(mut st, .SetFormEmail("bad")) == .Applied
+    assert reduce(mut st, .SubmitForm) == .ValidationFailed
+    assert st.focus_key == KEY_FORM_FIELD_TITLE
+
+    // Student cannot submit form or run admin_mutate.
+    assert reduce(mut st, .SetRole(.Student)) == .Applied
+    let before_denied = st.role_denied_count
+    assert reduce(mut st, .AdminMutate) == .Denied
+    assert reduce(mut st, .SubmitForm) == .Denied
+    assert st.role_denied_count == before_denied + 2u64
+    assert st.admin_mutate_count == 1u64
+
+    // Incompatible profile blocks Admin mutations and ProfileRetry transitions to Installing(0).
+    assert reduce(mut st, .SetRole(.Admin)) == .Applied
+    assert reduce(mut st, .SetProfile(.Incompatible("missing table"))) == .Applied
+    assert reduce(mut st, .AdminMutate) == .Denied
+    assert st.admin_mutate_count == 1u64
+    assert reduce(mut st, .ProfileRetry) == .Applied
+    assert st.profile_retry_count == 1u64
+    assert st.profile == .Installing(0u64)
+    assert reduce(mut st, .ProfileRetry) == .Denied
+    assert st.profile_retry_count == 1u64
+
+    // CheckTimeZone records error on spring-forward gap and offset on fall-back.
+    let gap = LocalDateTime { year: 2026, month: 3u8, day: 8u8, hour: 2u8, minute: 15u8, fold: 0u8 }
+    assert reduce(mut st, .CheckTimeZone { tz: .AmericaNewYork, dt: gap }) == .TzFailed(.DstNonExistentLocalTime)
+    assert st.last_tz_error == .Some(TzError.DstNonExistentLocalTime)
+    assert st.last_tz_offset_minutes is .None
+
+    let fall1 = LocalDateTime { year: 2026, month: 11u8, day: 1u8, hour: 1u8, minute: 15u8, fold: 1u8 }
+    assert reduce(mut st, .CheckTimeZone { tz: .AmericaNewYork, dt: fall1 }) == .Applied
+    assert st.last_tz_offset_minutes == .Some(-300i64)
+    assert st.last_tz_error is .None
+}
+
+test "multi year dst dates and leap year calendar rules" {
+    assert is_leap_year(2000)
+    assert !is_leap_year(1900)
+    assert is_leap_year(2024)
+    assert !is_leap_year(2026)
+
+    // 2025: 2nd Sun Mar = Mar 9, 1st Sun Nov = Nov 2
+    assert nth_sunday_of_month(2025, 3u8, 2u8) == 9u8
+    assert nth_sunday_of_month(2025, 11u8, 1u8) == 2u8
+    // 2027: 2nd Sun Mar = Mar 14, 1st Sun Nov = Nov 7
+    assert nth_sunday_of_month(2027, 3u8, 2u8) == 14u8
+    assert nth_sunday_of_month(2027, 11u8, 1u8) == 7u8
+
+    let gap2025 = LocalDateTime { year: 2025, month: 3u8, day: 9u8, hour: 2u8, minute: 45u8, fold: 0u8 }
+    let err2025: Option<TzError> = try {
+        let _ = resolve_utc_offset_minutes(.AmericaNewYork, gap2025)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert err2025 == .Some(TzError.DstNonExistentLocalTime)
+}
+
+test "table sort by title and id preserves stability" {
+    let rows: Vec<TableRow> = [
+        TableRow { id: 2i64, title: "Course", score: 10i64 },
+        TableRow { id: 1i64, title: "Course", score: 20i64 },
+        TableRow { id: 3i64, title: "Alpha", score: 30i64 },
+    ]
+    let by_title = sort_rows_by(rows.view_of(), .Title, .Asc)
+    assert by_title[0].id == 3i64
+    assert by_title[1].id == 1i64
+    assert by_title[2].id == 2i64
+
+    let by_id_desc = sort_rows_by(rows.view_of(), .Id, .Desc)
+    assert by_id_desc[0].id == 3i64
+    assert by_id_desc[1].id == 2i64
+    assert by_id_desc[2].id == 1i64
+}
+
+test "required and forbidden action lists strictly match action_allowed matrix" {
+    let profiles: Vec<ProfileDiag> = [
+        .Ready,
+        .Installing(50u64),
+        .Incompatible("version mismatch"),
+    ]
+    let roles: Vec<Role> = [.Admin, .Teacher, .Student, .Guest]
+
+    let all_actions: Vec<str> = [
+        KEY_THEME_NEXT,
+        KEY_LOCALE_NEXT,
+        KEY_MOTION_NEXT,
+        KEY_HELP_TOGGLE,
+        KEY_PROFILE_RETRY,
+        KEY_TABLE_SORT,
+        KEY_TABLE_NEXT_PAGE,
+        KEY_TABLE_PREV_PAGE,
+        KEY_FORM_SUBMIT,
+        KEY_ADMIN_MUTATE,
+    ]
+
+    for profile in profiles {
+        assert !profile_status_text(profile, .En).is_empty()
+        assert !profile_status_text(profile, .Ru).is_empty()
+        assert !profile_status_text(profile, .Ar).is_empty()
+        for role in roles {
+            let reqs = required_actions(profile, role)
+            let forbs = forbidden_actions(profile, role)
+            for k in reqs {
+                assert action_allowed(profile, role, k)
+                assert !forbs.contains(k)
+            }
+            for k in forbs {
+                assert !action_allowed(profile, role, k)
+                assert !reqs.contains(k)
+            }
+            for k in all_actions {
+                if !action_allowed(profile, role, k) {
+                    assert forbs.contains(k)
+                }
+            }
+        }
+    }
+}
+
+test "reduce toolbar pagination help and scroll settling" {
+    let rows: Vec<TableRow> = [
+        TableRow { id: 101i64, title: "Foundations", score: 85i64 },
+        TableRow { id: 102i64, title: "Algorithms", score: 92i64 },
+        TableRow { id: 103i64, title: "Databases", score: 85i64 },
+    ]
+    let st = UiAppState.new(.Ready, .Teacher, move rows)
+    assert profile_is_ready(st.profile)
+    assert st.table_rows.len() == 3u64
+
+    assert reduce(mut st, .NextTheme) == .Applied
+    assert st.theme == .Dark
+    assert reduce(mut st, .NextLocale) == .Applied
+    assert st.locale == .Ru
+    assert reduce(mut st, .NextLocale) == .Applied
+    assert st.locale == .Ar
+    assert locale_direction(st.locale) == .Rtl
+    assert reduce(mut st, .ToggleHelp) == .Applied
+    assert st.help_open
+
+    // Table sorting & pagination boundaries.
+    assert reduce(mut st, .ToggleTableSort) == .Applied
+    assert st.sort_dir == .Desc
+    assert st.table_rows[0].score == 92i64
+    assert reduce(mut st, .TableNextPage) == .Applied
+    assert st.page == 1u64
+    assert reduce(mut st, .TableNextPage) == .NoOp
+    assert st.page == 1u64
+    assert reduce(mut st, .TablePrevPage) == .Applied
+    assert st.page == 0u64
+    assert reduce(mut st, .TablePrevPage) == .NoOp
+    assert st.page == 0u64
+
+    // Wheel scroll under Full settles to target over steps; negative clamps at 0.
+    assert reduce(mut st, .WheelScroll(40i64)) == .Applied
+    assert st.scroll.velocity != 0i64
+    for _ in 0u64..12u64 {
+        let _ = reduce(mut st, .SettleScroll)
+    }
+    assert st.scroll.current_y == 40i64
+    assert st.scroll.velocity == 0i64
+
+    assert reduce(mut st, .NextMotion) == .Applied
+    assert st.motion == .Reduced
+    assert reduce(mut st, .WheelScroll(-500i64)) == .Applied
+    assert st.scroll.target_y == 0i64
+    assert st.scroll.current_y == 0i64
+    assert st.scroll.velocity == 0i64
+}

@@ -1,0 +1,120 @@
+namespace lms.ui_model
+
+priv struct IndexedRow {
+    priv index: u64,
+    priv row: TableRow,
+}
+
+priv fn cmp_i64(a: i64, b: i64) -> Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn invert_ordering(ord: Ordering) -> Ordering {
+    match ord {
+        .Less => .Greater,
+        .Greater => .Less,
+        .Equal => .Equal,
+    }
+}
+
+priv fn compare_indexed(a: IndexedRow, b: IndexedRow, col: SortColumn, dir: SortDir) -> Ordering {
+    let primary = match col {
+        .Score => cmp_i64(a.row.score, b.row.score),
+        .Title => std.text.cmp(a.row.title, b.row.title),
+        .Id => cmp_i64(a.row.id, b.row.id),
+    }
+    let directed = match dir {
+        .Asc => primary,
+        .Desc => invert_ordering(primary),
+    }
+    if directed != .Equal {
+        return directed
+    }
+    let id_tie = cmp_i64(a.row.id, b.row.id)
+    if id_tie != .Equal {
+        return id_tie
+    }
+    cmp_u64(a.index, b.index)
+}
+
+pub fn sort_rows_by(rows: [TableRow], col: SortColumn, dir: SortDir) -> Vec<TableRow> {
+    let indexed: Vec<IndexedRow> = Vec.with_capacity(rows.len())
+    let n = rows.len()
+    for i in 0u64..n {
+        indexed.push(IndexedRow { index: i, row: rows[i].clone() })
+    }
+    indexed.sort_by { a, b => compare_indexed(a, b, col, dir) }
+    let out: Vec<TableRow> = Vec.with_capacity(indexed.len())
+    for item in indexed {
+        out.push(item.row.clone())
+    }
+    out
+}
+
+pub fn sort_rows(rows: [TableRow], dir: SortDir) -> Vec<TableRow> {
+    sort_rows_by(rows, .Score, dir)
+}
+
+pub fn total_pages(total_rows: u64, page_size: u64) -> u64 {
+    if total_rows == 0u64 {
+        return 0u64
+    }
+    let ps = if page_size == 0u64 { 1u64 } else { page_size }
+    (total_rows - 1u64) / ps + 1u64
+}
+
+pub fn clamp_page(page: u64, total_rows: u64, page_size: u64) -> u64 {
+    let tp = total_pages(total_rows, page_size)
+    if tp == 0u64 {
+        return 0u64
+    }
+    if page >= tp {
+        tp - 1u64
+    } else {
+        page
+    }
+}
+
+/// Paginate rows using 0-based `page` (`0` is the first page; clamped to `0` on empty tables).
+pub fn paginate_rows(rows: [TableRow], page: u64, page_size: u64) -> PageSlice {
+    let ps = if page_size == 0u64 { 1u64 } else { page_size }
+    let total = rows.len()
+    let tp = total_pages(total, ps)
+    let safe_page = clamp_page(page, total, ps)
+    let out: Vec<TableRow> = []
+    if total > 0u64 {
+        let start = safe_page * ps
+        let end = if start + ps < total { start + ps } else { total }
+        for i in start..end {
+            out.push(rows[i].clone())
+        }
+    }
+    PageSlice {
+        rows: move out,
+        page: safe_page,
+        page_size: ps,
+        total_rows: total,
+        total_pages: tp,
+    }
+}
+
+pub fn sorted_page(rows: [TableRow], dir: SortDir, page: u64, page_size: u64) -> PageSlice {
+    let sorted = sort_rows(rows, dir)
+    paginate_rows(sorted.view_of(), page, page_size)
+}

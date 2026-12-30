@@ -1,0 +1,2894 @@
+namespace lms
+
+pub const DST_W8_FORMAT_VERSION: str = "w8-jsonl-1"
+pub const DST_W8_BLOOD_VERSION: str = "0.0.28"
+pub const DST_W8_MOODLE_VERSION: str = "2026100502.02"
+pub const DST_W8_PROFILE: str = "enrol-ui"
+pub const DST_W8_REVISION: str = "a8bbede"
+pub const DST_W8_SCENARIO: str = "w8-enrol-ui-dst"
+pub const DST_W8_FONTS: str = "outline-deterministic-v1"
+pub const DST_W8_ACTOR_BUDGET: u64 = 4u64
+pub const DST_W8_STEP_BUDGET: u64 = 64u64
+pub const DST_W8_SWEEP_COUNT: u64 = 100u64
+pub const DST_W8_MIN_UNIQUE_DIGESTS: u64 = 90u64
+
+pub struct EnrolSweepSummary {
+    pub start_seed: i64,
+    pub count: u64,
+    pub passed: u64,
+    pub failed: u64,
+    pub unique_digests: u64,
+    pub deterministic: bool,
+    pub digests: Vec<str>,
+    pub first_error: str,
+}
+
+priv struct EnrolDstFixture {
+    base_id: i64,
+    init_now: i64,
+    viewport_w: u64,
+    viewport_h: u64,
+    viewport_wf: f32,
+    viewport_hf: f32,
+    scale: f64,
+    scale_f32: f32,
+    theme: str,
+    locale_enum: lms.ui_model.Locale,
+    locale: str,
+    motion_enum: lms.ui_model.MotionPref,
+    motion: str,
+    fixture_hash: str,
+}
+
+priv struct EnrolDstStepInput {
+    key: str,
+    msg: str,
+    role: str,
+}
+
+@derive(Copy)
+priv struct EnrolDstInvariants {
+    activity_separated_from_existence: bool,
+    db_query_parameterized_no_sybase: bool,
+    enrol_end_cache_consistent: bool,
+    multi_instance_rows_preserved: bool,
+    payment_idempotent_single_charge: bool,
+    role_and_ui_actions_enforced: bool,
+    unique_enrol_user_pair: bool,
+}
+
+priv fn EnrolDstInvariants.all_ok(inv: EnrolDstInvariants) -> bool {
+    inv.activity_separated_from_existence &&
+        inv.db_query_parameterized_no_sybase &&
+        inv.enrol_end_cache_consistent &&
+        inv.multi_instance_rows_preserved &&
+        inv.payment_idempotent_single_charge &&
+        inv.role_and_ui_actions_enforced &&
+        inv.unique_enrol_user_pair
+}
+
+@derive(Copy)
+priv struct EnrolStepCheckFlags {
+    activity_ok: bool,
+    db_query_ok: bool,
+    cache_ok: bool,
+    multi_ok: bool,
+    payment_ok: bool,
+    role_ui_ok: bool,
+    unique_pair_ok: bool,
+}
+
+priv fn enrol_checks_all_true() -> EnrolStepCheckFlags {
+    EnrolStepCheckFlags {
+        activity_ok: true,
+        db_query_ok: true,
+        cache_ok: true,
+        multi_ok: true,
+        payment_ok: true,
+        role_ui_ok: true,
+        unique_pair_ok: true,
+    }
+}
+
+priv struct EnrolDstSnapshot {
+    active_enrolments: u64,
+    enrol_instances: u64,
+    payments: u64,
+    status: str,
+    total_enrolments: u64,
+    state_digest: str,
+}
+
+priv struct EnrolDstVerdict {
+    status: str,
+    first_divergence: str,
+    expected: str,
+    observed: str,
+}
+
+priv struct EnrolDstOracle {
+    admin_id: i64,
+    owner_id: i64,
+    other_teacher_id: i64,
+    student1_id: i64,
+    student2_id: i64,
+    student3_id: i64,
+    cat_id: i64,
+    cat_ctx_id: i64,
+    student_role_id: i64,
+    teacher_role_id: i64,
+    site_id: i64,
+    tracked_course_ids: Vec<i64>,
+    expected_pairs: Set<lms.enrol.EnrolUserKey>,
+    expected_enrol_ends: Map<lms.enrol.CourseUserKey, lms.enrol.EnrolEndOutcome>,
+    db_query_table: str,
+    extra_pair_probe: Vec<lms.enrol.EnrolUserKey>,
+    expected_notifications: u64,
+    expected_final_cleanups: u64,
+    max_observed_payments: u64,
+}
+
+priv struct EnrolDstState {
+    seed: i64,
+    revision: str,
+    fixture: EnrolDstFixture,
+    ui: lms.ui.enrol.EnrolUiState,
+    scene: ui.Scene<lms.ui.enrol.EnrolUiMsg>,
+    shell: ui.FakeShell,
+    oracle: EnrolDstOracle,
+    vtime: i64,
+    step: u64,
+    delivery_order: u64,
+    faults_hit: Vec<str>,
+    trace: str,
+}
+
+priv struct EnrolDstStepMeta {
+    actor: u64,
+    action: str,
+    control_key: str,
+    input_kind: str,
+    fault: str,
+    focus_before: str,
+    focus_after: str,
+    observed: str,
+}
+
+priv fn enrol_dst_blake3_tag(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let digest = std.hash.blake3(bytes.view_of())
+    "blake3:${std.enc.hex_32(digest)}"
+}
+
+priv fn enrol_dst_build_fixture(seed: i64, mut rng: std.rand.Rng) -> EnrolDstFixture {
+    let base_id = rng.range_i64(1000i64, 99999i64)
+    let init_now = 50_000i64 + rng.range_i64(0i64, 50_000i64)
+
+    let vp_idx = rng.below(3u64)
+    let (viewport_w, viewport_h, viewport_wf, viewport_hf): (u64, u64, f32, f32) = if vp_idx == 0u64 {
+        (800u64, 600u64, 800.0, 600.0)
+    } else if vp_idx == 1u64 {
+        (960u64, 640u64, 960.0, 640.0)
+    } else {
+        (1024u64, 768u64, 1024.0, 768.0)
+    }
+    let scale_idx = rng.below(2u64)
+    let (scale, scale_f32): (f64, f32) = if scale_idx == 0u64 {
+        (1.0, 1.0)
+    } else {
+        (2.0, 2.0)
+    }
+
+    let themes = ["light", "dark", "high_contrast"]
+    let theme = themes[rng.below(themes.len())].clone()
+
+    let loc_idx = rng.below(3u64)
+    let locale_enum = if loc_idx == 0u64 {
+        lms.ui_model.Locale.En
+    } else if loc_idx == 1u64 {
+        lms.ui_model.Locale.Ru
+    } else {
+        lms.ui_model.Locale.Ar
+    }
+    let locale = lms.ui_model.locale_code(locale_enum)
+
+    let mot_idx = rng.below(3u64)
+    let motion_enum = if mot_idx == 0u64 {
+        lms.ui_model.MotionPref.Full
+    } else if mot_idx == 1u64 {
+        lms.ui_model.MotionPref.Reduced
+    } else {
+        lms.ui_model.MotionPref.Instant
+    }
+    let motion = lms.ui_model.motion_name(motion_enum)
+
+    let canonical = "moodle=$DST_W8_MOODLE_VERSION|profile=$DST_W8_PROFILE|seed=$seed|base=$base_id|now=$init_now|vp=${viewport_w}x${viewport_h}|sc=$scale|th=$theme|loc=$locale|mot=$motion"
+    let fixture_hash = enrol_dst_blake3_tag(canonical)
+
+    EnrolDstFixture {
+        base_id,
+        init_now,
+        viewport_w,
+        viewport_h,
+        viewport_wf,
+        viewport_hf,
+        scale,
+        scale_f32,
+        theme,
+        locale_enum,
+        locale,
+        motion_enum,
+        motion,
+        fixture_hash,
+    }
+}
+
+priv fn enrol_dst_mk_user(
+    mut users: lms.auth.UserStore,
+    username: str,
+    email: str,
+    now: i64,
+) -> i64 fails { lms.enrol.EnrolError } {
+    let u = users.create_user(
+        lms.auth.NewUser {
+            username: username.clone(),
+            email: email.clone(),
+            firstname: username.clone(),
+            lastname: "W8Dst",
+            password_hash: "hash_$username",
+            auth_plugin: "manual",
+        },
+        now,
+    ) catch {
+        _ => fail lms.enrol.EnrolError.UserNotActive,
+    }
+    u.id
+}
+
+priv fn enrol_dst_step_scene(mut s: EnrolDstState) {
+    let _ = s.scene.step_with(s.ui, mut s.shell, ui.OutlineText {}, lms.ui.enrol.draw)
+}
+
+priv fn enrol_dst_sync_and_step(mut s: EnrolDstState) {
+    s.ui.sync_from_store()
+    s.scene.invalidate()
+    enrol_dst_step_scene(mut s)
+}
+
+priv fn enrol_dst_current_focus_key(s: EnrolDstState) -> str {
+    let k = lms.ui.enrol.control_key_from_id(s.scene.focused())
+    if k.is_empty() {
+        s.ui.focus_key.clone()
+    } else {
+        k
+    }
+}
+
+priv fn enrol_dst_click_control(mut s: EnrolDstState, action_key: str) -> bool {
+    let id = lms.ui.enrol.control_id(action_key)
+    let .Some(rect) = s.scene.rect_of(id) else {
+        return false
+    }
+    let cx = rect.x + rect.w * 0.5
+    let cy = rect.y + rect.h * 0.5
+    s.scene.input_with(mut s.ui, .Move { x: cx, y: cy }, lms.ui.enrol.draw, lms.ui.enrol.on)
+    s.scene.input_with(mut s.ui, .Down { x: cx, y: cy }, lms.ui.enrol.draw, lms.ui.enrol.on)
+    s.scene.input_with(mut s.ui, .Up { x: cx, y: cy }, lms.ui.enrol.draw, lms.ui.enrol.on)
+    enrol_dst_step_scene(mut s)
+    true
+}
+
+priv fn enrol_dst_activate_control(mut s: EnrolDstState, action_key: str) {
+    s.scene.input_with(
+        mut s.ui,
+        .Activate { id: lms.ui.enrol.control_id(action_key) },
+        lms.ui.enrol.draw,
+        lms.ui.enrol.on,
+    )
+    enrol_dst_step_scene(mut s)
+}
+
+priv fn enrol_dst_press_key(mut s: EnrolDstState, key: ui.KeyIn, mods: ui.Mods) {
+    s.scene.input_with(mut s.ui, .Key { key, mods }, lms.ui.enrol.draw, lms.ui.enrol.on)
+    enrol_dst_step_scene(mut s)
+}
+
+priv fn enrol_dst_dispatch_on(mut s: EnrolDstState, move msg: lms.ui.enrol.EnrolUiMsg) {
+    let _ = lms.ui.enrol.on(mut s.ui, move msg, ui.Cmds.new<lms.ui.enrol.EnrolUiMsg>())
+    s.scene.invalidate()
+    enrol_dst_step_scene(mut s)
+}
+
+priv fn enrol_dst_record_fault(mut s: EnrolDstState, marker: str) {
+    if !s.faults_hit.contains(marker) {
+        s.faults_hit.push(marker.clone())
+        s.faults_hit.sort()
+    }
+}
+
+priv fn enrol_dst_advance(mut s: EnrolDstState, dt: i64) {
+    s.step += 1u64
+    s.vtime += dt
+    s.ui.now = s.vtime
+    s.delivery_order += 1u64
+}
+
+priv fn enrol_dst_step_input(key: str, msg: str, role: str) -> EnrolDstStepInput {
+    EnrolDstStepInput {
+        key: key.clone(),
+        msg: msg.clone(),
+        role: role.clone(),
+    }
+}
+
+priv fn enrol_dst_role_actor(role: lms.ui_model.Role) -> u64 {
+    match role {
+        .Admin => 0u64,
+        .Teacher => 1u64,
+        .Student => 2u64,
+        .Guest => 3u64,
+    }
+}
+
+priv fn enrol_dst_lifecycle_label(st: lms.enrol.EnrolUserLifecycleState) -> str {
+    match st {
+        .NotEnrolled => "NotEnrolled",
+        .PaymentPending => "PaymentPending",
+        .Active => "Active",
+        .Suspended => "Suspended",
+        .Expired => "Expired",
+    }
+}
+
+priv fn enrol_dst_known_users(o: EnrolDstOracle) -> Vec<i64> {
+    [o.student1_id, o.student2_id, o.student3_id]
+}
+
+priv fn enrol_dst_track_pair(mut oracle: EnrolDstOracle, enrol_id: i64, user_id: i64) {
+    let _ = oracle.expected_pairs.insert(lms.enrol.EnrolUserKey { enrol_id, user_id })
+}
+
+priv fn enrol_dst_untrack_pair(mut oracle: EnrolDstOracle, enrol_id: i64, user_id: i64) {
+    let _ = oracle.expected_pairs.remove(lms.enrol.EnrolUserKey { enrol_id, user_id })
+}
+
+priv fn enrol_dst_count_final_cleanups(store: lms.enrol.EnrolStore) -> u64 {
+    let log = store.get_audit_log()
+    let count: u64 = 0u64
+    for i in 0u64..log.len() {
+        if log[i].event_name == lms.enrol.EVENT_FINAL_COURSE_CLEANUP {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn enrol_dst_count_active_enrolments(s: EnrolDstState) -> u64 {
+    let courses = s.ui.courses.list_all_courses()
+    let active: u64 = 0u64
+    for i in 0u64..courses.len() {
+        let cid = courses[i].id
+        if cid != lms.enrol.SITEID {
+            let parts = s.ui.store.list_course_participants(s.ui.courses, s.ui.users, cid, s.vtime)
+            for j in 0u64..parts.len() {
+                if parts[j].is_active {
+                    active += 1u64
+                }
+            }
+        }
+    }
+    active
+}
+
+priv fn enrol_dst_compute_state_digest(s: EnrolDstState, active_enrols: u64) -> str {
+    let c_acc = ""
+    for ci in 0u64..s.oracle.tracked_course_ids.len() {
+        let cid = s.oracle.tracked_course_ids[ci]
+        let insts = s.ui.store.list_course_instances(cid)
+        let i_acc = ""
+        for ii in 0u64..insts.len() {
+            let inst = insts[ii]
+            let st_ch = match inst.status {
+                .Enabled => "E",
+                .Disabled => "D",
+            }
+            let cnt = s.ui.store.count_instance_enrolments(inst.id)
+            i_acc.push("${inst.id}:${lms.enrol.enrol_method_name(inst.method)}:$st_ch:$cnt;")
+        }
+        let pays = s.ui.store.list_course_payments(cid)
+        let p_acc = ""
+        for pi in 0u64..pays.len() {
+            let p = pays[pi]
+            p_acc.push("${p.id}:${p.status}:${p.amount_cents};")
+        }
+        c_acc.push("c$cid=[$i_acc|p=$p_acc],")
+    }
+    let buf = "base=${s.fixture.base_id}|vtime=${s.vtime}|step=${s.step}|deliv=${s.delivery_order}|st=${enrol_dst_lifecycle_label(s.ui.status)}|role=${lms.ui_model.role_name(s.ui.role)}|loc=${s.fixture.locale}|mot=${s.fixture.motion}|ic=${s.ui.store.instance_count()}|ec=${s.ui.store.enrolment_count()}|ae=$active_enrols|pc=${s.ui.store.payment_count()}|pp=${s.ui.store.paypal_tx_count()}|po=${s.ui.store.paygw_order_count()}|rl=${s.ui.store.role_link_count()}|gl=${s.ui.store.group_link_count()}|ff=${s.ui.store.flatfile_queue_len()}|lt=${s.ui.store.lti_tool_count()}|lu=${s.ui.store.lti_user_count()}|al=${s.ui.store.audit_log_len()}|ev=${s.ui.store.event_delivery_count()}|ch=${s.ui.store.cache_hit_count()}|cm=${s.ui.store.cache_miss_count()}|nf=${s.ui.store.notification_count()}|um=${s.ui.method_add_count}|ut=${s.ui.method_toggle_count}|uma=${s.ui.manual_enrol_count}|ups=${s.ui.participant_suspend_count}|upu=${s.ui.participant_unenrol_count}|usy=${s.ui.sync_run_count}|use=${s.ui.self_enrol_count}|upst=${s.ui.pay_start_count}|upcf=${s.ui.pay_confirm_count}|upca=${s.ui.pay_cancel_count}|usu=${s.ui.self_unenrol_count}|udup=${s.ui.payment_duplicate_count}|ucnf=${s.ui.payment_conflict_count}|uda=${s.ui.double_activate_blocked_count}|urd=${s.ui.role_denied_count}|ublk=${s.ui.blocked_count}|foc=${enrol_dst_current_focus_key(s)}|a11y=${s.scene.a11y_count()}|$c_acc"
+    enrol_dst_blake3_tag(buf)
+}
+
+priv fn enrol_dst_cache_matches(
+    cached: lms.enrol.EnrolEndOutcome,
+    uncached: lms.enrol.EnrolEndOutcome,
+) -> bool {
+    cached == uncached
+}
+
+priv fn enrol_dst_check_unique_pair_list(rows: [lms.enrol.UserEnrolment]) -> bool {
+    let seen: Set<lms.enrol.EnrolUserKey> = Set.new()
+    for i in 0u64..rows.len {
+        let ue = rows[i]
+        if !seen.insert(lms.enrol.EnrolUserKey { enrol_id: ue.enrol_id, user_id: ue.user_id }) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn enrol_dst_validate_db_query(
+    q_mark: Result<lms.enrol.BoundSqlQuery, lms.enrol.EnrolError>,
+    q_dollar: Result<lms.enrol.BoundSqlQuery, lms.enrol.EnrolError>,
+    q_sybase: Result<lms.enrol.BoundSqlQuery, lms.enrol.EnrolError>,
+    q_bad_id: Result<lms.enrol.BoundSqlQuery, lms.enrol.EnrolError>,
+    payload: str,
+) -> bool {
+    let ok = true
+    match q_mark {
+        .Ok(q) => {
+            if !q.sql.contains("= ?") || q.sql.contains("DROP TABLE") || q.params.len() != 1u64 || q.params[0] != payload {
+                ok = false
+            }
+        }
+        .Err(_) => { ok = false }
+    }
+    match q_dollar {
+        .Ok(q) => {
+            if !q.sql.contains("= $1") || q.sql.contains("DROP TABLE") || q.params.len() != 1u64 || q.params[0] != payload {
+                ok = false
+            }
+        }
+        .Err(_) => { ok = false }
+    }
+    if q_sybase != .Err(lms.enrol.EnrolError.LegacySettingRemoved) {
+        ok = false
+    }
+    if q_bad_id != .Err(lms.enrol.EnrolError.InvalidSqlIdentifier) {
+        ok = false
+    }
+    ok
+}
+
+priv fn enrol_dst_check_invariants(
+    mut s: EnrolDstState,
+    control_key: str,
+    flags: EnrolStepCheckFlags,
+) -> (EnrolDstInvariants, EnrolDstSnapshot, str, str, str) {
+    let activity_ok = flags.activity_ok
+    let db_query_ok = flags.db_query_ok
+    let cache_ok = flags.cache_ok
+    let multi_ok = flags.multi_ok
+    let payment_ok = flags.payment_ok
+    let role_ui_ok = flags.role_ui_ok
+    let unique_pair_ok = flags.unique_pair_ok
+
+    let known_users = enrol_dst_known_users(s.oracle)
+
+    // -------------------------------------------------------------------------
+    // 1. unique_enrol_user_pair + 2. multi_instance_rows_preserved +
+    // 3. activity_separated_from_existence + 5. enrol_end_cache_consistent
+    // -------------------------------------------------------------------------
+    let seen_pairs: Set<lms.enrol.EnrolUserKey> = Set.new()
+    let live_total: u64 = 0u64
+
+    for ci in 0u64..s.oracle.tracked_course_ids.len() {
+        let cid = s.oracle.tracked_course_ids[ci]
+        let course_opt = s.ui.courses.get_course(cid)
+        let course_active_ok = match course_opt {
+            .Some(c) => cid != lms.enrol.SITEID && !c.deletioninprogress,
+            .None => false,
+        }
+
+        // Verify participant listing has unique (enrol_id, user_id) pairs
+        let parts = s.ui.store.list_course_participants(s.ui.courses, s.ui.users, cid, s.vtime)
+        let seen_part_pairs: Set<lms.enrol.EnrolUserKey> = Set.new()
+        for pi in 0u64..parts.len() {
+            let pr = parts[pi]
+            if !seen_part_pairs.insert(lms.enrol.EnrolUserKey { enrol_id: pr.enrol_id, user_id: pr.user_id }) {
+                unique_pair_ok = false
+            }
+        }
+
+        for ui_idx in 0u64..known_users.len() {
+            let uid = known_users[ui_idx]
+            let rows = s.ui.store.list_user_enrolments_in_course(cid, uid)
+            let exp_exists = false
+            let exp_active = false
+            let user_ok = s.ui.users.is_active(uid)
+
+            for ri in 0u64..rows.len() {
+                let ue = rows[ri]
+                let key = lms.enrol.EnrolUserKey { enrol_id: ue.enrol_id, user_id: uid }
+                if !seen_pairs.insert(key) {
+                    unique_pair_ok = false
+                }
+                live_total += 1u64
+                if course_active_ok {
+                    exp_exists = true
+                    if user_ok {
+                        if s.ui.store.get_instance(ue.enrol_id) is .Some(inst) {
+                            let row_act = inst.status == lms.enrol.EnrolInstanceStatus.Enabled &&
+                                ue.status == lms.enrol.UserEnrolmentStatus.Active &&
+                                ue.timestart <= s.vtime &&
+                                (ue.timeend == 0i64 || s.vtime < ue.timeend)
+                            if row_act {
+                                exp_active = true
+                            }
+                        }
+                    }
+                }
+            }
+
+            // activity_separated_from_existence
+            let got_exists = s.ui.store.is_enrolled(s.ui.courses, s.ui.users, cid, uid, false, s.vtime)
+            let got_active = s.ui.store.is_enrolled(s.ui.courses, s.ui.users, cid, uid, true, s.vtime)
+            if got_exists != exp_exists || got_active != exp_active {
+                activity_ok = false
+            }
+
+            // enrol_end_cache_consistent
+            let cached_end = s.ui.store.enrol_get_enrolment_end(s.ui.courses, s.ui.users, cid, uid, s.vtime)
+            let uncached_end = s.ui.store.compute_enrolment_end_uncached(s.ui.courses, s.ui.users, cid, uid, s.vtime)
+            if !enrol_dst_cache_matches(cached_end, uncached_end) {
+                cache_ok = false
+            }
+            if s.oracle.expected_enrol_ends.lookup(lms.enrol.CourseUserKey { course_id: cid, user_id: uid }) is .Some(exp_end) {
+                if !enrol_dst_cache_matches(cached_end, exp_end) {
+                    cache_ok = false
+                }
+            }
+        }
+
+        // Check payment_idempotent_single_charge per course
+        let pays = s.ui.store.list_course_payments(cid)
+        let seen_idem: Set<lms.enrol.GatewayKey> = Set.new()
+        let seen_ext: Set<lms.enrol.GatewayKey> = Set.new()
+        for pi in 0u64..pays.len() {
+            let p = pays[pi]
+            let ik = lms.enrol.GatewayKey { gateway: p.gateway, key: p.idempotency_key.clone() }
+            if !seen_idem.insert(move ik) {
+                payment_ok = false
+            }
+            if p.status == lms.enrol.PaymentStatus.Completed && !p.external_tx_id.is_empty() {
+                let ek = lms.enrol.GatewayKey { gateway: p.gateway, key: p.external_tx_id.clone() }
+                if !seen_ext.insert(move ek) {
+                    payment_ok = false
+                }
+            }
+        }
+    }
+
+    // Check any injected duplicate-pair probes against the same live seen_pairs set.
+    for i in 0u64..s.oracle.extra_pair_probe.len() {
+        let kp = s.oracle.extra_pair_probe[i]
+        if !seen_pairs.insert(kp) {
+            unique_pair_ok = false
+        }
+    }
+
+    // Verify expected_pairs matches live_total exactly (multi_instance_rows_preserved)
+    let exp_pair_list = s.oracle.expected_pairs.items_view().to_vec()
+    if exp_pair_list.len() != s.ui.store.enrolment_count() || live_total != s.ui.store.enrolment_count() {
+        multi_ok = false
+    }
+    for i in 0u64..exp_pair_list.len() {
+        let kp = exp_pair_list[i]
+        if s.ui.store.get_user_enrolment(kp.enrol_id, kp.user_id).is_none() {
+            multi_ok = false
+        }
+    }
+
+    // Verify SITEID is never enrolled or returned by get_users_courses
+    for ui_idx in 0u64..known_users.len() {
+        let uid = known_users[ui_idx]
+        if s.ui.store.is_enrolled(s.ui.courses, s.ui.users, s.oracle.site_id, uid, false, s.vtime) ||
+            s.ui.store.is_enrolled(s.ui.courses, s.ui.users, s.oracle.site_id, uid, true, s.vtime) {
+            activity_ok = false
+        }
+        let ucourses = s.ui.store.get_users_courses(s.ui.courses, s.ui.users, uid, false, s.vtime)
+        let seen_cids: Set<i64> = Set.new()
+        for ci in 0u64..ucourses.len() {
+            let ucid = ucourses[ci].id
+            if ucid == s.oracle.site_id || !seen_cids.insert(ucid) {
+                activity_ok = false
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. payment_idempotent_single_charge: exact notification count and final cleanups
+    // -------------------------------------------------------------------------
+    if s.ui.store.notification_count() != s.oracle.expected_notifications {
+        payment_ok = false
+    }
+    if s.oracle.max_observed_payments > 0u64 && s.ui.store.payment_count() < s.oracle.max_observed_payments {
+        payment_ok = false
+    }
+    if enrol_dst_count_final_cleanups(s.ui.store) != s.oracle.expected_final_cleanups {
+        multi_ok = false
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. db_query_parameterized_no_sybase
+    // -------------------------------------------------------------------------
+    let payload = "O'Reilly'; DROP TABLE mdl_enrol; --"
+    let q_mark: Result<lms.enrol.BoundSqlQuery, lms.enrol.EnrolError> = try {
+        lms.enrol.db_get_query(s.oracle.db_query_table, ["course_idnumber", "user_id"], "course_idnumber", payload, .QuestionMark, false)?
+    }
+    let q_dollar: Result<lms.enrol.BoundSqlQuery, lms.enrol.EnrolError> = try {
+        lms.enrol.db_get_query(s.oracle.db_query_table, ["course_idnumber", "user_id"], "course_idnumber", payload, .DollarIndexed, false)?
+    }
+    let q_sybase: Result<lms.enrol.BoundSqlQuery, lms.enrol.EnrolError> = try {
+        lms.enrol.db_get_query(s.oracle.db_query_table, ["course_idnumber"], "course_idnumber", payload, .QuestionMark, true)?
+    }
+    let q_bad_id: Result<lms.enrol.BoundSqlQuery, lms.enrol.EnrolError> = try {
+        lms.enrol.db_get_query("ext;DROP", ["course_idnumber"], "course_idnumber", "CS101", .QuestionMark, false)?
+    }
+    if !enrol_dst_validate_db_query(q_mark, q_dollar, q_sybase, q_bad_id, payload) {
+        db_query_ok = false
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. role_and_ui_actions_enforced: live ui.Scene parity on all 11 wf_w8_* keys
+    // -------------------------------------------------------------------------
+    let perms = s.ui.perms()
+    let req = lms.ui.enrol.required_actions(s.ui.status, s.ui.role, perms)
+    let forb = lms.ui.enrol.forbidden_actions(s.ui.status, s.ui.role, perms)
+    if req.len() + forb.len() != lms.ui.enrol.all_action_keys().len() {
+        role_ui_ok = false
+    }
+    for i in 0u64..req.len() {
+        let k = req[i]
+        if !lms.ui.enrol.control_visible(s.scene, k) ||
+            !lms.ui.enrol.control_enabled(s.scene, k) ||
+            lms.ui.enrol.a11y_role_for(k).is_empty() ||
+            lms.ui.enrol.a11y_name_for(k).is_empty() {
+            role_ui_ok = false
+        }
+    }
+    for i in 0u64..forb.len() {
+        let k = forb[i]
+        if lms.ui.enrol.control_visible(s.scene, k) ||
+            lms.ui.enrol.control_enabled(s.scene, k) {
+            role_ui_ok = false
+        }
+    }
+    if s.scene.a11y_count() == 0u64 ||
+        lms.ui.enrol.control_key_path(control_key).is_empty() ||
+        lms.ui.enrol.a11y_role_for(control_key).is_empty() ||
+        lms.ui.enrol.a11y_name_for(control_key).is_empty() {
+        role_ui_ok = false
+    }
+
+    let inv = EnrolDstInvariants {
+        activity_separated_from_existence: activity_ok,
+        db_query_parameterized_no_sybase: db_query_ok,
+        enrol_end_cache_consistent: cache_ok,
+        multi_instance_rows_preserved: multi_ok,
+        payment_idempotent_single_charge: payment_ok,
+        role_and_ui_actions_enforced: role_ui_ok,
+        unique_enrol_user_pair: unique_pair_ok,
+    }
+
+    let active_enrols = enrol_dst_count_active_enrolments(s)
+    let snap = EnrolDstSnapshot {
+        active_enrolments: active_enrols,
+        enrol_instances: s.ui.store.instance_count(),
+        payments: s.ui.store.payment_count(),
+        status: enrol_dst_lifecycle_label(s.ui.status),
+        total_enrolments: s.ui.store.enrolment_count(),
+        state_digest: enrol_dst_compute_state_digest(s, active_enrols),
+    }
+
+    let first_div = ""
+    let exp_msg = ""
+    let obs_msg = "ok"
+    if !activity_ok {
+        first_div = "invariant:activity_separated_from_existence"
+        exp_msg = "is_enrolled(only_active) matches exact activity rules separately from row existence and SITEID"
+        obs_msg = "activity or SITEID filtering mismatch"
+    } else if !db_query_ok {
+        first_div = "invariant:db_query_parameterized_no_sybase"
+        exp_msg = "db_get_query parameterizes ? and $1, validates identifiers, and rejects dbsybasequoting"
+        obs_msg = "SQL parameterization, identifier validation, or dbsybasequoting rejection failed"
+    } else if !cache_ok {
+        first_div = "invariant:enrol_end_cache_consistent"
+        exp_msg = "enrol_get_enrolment_end cached value equals compute_enrolment_end_uncached"
+        obs_msg = "stale or inconsistent enrol_get_enrolment_end cache result"
+    } else if !multi_ok {
+        first_div = "invariant:multi_instance_rows_preserved"
+        exp_msg = "independent enrol_id rows are preserved on sibling actions and final_course_cleanup fires only on last row"
+        obs_msg = "missing sibling enrolment row or unexpected final_course_cleanup count"
+    } else if !payment_ok {
+        first_div = "invariant:payment_idempotent_single_charge"
+        exp_msg = "duplicate payment confirmations yield one payment, one enrolment, and exact notification count"
+        obs_msg = "duplicate charge, missing payment, or notification count mismatch"
+    } else if !role_ui_ok {
+        first_div = "invariant:role_and_ui_actions_enforced"
+        exp_msg = "all 11 wf_w8_* UI_ACTIONS gates match live ui.Scene with a11y metadata"
+        obs_msg = "UI_ACTIONS visibility/enabled mismatch or missing a11y metadata"
+    } else if !unique_pair_ok {
+        first_div = "invariant:unique_enrol_user_pair"
+        exp_msg = "at most one user_enrolments row exists per (enrol_id, user_id)"
+        obs_msg = "duplicate (enrol_id, user_id) pair detected"
+    }
+
+    (inv, snap, first_div, exp_msg, obs_msg)
+}
+
+priv fn enrol_dst_write_header(s: EnrolDstState) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("actor_budget", DST_W8_ACTOR_BUDGET)
+    w.field_str("blood_version", DST_W8_BLOOD_VERSION)
+    w.field_str("fixture_hash", s.fixture.fixture_hash)
+    w.field_str("fonts", DST_W8_FONTS)
+    w.field_str("format_version", DST_W8_FORMAT_VERSION)
+    w.field_str("locale", s.fixture.locale)
+    w.field_str("moodle_version", DST_W8_MOODLE_VERSION)
+    w.field_str("motion", s.fixture.motion)
+    w.field_str("profile", DST_W8_PROFILE)
+    w.field_str("record", "header")
+    w.field_str("revision", s.revision)
+    w.field_f64("scale", s.fixture.scale)
+    w.field_str("scenario", DST_W8_SCENARIO)
+    w.field_i64("seed", s.seed)
+    w.field_u64("step_budget", DST_W8_STEP_BUDGET)
+    w.field_str("theme", s.fixture.theme)
+    w.field_u64("viewport_h", s.fixture.viewport_h)
+    w.field_u64("viewport_w", s.fixture.viewport_w)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn enrol_dst_write_step(
+    s: EnrolDstState,
+    meta: EnrolDstStepMeta,
+    inp: EnrolDstStepInput,
+    inv: EnrolDstInvariants,
+    snap: EnrolDstSnapshot,
+) -> str {
+    let a11y_name = lms.ui.enrol.a11y_name_for(meta.control_key)
+    let a11y_role = lms.ui.enrol.a11y_role_for(meta.control_key)
+    let action_enabled = lms.ui.enrol.control_enabled(s.scene, meta.control_key)
+    let action_visible = lms.ui.enrol.control_visible(s.scene, meta.control_key)
+    let key_path = lms.ui.enrol.control_key_path(meta.control_key)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("a11y_name", a11y_name)
+    w.field_str("a11y_role", a11y_role)
+    w.field_str("action", meta.action)
+    w.field_bool("action_enabled", action_enabled)
+    w.field_bool("action_visible", action_visible)
+    w.field_u64("actor", meta.actor)
+    w.field_u64("delivery_order", s.delivery_order)
+    w.field_str("fault", meta.fault)
+    w.field_str("focus_after", meta.focus_after)
+    w.field_str("focus_before", meta.focus_before)
+    w.field_object("input") { mut iw =>
+        iw.field_str("key", inp.key)
+        iw.field_str("msg", inp.msg)
+        iw.field_str("role", inp.role)
+    }
+    w.field_str("input_kind", meta.input_kind)
+    w.field_object("invariants") { mut ivw =>
+        ivw.field_bool("activity_separated_from_existence", inv.activity_separated_from_existence)
+        ivw.field_bool("db_query_parameterized_no_sybase", inv.db_query_parameterized_no_sybase)
+        ivw.field_bool("enrol_end_cache_consistent", inv.enrol_end_cache_consistent)
+        ivw.field_bool("multi_instance_rows_preserved", inv.multi_instance_rows_preserved)
+        ivw.field_bool("payment_idempotent_single_charge", inv.payment_idempotent_single_charge)
+        ivw.field_bool("role_and_ui_actions_enforced", inv.role_and_ui_actions_enforced)
+        ivw.field_bool("unique_enrol_user_pair", inv.unique_enrol_user_pair)
+    }
+    w.field_str("key_path", key_path)
+    w.field_str("observed", meta.observed)
+    w.field_str("record", "step")
+    w.field_object("state") { mut sw =>
+        sw.field_u64("active_enrolments", snap.active_enrolments)
+        sw.field_u64("enrol_instances", snap.enrol_instances)
+        sw.field_u64("payments", snap.payments)
+        sw.field_str("status", snap.status)
+        sw.field_u64("total_enrolments", snap.total_enrolments)
+    }
+    w.field_u64("step", s.step)
+    w.field_i64("vtime", s.vtime)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn enrol_dst_write_summary(
+    s: EnrolDstState,
+    state_digest: str,
+    verdict: EnrolDstVerdict,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("expected", verdict.expected)
+    w.field_array("faults_hit") { mut fw =>
+        for i in 0u64..s.faults_hit.len() {
+            fw.str(s.faults_hit[i])
+        }
+    }
+    w.field_str("first_divergence", verdict.first_divergence)
+    w.field_str("observed", verdict.observed)
+    w.field_str("record", "summary")
+    w.field_str("replay_cmd", "DST_MODE=w8 DST_SEED=${s.seed} ./scripts/dst")
+    w.field_i64("seed", s.seed)
+    w.field_str("state_digest", state_digest)
+    w.field_str("status", verdict.status)
+    w.field_u64("steps", s.step)
+    w.field_i64("vtime", s.vtime)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn enrol_dst_finish_step(
+    mut s: EnrolDstState,
+    actor: u64,
+    action: str,
+    control_key: str,
+    input_kind: str,
+    inp: EnrolDstStepInput,
+    fault: str,
+    focus_before: str,
+    observed: str,
+    flags: EnrolStepCheckFlags,
+) -> (bool, EnrolDstSnapshot, str, str, str) {
+    if fault != "none" {
+        enrol_dst_record_fault(mut s, fault)
+    }
+    let focus_after = enrol_dst_current_focus_key(s)
+    let (inv, snap, div, exp_m, obs_m) = enrol_dst_check_invariants(mut s, control_key, flags)
+    let meta = EnrolDstStepMeta {
+        actor,
+        action: action.clone(),
+        control_key: control_key.clone(),
+        input_kind: input_kind.clone(),
+        fault: fault.clone(),
+        focus_before: focus_before.clone(),
+        focus_after,
+        observed: observed.clone(),
+    }
+    s.trace.push(enrol_dst_write_step(s, meta, inp, inv, snap))
+    if !inv.all_ok() {
+        return (false, snap, div, exp_m, obs_m)
+    }
+    (true, snap, "", "", "ok")
+}
+
+priv fn enrol_dst_fail_trace(
+    mut s: EnrolDstState,
+    snap: EnrolDstSnapshot,
+    div: str,
+    exp_m: str,
+    obs_m: str,
+) -> str {
+    let v = EnrolDstVerdict {
+        status: "FAIL",
+        first_divergence: div.clone(),
+        expected: exp_m.clone(),
+        observed: obs_m.clone(),
+    }
+    s.trace.push(enrol_dst_write_summary(s, snap.state_digest, v))
+    s.trace.clone()
+}
+
+priv fn enrol_dst_has_all_mandatory_faults(hits: [str]) -> (bool, str) {
+    let required = [
+        "db_query_injection_neutralized",
+        "duplicate_payment_confirm_idempotent",
+        "lost_response_retry_idempotent",
+        "multi_instance_independent_rows",
+        "self_capacity_race_enforced",
+        "site_or_window_blocked",
+        "unauthorized_or_payment_conflict_denied",
+    ]
+    for i in 0u64..required.len() {
+        let req = required[i]
+        let present = false
+        for j in 0u64..hits.len() {
+            if hits[j] == req {
+                present = true
+            }
+        }
+        if !present {
+            return (false, req.clone())
+        }
+    }
+    (true, "")
+}
+
+priv fn enrol_dst_init_state(seed: i64, revision: str) -> (EnrolDstState, std.rand.Rng) fails { lms.enrol.EnrolError } {
+    let rng = std.rand.seeded(seed.to_u64())
+    let fixture = enrol_dst_build_fixture(seed, mut rng)
+    let vtime = fixture.init_now
+
+    let users = lms.auth.UserStore.new(1i64)
+    let admin_id = enrol_dst_mk_user(mut users, "admin_${fixture.base_id}", "admin@example.org", vtime)?
+    let owner_id = enrol_dst_mk_user(mut users, "owner_${fixture.base_id}", "owner@example.org", vtime)?
+    let other_teacher_id = enrol_dst_mk_user(mut users, "other_t_${fixture.base_id}", "other@example.org", vtime)?
+    let student1_id = enrol_dst_mk_user(mut users, "stud1_${fixture.base_id}", "s1@example.org", vtime)?
+    let student2_id = enrol_dst_mk_user(mut users, "stud2_${fixture.base_id}", "s2@example.org", vtime)?
+    let student3_id = enrol_dst_mk_user(mut users, "stud3_${fixture.base_id}", "s3@example.org", vtime)?
+
+    let rbac = lms.auth.RbacStore.new()
+    let cat_ctx_id = 10i64
+    let student_role_id = 5i64
+    let teacher_role_id = 3i64
+    let _ = rbac.add_context(cat_ctx_id, .Category, 1i64, .Some(lms.auth.SYSTEM_CONTEXT_ID)) catch {
+        _ => fail lms.enrol.EnrolError.RbacFailed,
+    }
+    let _ = rbac.create_role(student_role_id, "student", "Student") catch {
+        _ => fail lms.enrol.EnrolError.RbacFailed,
+    }
+    let _ = rbac.create_role(teacher_role_id, "editingteacher", "Teacher") catch {
+        _ => fail lms.enrol.EnrolError.RbacFailed,
+    }
+    rbac.register_capability("enrol/category:synchronised") catch {
+        _ => fail lms.enrol.EnrolError.RbacFailed,
+    }
+    rbac.set_role_permission(teacher_role_id, "enrol/category:synchronised", lms.auth.Permission.Allow) catch {
+        _ => fail lms.enrol.EnrolError.RbacFailed,
+    }
+
+    // Reserve id = 1i64 for SITEID; ordinary courses get id >= 2i64.
+    let courses = lms.courses.CourseStore.new(1i64)
+    let cat = courses.create_category(lms.courses.NewCategory.basic("W8 Main", 0i64), .Admin, vtime) catch {
+        _ => fail lms.enrol.EnrolError.CourseOpFailed,
+    }
+    let site_course = courses.create_course(
+        lms.courses.NewCourse.basic(cat.id, admin_id, "Site Home", "site"),
+        .Admin,
+        vtime,
+    ) catch {
+        _ => fail lms.enrol.EnrolError.CourseOpFailed,
+    }
+    let store = lms.enrol.EnrolStore.new(1i64, admin_id)
+    store.subscribe_event(lms.enrol.EVENT_USER_ENROLMENT_CREATED, "dst_enrol_created")
+    store.subscribe_event(lms.enrol.EVENT_USER_ENROLMENT_UPDATED, "dst_enrol_updated")
+    store.subscribe_event(lms.enrol.EVENT_USER_ENROLMENT_DELETED, "dst_enrol_deleted")
+    store.subscribe_event(lms.enrol.EVENT_ENROL_INSTANCE_UPDATED, "dst_enrol_instance")
+    store.subscribe_event(lms.enrol.EVENT_PAYMENT_COMPLETED, "dst_payment_done")
+    store.subscribe_event(lms.enrol.EVENT_PAYMENT_REFUNDED, "dst_payment_refund")
+    store.subscribe_event(lms.enrol.EVENT_WELCOME_SENT, "dst_welcome")
+    store.subscribe_event(lms.enrol.EVENT_FINAL_COURSE_CLEANUP, "dst_final_cleanup")
+
+    let ui_state = lms.ui.enrol.EnrolUiState.with_stores(
+        .Admin,
+        admin_id,
+        move store,
+        move courses,
+        move users,
+        move rbac,
+        vtime,
+    )
+    ui_state.locale = fixture.locale_enum
+    ui_state.motion = fixture.motion_enum
+
+    let scene = ui.Scene.open<lms.ui.enrol.EnrolUiMsg>(256u64, fixture.viewport_wf, fixture.viewport_hf)
+    scene.set_pixel_scale(fixture.scale_f32)
+    lms.ui.enrol.sync_motion_pref(mut scene, ui_state.motion)
+    let shell = ui.FakeShell {}
+
+    let oracle = EnrolDstOracle {
+        admin_id,
+        owner_id,
+        other_teacher_id,
+        student1_id,
+        student2_id,
+        student3_id,
+        cat_id: cat.id,
+        cat_ctx_id,
+        student_role_id,
+        teacher_role_id,
+        site_id: site_course.id,
+        tracked_course_ids: [],
+        expected_pairs: Set.new(),
+        expected_enrol_ends: Map.new(),
+        db_query_table: "ext_enrolments",
+        extra_pair_probe: [],
+        expected_notifications: 0u64,
+        expected_final_cleanups: 0u64,
+        max_observed_payments: 0u64,
+    }
+
+    let s = EnrolDstState {
+        seed,
+        revision: revision.clone(),
+        fixture,
+        ui: move ui_state,
+        scene: move scene,
+        shell: move shell,
+        oracle,
+        vtime,
+        step: 0u64,
+        delivery_order: 0u64,
+        faults_hit: [],
+        trace: "",
+    }
+    enrol_dst_step_scene(mut s)
+    (move s, move rng)
+}
+
+priv fn enrol_dst_mk_course(
+    mut s: EnrolDstState,
+    fullname: str,
+    shortname: str,
+    ctx_id: i64,
+) -> i64 fails { lms.enrol.EnrolError } {
+    let crs = s.ui.courses.create_course(
+        lms.courses.NewCourse.basic(s.oracle.cat_id, s.oracle.owner_id, fullname, shortname),
+        .Admin,
+        s.vtime,
+    ) catch {
+        _ => fail lms.enrol.EnrolError.CourseOpFailed,
+    }
+    let _ = s.ui.rbac.add_context(ctx_id, .Course, crs.id, .Some(s.oracle.cat_ctx_id)) catch {
+        _ => fail lms.enrol.EnrolError.RbacFailed,
+    }
+    s.ui.store.register_course_context(crs.id, ctx_id)?
+    s.oracle.tracked_course_ids.push(crs.id)
+    crs.id
+}
+
+priv fn enrol_dst_basic_instance(
+    method: lms.enrol.EnrolMethod,
+    course_id: i64,
+    role_id: i64,
+) -> lms.enrol.NewEnrolInstance {
+    lms.enrol.NewEnrolInstance.basic(method, course_id, role_id)
+}
+
+priv fn simulate_enrol_inner(seed: i64, revision: str) -> str {
+    let (s, rng) = enrol_dst_init_state(seed, revision) catch {
+        e => return "FAIL init_state seed=$seed error=$e\n",
+    }
+    s.trace.push(enrol_dst_write_header(s))
+
+    let last_snap = EnrolDstSnapshot {
+        active_enrolments: 0u64,
+        enrol_instances: 0u64,
+        payments: 0u64,
+        status: "NotEnrolled",
+        total_enrolments: 0u64,
+        state_digest: "",
+    }
+    let no_mods = ui.Mods {}
+    let shift_mods = ui.Mods { shift: true }
+
+    // -------------------------------------------------------------------------
+    // Step 1: Empty Guest UI (.Reduced/.Instant redraw stability), direction/labels,
+    //         SITEID=1 forbidden checks (site_or_window_blocked)
+    // -------------------------------------------------------------------------
+    enrol_dst_advance(mut s, 2i64)
+    let fb1 = enrol_dst_current_focus_key(s)
+    let fl1 = enrol_checks_all_true()
+
+    let guest_ui = lms.ui.enrol.EnrolUiState.new(.Guest, 0i64, s.vtime)
+    let guest_scene = ui.Scene.open<lms.ui.enrol.EnrolUiMsg>(128u64, s.fixture.viewport_wf, s.fixture.viewport_hf)
+    lms.ui.enrol.sync_motion_pref(mut guest_scene, .Reduced)
+    let guest_shell = ui.FakeShell {}
+    let _ = guest_scene.step_with(guest_ui, mut guest_shell, ui.OutlineText {}, lms.ui.enrol.draw)
+    let g_a11y_1 = guest_scene.a11y_count()
+    lms.ui.enrol.sync_motion_pref(mut guest_scene, .Instant)
+    let _ = guest_scene.step_with(guest_ui, mut guest_shell, ui.OutlineText {}, lms.ui.enrol.draw)
+    if guest_scene.a11y_count() != g_a11y_1 {
+        fl1.role_ui_ok = false
+    }
+    let _ = lms.ui.enrol.to_ui_direction(lms.ui_model.locale_direction(s.fixture.locale_enum))
+    let _ = lms.ui.enrol.localized_label(s.fixture.locale_enum, lms.ui.enrol.KEY_SELF_ENROL)
+    let _ = lms.ui.enrol.control_key_from_id(lms.ui.enrol.control_id(lms.ui.enrol.KEY_ROOT))
+
+    // SITEID=1 must be rejected everywhere
+    let site_ctx_r: Result<(), lms.enrol.EnrolError> = try {
+        s.ui.store.register_course_context(s.oracle.site_id, 999i64)?
+    }
+    let site_inst_r: Result<lms.enrol.EnrolInstance, lms.enrol.EnrolError> = try {
+        s.ui.store.add_instance(
+            s.ui.courses,
+            enrol_dst_basic_instance(.Manual, s.oracle.site_id, s.oracle.student_role_id),
+            s.oracle.admin_id,
+            .Admin,
+            s.vtime,
+        )?
+    }
+    let site_ff_r: Result<lms.enrol.FlatfileQueueEntry, lms.enrol.EnrolError> = try {
+        s.ui.store.queue_flatfile_line(
+            "add",
+            lms.enrol.FlatfileLineInput {
+                role_id: s.oracle.student_role_id,
+                user_id: s.oracle.student1_id,
+                course_id: s.oracle.site_id,
+                timestart: s.vtime,
+                timeend: 0i64,
+            },
+        )?
+    }
+    if site_ctx_r != .Err(.SiteCourseForbidden) ||
+        site_inst_r != .Err(.SiteCourseForbidden) ||
+        site_ff_r != .Err(.SiteCourseForbidden) ||
+        s.oracle.site_id != lms.enrol.SITEID {
+        fl1.activity_ok = false
+    }
+    s.ui.select_course(.Some(s.oracle.site_id))
+    enrol_dst_sync_and_step(mut s)
+    if lms.ui.enrol.control_visible(s.scene, lms.ui.enrol.KEY_METHOD_ADD) ||
+        lms.ui.enrol.control_enabled(s.scene, lms.ui.enrol.KEY_SELF_ENROL) {
+        fl1.role_ui_ok = false
+    }
+
+    let inp1 = enrol_dst_step_input(lms.ui.enrol.KEY_ROOT, "EmptyAndSiteIdBlocked", lms.ui_model.role_name(s.ui.role))
+    let (ok1, snap1, div1, exp1, obs1) = enrol_dst_finish_step(
+        mut s, enrol_dst_role_actor(s.ui.role), "empty_guest_and_siteid_blocked", lms.ui.enrol.KEY_ROOT, "scene",
+        inp1, "site_or_window_blocked", fb1, "siteid_1_forbidden_ui_locked", fl1,
+    )
+    last_snap = snap1
+    if !ok1 {
+        return enrol_dst_fail_trace(mut s, last_snap, div1, exp1, obs1)
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 2: Create main course (id>=2), payment account & PayPal gateway,
+    //         add manual via UI, reject duplicate manual & unauthorized non-owner
+    // -------------------------------------------------------------------------
+    enrol_dst_advance(mut s, 5i64)
+    let fb2 = enrol_dst_current_focus_key(s)
+    let fl2 = enrol_checks_all_true()
+
+    let c1_id = enrol_dst_mk_course(mut s, "Enrol Core ${s.fixture.base_id}", "EC-${s.fixture.base_id}", 20i64) catch {
+        e => return enrol_dst_fail_trace(mut s, last_snap, "setup:c1", "ok", "$e"),
+    }
+    let c2_id = enrol_dst_mk_course(mut s, "Meta Linked ${s.fixture.base_id}", "ML-${s.fixture.base_id}", 21i64) catch {
+        e => return enrol_dst_fail_trace(mut s, last_snap, "setup:c2", "ok", "$e"),
+    }
+    let c3_id = enrol_dst_mk_course(mut s, "Cleanup Lab ${s.fixture.base_id}", "CL-${s.fixture.base_id}", 22i64) catch {
+        e => return enrol_dst_fail_trace(mut s, last_snap, "setup:c3", "ok", "$e"),
+    }
+    let c4_id = enrol_dst_mk_course(mut s, "Delete Probe ${s.fixture.base_id}", "DP-${s.fixture.base_id}", 23i64) catch {
+        e => return enrol_dst_fail_trace(mut s, last_snap, "setup:c4", "ok", "$e"),
+    }
+    if c1_id < 2i64 || s.ui.store.get_course_context(c1_id) != .Some(20i64) {
+        fl2.activity_ok = false
+    }
+
+    let pay_acc = s.ui.store.create_payment_account(
+        "Main Pay",
+        "PAY-${s.fixture.base_id}",
+        lms.auth.SYSTEM_CONTEXT_ID,
+        .Disabled,
+        .Admin,
+        s.vtime,
+    ) catch {
+        e => return enrol_dst_fail_trace(mut s, last_snap, "setup:pay_acc", "ok", "$e"),
+    }
+    let acc_en_r: Result<lms.enrol.PaymentAccount, lms.enrol.EnrolError> = try {
+        s.ui.store.set_payment_account_state(pay_acc.id, .Enabled, .Admin, s.vtime)?
+    }
+    let gw_r: Result<lms.enrol.PaymentGatewayConfig, lms.enrol.EnrolError> = try {
+        s.ui.store.configure_payment_gateway(pay_acc.id, .Paypal, true, "{\"mode\":\"sim\"}", .Admin, s.vtime)?
+    }
+    if !acc_en_r.is_ok() || !gw_r.is_ok() || s.ui.store.get_available_gateways(pay_acc.id).len() != 1u64 {
+        fl2.payment_ok = false
+    }
+
+    s.ui.set_actor(.Admin, s.oracle.admin_id)
+    s.ui.select_course(.Some(c1_id))
+    s.ui.pending_method = .Manual
+    s.ui.pending_role_id = s.oracle.student_role_id
+    s.ui.pending_enrol_name = "Manual Main"
+    enrol_dst_sync_and_step(mut s)
+    if !enrol_dst_click_control(mut s, lms.ui.enrol.KEY_METHOD_ADD) {
+        fl2.role_ui_ok = false
+    }
+
+    let manual_id: i64 = match s.ui.store.list_course_instances(c1_id).get_view(0u64) {
+        .Some(inst) => inst.id,
+        .None => 0i64,
+    }
+    if manual_id <= 0i64 {
+        fl2.multi_ok = false
+    }
+
+    // Duplicate manual instance must fail
+    let dup_manual_r: Result<lms.enrol.EnrolInstance, lms.enrol.EnrolError> = try {
+        s.ui.store.add_instance(
+            s.ui.courses,
+            enrol_dst_basic_instance(.Manual, c1_id, s.oracle.student_role_id),
+            s.oracle.admin_id,
+            .Admin,
+            s.vtime,
+        )?
+    }
+    if dup_manual_r != .Err(.DuplicateMethodNotAllowed) {
+        fl2.multi_ok = false
+    }
+
+    // Non-owner teacher must be denied
+    let deny_t_r: Result<lms.enrol.EnrolInstance, lms.enrol.EnrolError> = try {
+        s.ui.store.add_instance(
+            s.ui.courses,
+            enrol_dst_basic_instance(.r#Self, c1_id, s.oracle.student_role_id),
+            s.oracle.other_teacher_id,
+            .Teacher,
+            s.vtime,
+        )?
+    }
+    if deny_t_r != .Err(.AccessDenied) {
+        fl2.role_ui_ok = false
+    }
+
+    let inp2 = enrol_dst_step_input(lms.ui.enrol.KEY_METHOD_ADD, "AddManualDupAndAclDenied", lms.ui_model.role_name(s.ui.role))
+    let (ok2, snap2, div2, exp2, obs2) = enrol_dst_finish_step(
+        mut s, enrol_dst_role_actor(s.ui.role), "manual_add_dup_and_acl_denied", lms.ui.enrol.KEY_METHOD_ADD, "pointer",
+        inp2, "unauthorized_or_payment_conflict_denied", fb2, "manual_added_dup_and_nonowner_denied", fl2,
+    )
+    last_snap = snap2
+    if !ok2 {
+        return enrol_dst_fail_trace(mut s, last_snap, div2, exp2, obs2)
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 3: Self instances (closed window -> open, capacity=1, cohort & group key, welcome),
+    //         Guest password check, self_capacity_race_enforced
+    // -------------------------------------------------------------------------
+    enrol_dst_advance(mut s, 5i64)
+    let fb3 = enrol_dst_current_focus_key(s)
+    let fl3 = enrol_checks_all_true()
+
+    let grp1 = s.ui.courses.create_group(
+        lms.courses.NewGroup {
+            course_id: c1_id,
+            name: "GroupA",
+            idnumber: "GA-${s.fixture.base_id}",
+            description: "",
+            visibility: .All,
+            participation: true,
+        },
+        s.oracle.admin_id,
+        .Admin,
+        s.vtime,
+    ) catch {
+        e => return enrol_dst_fail_trace(mut s, last_snap, "setup:grp1", "ok", "$e"),
+    }
+    let coh1 = s.ui.courses.create_cohort(
+        lms.courses.NewCohort {
+            context_level: .Category,
+            context_id: s.oracle.cat_id,
+            name: "CohW8",
+            idnumber: "COH-${s.fixture.base_id}",
+            description: "",
+            visible: true,
+        },
+        .Admin,
+        s.vtime,
+    ) catch {
+        e => return enrol_dst_fail_trace(mut s, last_snap, "setup:coh1", "ok", "$e"),
+    }
+    let cm1_r: Result<lms.courses.CohortMember, lms.courses.CourseError> = try {
+        s.ui.courses.add_cohort_member(coh1.id, s.oracle.student1_id, .Admin, s.vtime)?
+    }
+    let cm2_r: Result<lms.courses.CohortMember, lms.courses.CourseError> = try {
+        s.ui.courses.add_cohort_member(coh1.id, s.oracle.student2_id, .Admin, s.vtime)?
+    }
+    if !cm1_r.is_ok() || !cm2_r.is_ok() {
+        fl3.activity_ok = false
+    }
+
+    let self1 = s.ui.store.add_instance(
+        s.ui.courses,
+        lms.enrol.NewEnrolInstance {
+            method: .r#Self,
+            status: .Enabled,
+            course_id: c1_id,
+            name: "Self Cap 1",
+            role_id: s.oracle.student_role_id,
+            enrolstartdate: s.vtime + 100i64,
+            enrolenddate: s.vtime + 500i64,
+            enrolperiod: 300i64,
+            newenrols: true,
+            allow_self_unenrol: true,
+            max_enrolled: 1i64,
+            cohort_id: coh1.id,
+            linked_course_id: 0i64,
+            send_welcome: true,
+            password: "",
+            group_keys: [lms.enrol.GroupKeyEntry { key: "grpkey1", group_id: grp1.id }],
+            payment_account_id: 0i64,
+            cost_cents: 0i64,
+            currency: "USD",
+            unenrol_action: .UnenrolRemove,
+            external_course_idnumber: "",
+        },
+        s.oracle.owner_id,
+        .Teacher,
+        s.vtime,
+    ) catch {
+        e => return enrol_dst_fail_trace(mut s, last_snap, "setup:self1", "ok", "$e"),
+    }
+
+    // Before enrolstartdate -> EnrolmentWindowClosed
+    let win_r: Result<lms.enrol.UserEnrolment, lms.enrol.EnrolError> = try {
+        s.ui.store.self_enrol_user(mut s.ui.courses, s.ui.users, mut s.ui.rbac, self1.id, s.oracle.student1_id, "grpkey1", s.vtime)?
+    }
+    if win_r != .Err(.EnrolmentWindowClosed) {
+        fl3.activity_ok = false
+    }
+
+    // Open window via update_instance_window
+    let upd_win_r: Result<lms.enrol.EnrolInstance, lms.enrol.EnrolError> = try {
+        s.ui.store.update_instance_window(
+            s.ui.courses,
+            self1.id,
+            lms.enrol.EnrolWindowPatch {
+                enrolstartdate: s.vtime - 10i64,
+                enrolenddate: s.vtime + 500i64,
+                enrolperiod: 300i64,
+                newenrols: true,
+                max_enrolled: 1i64,
+            },
+            s.oracle.owner_id,
+            .Teacher,
+            s.vtime,
+        )?
+    }
+    if !upd_win_r.is_ok() {
+        fl3.activity_ok = false
+    }
+
+    // Non-cohort student3 must be blocked
+    let coh_r: Result<lms.enrol.UserEnrolment, lms.enrol.EnrolError> = try {
+        s.ui.store.self_enrol_user(mut s.ui.courses, s.ui.users, mut s.ui.rbac, self1.id, s.oracle.student3_id, "grpkey1", s.vtime)?
+    }
+    if coh_r != .Err(.CohortRestricted) {
+        fl3.activity_ok = false
+    }
+
+    // Student1 enrols via UI KEY_SELF_ENROL with group key
+    s.ui.set_actor(.Student, s.oracle.student1_id)
+    s.ui.pending_self_enrol_id = .Some(self1.id)
+    s.ui.pending_self_enrol_key = "grpkey1"
+    enrol_dst_sync_and_step(mut s)
+    if !enrol_dst_click_control(mut s, lms.ui.enrol.KEY_SELF_ENROL) {
+        fl3.role_ui_ok = false
+    } else {
+        enrol_dst_track_pair(mut s.oracle, self1.id, s.oracle.student1_id)
+        s.oracle.expected_notifications += 1u64
+    }
+    if !s.ui.store.has_welcome_sent(self1.id, s.oracle.student1_id) {
+        fl3.payment_ok = false
+    }
+
+    // Duplicate self enrol by student1 -> DuplicateEnrolmentPair
+    let dup_self_r: Result<lms.enrol.UserEnrolment, lms.enrol.EnrolError> = try {
+        s.ui.store.self_enrol_user(mut s.ui.courses, s.ui.users, mut s.ui.rbac, self1.id, s.oracle.student1_id, "grpkey1", s.vtime)?
+    }
+    if dup_self_r != .Err(.DuplicateEnrolmentPair) {
+        fl3.unique_pair_ok = false
+    }
+
+    // Student2 races on capacity=1 -> MaxEnrolledReached
+    let cap_r: Result<lms.enrol.UserEnrolment, lms.enrol.EnrolError> = try {
+        s.ui.store.self_enrol_user(mut s.ui.courses, s.ui.users, mut s.ui.rbac, self1.id, s.oracle.student2_id, "grpkey1", s.vtime)?
+    }
+    if cap_r != .Err(.MaxEnrolledReached) {
+        fl3.multi_ok = false
+    }
+
+    // Guest password validation (no user_enrolments row inserted)
+    let guest_inst = s.ui.store.add_instance(
+        s.ui.courses,
+        lms.enrol.NewEnrolInstance {
+            method: .Guest,
+            status: .Enabled,
+            course_id: c1_id,
+            name: "Guest Read",
+            role_id: s.oracle.student_role_id,
+            enrolstartdate: 0i64,
+            enrolenddate: 0i64,
+            enrolperiod: 0i64,
+            newenrols: true,
+            allow_self_unenrol: false,
+            max_enrolled: 0i64,
+            cohort_id: 0i64,
+            linked_course_id: 0i64,
+            send_welcome: false,
+            password: "secret",
+            group_keys: [],
+            payment_account_id: 0i64,
+            cost_cents: 0i64,
+            currency: "USD",
+            unenrol_action: .UnenrolRemove,
+            external_course_idnumber: "",
+        },
+        s.oracle.admin_id,
+        .Admin,
+        s.vtime,
+    ) catch {
+        e => return enrol_dst_fail_trace(mut s, last_snap, "setup:guest", "ok", "$e"),
+    }
+    let g_bad: Result<bool, lms.enrol.EnrolError> = try {
+        s.ui.store.guest_validate_access(s.ui.courses, guest_inst.id, "wrong")?
+    }
+    let g_ok: Result<bool, lms.enrol.EnrolError> = try {
+        s.ui.store.guest_validate_access(s.ui.courses, guest_inst.id, "secret")?
+    }
+    if g_bad != .Err(.InvalidPassword) || g_ok != .Ok(true) {
+        fl3.role_ui_ok = false
+    }
+
+    let inp3 = enrol_dst_step_input(lms.ui.enrol.KEY_SELF_ENROL, "SelfWindowCapacityAndGuest", lms.ui_model.role_name(s.ui.role))
+    let (ok3, snap3, div3, exp3, obs3) = enrol_dst_finish_step(
+        mut s, enrol_dst_role_actor(s.ui.role), "self_window_capacity_and_guest", lms.ui.enrol.KEY_SELF_ENROL, "pointer",
+        inp3, "self_capacity_race_enforced", fb3, "cap_1_enforced_welcome_once_guest_ok", fl3,
+    )
+    last_snap = snap3
+    if !ok3 {
+        return enrol_dst_fail_trace(mut s, last_snap, div3, exp3, obs3)
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 4: Multi-instance independent rows (manual + self1 on c1),
+    //         toggle instance status, suspend one row -> sibling preserved
+    // -------------------------------------------------------------------------
+    enrol_dst_advance(mut s, 5i64)
+    let fb4 = enrol_dst_current_focus_key(s)
+    let fl4 = enrol_checks_all_true()
+
+    s.ui.set_actor(.Teacher, s.oracle.owner_id)
+    s.ui.pending_manual_enrol_id = .Some(manual_id)
+    s.ui.pending_target_user_id = s.oracle.student1_id
+    enrol_dst_sync_and_step(mut s)
+    if !enrol_dst_click_control(mut s, lms.ui.enrol.KEY_MANUAL_ENROL) {
+        fl4.role_ui_ok = false
+    } else {
+        enrol_dst_track_pair(mut s.oracle, manual_id, s.oracle.student1_id)
+    }
+
+    // Student1 now has 2 independent rows on c1 (manual + self1)
+    if s.ui.store.list_user_enrolments_in_course(c1_id, s.oracle.student1_id).len() != 2u64 {
+        fl4.multi_ok = false
+    }
+    // get_users_courses must deduplicate c1 and exclude SITEID
+    let uc = s.ui.store.get_users_courses(s.ui.courses, s.ui.users, s.oracle.student1_id, true, s.vtime)
+    if uc.len() != 1u64 || uc[0].id != c1_id {
+        fl4.activity_ok = false
+    }
+
+    // Toggle self1 disabled and back enabled via UI KEY_METHOD_TOGGLE
+    s.ui.pending_toggle_enrol_id = .Some(self1.id)
+    enrol_dst_sync_and_step(mut s)
+    if !enrol_dst_click_control(mut s, lms.ui.enrol.KEY_METHOD_TOGGLE) {
+        fl4.role_ui_ok = false
+    }
+    if !enrol_dst_click_control(mut s, lms.ui.enrol.KEY_METHOD_TOGGLE) {
+        fl4.role_ui_ok = false
+    }
+
+    // Suspend manual row via UI KEY_PARTICIPANT_SUSPEND; self1 row must stay Active
+    s.ui.select_participant(.Some(manual_id), .Some(s.oracle.student1_id))
+    enrol_dst_sync_and_step(mut s)
+    if !enrol_dst_click_control(mut s, lms.ui.enrol.KEY_PARTICIPANT_SUSPEND) {
+        fl4.role_ui_ok = false
+    }
+    let m_row = s.ui.store.get_user_enrolment(manual_id, s.oracle.student1_id)
+    let s_row = s.ui.store.get_user_enrolment(self1.id, s.oracle.student1_id)
+    if m_row is .Some(mr) {
+        if mr.status != .Suspended { fl4.multi_ok = false }
+    } else { fl4.multi_ok = false }
+    if s_row is .Some(sr) {
+        if sr.status != .Active { fl4.multi_ok = false }
+    } else { fl4.multi_ok = false }
+    // Student1 is still actively enrolled on c1 via self1!
+    if !s.ui.store.is_enrolled(s.ui.courses, s.ui.users, c1_id, s.oracle.student1_id, true, s.vtime) {
+        fl4.activity_ok = false
+    }
+
+    // Resume manual row back to Active for later unlimited end-date cache probe
+    if !enrol_dst_click_control(mut s, lms.ui.enrol.KEY_PARTICIPANT_SUSPEND) {
+        fl4.role_ui_ok = false
+    }
+
+    let inp4 = enrol_dst_step_input(lms.ui.enrol.KEY_PARTICIPANT_SUSPEND, "MultiInstanceToggleAndSuspend", lms.ui_model.role_name(s.ui.role))
+    let (ok4, snap4, div4, exp4, obs4) = enrol_dst_finish_step(
+        mut s, enrol_dst_role_actor(s.ui.role), "multi_instance_toggle_and_suspend", lms.ui.enrol.KEY_PARTICIPANT_SUSPEND, "pointer",
+        inp4, "multi_instance_independent_rows", fb4, "two_rows_preserved_toggle_suspend_ok", fl4,
+    )
+    last_snap = snap4
+    if !ok4 {
+        return enrol_dst_fail_trace(mut s, last_snap, div4, exp4, obs4)
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 5: enrol_get_enrolment_end cache consistency across multiple rows,
+    //         future timestart boundary, and user.status change
+    // -------------------------------------------------------------------------
+    enrol_dst_advance(mut s, 5i64)
+    let fb5 = enrol_dst_current_focus_key(s)
+    let fl5 = enrol_checks_all_true()
+
+    // Enrol student2 on manual with a future timestart = vtime + 40, timeend = vtime + 120
+    let future_ts = s.vtime + 40i64
+    let future_end = s.vtime + 120i64
+    let m_s2_r: Result<lms.enrol.EnrolEnsureOutcome, lms.enrol.EnrolError> = try {
+        s.ui.store.manual_enrol_user(
+            s.ui.courses,
+            s.ui.users,
+            mut s.ui.rbac,
+            manual_id,
+            s.oracle.student2_id,
+            lms.enrol.EnrolUpdateSpec { status: .Active, timestart: future_ts, timeend: future_end },
+            s.oracle.owner_id,
+            .Teacher,
+            s.vtime,
+        )?
+    }
+    if !m_s2_r.is_ok() {
+        fl5.multi_ok = false
+    } else {
+        enrol_dst_track_pair(mut s.oracle, manual_id, s.oracle.student2_id)
+    }
+
+    let misses_before = s.ui.store.cache_miss_count()
+    let hits_before = s.ui.store.cache_hit_count()
+    let e_before = s.ui.store.enrol_get_enrolment_end(s.ui.courses, s.ui.users, c1_id, s.oracle.student2_id, s.vtime)
+    let e_before_rep = s.ui.store.enrol_get_enrolment_end(s.ui.courses, s.ui.users, c1_id, s.oracle.student2_id, s.vtime)
+    if e_before != .NotActive || e_before_rep != .NotActive {
+        fl5.cache_ok = false
+    }
+    if s.ui.store.cache_miss_count() <= misses_before || s.ui.store.cache_hit_count() <= hits_before {
+        fl5.cache_ok = false
+    }
+    // Check existence=true vs active=false before future_ts
+    if !s.ui.store.is_enrolled(s.ui.courses, s.ui.users, c1_id, s.oracle.student2_id, false, s.vtime) ||
+        s.ui.store.is_enrolled(s.ui.courses, s.ui.users, c1_id, s.oracle.student2_id, true, s.vtime) {
+        fl5.activity_ok = false
+    }
+
+    // Advance exactly to future_ts -> cache MUST invalidate via valid_until!
+    s.vtime = future_ts
+    s.ui.now = s.vtime
+    let e_at = s.ui.store.enrol_get_enrolment_end(s.ui.courses, s.ui.users, c1_id, s.oracle.student2_id, s.vtime)
+    let e_at_u = s.ui.store.compute_enrolment_end_uncached(s.ui.courses, s.ui.users, c1_id, s.oracle.student2_id, s.vtime)
+    if e_at != .Until(future_end) || e_at != e_at_u {
+        fl5.cache_ok = false
+    }
+
+    // User status change: suspend student2 -> NotActive immediately, then restore Active
+    let us_s_r: Result<lms.auth.UserRecord, lms.auth.AuthError> = try {
+        s.ui.users.set_status(s.oracle.student2_id, .Suspended, s.vtime)?
+    }
+    let e_susp = s.ui.store.enrol_get_enrolment_end(s.ui.courses, s.ui.users, c1_id, s.oracle.student2_id, s.vtime)
+    if !us_s_r.is_ok() || e_susp != .NotActive {
+        fl5.cache_ok = false
+    }
+    let us_a_r: Result<lms.auth.UserRecord, lms.auth.AuthError> = try {
+        s.ui.users.set_status(s.oracle.student2_id, .Active, s.vtime)?
+    }
+    let e_rest = s.ui.store.enrol_get_enrolment_end(s.ui.courses, s.ui.users, c1_id, s.oracle.student2_id, s.vtime)
+    if !us_a_r.is_ok() || e_rest != .Until(future_end) {
+        fl5.cache_ok = false
+    }
+
+    // Check student1 with multiple rows (manual=Unlimited, self1=Until) -> Unlimited
+    let e_s1 = s.ui.store.enrol_get_enrolment_end(s.ui.courses, s.ui.users, c1_id, s.oracle.student1_id, s.vtime)
+    if e_s1 != .Unlimited {
+        fl5.cache_ok = false
+    }
+
+    let inp5 = enrol_dst_step_input(lms.ui.enrol.KEY_ROOT, "CacheTimestartAndUserStatus", lms.ui_model.role_name(s.ui.role))
+    let (ok5, snap5, div5, exp5, obs5) = enrol_dst_finish_step(
+        mut s, enrol_dst_role_actor(s.ui.role), "enrol_end_cache_timestart_user_status", lms.ui.enrol.KEY_ROOT, "api",
+        inp5, "none", fb5, "cache_valid_until_timestart_and_user_status_ok", fl5,
+    )
+    last_snap = snap5
+    if !ok5 {
+        return enrol_dst_fail_trace(mut s, last_snap, div5, exp5, obs5)
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 6: enrol_database db_get_query (? and $1), SQL injection neutralized,
+    //         dbsybasequoting rejected, sync_database_enrolments via UI KEY_SYNC_RUN
+    // -------------------------------------------------------------------------
+    enrol_dst_advance(mut s, 5i64)
+    let fb6 = enrol_dst_current_focus_key(s)
+    let fl6 = enrol_checks_all_true()
+
+    let inj_idnum = "EXT' OR '1'='1; --"
+    let db_inst = s.ui.store.add_instance(
+        s.ui.courses,
+        lms.enrol.NewEnrolInstance {
+            method: .Database,
+            status: .Enabled,
+            course_id: c1_id,
+            name: "Ext DB",
+            role_id: s.oracle.student_role_id,
+            enrolstartdate: 0i64,
+            enrolenddate: 0i64,
+            enrolperiod: 0i64,
+            newenrols: true,
+            allow_self_unenrol: false,
+            max_enrolled: 0i64,
+            cohort_id: 0i64,
+            linked_course_id: 0i64,
+            send_welcome: false,
+            password: "",
+            group_keys: [],
+            payment_account_id: 0i64,
+            cost_cents: 0i64,
+            currency: "USD",
+            unenrol_action: .UnenrolRemove,
+            external_course_idnumber: inj_idnum.clone(),
+        },
+        s.oracle.admin_id,
+        .Admin,
+        s.vtime,
+    ) catch {
+        e => return enrol_dst_fail_trace(mut s, last_snap, "setup:db", "ok", "$e"),
+    }
+
+    // UI sync run with dbsybasequoting=true must fail and reset in_flight=false
+    s.ui.pending_sync_enrol_id = .Some(db_inst.id)
+    s.ui.pending_db_rows = [
+        lms.enrol.ExternalDbRow { course_idnumber: inj_idnum.clone(), user_id: s.oracle.student3_id, role_id: s.oracle.student_role_id },
+        lms.enrol.ExternalDbRow { course_idnumber: "OTHER", user_id: s.oracle.student2_id, role_id: s.oracle.student_role_id },
+    ]
+    s.ui.pending_placeholder_style = .DollarIndexed
+    s.ui.pending_dbsybasequoting = true
+    enrol_dst_sync_and_step(mut s)
+    if !enrol_dst_click_control(mut s, lms.ui.enrol.KEY_SYNC_RUN) {
+        fl6.role_ui_ok = false
+    }
+    if s.ui.in_flight || s.ui.last_error != "legacy_setting_removed" {
+        fl6.db_query_ok = false
+    }
+
+    // Retry with dbsybasequoting=false and DollarIndexed ($1) -> only exact match (student3) enrolled
+    s.ui.pending_dbsybasequoting = false
+    if !enrol_dst_click_control(mut s, lms.ui.enrol.KEY_SYNC_RUN) {
+        fl6.role_ui_ok = false
+    } else {
+        enrol_dst_track_pair(mut s.oracle, db_inst.id, s.oracle.student3_id)
+    }
+    if s.ui.store.get_user_enrolment(db_inst.id, s.oracle.student3_id).is_none() ||
+        s.ui.store.get_user_enrolment(db_inst.id, s.oracle.student2_id).is_some() {
+        fl6.db_query_ok = false
+    }
+
+    // Direct idempotent retry with QuestionMark (?)
+    let db_r2: Result<(lms.enrol.BoundSqlQuery, u64), lms.enrol.EnrolError> = try {
+        s.ui.store.sync_database_enrolments(
+            mut s.ui.courses,
+            s.ui.users,
+            mut s.ui.rbac,
+            db_inst.id,
+            s.ui.pending_db_rows.view_of(),
+            .QuestionMark,
+            false,
+            s.vtime,
+        )?
+    }
+    match db_r2 {
+        .Ok((q, ch)) => {
+            if !q.sql.contains("= ?") || ch != 0u64 {
+                fl6.db_query_ok = false
+            }
+        }
+        .Err(_) => { fl6.db_query_ok = false }
+    }
+
+    let inp6 = enrol_dst_step_input(lms.ui.enrol.KEY_SYNC_RUN, "DbQueryInjectionAndSybaseRejected", lms.ui_model.role_name(s.ui.role))
+    let (ok6, snap6, div6, exp6, obs6) = enrol_dst_finish_step(
+        mut s, enrol_dst_role_actor(s.ui.role), "db_query_injection_and_sybase_rejected", lms.ui.enrol.KEY_SYNC_RUN, "pointer",
+        inp6, "db_query_injection_neutralized", fb6, "qmark_and_dollar1_bound_sybase_rejected", fl6,
+    )
+    last_snap = snap6
+    if !ok6 {
+        return enrol_dst_fail_trace(mut s, last_snap, div6, exp6, obs6)
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 7: Remaining sync plugins (cohort, category, meta + cycle reject,
+    //         flatfile, ldap, imsenterprise, lti)
+    // -------------------------------------------------------------------------
+    enrol_dst_advance(mut s, 5i64)
+    let fb7 = enrol_dst_current_focus_key(s)
+    let fl7 = enrol_checks_all_true()
+
+    // Cohort sync
+    let coh_inst = s.ui.store.add_instance(
+        s.ui.courses,
+        lms.enrol.NewEnrolInstance {
+            method: .Cohort,
+            status: .Enabled,
+            course_id: c2_id,
+            name: "Cohort Sync",
+            role_id: s.oracle.student_role_id,
+            enrolstartdate: 0i64,
+            enrolenddate: 0i64,
+            enrolperiod: 0i64,
+            newenrols: true,
+            allow_self_unenrol: false,
+            max_enrolled: 0i64,
+            cohort_id: coh1.id,
+            linked_course_id: 0i64,
+            send_welcome: false,
+            password: "",
+            group_keys: [],
+            payment_account_id: 0i64,
+            cost_cents: 0i64,
+            currency: "USD",
+            unenrol_action: .SuspendAndRemoveRoles,
+            external_course_idnumber: "",
+        },
+        s.oracle.admin_id,
+        .Admin,
+        s.vtime,
+    ) catch {
+        e => return enrol_dst_fail_trace(mut s, last_snap, "setup:coh", "ok", "$e"),
+    }
+    let sync_coh_r: Result<u64, lms.enrol.EnrolError> = try {
+        s.ui.store.sync_cohort_enrolments(mut s.ui.courses, s.ui.users, mut s.ui.rbac, coh_inst.id, s.vtime)?
+    }
+    if !sync_coh_r.is_ok() {
+        fl7.multi_ok = false
+    } else {
+        enrol_dst_track_pair(mut s.oracle, coh_inst.id, s.oracle.student1_id)
+        enrol_dst_track_pair(mut s.oracle, coh_inst.id, s.oracle.student2_id)
+    }
+
+    // Category sync
+    let cat_inst = s.ui.store.add_instance(
+        s.ui.courses,
+        enrol_dst_basic_instance(.Category, c2_id, s.oracle.teacher_role_id),
+        s.oracle.admin_id,
+        .Admin,
+        s.vtime,
+    ) catch {
+        e => return enrol_dst_fail_trace(mut s, last_snap, "setup:cat", "ok", "$e"),
+    }
+    let sync_cat_r: Result<u64, lms.enrol.EnrolError> = try {
+        s.ui.store.sync_category_enrolments(
+            mut s.ui.courses,
+            s.ui.users,
+            mut s.ui.rbac,
+            cat_inst.id,
+            s.oracle.cat_ctx_id,
+            [s.oracle.student1_id],
+            s.vtime,
+        )?
+    }
+    if !sync_cat_r.is_ok() {
+        fl7.multi_ok = false
+    }
+
+    // Meta sync (c2 -> c1), self-link & reverse cycle rejected
+    let meta_self_r: Result<lms.enrol.EnrolInstance, lms.enrol.EnrolError> = try {
+        s.ui.store.add_instance(
+            s.ui.courses,
+            lms.enrol.NewEnrolInstance {
+                method: .Meta,
+                status: .Enabled,
+                course_id: c2_id,
+                name: "Bad Self Meta",
+                role_id: s.oracle.student_role_id,
+                enrolstartdate: 0i64,
+                enrolenddate: 0i64,
+                enrolperiod: 0i64,
+                newenrols: true,
+                allow_self_unenrol: false,
+                max_enrolled: 0i64,
+                cohort_id: 0i64,
+                linked_course_id: c2_id,
+                send_welcome: false,
+                password: "",
+                group_keys: [],
+                payment_account_id: 0i64,
+                cost_cents: 0i64,
+                currency: "USD",
+                unenrol_action: .UnenrolRemove,
+                external_course_idnumber: "",
+            },
+            s.oracle.admin_id,
+            .Admin,
+            s.vtime,
+        )?
+    }
+    if meta_self_r != .Err(.MetaCycleOrSelfForbidden) {
+        fl7.multi_ok = false
+    }
+    let meta_inst = s.ui.store.add_instance(
+        s.ui.courses,
+        lms.enrol.NewEnrolInstance {
+            method: .Meta,
+            status: .Enabled,
+            course_id: c2_id,
+            name: "Meta From C1",
+            role_id: s.oracle.student_role_id,
+            enrolstartdate: 0i64,
+            enrolenddate: 0i64,
+            enrolperiod: 0i64,
+            newenrols: true,
+            allow_self_unenrol: false,
+            max_enrolled: 0i64,
+            cohort_id: 0i64,
+            linked_course_id: c1_id,
+            send_welcome: false,
+            password: "",
+            group_keys: [],
+            payment_account_id: 0i64,
+            cost_cents: 0i64,
+            currency: "USD",
+            unenrol_action: .SuspendOnly,
+            external_course_idnumber: "",
+        },
+        s.oracle.admin_id,
+        .Admin,
+        s.vtime,
+    ) catch {
+        e => return enrol_dst_fail_trace(mut s, last_snap, "setup:meta", "ok", "$e"),
+    }
+    let sync_meta_r: Result<u64, lms.enrol.EnrolError> = try {
+        s.ui.store.sync_meta_enrolments(mut s.ui.courses, s.ui.users, mut s.ui.rbac, meta_inst.id, s.vtime)?
+    }
+    if !sync_meta_r.is_ok() {
+        fl7.multi_ok = false
+    } else {
+        enrol_dst_track_pair(mut s.oracle, meta_inst.id, s.oracle.student1_id)
+        enrol_dst_track_pair(mut s.oracle, meta_inst.id, s.oracle.student2_id)
+        enrol_dst_track_pair(mut s.oracle, meta_inst.id, s.oracle.student3_id)
+    }
+
+    // Flatfile queue + batch
+    let ff_inst = s.ui.store.add_instance(
+        s.ui.courses,
+        enrol_dst_basic_instance(.Flatfile, c2_id, s.oracle.student_role_id),
+        s.oracle.admin_id,
+        .Admin,
+        s.vtime,
+    ) catch {
+        e => return enrol_dst_fail_trace(mut s, last_snap, "setup:ff", "ok", "$e"),
+    }
+    let ff_q_r: Result<lms.enrol.FlatfileQueueEntry, lms.enrol.EnrolError> = try {
+        s.ui.store.queue_flatfile_line(
+            "add",
+            lms.enrol.FlatfileLineInput {
+                role_id: s.oracle.student_role_id,
+                user_id: s.oracle.student3_id,
+                course_id: c2_id,
+                timestart: s.vtime,
+                timeend: 0i64,
+            },
+        )?
+    }
+    let ff_p_r: Result<u64, lms.enrol.EnrolError> = try {
+        s.ui.store.process_flatfile_batch(mut s.ui.courses, s.ui.users, mut s.ui.rbac, ff_inst.id, s.vtime)?
+    }
+    if !ff_q_r.is_ok() || !ff_p_r.is_ok() {
+        fl7.multi_ok = false
+    } else {
+        enrol_dst_track_pair(mut s.oracle, ff_inst.id, s.oracle.student3_id)
+    }
+
+    // LDAP sync
+    let ldap_inst = s.ui.store.add_instance(
+        s.ui.courses,
+        lms.enrol.NewEnrolInstance {
+            method: .Ldap,
+            status: .Enabled,
+            course_id: c2_id,
+            name: "LDAP Sync",
+            role_id: s.oracle.student_role_id,
+            enrolstartdate: 0i64,
+            enrolenddate: 0i64,
+            enrolperiod: 0i64,
+            newenrols: true,
+            allow_self_unenrol: false,
+            max_enrolled: 0i64,
+            cohort_id: 0i64,
+            linked_course_id: 0i64,
+            send_welcome: false,
+            password: "",
+            group_keys: [],
+            payment_account_id: 0i64,
+            cost_cents: 0i64,
+            currency: "USD",
+            unenrol_action: .UnenrolRemove,
+            external_course_idnumber: "LDAP-C2",
+        },
+        s.oracle.admin_id,
+        .Admin,
+        s.vtime,
+    ) catch {
+        e => return enrol_dst_fail_trace(mut s, last_snap, "setup:ldap", "ok", "$e"),
+    }
+    let ldap_r: Result<u64, lms.enrol.EnrolError> = try {
+        s.ui.store.sync_ldap_enrolments(
+            mut s.ui.courses,
+            s.ui.users,
+            mut s.ui.rbac,
+            ldap_inst.id,
+            [lms.enrol.LdapMemberRow { course_idnumber: "LDAP-C2", user_id: s.oracle.student1_id, role_id: s.oracle.student_role_id }],
+            s.vtime,
+        )?
+    }
+    if !ldap_r.is_ok() {
+        fl7.multi_ok = false
+    } else {
+        enrol_dst_track_pair(mut s.oracle, ldap_inst.id, s.oracle.student1_id)
+    }
+
+    // IMS Enterprise sync
+    let ims_inst = s.ui.store.add_instance(
+        s.ui.courses,
+        lms.enrol.NewEnrolInstance {
+            method: .ImsEnterprise,
+            status: .Enabled,
+            course_id: c2_id,
+            name: "IMS Sync",
+            role_id: s.oracle.student_role_id,
+            enrolstartdate: 0i64,
+            enrolenddate: 0i64,
+            enrolperiod: 0i64,
+            newenrols: true,
+            allow_self_unenrol: false,
+            max_enrolled: 0i64,
+            cohort_id: 0i64,
+            linked_course_id: 0i64,
+            send_welcome: false,
+            password: "",
+            group_keys: [],
+            payment_account_id: 0i64,
+            cost_cents: 0i64,
+            currency: "USD",
+            unenrol_action: .UnenrolRemove,
+            external_course_idnumber: "IMS-C2",
+        },
+        s.oracle.admin_id,
+        .Admin,
+        s.vtime,
+    ) catch {
+        e => return enrol_dst_fail_trace(mut s, last_snap, "setup:ims", "ok", "$e"),
+    }
+    let ims_r: Result<u64, lms.enrol.EnrolError> = try {
+        s.ui.store.sync_imsenterprise_batch(
+            mut s.ui.courses,
+            s.ui.users,
+            mut s.ui.rbac,
+            ims_inst.id,
+            [lms.enrol.ImsMembershipRow { action: "add", course_idnumber: "IMS-C2", user_id: s.oracle.student2_id, role_id: s.oracle.student_role_id }],
+            s.vtime,
+        )?
+    }
+    if !ims_r.is_ok() {
+        fl7.multi_ok = false
+    } else {
+        enrol_dst_track_pair(mut s.oracle, ims_inst.id, s.oracle.student2_id)
+    }
+
+    // LTI publish + user sync
+    let lti_inst = s.ui.store.add_instance(
+        s.ui.courses,
+        enrol_dst_basic_instance(.Lti, c2_id, s.oracle.student_role_id),
+        s.oracle.admin_id,
+        .Admin,
+        s.vtime,
+    ) catch {
+        e => return enrol_dst_fail_trace(mut s, last_snap, "setup:lti", "ok", "$e"),
+    }
+    let lti_tool = s.ui.store.register_lti_tool(
+        s.ui.courses,
+        lti_inst.id,
+        "lti-secret-w8",
+        s.oracle.student_role_id,
+        s.oracle.admin_id,
+        .Admin,
+    ) catch {
+        e => return enrol_dst_fail_trace(mut s, last_snap, "setup:lti_tool", "ok", "$e"),
+    }
+    let lti_u_r: Result<lms.enrol.LtiUserEntry, lms.enrol.EnrolError> = try {
+        s.ui.store.sync_lti_user(
+            s.ui.courses,
+            s.ui.users,
+            mut s.ui.rbac,
+            lti_tool.id,
+            s.oracle.student3_id,
+            "ck-${s.fixture.base_id}",
+            88i64,
+            s.vtime,
+        )?
+    }
+    if !lti_u_r.is_ok() {
+        fl7.multi_ok = false
+    } else {
+        enrol_dst_track_pair(mut s.oracle, lti_inst.id, s.oracle.student3_id)
+    }
+
+    s.ui.select_course(.Some(c2_id))
+    enrol_dst_sync_and_step(mut s)
+    let inp7 = enrol_dst_step_input(lms.ui.enrol.KEY_SYNC_RUN, "SyncAllSevenExternalMethods", lms.ui_model.role_name(s.ui.role))
+    let (ok7, snap7, div7, exp7, obs7) = enrol_dst_finish_step(
+        mut s, enrol_dst_role_actor(s.ui.role), "sync_all_external_methods", lms.ui.enrol.KEY_SYNC_RUN, "api",
+        inp7, "none", fb7, "cohort_category_meta_flatfile_ldap_ims_lti_ok", fl7,
+    )
+    last_snap = snap7
+    if !ok7 {
+        return enrol_dst_fail_trace(mut s, last_snap, div7, exp7, obs7)
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 8: Fee & PayPal setup, pay start + cancel via UI (no enrolment),
+    //         payment & participant isolation checks
+    // -------------------------------------------------------------------------
+    enrol_dst_advance(mut s, 5i64)
+    let fb8 = enrol_dst_current_focus_key(s)
+    let fl8 = enrol_checks_all_true()
+
+    let fee_inst = s.ui.store.add_instance(
+        s.ui.courses,
+        lms.enrol.NewEnrolInstance {
+            method: .Fee,
+            status: .Enabled,
+            course_id: c1_id,
+            name: "Paid Fee",
+            role_id: s.oracle.student_role_id,
+            enrolstartdate: 0i64,
+            enrolenddate: 0i64,
+            enrolperiod: 0i64,
+            newenrols: true,
+            allow_self_unenrol: false,
+            max_enrolled: 0i64,
+            cohort_id: 0i64,
+            linked_course_id: 0i64,
+            send_welcome: false,
+            password: "",
+            group_keys: [],
+            payment_account_id: pay_acc.id,
+            cost_cents: 1500i64,
+            currency: "USD",
+            unenrol_action: .UnenrolRemove,
+            external_course_idnumber: "",
+        },
+        s.oracle.admin_id,
+        .Admin,
+        s.vtime,
+    ) catch {
+        e => return enrol_dst_fail_trace(mut s, last_snap, "setup:fee", "ok", "$e"),
+    }
+    let paypal_inst = s.ui.store.add_instance(
+        s.ui.courses,
+        lms.enrol.NewEnrolInstance {
+            method: .Paypal,
+            status: .Enabled,
+            course_id: c1_id,
+            name: "Legacy PayPal",
+            role_id: s.oracle.student_role_id,
+            enrolstartdate: 0i64,
+            enrolenddate: 0i64,
+            enrolperiod: 0i64,
+            newenrols: true,
+            allow_self_unenrol: false,
+            max_enrolled: 0i64,
+            cohort_id: 0i64,
+            linked_course_id: 0i64,
+            send_welcome: false,
+            password: "",
+            group_keys: [],
+            payment_account_id: pay_acc.id,
+            cost_cents: 2200i64,
+            currency: "USD",
+            unenrol_action: .UnenrolRemove,
+            external_course_idnumber: "",
+        },
+        s.oracle.admin_id,
+        .Admin,
+        s.vtime,
+    ) catch {
+        e => return enrol_dst_fail_trace(mut s, last_snap, "setup:paypal", "ok", "$e"),
+    }
+
+    // Use c3 for clean Student1 NotEnrolled -> PaymentPending -> PayCancel flow
+    let fee_c3 = s.ui.store.add_instance(
+        s.ui.courses,
+        lms.enrol.NewEnrolInstance {
+            method: .Fee,
+            status: .Enabled,
+            course_id: c3_id,
+            name: "Fee C3",
+            role_id: s.oracle.student_role_id,
+            enrolstartdate: 0i64,
+            enrolenddate: 0i64,
+            enrolperiod: 0i64,
+            newenrols: true,
+            allow_self_unenrol: false,
+            max_enrolled: 0i64,
+            cohort_id: 0i64,
+            linked_course_id: 0i64,
+            send_welcome: false,
+            password: "",
+            group_keys: [],
+            payment_account_id: pay_acc.id,
+            cost_cents: 1200i64,
+            currency: "USD",
+            unenrol_action: .UnenrolRemove,
+            external_course_idnumber: "",
+        },
+        s.oracle.admin_id,
+        .Admin,
+        s.vtime,
+    ) catch {
+        e => return enrol_dst_fail_trace(mut s, last_snap, "setup:fee_c3", "ok", "$e"),
+    }
+
+    s.ui.select_course(.Some(c3_id))
+    s.ui.set_actor(.Student, s.oracle.student1_id)
+    s.ui.pending_paid_enrol_id = .Some(fee_c3.id)
+    s.ui.pending_idempotency_key = "idem-cancel-${s.fixture.base_id}"
+    enrol_dst_sync_and_step(mut s)
+    if !enrol_dst_click_control(mut s, lms.ui.enrol.KEY_PAY_START) {
+        fl8.role_ui_ok = false
+    }
+    if s.ui.status != .PaymentPending {
+        fl8.payment_ok = false
+    }
+    if !enrol_dst_click_control(mut s, lms.ui.enrol.KEY_PAY_CANCEL) {
+        fl8.role_ui_ok = false
+    }
+    if s.ui.store.get_user_enrolment(fee_c3.id, s.oracle.student1_id).is_some() {
+        fl8.payment_ok = false
+    }
+    // Check Student2 payment isolation
+    s.ui.set_actor(.Student, s.oracle.student2_id)
+    s.ui.set_target_payment_user(s.oracle.student1_id)
+    enrol_dst_sync_and_step(mut s)
+    s.ui.set_target_payment_user(0i64)
+    s.oracle.max_observed_payments = s.ui.store.payment_count()
+
+    let inp8 = enrol_dst_step_input(lms.ui.enrol.KEY_PAY_CANCEL, "FeePayStartCancelAndIsolation", lms.ui_model.role_name(s.ui.role))
+    let (ok8, snap8, div8, exp8, obs8) = enrol_dst_finish_step(
+        mut s, enrol_dst_role_actor(s.ui.role), "fee_payment_start_cancel_isolation", lms.ui.enrol.KEY_PAY_CANCEL, "pointer",
+        inp8, "none", fb8, "pay_cancel_no_enrol_isolated", fl8,
+    )
+    last_snap = snap8
+    if !ok8 {
+        return enrol_dst_fail_trace(mut s, last_snap, div8, exp8, obs8)
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 9: paygw_paypal order + confirm via UI + duplicate confirm by
+    //         (gateway, idempotency_key) AND by (gateway, external_tx_id) + PaymentConflict
+    // -------------------------------------------------------------------------
+    enrol_dst_advance(mut s, 5i64)
+    let fb9 = enrol_dst_current_focus_key(s)
+    let fl9 = enrol_checks_all_true()
+
+    s.ui.set_actor(.Student, s.oracle.student1_id)
+    s.ui.pending_paid_enrol_id = .Some(fee_c3.id)
+    let pay_idem = "idem-fee-${s.fixture.base_id}"
+    let pay_ext = "tx-fee-${s.fixture.base_id}"
+    s.ui.pending_idempotency_key = pay_idem.clone()
+    s.ui.pending_external_tx_id = pay_ext.clone()
+    enrol_dst_sync_and_step(mut s)
+
+    if !enrol_dst_click_control(mut s, lms.ui.enrol.KEY_PAY_START) {
+        fl9.role_ui_ok = false
+    }
+    let fee_pid = s.ui.active_payment_id ?? 0i64
+    // paygw_paypal has 0 upstream tests: explicitly verify PaygwPaypalOrder creation!
+    if fee_pid <= 0i64 || s.ui.store.get_paygw_order(fee_pid).is_none() || s.ui.store.paygw_order_count() == 0u64 {
+        fl9.payment_ok = false
+    }
+
+    if !enrol_dst_click_control(mut s, lms.ui.enrol.KEY_PAY_CONFIRM) {
+        fl9.role_ui_ok = false
+    } else {
+        enrol_dst_track_pair(mut s.oracle, fee_c3.id, s.oracle.student1_id)
+        s.oracle.expected_notifications += 1u64
+    }
+
+    // (a) Duplicate confirm by same (gateway, idempotency_key) via UI retry
+    let dup_before = s.ui.payment_duplicate_count
+    enrol_dst_dispatch_on(mut s, .PayConfirm)
+    if s.ui.payment_duplicate_count != dup_before + 1u64 || !s.ui.last_payment_duplicate {
+        fl9.payment_ok = false
+    }
+
+    // (b) Duplicate confirm by same (gateway, external_tx_id) with DIFFERENT idempotency_key
+    let p_dup_ext = s.ui.store.initiate_payment(
+        s.ui.courses,
+        s.ui.users,
+        fee_c3.id,
+        s.oracle.student1_id,
+        .Paypal,
+        "idem-alt-${s.fixture.base_id}",
+        s.vtime,
+    ) catch {
+        e => return enrol_dst_fail_trace(mut s, last_snap, "setup:dup_ext", "ok", "$e"),
+    }
+    let dup_ext_r: Result<lms.enrol.PaymentConfirmOutcome, lms.enrol.EnrolError> = try {
+        s.ui.store.confirm_payment(
+            s.ui.courses,
+            s.ui.users,
+            mut s.ui.rbac,
+            lms.enrol.PaymentConfirmInput {
+                payment_id: p_dup_ext.id,
+                gateway: .Paypal,
+                idempotency_key: "idem-alt-${s.fixture.base_id}",
+                external_tx_id: pay_ext.clone(),
+                amount_cents: 1200i64,
+                currency: "USD",
+            },
+            s.vtime,
+        )?
+    }
+    if dup_ext_r != .Ok(.IdempotentDuplicate) {
+        fl9.payment_ok = false
+    }
+
+    // (c) Conflicting amount/user with same idempotency_key -> PaymentConflict
+    let conf_r: Result<lms.enrol.PaymentRecord, lms.enrol.EnrolError> = try {
+        s.ui.store.initiate_payment(
+            s.ui.courses,
+            s.ui.users,
+            fee_c3.id,
+            s.oracle.student2_id,
+            .Paypal,
+            pay_idem.clone(),
+            s.vtime,
+        )?
+    }
+    if conf_r != .Err(.PaymentConflict) {
+        fl9.payment_ok = false
+    }
+    s.oracle.max_observed_payments = s.ui.store.payment_count()
+
+    let inp9 = enrol_dst_step_input(lms.ui.enrol.KEY_PAY_CONFIRM, "PaygwConfirmDupIdemExtAndConflict", lms.ui_model.role_name(s.ui.role))
+    let (ok9, snap9, div9, exp9, obs9) = enrol_dst_finish_step(
+        mut s, enrol_dst_role_actor(s.ui.role), "payment_confirm_dup_idempotent_and_conflict", lms.ui.enrol.KEY_PAY_CONFIRM, "pointer",
+        inp9, "duplicate_payment_confirm_idempotent", fb9, "single_charge_paygw_order_dup_suppressed_conflict_denied", fl9,
+    )
+    last_snap = snap9
+    if !ok9 {
+        return enrol_dst_fail_trace(mut s, last_snap, div9, exp9, obs9)
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 10: enrol_paypal complete_paypal_transaction, lost-response retry,
+    //          separate EnrolPaypalTx table, refund_payment -> Suspended only target row
+    // -------------------------------------------------------------------------
+    enrol_dst_advance(mut s, 5i64)
+    let fb10 = enrol_dst_current_focus_key(s)
+    let fl10 = enrol_checks_all_true()
+
+    let pp_idem = "idem-pp-${s.fixture.base_id}"
+    let pp_ext = "tx-pp-${s.fixture.base_id}"
+    let pp_r1: Result<lms.enrol.PaymentConfirmOutcome, lms.enrol.EnrolError> = try {
+        s.ui.store.complete_paypal_transaction(
+            s.ui.courses,
+            s.ui.users,
+            mut s.ui.rbac,
+            lms.enrol.PaypalCompleteInput {
+                user_id: s.oracle.student1_id,
+                enrol_id: paypal_inst.id,
+                idempotency_key: pp_idem.clone(),
+                external_tx_id: pp_ext.clone(),
+                amount_cents: 2200i64,
+                currency: "USD",
+                business: "biz@example.org",
+                receiver_email: "recv@example.org",
+            },
+            s.vtime,
+        )?
+    }
+    if pp_r1 != .Ok(.CompletedAndEnrolled) {
+        fl10.payment_ok = false
+    } else {
+        enrol_dst_track_pair(mut s.oracle, paypal_inst.id, s.oracle.student1_id)
+        s.oracle.expected_notifications += 1u64
+    }
+    // Lost-response retry on same idempotency_key
+    let pp_r2: Result<lms.enrol.PaymentConfirmOutcome, lms.enrol.EnrolError> = try {
+        s.ui.store.complete_paypal_transaction(
+            s.ui.courses,
+            s.ui.users,
+            mut s.ui.rbac,
+            lms.enrol.PaypalCompleteInput {
+                user_id: s.oracle.student1_id,
+                enrol_id: paypal_inst.id,
+                idempotency_key: pp_idem.clone(),
+                external_tx_id: pp_ext.clone(),
+                amount_cents: 2200i64,
+                currency: "USD",
+                business: "biz@example.org",
+                receiver_email: "recv@example.org",
+            },
+            s.vtime,
+        )?
+    }
+    if pp_r2 != .Ok(.IdempotentDuplicate) ||
+        s.ui.store.paypal_tx_count() != 1u64 ||
+        s.ui.store.list_paypal_txs(c1_id).len() != 1u64 {
+        fl10.payment_ok = false
+    }
+
+    // Refund the PayPal payment -> suspends ONLY paypal_inst row; manual & self1 stay Active
+    let c1_pays = s.ui.store.list_course_payments(c1_id)
+    let pp_pid: i64 = match c1_pays.get_view(0u64) {
+        .Some(p) => p.id,
+        .None => 0i64,
+    }
+    let ref_r1 = s.ui.store.refund_payment(s.ui.courses, pp_pid, s.vtime) catch {
+        e => return enrol_dst_fail_trace(mut s, last_snap, "refund:first", "ok", "$e"),
+    }
+    let ref_r2 = s.ui.store.refund_payment(s.ui.courses, pp_pid, s.vtime) catch {
+        e => return enrol_dst_fail_trace(mut s, last_snap, "refund:repeat", "ok", "$e"),
+    }
+    if ref_r1.status != .Refunded || ref_r2.status != .Refunded {
+        fl10.payment_ok = false
+    }
+    if s.ui.store.get_user_enrolment(paypal_inst.id, s.oracle.student1_id) is .Some(pue) {
+        if pue.status != .Suspended { fl10.multi_ok = false }
+    } else { fl10.multi_ok = false }
+    if s.ui.store.get_user_enrolment(manual_id, s.oracle.student1_id) is .Some(mue) {
+        if mue.status != .Active { fl10.multi_ok = false }
+    } else { fl10.multi_ok = false }
+    // Refund on pending payment must fail with PaymentNotCompleted
+    let ref_pend_r: Result<lms.enrol.PaymentRecord, lms.enrol.EnrolError> = try {
+        s.ui.store.refund_payment(s.ui.courses, p_dup_ext.id, s.vtime)?
+    }
+    if ref_pend_r != .Err(.PaymentNotCompleted) {
+        fl10.payment_ok = false
+    }
+    s.oracle.max_observed_payments = s.ui.store.payment_count()
+
+    let inp10 = enrol_dst_step_input(lms.ui.enrol.KEY_PAY_CONFIRM, "PaypalLostResponseAndRefund", lms.ui_model.role_name(s.ui.role))
+    let (ok10, snap10, div10, exp10, obs10) = enrol_dst_finish_step(
+        mut s, enrol_dst_role_actor(s.ui.role), "paypal_lost_response_retry_and_refund", lms.ui.enrol.KEY_PAY_CONFIRM, "api",
+        inp10, "lost_response_retry_idempotent", fb10, "paypal_tx_separate_retry_idempotent_refund_suspended", fl10,
+    )
+    last_snap = snap10
+    if !ok10 {
+        return enrol_dst_fail_trace(mut s, last_snap, div10, exp10, obs10)
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 11: DoubleActivateGuard / in_flight lock, keyboard Tab/Shift+Tab, redraw stability
+    // -------------------------------------------------------------------------
+    enrol_dst_advance(mut s, 5i64)
+    let fb11 = enrol_dst_current_focus_key(s)
+    let fl11 = enrol_checks_all_true()
+
+    s.ui.select_course(.Some(c1_id))
+    s.ui.set_actor(.Admin, s.oracle.admin_id)
+    enrol_dst_sync_and_step(mut s)
+
+    let da_before = s.ui.double_activate_blocked_count
+    enrol_dst_dispatch_on(mut s, .BeginGuardedAction)
+    if !s.ui.in_flight || lms.ui.enrol.control_enabled(s.scene, lms.ui.enrol.KEY_METHOD_ADD) {
+        fl11.role_ui_ok = false
+    }
+    enrol_dst_dispatch_on(mut s, .MethodAdd)
+    if s.ui.double_activate_blocked_count != da_before + 1u64 {
+        fl11.role_ui_ok = false
+    }
+    enrol_dst_dispatch_on(mut s, .CompleteGuardedAction)
+    if s.ui.in_flight || !lms.ui.enrol.control_enabled(s.scene, lms.ui.enrol.KEY_METHOD_ADD) {
+        fl11.role_ui_ok = false
+    }
+
+    // Keyboard Tab / Shift+Tab navigation and redraw stability
+    s.scene.input_with(
+        mut s.ui,
+        .Focus { id: lms.ui.enrol.control_id(lms.ui.enrol.KEY_METHOD_ADD) },
+        lms.ui.enrol.draw,
+        lms.ui.enrol.on,
+    )
+    enrol_dst_step_scene(mut s)
+    enrol_dst_press_key(mut s, .Tab, no_mods)
+    if s.scene.focused() != lms.ui.enrol.control_id(lms.ui.enrol.KEY_METHOD_TOGGLE) {
+        fl11.role_ui_ok = false
+    }
+    enrol_dst_press_key(mut s, .Tab, shift_mods)
+    if s.scene.focused() != lms.ui.enrol.control_id(lms.ui.enrol.KEY_METHOD_ADD) {
+        fl11.role_ui_ok = false
+    }
+    let a1 = s.scene.a11y_count()
+    enrol_dst_step_scene(mut s)
+    if s.scene.a11y_count() != a1 {
+        fl11.role_ui_ok = false
+    }
+    // Silence unused fee_inst check by reading its instance status
+    if s.ui.store.get_instance(fee_inst.id).is_none() {
+        fl11.multi_ok = false
+    }
+
+    let inp11 = enrol_dst_step_input(lms.ui.enrol.KEY_METHOD_ADD, "DoubleActivateGuardAndTab", lms.ui_model.role_name(s.ui.role))
+    let (ok11, snap11, div11, exp11, obs11) = enrol_dst_finish_step(
+        mut s, enrol_dst_role_actor(s.ui.role), "double_activate_guard_and_keyboard", lms.ui.enrol.KEY_METHOD_ADD, "keyboard",
+        inp11, "none", fb11, "in_flight_lock_tab_shift_tab_redraw_stable", fl11,
+    )
+    last_snap = snap11
+    if !ok11 {
+        return enrol_dst_fail_trace(mut s, last_snap, div11, exp11, obs11)
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 12: Partial unenrol preserves sibling & role vs final_course_cleanup on last row
+    // -------------------------------------------------------------------------
+    enrol_dst_advance(mut s, 5i64)
+    let fb12 = enrol_dst_current_focus_key(s)
+    let fl12 = enrol_checks_all_true()
+
+    let c3_manual = s.ui.store.add_instance(
+        s.ui.courses,
+        enrol_dst_basic_instance(.Manual, c3_id, s.oracle.student_role_id),
+        s.oracle.admin_id,
+        .Admin,
+        s.vtime,
+    ) catch {
+        e => return enrol_dst_fail_trace(mut s, last_snap, "setup:c3_manual", "ok", "$e"),
+    }
+    let c3_self = s.ui.store.add_instance(
+        s.ui.courses,
+        enrol_dst_basic_instance(.r#Self, c3_id, s.oracle.student_role_id),
+        s.oracle.admin_id,
+        .Admin,
+        s.vtime,
+    ) catch {
+        e => return enrol_dst_fail_trace(mut s, last_snap, "setup:c3_self", "ok", "$e"),
+    }
+    let c3_grp = s.ui.courses.create_group(
+        lms.courses.NewGroup {
+            course_id: c3_id,
+            name: "CleanupGrp",
+            idnumber: "CG-${s.fixture.base_id}",
+            description: "",
+            visibility: .All,
+            participation: true,
+        },
+        s.oracle.admin_id,
+        .Admin,
+        s.vtime,
+    ) catch {
+        e => return enrol_dst_fail_trace(mut s, last_snap, "setup:c3_grp", "ok", "$e"),
+    }
+    let c3m_r: Result<lms.enrol.EnrolEnsureOutcome, lms.enrol.EnrolError> = try {
+        s.ui.store.manual_enrol_user(
+            s.ui.courses,
+            s.ui.users,
+            mut s.ui.rbac,
+            c3_manual.id,
+            s.oracle.student3_id,
+            lms.enrol.EnrolUpdateSpec { status: .Active, timestart: s.vtime, timeend: 0i64 },
+            s.oracle.admin_id,
+            .Admin,
+            s.vtime,
+        )?
+    }
+    if !c3m_r.is_ok() {
+        fl12.multi_ok = false
+    } else {
+        enrol_dst_track_pair(mut s.oracle, c3_manual.id, s.oracle.student3_id)
+    }
+    let c3s_r: Result<lms.enrol.UserEnrolment, lms.enrol.EnrolError> = try {
+        s.ui.store.self_enrol_user(mut s.ui.courses, s.ui.users, mut s.ui.rbac, c3_self.id, s.oracle.student3_id, "", s.vtime)?
+    }
+    if !c3s_r.is_ok() {
+        fl12.multi_ok = false
+    } else {
+        enrol_dst_track_pair(mut s.oracle, c3_self.id, s.oracle.student3_id)
+    }
+    let c3g_r: Result<lms.courses.GroupMember, lms.courses.CourseError> = try {
+        s.ui.courses.add_group_member(c3_grp.id, s.oracle.student3_id, s.oracle.admin_id, .Admin, s.vtime)?
+    }
+    if !c3g_r.is_ok() {
+        fl12.multi_ok = false
+    }
+
+    // Remove FIRST row via UI KEY_PARTICIPANT_UNENROL -> sibling + group + role survive, NO final_course_cleanup
+    s.ui.select_course(.Some(c3_id))
+    s.ui.set_actor(.Admin, s.oracle.admin_id)
+    s.ui.select_participant(.Some(c3_manual.id), .Some(s.oracle.student3_id))
+    enrol_dst_sync_and_step(mut s)
+    if !enrol_dst_click_control(mut s, lms.ui.enrol.KEY_PARTICIPANT_UNENROL) {
+        fl12.role_ui_ok = false
+    } else {
+        enrol_dst_untrack_pair(mut s.oracle, c3_manual.id, s.oracle.student3_id)
+    }
+    if s.ui.has_selected_participant {
+        fl12.role_ui_ok = false
+    }
+    if s.ui.store.get_user_enrolment(c3_self.id, s.oracle.student3_id).is_none() ||
+        enrol_dst_count_final_cleanups(s.ui.store) != s.oracle.expected_final_cleanups ||
+        s.ui.store.get_role_links_for_course_user(c3_id, s.oracle.student3_id).is_empty() {
+        fl12.multi_ok = false
+    }
+
+    // Remove LAST row via self_unenrol -> final_course_cleanup MUST fire, group & role links empty!
+    s.ui.set_actor(.Student, s.oracle.student3_id)
+    s.ui.pending_self_unenrol_id = .Some(c3_self.id)
+    enrol_dst_sync_and_step(mut s)
+    if !enrol_dst_click_control(mut s, lms.ui.enrol.KEY_SELF_UNENROL) {
+        fl12.role_ui_ok = false
+    } else {
+        enrol_dst_untrack_pair(mut s.oracle, c3_self.id, s.oracle.student3_id)
+        s.oracle.expected_final_cleanups += 1u64
+    }
+    if !s.ui.store.get_role_links_for_course_user(c3_id, s.oracle.student3_id).is_empty() ||
+        !s.ui.store.get_group_links_for_course_user(c3_id, s.oracle.student3_id).is_empty() ||
+        enrol_dst_count_final_cleanups(s.ui.store) != s.oracle.expected_final_cleanups {
+        fl12.multi_ok = false
+    }
+    // Confirm zero roles remain for student3 specifically in c3_id context (22i64);
+    // student3 still retains student_role_id in c1_id/c2_id because cleanup is context-scoped.
+    if s.ui.rbac.revoke_user_roles_in_context(s.oracle.student3_id, 22i64) != 0u64 ||
+        s.ui.rbac.user_role_ids(s.oracle.student3_id).is_empty() {
+        fl12.multi_ok = false
+    }
+    // Single-course cleanup probe: user enrolled ONLY on c3_id has empty user_role_ids after last row unenrol.
+    let cleanup_uid = enrol_dst_mk_user(mut s.ui.users, "cleanup_${s.fixture.base_id}", "cln@example.org", s.vtime) catch {
+        e => return enrol_dst_fail_trace(mut s, last_snap, "setup:cleanup_user", "ok", "$e"),
+    }
+    let cln_enr_r: Result<lms.enrol.EnrolEnsureOutcome, lms.enrol.EnrolError> = try {
+        s.ui.store.manual_enrol_user(
+            s.ui.courses,
+            s.ui.users,
+            mut s.ui.rbac,
+            c3_manual.id,
+            cleanup_uid,
+            lms.enrol.EnrolUpdateSpec { status: .Active, timestart: s.vtime, timeend: 0i64 },
+            s.oracle.admin_id,
+            .Admin,
+            s.vtime,
+        )?
+    }
+    let cln_had_role = !s.ui.rbac.user_role_ids(cleanup_uid).is_empty()
+    let cln_rem_r: Result<bool, lms.enrol.EnrolError> = try {
+        s.ui.store.unenrol_user(mut s.ui.courses, mut s.ui.rbac, c3_manual.id, cleanup_uid, s.oracle.admin_id, .Admin, s.vtime)?
+    }
+    if !cln_enr_r.is_ok() || !cln_had_role || cln_rem_r != .Ok(true) ||
+        !s.ui.rbac.user_role_ids(cleanup_uid).is_empty() {
+        fl12.multi_ok = false
+    } else {
+        s.oracle.expected_final_cleanups += 1u64
+    }
+    let c3_mems_r: Result<Vec<lms.courses.GroupMember>, lms.courses.CourseError> = try {
+        s.ui.courses.get_visible_group_members(c3_grp.id, s.oracle.admin_id, .Admin)?
+    }
+    match c3_mems_r {
+        .Ok(mems) => {
+            if !mems.is_empty() {
+                fl12.multi_ok = false
+            }
+        }
+        .Err(_) => {
+            fl12.multi_ok = false
+        }
+    }
+
+    let inp12 = enrol_dst_step_input(lms.ui.enrol.KEY_SELF_UNENROL, "PartialUnenrolVsFinalCleanup", lms.ui_model.role_name(s.ui.role))
+    let (ok12, snap12, div12, exp12, obs12) = enrol_dst_finish_step(
+        mut s, enrol_dst_role_actor(s.ui.role), "partial_unenrol_vs_final_course_cleanup", lms.ui.enrol.KEY_SELF_UNENROL, "pointer",
+        inp12, "none", fb12, "sibling_preserved_last_row_triggered_final_cleanup", fl12,
+    )
+    last_snap = snap12
+    if !ok12 {
+        return enrol_dst_fail_trace(mut s, last_snap, div12, exp12, obs12)
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 13: course.deletioninprogress probe on c4
+    // -------------------------------------------------------------------------
+    enrol_dst_advance(mut s, 5i64)
+    let fb13 = enrol_dst_current_focus_key(s)
+    let fl13 = enrol_checks_all_true()
+
+    let c4_manual = s.ui.store.add_instance(
+        s.ui.courses,
+        enrol_dst_basic_instance(.Manual, c4_id, s.oracle.student_role_id),
+        s.oracle.admin_id,
+        .Admin,
+        s.vtime,
+    ) catch {
+        e => return enrol_dst_fail_trace(mut s, last_snap, "setup:c4_manual", "ok", "$e"),
+    }
+    let c4m_r: Result<lms.enrol.EnrolEnsureOutcome, lms.enrol.EnrolError> = try {
+        s.ui.store.manual_enrol_user(
+            s.ui.courses,
+            s.ui.users,
+            mut s.ui.rbac,
+            c4_manual.id,
+            s.oracle.student1_id,
+            lms.enrol.EnrolUpdateSpec { status: .Active, timestart: s.vtime, timeend: 0i64 },
+            s.oracle.admin_id,
+            .Admin,
+            s.vtime,
+        )?
+    }
+    if !c4m_r.is_ok() {
+        fl13.multi_ok = false
+    } else {
+        enrol_dst_track_pair(mut s.oracle, c4_manual.id, s.oracle.student1_id)
+    }
+    if !s.ui.store.is_enrolled(s.ui.courses, s.ui.users, c4_id, s.oracle.student1_id, true, s.vtime) {
+        fl13.activity_ok = false
+    }
+
+    let c4_del_r: Result<lms.courses.Course, lms.courses.CourseError> = try {
+        s.ui.courses.begin_delete_course(c4_id, .Admin, s.vtime)?
+    }
+    if !c4_del_r.is_ok() {
+        fl13.activity_ok = false
+    }
+    if s.ui.store.is_enrolled(s.ui.courses, s.ui.users, c4_id, s.oracle.student1_id, false, s.vtime) ||
+        s.ui.store.is_enrolled(s.ui.courses, s.ui.users, c4_id, s.oracle.student1_id, true, s.vtime) ||
+        s.ui.store.enrol_get_enrolment_end(s.ui.courses, s.ui.users, c4_id, s.oracle.student1_id, s.vtime) != .NotActive {
+        fl13.activity_ok = false
+        fl13.cache_ok = false
+    }
+    let del_add_r: Result<lms.enrol.EnrolInstance, lms.enrol.EnrolError> = try {
+        s.ui.store.add_instance(
+            s.ui.courses,
+            enrol_dst_basic_instance(.r#Self, c4_id, s.oracle.student_role_id),
+            s.oracle.admin_id,
+            .Admin,
+            s.vtime,
+        )?
+    }
+    if del_add_r != .Err(.CourseDeletionInProgress) {
+        fl13.activity_ok = false
+    }
+    s.ui.set_actor(.Admin, s.oracle.admin_id)
+    s.ui.select_course(.Some(c4_id))
+    enrol_dst_sync_and_step(mut s)
+    if lms.ui.enrol.control_visible(s.scene, lms.ui.enrol.KEY_METHOD_ADD) {
+        fl13.role_ui_ok = false
+    }
+
+    let inp13 = enrol_dst_step_input(lms.ui.enrol.KEY_ROOT, "CourseDeletionInProgressProbe", lms.ui_model.role_name(s.ui.role))
+    let (ok13, snap13, div13, exp13, obs13) = enrol_dst_finish_step(
+        mut s, enrol_dst_role_actor(s.ui.role), "course_deletion_in_progress_probe", lms.ui.enrol.KEY_ROOT, "api",
+        inp13, "site_or_window_blocked", fb13, "deletioninprogress_blocks_enrol_cache_and_ui", fl13,
+    )
+    last_snap = snap13
+    if !ok13 {
+        return enrol_dst_fail_trace(mut s, last_snap, div13, exp13, obs13)
+    }
+
+    // -------------------------------------------------------------------------
+    // Steps 14..: Seed-driven randomized interleaved probes (unique per seed)
+    // -------------------------------------------------------------------------
+    let extra_iters = 5u64 + rng.below(5u64)
+    for iter in 0u64..extra_iters {
+        let dt = 3i64 + rng.below(15u64).to_i64()
+        enrol_dst_advance(mut s, dt)
+        let fb = enrol_dst_current_focus_key(s)
+        let fl = enrol_checks_all_true()
+        let op = rng.below(5u64)
+
+        s.ui.select_course(.Some(c1_id))
+        s.ui.set_actor(.Teacher, s.oracle.owner_id)
+        enrol_dst_sync_and_step(mut s)
+
+        if op == 0u64 {
+            // Randomized suspend/resume toggle on manual student1 via Activate
+            s.ui.select_participant(.Some(manual_id), .Some(s.oracle.student1_id))
+            enrol_dst_sync_and_step(mut s)
+            enrol_dst_activate_control(mut s, lms.ui.enrol.KEY_PARTICIPANT_SUSPEND)
+            let inp = enrol_dst_step_input(lms.ui.enrol.KEY_PARTICIPANT_SUSPEND, "RandSuspendToggle_$iter", lms.ui_model.role_name(s.ui.role))
+            let (ok, snap, div, exp_m, obs_m) = enrol_dst_finish_step(
+                mut s, enrol_dst_role_actor(s.ui.role), "rand_suspend_toggle", lms.ui.enrol.KEY_PARTICIPANT_SUSPEND, "keyboard",
+                inp, "multi_instance_independent_rows", fb, "rand_toggle_sibling_intact", fl,
+            )
+            last_snap = snap
+            if !ok { return enrol_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m) }
+        } else if op == 1u64 {
+            // Randomized cache boundary probe + real process_expirations
+            let exp_cnt = s.ui.store.process_expirations(mut s.ui.courses, mut s.ui.rbac, s.vtime)
+            if exp_cnt > 0u64 {
+                let removed: u64 = 0u64
+                let cur_pairs = s.oracle.expected_pairs.items_view().to_vec()
+                for pi in 0u64..cur_pairs.len() {
+                    let kp = cur_pairs[pi]
+                    if s.ui.store.get_user_enrolment(kp.enrol_id, kp.user_id).is_none() {
+                        enrol_dst_untrack_pair(mut s.oracle, kp.enrol_id, kp.user_id)
+                        removed += 1u64
+                    }
+                }
+                if removed != exp_cnt {
+                    fl.multi_ok = false
+                }
+                s.oracle.expected_final_cleanups = enrol_dst_count_final_cleanups(s.ui.store)
+            }
+            let e_s2_c = s.ui.store.enrol_get_enrolment_end(s.ui.courses, s.ui.users, c1_id, s.oracle.student2_id, s.vtime)
+            let e_s2_u = s.ui.store.compute_enrolment_end_uncached(s.ui.courses, s.ui.users, c1_id, s.oracle.student2_id, s.vtime)
+            let e_s1_c = s.ui.store.enrol_get_enrolment_end(s.ui.courses, s.ui.users, c1_id, s.oracle.student1_id, s.vtime)
+            let e_s1_u = s.ui.store.compute_enrolment_end_uncached(s.ui.courses, s.ui.users, c1_id, s.oracle.student1_id, s.vtime)
+            if !enrol_dst_cache_matches(e_s2_c, e_s2_u) || !enrol_dst_cache_matches(e_s1_c, e_s1_u) {
+                fl.cache_ok = false
+            }
+            let inp = enrol_dst_step_input(lms.ui.enrol.KEY_ROOT, "RandCacheAndExpire_$iter", lms.ui_model.role_name(s.ui.role))
+            let (ok, snap, div, exp_m, obs_m) = enrol_dst_finish_step(
+                mut s, enrol_dst_role_actor(s.ui.role), "rand_cache_consistency_probe", lms.ui.enrol.KEY_ROOT, "api",
+                inp, "none", fb, "rand_cache_and_expirations_ok", fl,
+            )
+            last_snap = snap
+            if !ok { return enrol_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m) }
+        } else if op == 2u64 {
+            // Randomized db_get_query alternation (? vs $1) + sybase reject
+            let style = if rng.below(2u64) == 0u64 {
+                lms.enrol.PlaceholderStyle.QuestionMark
+            } else {
+                lms.enrol.PlaceholderStyle.DollarIndexed
+            }
+            let val = "Q'${iter}_${s.fixture.base_id}';--"
+            let qr: Result<lms.enrol.BoundSqlQuery, lms.enrol.EnrolError> = try {
+                lms.enrol.db_get_query("ext_enrolments", ["user_id", "role_id"], "course_idnumber", val, style, false)?
+            }
+            if !qr.is_ok() { fl.db_query_ok = false }
+            let inp = enrol_dst_step_input(lms.ui.enrol.KEY_SYNC_RUN, "RandDbQuery_$iter", lms.ui_model.role_name(s.ui.role))
+            let (ok, snap, div, exp_m, obs_m) = enrol_dst_finish_step(
+                mut s, enrol_dst_role_actor(s.ui.role), "rand_db_query_check", lms.ui.enrol.KEY_SYNC_RUN, "api",
+                inp, "db_query_injection_neutralized", fb, "rand_db_query_parameterized", fl,
+            )
+            last_snap = snap
+            if !ok { return enrol_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m) }
+        } else if op == 3u64 {
+            // Randomized duplicate payment confirm idempotency probe
+            let dup_r: Result<lms.enrol.PaymentConfirmOutcome, lms.enrol.EnrolError> = try {
+                s.ui.store.confirm_payment(
+                    s.ui.courses,
+                    s.ui.users,
+                    mut s.ui.rbac,
+                    lms.enrol.PaymentConfirmInput {
+                        payment_id: fee_pid,
+                        gateway: .Paypal,
+                        idempotency_key: pay_idem.clone(),
+                        external_tx_id: pay_ext.clone(),
+                        amount_cents: 1200i64,
+                        currency: "USD",
+                    },
+                    s.vtime,
+                )?
+            }
+            if dup_r != .Ok(.IdempotentDuplicate) { fl.payment_ok = false }
+            let inp = enrol_dst_step_input(lms.ui.enrol.KEY_ROOT, "RandPayDup_$iter", lms.ui_model.role_name(s.ui.role))
+            let (ok, snap, div, exp_m, obs_m) = enrol_dst_finish_step(
+                mut s, enrol_dst_role_actor(s.ui.role), "rand_payment_dup_probe", lms.ui.enrol.KEY_ROOT, "api",
+                inp, "duplicate_payment_confirm_idempotent", fb, "rand_dup_confirm_suppressed", fl,
+            )
+            last_snap = snap
+            if !ok { return enrol_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m) }
+        } else {
+            // Randomized instance status toggle + ACL denial probe
+            s.ui.pending_toggle_enrol_id = .Some(self1.id)
+            enrol_dst_sync_and_step(mut s)
+            if !enrol_dst_click_control(mut s, lms.ui.enrol.KEY_METHOD_TOGGLE) { fl.role_ui_ok = false }
+            let deny_r: Result<lms.enrol.EnrolInstance, lms.enrol.EnrolError> = try {
+                s.ui.store.set_instance_status(s.ui.courses, self1.id, .Enabled, s.oracle.other_teacher_id, .Teacher, s.vtime)?
+            }
+            if deny_r != .Err(.AccessDenied) { fl.role_ui_ok = false }
+            let inp = enrol_dst_step_input(lms.ui.enrol.KEY_METHOD_TOGGLE, "RandToggleAndAcl_$iter", lms.ui_model.role_name(s.ui.role))
+            let (ok, snap, div, exp_m, obs_m) = enrol_dst_finish_step(
+                mut s, enrol_dst_role_actor(s.ui.role), "rand_toggle_and_acl", lms.ui.enrol.KEY_METHOD_TOGGLE, "pointer",
+                inp, "unauthorized_or_payment_conflict_denied", fb, "rand_toggle_ok_nonowner_denied", fl,
+            )
+            last_snap = snap
+            if !ok { return enrol_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m) }
+        }
+    }
+
+    // Post-run checks: all 7 mandatory fault markers hit and step budget respected.
+    let (all_faults, missing_fault) = enrol_dst_has_all_mandatory_faults(s.faults_hit.view_of())
+    if !all_faults {
+        return enrol_dst_fail_trace(mut s, last_snap, "post:mandatory_fault_missing", missing_fault, "missing")
+    }
+    if s.step == 0u64 || s.step > DST_W8_STEP_BUDGET {
+        return enrol_dst_fail_trace(mut s, last_snap, "post:step_budget", "1..=$DST_W8_STEP_BUDGET", "${s.step}")
+    }
+
+    let ok_v = EnrolDstVerdict {
+        status: "PASS",
+        first_divergence: "",
+        expected: "",
+        observed: "ok",
+    }
+    s.trace.push(enrol_dst_write_summary(s, last_snap.state_digest, ok_v))
+    s.trace
+}
+
+/// Run the W8 Enrolment/Payment/UI DST simulation for `seed`, returning a canonical JSONL trace
+/// conforming to `docs/DST_PROTOCOL.md` and `docs/WAVE8_PLAN.md` (`w8-jsonl-1`).
+pub fn simulate_enrol_jsonl(seed: i64) -> str {
+    simulate_enrol_jsonl_with_rev(seed, DST_W8_REVISION)
+}
+
+/// Run the W8 Enrolment/Payment/UI DST simulation with an explicit revision tag.
+pub fn simulate_enrol_jsonl_with_rev(seed: i64, revision: str) -> str {
+    simulate_enrol_inner(seed, revision)
+}
+
+/// Run a multi-seed sweep (`start_seed .. start_seed + count`), executing each seed twice
+/// and verifying byte-identical JSONL determinism, PASS status, and unique digest count.
+pub fn sweep_enrol_dst(start_seed: i64, count: u64) -> EnrolSweepSummary {
+    let digests: Vec<str> = Vec.with_capacity<str>(count)
+    let seen_digests: Set<str> = Set.new()
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+    let deterministic = true
+    let first_error = ""
+
+    for offset in 0u64..count {
+        let seed = start_seed + offset.to_i64()
+        let first = simulate_enrol_jsonl(seed)
+        let second = simulate_enrol_jsonl(seed)
+        if first != second {
+            deterministic = false
+            failed += 1u64
+            if first_error.is_empty() {
+                first_error = "nondeterminism profile=enrol-ui seed=$seed"
+            }
+        } else if !first.contains("\"status\":\"PASS\"") || first.contains("\"status\":\"FAIL\"") {
+            failed += 1u64
+            if first_error.is_empty() {
+                first_error = "failed profile=enrol-ui seed=$seed"
+            }
+        } else {
+            passed += 1u64
+            let tag = enrol_dst_blake3_tag(first)
+            let _ = seen_digests.insert(tag.clone())
+            digests.push(move tag)
+        }
+    }
+
+    EnrolSweepSummary {
+        start_seed,
+        count,
+        passed,
+        failed,
+        unique_digests: seen_digests.len(),
+        deterministic,
+        digests: move digests,
+        first_error,
+    }
+}
+
+/// Public dispatcher for `main.blood` CLI integration:
+/// - `mode == "w8-sweep"`: runs 100 seeds (`seed .. seed + 100`) x 2 runs, checks byte-identical
+///   determinism and >= 90 unique digests, and emits TSV `seed\tdigest` + `PASS ...` (or `FAIL ...`).
+/// - `mode == "w8"`: emits canonical `w8-jsonl-1` JSONL trace for `seed`.
+/// - any other mode: fail-closed `FAIL unknown enrol DST mode '...'`.
+pub fn dst_run_enrol_mode(mode: str, seed: i64) -> str {
+    if mode == "w8-sweep" {
+        let sum = sweep_enrol_dst(seed, DST_W8_SWEEP_COUNT)
+        let out = "seed\tdigest\n"
+        for i in 0u64..sum.digests.len() {
+            let s = seed + i.to_i64()
+            out.push("$s\t${sum.digests[i]}\n")
+        }
+        if !sum.deterministic || sum.failed > 0u64 {
+            out.push("FAIL ${sum.first_error}\n")
+        } else if sum.unique_digests < DST_W8_MIN_UNIQUE_DIGESTS {
+            out.push("FAIL unique_digests=${sum.unique_digests} < $DST_W8_MIN_UNIQUE_DIGESTS\n")
+        } else {
+            out.push("PASS profile=enrol-ui passed=${sum.passed} unique=${sum.unique_digests} deterministic=true\n")
+        }
+        return out
+    }
+    if mode == "w8" {
+        return simulate_enrol_jsonl(seed)
+    }
+    "FAIL unknown enrol DST mode '$mode'\n"
+}

@@ -1,0 +1,1039 @@
+namespace lms.enrol
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_valid_sql_identifier(ident: str) -> bool {
+    let n = ident.len()
+    if n == 0u64 {
+        return false
+    }
+    let first = ident.byte(0u64)
+    if !is_ascii_alpha(first) && first != 95u8 {
+        return false
+    }
+    for i in 1u64..n {
+        let b = ident.byte(i)
+        if !is_ascii_alpha(b) && !is_ascii_digit(b) && b != 95u8 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn db_get_query(
+    table: str,
+    fields: [str],
+    filter_col: str,
+    filter_val: str,
+    placeholder_style: PlaceholderStyle,
+    has_dbsybasequoting: bool,
+) -> BoundSqlQuery fails { EnrolError } {
+    if has_dbsybasequoting {
+        fail EnrolError.LegacySettingRemoved
+    }
+    if fields.len == 0u64 {
+        fail EnrolError.InvalidInput
+    }
+    if !is_valid_sql_identifier(table) || !is_valid_sql_identifier(filter_col) {
+        fail EnrolError.InvalidSqlIdentifier
+    }
+    let field_list: Vec<str> = []
+    for i in 0u64..fields.len {
+        let col = fields[i]
+        if !is_valid_sql_identifier(col) {
+            fail EnrolError.InvalidSqlIdentifier
+        }
+        field_list.push(col.clone())
+    }
+    let placeholder = match placeholder_style {
+        PlaceholderStyle.QuestionMark => "?",
+        PlaceholderStyle.DollarIndexed => "$1",
+    }
+    let joined = std.text.join(field_list, ", ")
+    let sql = "SELECT $joined FROM $table WHERE $filter_col = $placeholder"
+    BoundSqlQuery {
+        sql,
+        params: [filter_val.clone()],
+    }
+}
+
+pub fn EnrolStore.manual_enrol_user(
+    mut store: EnrolStore,
+    courses: lms.courses.CourseStore,
+    users: lms.auth.UserStore,
+    mut rbac: lms.auth.RbacStore,
+    enrol_id: i64,
+    user_id: i64,
+    spec: EnrolUpdateSpec,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> EnrolEnsureOutcome fails { EnrolError } {
+    let .Some(inst) = store.instances.lookup(enrol_id) else {
+        fail EnrolError.NotFound
+    }
+    let _ = require_course_manager(courses, inst.course_id, actor_id, actor_role)?
+    if inst.method != EnrolMethod.Manual {
+        fail EnrolError.InvalidInput
+    }
+    if inst.status != EnrolInstanceStatus.Enabled {
+        fail EnrolError.InstanceDisabled
+    }
+    let eff_timestart = if spec.timestart == 0i64 { now } else { spec.timestart }
+    let eff_timeend = if spec.timeend == 0i64 && inst.enrolperiod > 0i64 {
+        saturating_add_i64(eff_timestart, inst.enrolperiod)
+    } else {
+        spec.timeend
+    }
+    upsert_enrolment_internal(
+        mut store,
+        courses,
+        users,
+        mut rbac,
+        enrol_id,
+        user_id,
+        EnrolUpdateSpec {
+            status: spec.status,
+            timestart: eff_timestart,
+            timeend: eff_timeend,
+        },
+        actor_id,
+        now,
+    )?
+}
+
+pub fn EnrolStore.manual_update_user_enrol(
+    mut store: EnrolStore,
+    courses: lms.courses.CourseStore,
+    users: lms.auth.UserStore,
+    mut rbac: lms.auth.RbacStore,
+    enrol_id: i64,
+    user_id: i64,
+    spec: EnrolUpdateSpec,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> UserEnrolment fails { EnrolError } {
+    let .Some(inst) = store.instances.lookup(enrol_id) else {
+        fail EnrolError.NotFound
+    }
+    let _ = require_course_manager(courses, inst.course_id, actor_id, actor_role)?
+    if store.pair_index.lookup(EnrolUserKey { enrol_id, user_id }) is .None {
+        fail EnrolError.NotFound
+    }
+    if spec.timestart < 0i64 || spec.timeend < 0i64 {
+        fail EnrolError.InvalidInput
+    }
+    if spec.timestart > 0i64 && spec.timeend > 0i64 && spec.timeend < spec.timestart {
+        fail EnrolError.InvalidInput
+    }
+    let outcome = upsert_enrolment_internal(
+        mut store,
+        courses,
+        users,
+        mut rbac,
+        enrol_id,
+        user_id,
+        spec,
+        actor_id,
+        now,
+    )?
+    match outcome {
+        EnrolEnsureOutcome.Created(row) => row,
+        EnrolEnsureOutcome.Existing(row) => row,
+    }
+}
+
+pub fn EnrolStore.unenrol_user(
+    mut store: EnrolStore,
+    mut courses: lms.courses.CourseStore,
+    mut rbac: lms.auth.RbacStore,
+    enrol_id: i64,
+    user_id: i64,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> bool fails { EnrolError } {
+    let .Some(inst) = store.instances.lookup(enrol_id) else {
+        fail EnrolError.NotFound
+    }
+    let _ = require_course_manager(courses, inst.course_id, actor_id, actor_role)?
+    unenrol_user_internal(mut store, mut courses, mut rbac, enrol_id, user_id, now)?
+}
+
+pub fn EnrolStore.self_enrol_user(
+    mut store: EnrolStore,
+    mut courses: lms.courses.CourseStore,
+    users: lms.auth.UserStore,
+    mut rbac: lms.auth.RbacStore,
+    enrol_id: i64,
+    user_id: i64,
+    enrolment_key: str,
+    now: i64,
+) -> UserEnrolment fails { EnrolError } {
+    let .Some(inst) = store.instances.lookup(enrol_id) else {
+        fail EnrolError.NotFound
+    }
+    if inst.method != EnrolMethod.r#Self {
+        fail EnrolError.InvalidInput
+    }
+    let _ = require_non_site_mutable_course(courses, inst.course_id)?
+    if !users.is_active(user_id) {
+        fail EnrolError.UserNotActive
+    }
+    if inst.status != EnrolInstanceStatus.Enabled {
+        fail EnrolError.InstanceDisabled
+    }
+    if !inst.newenrols {
+        fail EnrolError.NewEnrolsDisabled
+    }
+    if inst.enrolstartdate > 0i64 && now < inst.enrolstartdate {
+        fail EnrolError.EnrolmentWindowClosed
+    }
+    if inst.enrolenddate > 0i64 && now > inst.enrolenddate {
+        fail EnrolError.EnrolmentWindowClosed
+    }
+
+    let pair = EnrolUserKey { enrol_id, user_id }
+    if store.pair_index.contains(pair) {
+        fail EnrolError.DuplicateEnrolmentPair
+    }
+
+    // customint3 counts ALL existing user_enrolments rows for this enrol_id (including Suspended/Expired)
+    if inst.max_enrolled > 0i64 && store.count_instance_enrolments(enrol_id) >= inst.max_enrolled {
+        fail EnrolError.MaxEnrolledReached
+    }
+
+    // customint5 cohort restriction
+    if inst.cohort_id > 0i64 {
+        let members = courses.list_cohort_members(inst.cohort_id)
+        let in_cohort = false
+        for cm in members {
+            if cm.user_id == user_id {
+                in_cohort = true
+            }
+        }
+        if !in_cohort {
+            fail EnrolError.CohortRestricted
+        }
+    }
+
+    // Course password / group enrolment key
+    let matched_group: Option<i64> = .None
+    if !inst.password.is_empty() || !inst.group_keys.is_empty() {
+        let matched = false
+        for gk in inst.group_keys {
+            if !gk.key.is_empty() && gk.key == enrolment_key {
+                matched = true
+                matched_group = .Some(gk.group_id)
+            }
+        }
+        if !matched {
+            if !inst.password.is_empty() && inst.password == enrolment_key {
+                matched = true
+            }
+        }
+        if !matched {
+            fail EnrolError.InvalidPassword
+        }
+    }
+
+    if matched_group is .Some(gid) {
+        let .Some(grp) = courses.get_group(gid) else {
+            fail EnrolError.CourseOpFailed
+        }
+        if grp.course_id != inst.course_id {
+            fail EnrolError.CourseOpFailed
+        }
+    }
+
+    let timeend = if inst.enrolperiod > 0i64 {
+        saturating_add_i64(now, inst.enrolperiod)
+    } else {
+        0i64
+    }
+    let outcome = upsert_enrolment_internal(
+        mut store,
+        courses,
+        users,
+        mut rbac,
+        enrol_id,
+        user_id,
+        EnrolUpdateSpec {
+            status: UserEnrolmentStatus.Active,
+            timestart: now,
+            timeend,
+        },
+        user_id,
+        now,
+    )?
+
+    if matched_group is .Some(gid) {
+        attach_group_for_enrol(mut store, mut courses, inst, user_id, gid, now)?
+    }
+
+    if inst.send_welcome && !store.welcome_sent_pairs.contains(pair) {
+        let _ = store.welcome_sent_pairs.insert(pair)
+        store.notification_count += 1u64
+        record_audit_and_event(
+            mut store,
+            EVENT_WELCOME_SENT,
+            inst.course_id,
+            enrol_id,
+            user_id,
+            "welcome",
+            now,
+        )
+    }
+
+    match outcome {
+        EnrolEnsureOutcome.Created(row) => row,
+        EnrolEnsureOutcome.Existing(row) => row,
+    }
+}
+
+pub fn EnrolStore.self_unenrol(
+    mut store: EnrolStore,
+    mut courses: lms.courses.CourseStore,
+    mut rbac: lms.auth.RbacStore,
+    enrol_id: i64,
+    user_id: i64,
+    now: i64,
+) -> bool fails { EnrolError } {
+    let .Some(inst) = store.instances.lookup(enrol_id) else {
+        fail EnrolError.NotFound
+    }
+    if inst.method != EnrolMethod.r#Self || !inst.allow_self_unenrol {
+        fail EnrolError.SelfUnenrolForbidden
+    }
+    let _ = require_non_site_mutable_course(courses, inst.course_id)?
+    unenrol_user_internal(mut store, mut courses, mut rbac, enrol_id, user_id, now)?
+}
+
+pub fn EnrolStore.guest_validate_access(
+    store: EnrolStore,
+    courses: lms.courses.CourseStore,
+    enrol_id: i64,
+    password: str,
+) -> bool fails { EnrolError } {
+    let .Some(inst) = store.instances.lookup(enrol_id) else {
+        fail EnrolError.NotFound
+    }
+    if inst.method != EnrolMethod.Guest {
+        fail EnrolError.InvalidInput
+    }
+    let _ = require_non_site_mutable_course(courses, inst.course_id)?
+    if inst.status != EnrolInstanceStatus.Enabled {
+        return false
+    }
+    if !inst.password.is_empty() && inst.password != password {
+        fail EnrolError.InvalidPassword
+    }
+    true
+}
+
+priv fn collect_instance_user_ids(store: EnrolStore, enrol_id: i64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let keys = store.user_enrolments.keys_view().to_vec()
+    for ueid in keys {
+        if store.user_enrolments.lookup(ueid) is .Some(ue) {
+            if ue.enrol_id == enrol_id {
+                out.push(ue.user_id)
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn EnrolStore.sync_cohort_enrolments(
+    mut store: EnrolStore,
+    mut courses: lms.courses.CourseStore,
+    users: lms.auth.UserStore,
+    mut rbac: lms.auth.RbacStore,
+    enrol_id: i64,
+    now: i64,
+) -> u64 fails { EnrolError } {
+    let .Some(inst) = store.instances.lookup(enrol_id) else {
+        fail EnrolError.NotFound
+    }
+    if inst.method != EnrolMethod.Cohort {
+        fail EnrolError.InvalidInput
+    }
+    let _ = require_non_site_mutable_course(courses, inst.course_id)?
+    if inst.status != EnrolInstanceStatus.Enabled {
+        fail EnrolError.InstanceDisabled
+    }
+    if courses.get_cohort(inst.cohort_id) is .None {
+        fail EnrolError.NotFound
+    }
+
+    let members = courses.list_cohort_members(inst.cohort_id)
+    let desired: Set<i64> = Set.new()
+    let changes: u64 = 0u64
+    for cm in members {
+        if users.is_active(cm.user_id) {
+            let _ = desired.insert(cm.user_id)
+            let pair = EnrolUserKey { enrol_id, user_id: cm.user_id }
+            let needs_enrol = match store.pair_index.lookup(pair) {
+                .None => true,
+                .Some(ue_id) => match store.user_enrolments.lookup(ue_id) {
+                    .Some(ue) => ue.status != UserEnrolmentStatus.Active,
+                    .None => true,
+                },
+            }
+            if needs_enrol {
+                let _ = upsert_enrolment_internal(
+                    mut store,
+                    courses,
+                    users,
+                    mut rbac,
+                    enrol_id,
+                    cm.user_id,
+                    EnrolUpdateSpec {
+                        status: UserEnrolmentStatus.Active,
+                        timestart: now,
+                        timeend: 0i64,
+                    },
+                    store.system_actor_id,
+                    now,
+                )?
+                changes += 1u64
+            }
+        }
+    }
+
+    let existing_users = collect_instance_user_ids(store, enrol_id)
+    for uid in existing_users {
+        if !desired.contains(uid) {
+            if apply_unenrol_action(mut store, mut courses, mut rbac, inst, uid, now)? {
+                changes += 1u64
+            }
+        }
+    }
+    changes
+}
+
+pub fn EnrolStore.sync_category_enrolments(
+    mut store: EnrolStore,
+    mut courses: lms.courses.CourseStore,
+    users: lms.auth.UserStore,
+    mut rbac: lms.auth.RbacStore,
+    enrol_id: i64,
+    category_context_id: i64,
+    candidate_user_ids: [i64],
+    now: i64,
+) -> u64 fails { EnrolError } {
+    let .Some(inst) = store.instances.lookup(enrol_id) else {
+        fail EnrolError.NotFound
+    }
+    if inst.method != EnrolMethod.Category {
+        fail EnrolError.InvalidInput
+    }
+    let _ = require_non_site_mutable_course(courses, inst.course_id)?
+    if inst.status != EnrolInstanceStatus.Enabled {
+        fail EnrolError.InstanceDisabled
+    }
+
+    let desired: Set<i64> = Set.new()
+    let changes: u64 = 0u64
+    for i in 0u64..candidate_user_ids.len {
+        let uid = candidate_user_ids[i]
+        if users.is_active(uid) &&
+            rbac.has_capability(users, uid, "enrol/category:synchronised", category_context_id) {
+            let _ = desired.insert(uid)
+            let pair = EnrolUserKey { enrol_id, user_id: uid }
+            let needs_enrol = match store.pair_index.lookup(pair) {
+                .None => true,
+                .Some(ue_id) => match store.user_enrolments.lookup(ue_id) {
+                    .Some(ue) => ue.status != UserEnrolmentStatus.Active,
+                    .None => true,
+                },
+            }
+            if needs_enrol {
+                let _ = upsert_enrolment_internal(
+                    mut store,
+                    courses,
+                    users,
+                    mut rbac,
+                    enrol_id,
+                    uid,
+                    EnrolUpdateSpec {
+                        status: UserEnrolmentStatus.Active,
+                        timestart: now,
+                        timeend: 0i64,
+                    },
+                    store.system_actor_id,
+                    now,
+                )?
+                changes += 1u64
+            }
+        }
+    }
+
+    let existing_users = collect_instance_user_ids(store, enrol_id)
+    for uid in existing_users {
+        if !desired.contains(uid) {
+            if apply_unenrol_action(mut store, mut courses, mut rbac, inst, uid, now)? {
+                changes += 1u64
+            }
+        }
+    }
+    changes
+}
+
+pub fn EnrolStore.sync_meta_enrolments(
+    mut store: EnrolStore,
+    mut courses: lms.courses.CourseStore,
+    users: lms.auth.UserStore,
+    mut rbac: lms.auth.RbacStore,
+    enrol_id: i64,
+    now: i64,
+) -> u64 fails { EnrolError } {
+    let .Some(inst) = store.instances.lookup(enrol_id) else {
+        fail EnrolError.NotFound
+    }
+    if inst.method != EnrolMethod.Meta {
+        fail EnrolError.InvalidInput
+    }
+    let _ = require_non_site_mutable_course(courses, inst.course_id)?
+    if inst.status != EnrolInstanceStatus.Enabled {
+        fail EnrolError.InstanceDisabled
+    }
+    if inst.linked_course_id == inst.course_id {
+        fail EnrolError.MetaCycleOrSelfForbidden
+    }
+    let _ = require_non_site_mutable_course(courses, inst.linked_course_id)?
+
+    let desired: Set<i64> = Set.new()
+    let ukeys = store.user_enrolments.keys_view().to_vec()
+    for ueid in ukeys {
+        if store.user_enrolments.lookup(ueid) is .Some(ue) {
+            if ue.course_id == inst.linked_course_id && users.is_active(ue.user_id) {
+                if store.instances.lookup(ue.enrol_id) is .Some(src_inst) {
+                    if is_row_active(src_inst, ue, now) {
+                        let _ = desired.insert(ue.user_id)
+                    }
+                }
+            }
+        }
+    }
+
+    let changes: u64 = 0u64
+    let desired_list = desired.items_view().to_vec()
+    desired_list.sort()
+    for uid in desired_list {
+        let pair = EnrolUserKey { enrol_id, user_id: uid }
+        let needs_enrol = match store.pair_index.lookup(pair) {
+            .None => true,
+            .Some(ue_id) => match store.user_enrolments.lookup(ue_id) {
+                .Some(ue) => ue.status != UserEnrolmentStatus.Active,
+                .None => true,
+            },
+        }
+        if needs_enrol {
+            let _ = upsert_enrolment_internal(
+                mut store,
+                courses,
+                users,
+                mut rbac,
+                enrol_id,
+                uid,
+                EnrolUpdateSpec {
+                    status: UserEnrolmentStatus.Active,
+                    timestart: now,
+                    timeend: 0i64,
+                },
+                store.system_actor_id,
+                now,
+            )?
+            changes += 1u64
+        }
+    }
+
+    let existing_users = collect_instance_user_ids(store, enrol_id)
+    for uid in existing_users {
+        if !desired.contains(uid) {
+            if apply_unenrol_action(mut store, mut courses, mut rbac, inst, uid, now)? {
+                changes += 1u64
+            }
+        }
+    }
+    changes
+}
+
+pub fn EnrolStore.sync_database_enrolments(
+    mut store: EnrolStore,
+    mut courses: lms.courses.CourseStore,
+    users: lms.auth.UserStore,
+    mut rbac: lms.auth.RbacStore,
+    enrol_id: i64,
+    external_rows: [ExternalDbRow],
+    placeholder_style: PlaceholderStyle,
+    has_dbsybasequoting: bool,
+    now: i64,
+) -> (BoundSqlQuery, u64) fails { EnrolError } {
+    let .Some(inst) = store.instances.lookup(enrol_id) else {
+        fail EnrolError.NotFound
+    }
+    if inst.method != EnrolMethod.Database {
+        fail EnrolError.InvalidInput
+    }
+    let _ = require_non_site_mutable_course(courses, inst.course_id)?
+    if inst.status != EnrolInstanceStatus.Enabled {
+        fail EnrolError.InstanceDisabled
+    }
+
+    let query = db_get_query(
+        "ext_enrolments",
+        ["course_idnumber", "user_id", "role_id"],
+        "course_idnumber",
+        inst.external_course_idnumber,
+        placeholder_style,
+        has_dbsybasequoting,
+    )?
+    let needle = query.params[0]
+    let desired: Set<i64> = Set.new()
+    let changes: u64 = 0u64
+
+    for i in 0u64..external_rows.len {
+        let row = external_rows[i]
+        // Exact bound-parameter comparison: SQL metacharacters/quotes cannot broaden the match.
+        if row.course_idnumber == needle && users.is_active(row.user_id) {
+            let _ = desired.insert(row.user_id)
+            let pair = EnrolUserKey { enrol_id, user_id: row.user_id }
+            let needs_enrol = match store.pair_index.lookup(pair) {
+                .None => true,
+                .Some(ue_id) => match store.user_enrolments.lookup(ue_id) {
+                    .Some(ue) => ue.status != UserEnrolmentStatus.Active,
+                    .None => true,
+                },
+            }
+            if needs_enrol {
+                let _ = upsert_enrolment_internal(
+                    mut store,
+                    courses,
+                    users,
+                    mut rbac,
+                    enrol_id,
+                    row.user_id,
+                    EnrolUpdateSpec {
+                        status: UserEnrolmentStatus.Active,
+                        timestart: now,
+                        timeend: 0i64,
+                    },
+                    store.system_actor_id,
+                    now,
+                    row.role_id,
+                )?
+                changes += 1u64
+            }
+        }
+    }
+
+    let existing_users = collect_instance_user_ids(store, enrol_id)
+    for uid in existing_users {
+        if !desired.contains(uid) {
+            if apply_unenrol_action(mut store, mut courses, mut rbac, inst, uid, now)? {
+                changes += 1u64
+            }
+        }
+    }
+    (query, changes)
+}
+
+pub fn EnrolStore.queue_flatfile_line(
+    mut store: EnrolStore,
+    action: str,
+    input: FlatfileLineInput,
+) -> FlatfileQueueEntry fails { EnrolError } {
+    let act = std.text.ascii_lower_str(action.trim())
+    if act != "add" && act != "del" {
+        fail EnrolError.InvalidInput
+    }
+    if input.course_id == SITEID {
+        fail EnrolError.SiteCourseForbidden
+    }
+    if input.user_id <= 0i64 || input.course_id <= 0i64 {
+        fail EnrolError.InvalidInput
+    }
+    let id = store.next_flatfile_id
+    store.next_flatfile_id = saturating_add_i64(store.next_flatfile_id, 1i64)
+    let entry = FlatfileQueueEntry {
+        id,
+        action: act,
+        role_id: input.role_id,
+        user_id: input.user_id,
+        course_id: input.course_id,
+        timestart: input.timestart,
+        timeend: input.timeend,
+    }
+    store.flatfile_queue.push(entry.clone())
+    entry
+}
+
+pub fn EnrolStore.process_flatfile_batch(
+    mut store: EnrolStore,
+    mut courses: lms.courses.CourseStore,
+    users: lms.auth.UserStore,
+    mut rbac: lms.auth.RbacStore,
+    enrol_id: i64,
+    now: i64,
+) -> u64 fails { EnrolError } {
+    let .Some(inst) = store.instances.lookup(enrol_id) else {
+        fail EnrolError.NotFound
+    }
+    if inst.method != EnrolMethod.Flatfile {
+        fail EnrolError.InvalidInput
+    }
+    let _ = require_non_site_mutable_course(courses, inst.course_id)?
+    if inst.status != EnrolInstanceStatus.Enabled {
+        fail EnrolError.InstanceDisabled
+    }
+
+    let remaining: Vec<FlatfileQueueEntry> = []
+    let batch = std.mem.take(mut store.flatfile_queue)
+    let processed: u64 = 0u64
+    let batch_len = batch.len()
+    for idx in 0u64..batch_len {
+        let entry = batch[idx].clone()
+        if entry.course_id == inst.course_id {
+            if entry.action == "add" {
+                let ts = if entry.timestart == 0i64 { now } else { entry.timestart }
+                let _ = upsert_enrolment_internal(
+                    mut store,
+                    courses,
+                    users,
+                    mut rbac,
+                    enrol_id,
+                    entry.user_id,
+                    EnrolUpdateSpec {
+                        status: UserEnrolmentStatus.Active,
+                        timestart: ts,
+                        timeend: entry.timeend,
+                    },
+                    store.system_actor_id,
+                    now,
+                    entry.role_id,
+                ) catch {
+                    err => {
+                        remaining.push(entry.clone())
+                        for j in (idx + 1u64)..batch_len {
+                            remaining.push(batch[j].clone())
+                        }
+                        store.flatfile_queue = move remaining
+                        fail err
+                    }
+                }
+                processed += 1u64
+            } else if entry.action == "del" {
+                let _ = unenrol_user_internal(mut store, mut courses, mut rbac, enrol_id, entry.user_id, now) catch {
+                    err => {
+                        remaining.push(entry.clone())
+                        for j in (idx + 1u64)..batch_len {
+                            remaining.push(batch[j].clone())
+                        }
+                        store.flatfile_queue = move remaining
+                        fail err
+                    }
+                }
+                processed += 1u64
+            }
+        } else {
+            remaining.push(entry.clone())
+        }
+    }
+    store.flatfile_queue = move remaining
+    processed
+}
+
+pub fn EnrolStore.sync_ldap_enrolments(
+    mut store: EnrolStore,
+    mut courses: lms.courses.CourseStore,
+    users: lms.auth.UserStore,
+    mut rbac: lms.auth.RbacStore,
+    enrol_id: i64,
+    ldap_rows: [LdapMemberRow],
+    now: i64,
+) -> u64 fails { EnrolError } {
+    let .Some(inst) = store.instances.lookup(enrol_id) else {
+        fail EnrolError.NotFound
+    }
+    if inst.method != EnrolMethod.Ldap {
+        fail EnrolError.InvalidInput
+    }
+    let _ = require_non_site_mutable_course(courses, inst.course_id)?
+    if inst.status != EnrolInstanceStatus.Enabled {
+        fail EnrolError.InstanceDisabled
+    }
+
+    let desired: Set<i64> = Set.new()
+    let changes: u64 = 0u64
+    for i in 0u64..ldap_rows.len {
+        let row = ldap_rows[i]
+        if row.course_idnumber == inst.external_course_idnumber && users.is_active(row.user_id) {
+            let _ = desired.insert(row.user_id)
+            let pair = EnrolUserKey { enrol_id, user_id: row.user_id }
+            let needs_enrol = match store.pair_index.lookup(pair) {
+                .None => true,
+                .Some(ue_id) => match store.user_enrolments.lookup(ue_id) {
+                    .Some(ue) => ue.status != UserEnrolmentStatus.Active,
+                    .None => true,
+                },
+            }
+            if needs_enrol {
+                let _ = upsert_enrolment_internal(
+                    mut store,
+                    courses,
+                    users,
+                    mut rbac,
+                    enrol_id,
+                    row.user_id,
+                    EnrolUpdateSpec {
+                        status: UserEnrolmentStatus.Active,
+                        timestart: now,
+                        timeend: 0i64,
+                    },
+                    store.system_actor_id,
+                    now,
+                    row.role_id,
+                )?
+                changes += 1u64
+            }
+        }
+    }
+
+    let existing_users = collect_instance_user_ids(store, enrol_id)
+    for uid in existing_users {
+        if !desired.contains(uid) {
+            if apply_unenrol_action(mut store, mut courses, mut rbac, inst, uid, now)? {
+                changes += 1u64
+            }
+        }
+    }
+    changes
+}
+
+pub fn EnrolStore.sync_imsenterprise_batch(
+    mut store: EnrolStore,
+    mut courses: lms.courses.CourseStore,
+    users: lms.auth.UserStore,
+    mut rbac: lms.auth.RbacStore,
+    enrol_id: i64,
+    rows: [ImsMembershipRow],
+    now: i64,
+) -> u64 fails { EnrolError } {
+    let .Some(inst) = store.instances.lookup(enrol_id) else {
+        fail EnrolError.NotFound
+    }
+    if inst.method != EnrolMethod.ImsEnterprise {
+        fail EnrolError.InvalidInput
+    }
+    let _ = require_non_site_mutable_course(courses, inst.course_id)?
+    if inst.status != EnrolInstanceStatus.Enabled {
+        fail EnrolError.InstanceDisabled
+    }
+
+    let changes: u64 = 0u64
+    for i in 0u64..rows.len {
+        let row = rows[i]
+        if row.course_idnumber == inst.external_course_idnumber {
+            let act = std.text.ascii_lower_str(row.action.trim())
+            if act == "add" {
+                let pair = EnrolUserKey { enrol_id, user_id: row.user_id }
+                let already_active = match store.pair_index.lookup(pair) {
+                    .Some(ue_id) => match store.user_enrolments.lookup(ue_id) {
+                        .Some(ue) => ue.status == UserEnrolmentStatus.Active,
+                        .None => false,
+                    },
+                    .None => false,
+                }
+                if !already_active {
+                    let _ = upsert_enrolment_internal(
+                        mut store,
+                        courses,
+                        users,
+                        mut rbac,
+                        enrol_id,
+                        row.user_id,
+                        EnrolUpdateSpec {
+                            status: UserEnrolmentStatus.Active,
+                            timestart: now,
+                            timeend: 0i64,
+                        },
+                        store.system_actor_id,
+                        now,
+                        row.role_id,
+                    )?
+                    changes += 1u64
+                }
+            } else if act == "delete" {
+                if unenrol_user_internal(mut store, mut courses, mut rbac, enrol_id, row.user_id, now)? {
+                    changes += 1u64
+                }
+            } else {
+                fail EnrolError.InvalidInput
+            }
+        }
+    }
+    changes
+}
+
+pub fn EnrolStore.register_lti_tool(
+    mut store: EnrolStore,
+    courses: lms.courses.CourseStore,
+    enrol_id: i64,
+    secret: str,
+    role_id: i64,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+) -> LtiToolEntry fails { EnrolError } {
+    let .Some(inst) = store.instances.lookup(enrol_id) else {
+        fail EnrolError.NotFound
+    }
+    if inst.method != EnrolMethod.Lti {
+        fail EnrolError.InvalidInput
+    }
+    let _ = require_course_manager(courses, inst.course_id, actor_id, actor_role)?
+    let clean_secret = secret.trim()
+    if clean_secret.is_empty() || has_control_char(clean_secret) {
+        fail EnrolError.InvalidInput
+    }
+    let .Some(ctx_id) = store.course_context_ids.lookup(inst.course_id) else {
+        fail EnrolError.CourseContextNotRegistered
+    }
+    let tid = store.next_lti_tool_id
+    store.next_lti_tool_id = saturating_add_i64(store.next_lti_tool_id, 1i64)
+    let tool = LtiToolEntry {
+        id: tid,
+        enrol_id,
+        course_id: inst.course_id,
+        context_id: ctx_id,
+        secret: clean_secret,
+        role_id: if role_id > 0i64 { role_id } else { inst.role_id },
+        enabled: true,
+    }
+    store.lti_tools.insert(tid, tool.clone())
+    tool
+}
+
+pub fn EnrolStore.sync_lti_user(
+    mut store: EnrolStore,
+    courses: lms.courses.CourseStore,
+    users: lms.auth.UserStore,
+    mut rbac: lms.auth.RbacStore,
+    tool_id: i64,
+    user_id: i64,
+    consumer_key: str,
+    grade: i64,
+    now: i64,
+) -> LtiUserEntry fails { EnrolError } {
+    let .Some(tool) = store.lti_tools.lookup(tool_id) else {
+        fail EnrolError.NotFound
+    }
+    if !tool.enabled {
+        fail EnrolError.InstanceDisabled
+    }
+    let .Some(inst) = store.instances.lookup(tool.enrol_id) else {
+        fail EnrolError.NotFound
+    }
+    if inst.status != EnrolInstanceStatus.Enabled {
+        fail EnrolError.InstanceDisabled
+    }
+    let _ = upsert_enrolment_internal(
+        mut store,
+        courses,
+        users,
+        mut rbac,
+        tool.enrol_id,
+        user_id,
+        EnrolUpdateSpec {
+            status: UserEnrolmentStatus.Active,
+            timestart: now,
+            timeend: 0i64,
+        },
+        store.system_actor_id,
+        now,
+        tool.role_id,
+    )?
+
+    let keys = store.lti_users.keys_view().to_vec()
+    for luid in keys {
+        if store.lti_users.lookup(luid) is .Some(existing) {
+            if existing.tool_id == tool_id && existing.user_id == user_id {
+                let updated = LtiUserEntry {
+                    id: existing.id,
+                    tool_id: existing.tool_id,
+                    user_id: existing.user_id,
+                    consumer_key: consumer_key.trim(),
+                    last_grade: grade,
+                    timecreated: existing.timecreated,
+                    timemodified: now,
+                }
+                store.lti_users.insert(luid, updated.clone())
+                return updated
+            }
+        }
+    }
+
+    let luid = store.next_lti_user_id
+    store.next_lti_user_id = saturating_add_i64(store.next_lti_user_id, 1i64)
+    let entry = LtiUserEntry {
+        id: luid,
+        tool_id,
+        user_id,
+        consumer_key: consumer_key.trim(),
+        last_grade: grade,
+        timecreated: now,
+        timemodified: now,
+    }
+    store.lti_users.insert(luid, entry.clone())
+    entry
+}
+
+pub fn EnrolStore.process_expirations(
+    mut store: EnrolStore,
+    mut courses: lms.courses.CourseStore,
+    mut rbac: lms.auth.RbacStore,
+    now: i64,
+) -> u64 {
+    let expired: Vec<(i64, i64)> = []
+    let keys = store.user_enrolments.keys_view().to_vec()
+    keys.sort()
+    for ueid in keys {
+        if store.user_enrolments.lookup(ueid) is .Some(ue) {
+            if ue.status == UserEnrolmentStatus.Active && ue.timeend > 0i64 && now >= ue.timeend {
+                expired.push((ue.enrol_id, ue.user_id))
+            }
+        }
+    }
+    let affected: u64 = 0u64
+    for (enrol_id, user_id) in expired {
+        if store.instances.lookup(enrol_id) is .Some(inst) {
+            let ok = apply_unenrol_action(mut store, mut courses, mut rbac, inst, user_id, now) catch {
+                err => {
+                    record_audit_and_event(
+                        mut store,
+                        EVENT_USER_ENROLMENT_UPDATED,
+                        inst.course_id,
+                        enrol_id,
+                        user_id,
+                        "expiration_error:$err",
+                        now,
+                    )
+                    false
+                }
+            }
+            if ok {
+                affected += 1u64
+            }
+        }
+    }
+    affected
+}

@@ -1,0 +1,2044 @@
+namespace lms.ui.enrol
+
+pub const KEY_ROOT: str = "wf_w8_root"
+pub const KEY_METHOD_ADD: str = "wf_w8_method_add"
+pub const KEY_METHOD_TOGGLE: str = "wf_w8_method_toggle"
+pub const KEY_MANUAL_ENROL: str = "wf_w8_manual_enrol"
+pub const KEY_PARTICIPANT_SUSPEND: str = "wf_w8_participant_suspend"
+pub const KEY_PARTICIPANT_UNENROL: str = "wf_w8_participant_unenrol"
+pub const KEY_SYNC_RUN: str = "wf_w8_sync_run"
+pub const KEY_SELF_ENROL: str = "wf_w8_self_enrol"
+pub const KEY_PAY_START: str = "wf_w8_pay_start"
+pub const KEY_PAY_CONFIRM: str = "wf_w8_pay_confirm"
+pub const KEY_PAY_CANCEL: str = "wf_w8_pay_cancel"
+pub const KEY_SELF_UNENROL: str = "wf_w8_self_unenrol"
+
+@derive(Copy, Eq, Show)
+pub enum EnrolUiMsg {
+    MethodAdd,
+    MethodToggle,
+    ManualEnrol,
+    ParticipantSuspend,
+    ParticipantUnenrol,
+    SyncRun,
+    SelfEnrol,
+    PayStart,
+    PayConfirm,
+    PayCancel,
+    SelfUnenrol,
+    BeginGuardedAction,
+    CompleteGuardedAction,
+}
+
+@derive(Copy, Eq, Show)
+pub struct EnrolUiPerms {
+    pub actor_valid: bool,
+    pub has_course: bool,
+    pub can_manage_course: bool,
+    pub can_self_enrol: bool,
+    pub paid_method_ready: bool,
+    pub can_self_unenrol: bool,
+    pub has_selected_participant: bool,
+    pub in_flight: bool,
+}
+
+pub struct EnrolUiState {
+    pub active_course_id: Option<i64>,
+    pub course_owner_id: i64,
+    pub role: lms.ui_model.Role,
+    pub actor_id: i64,
+    pub subject_user_id: i64,
+    pub status: lms.enrol.EnrolUserLifecycleState,
+    pub subject_enrol_end: lms.enrol.EnrolEndOutcome,
+    pub locale: lms.ui_model.Locale,
+    pub motion: lms.ui_model.MotionPref,
+    pub now: i64,
+    pub default_student_role_id: i64,
+    pub selected_participant_enrol_id: Option<i64>,
+    pub selected_participant_user_id: Option<i64>,
+    pub has_selected_participant: bool,
+    pub in_flight: bool,
+    pub guard: lms.ui_model.DoubleActivateGuard,
+    pub active_payment_id: Option<i64>,
+    pub target_payment_user_id: i64,
+    pub last_payment_duplicate: bool,
+    pub pending_method: lms.enrol.EnrolMethod,
+    pub pending_role_id: i64,
+    pub pending_enrol_name: str,
+    pub pending_enrolstartdate: i64,
+    pub pending_enrolenddate: i64,
+    pub pending_enrolperiod: i64,
+    pub pending_max_enrolled: i64,
+    pub pending_cohort_id: i64,
+    pub pending_linked_course_id: i64,
+    pub pending_send_welcome: bool,
+    pub pending_allow_self_unenrol: bool,
+    pub pending_password: str,
+    pub pending_payment_account_id: i64,
+    pub pending_cost_cents: i64,
+    pub pending_currency: str,
+    pub pending_unenrol_action: lms.enrol.UnenrolAction,
+    pub pending_external_course_idnumber: str,
+    pub pending_toggle_enrol_id: Option<i64>,
+    pub pending_manual_enrol_id: Option<i64>,
+    pub pending_target_user_id: i64,
+    pub pending_self_enrol_id: Option<i64>,
+    pub pending_self_enrol_key: str,
+    pub pending_self_unenrol_id: Option<i64>,
+    pub pending_paid_enrol_id: Option<i64>,
+    pub pending_gateway: lms.enrol.PaymentGatewayKind,
+    pub pending_idempotency_key: str,
+    pub pending_external_tx_id: str,
+    pub pending_sync_enrol_id: Option<i64>,
+    pub pending_category_context_id: i64,
+    pub pending_category_candidates: Vec<i64>,
+    pub pending_db_rows: Vec<lms.enrol.ExternalDbRow>,
+    pub pending_placeholder_style: lms.enrol.PlaceholderStyle,
+    pub pending_dbsybasequoting: bool,
+    pub pending_ldap_rows: Vec<lms.enrol.LdapMemberRow>,
+    pub pending_ims_rows: Vec<lms.enrol.ImsMembershipRow>,
+    pub payment_seq: u64,
+    pub ext_tx_seq: u64,
+    pub focus_key: str,
+    pub last_error: str,
+    pub last_sync_changes: u64,
+    pub method_add_count: u64,
+    pub method_toggle_count: u64,
+    pub manual_enrol_count: u64,
+    pub participant_suspend_count: u64,
+    pub participant_unenrol_count: u64,
+    pub sync_run_count: u64,
+    pub self_enrol_count: u64,
+    pub pay_start_count: u64,
+    pub pay_confirm_count: u64,
+    pub pay_cancel_count: u64,
+    pub self_unenrol_count: u64,
+    pub payment_duplicate_count: u64,
+    pub payment_conflict_count: u64,
+    pub double_activate_blocked_count: u64,
+    pub role_denied_count: u64,
+    pub blocked_count: u64,
+    pub store: lms.enrol.EnrolStore,
+    pub courses: lms.courses.CourseStore,
+    pub users: lms.auth.UserStore,
+    pub rbac: lms.auth.RbacStore,
+}
+
+pub fn all_action_keys() -> Vec<str> {
+    [
+        KEY_METHOD_ADD,
+        KEY_METHOD_TOGGLE,
+        KEY_MANUAL_ENROL,
+        KEY_PARTICIPANT_SUSPEND,
+        KEY_PARTICIPANT_UNENROL,
+        KEY_SYNC_RUN,
+        KEY_SELF_ENROL,
+        KEY_PAY_START,
+        KEY_PAY_CONFIRM,
+        KEY_PAY_CANCEL,
+        KEY_SELF_UNENROL,
+    ]
+}
+
+priv fn to_ui_motion_pref(pref: lms.ui_model.MotionPref) -> ui.MotionPref {
+    match pref {
+        .Full => .Full,
+        .Reduced => .Reduced,
+        .Instant => .Instant,
+    }
+}
+
+pub fn to_ui_direction(dir: lms.ui_model.Direction) -> ui.Direction {
+    match dir {
+        .Ltr => .LeftToRight,
+        .Rtl => .RightToLeft,
+    }
+}
+
+pub fn sync_motion_pref(mut w: ui.Scene<EnrolUiMsg>, pref: lms.ui_model.MotionPref) {
+    w.prefer(to_ui_motion_pref(pref))
+}
+
+priv fn is_course_manager(role: lms.ui_model.Role, actor_id: i64, owner_id: i64) -> bool {
+    actor_id > 0i64 && (role == .Admin || (role == .Teacher && owner_id > 0i64 && actor_id == owner_id))
+}
+
+priv fn user_in_cohort(courses: lms.courses.CourseStore, cohort_id: i64, user_id: i64) -> bool {
+    let members = courses.list_cohort_members(cohort_id)
+    for m in members {
+        if m.user_id == user_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn course_accessible(
+    courses: lms.courses.CourseStore,
+    course_id: i64,
+    actor_id: i64,
+    role: lms.ui_model.Role,
+) -> Option<(lms.courses.Course, bool)> {
+    if course_id == lms.enrol.SITEID || course_id <= 0i64 {
+        return .None
+    }
+    let .Some(course) = courses.get_course(course_id) else {
+        return .None
+    }
+    if course.deletioninprogress {
+        return .None
+    }
+    let can_mgr = is_course_manager(role, actor_id, course.owner_id)
+    if !course.visible && !can_mgr {
+        return .None
+    }
+    .Some((move course, can_mgr))
+}
+
+priv fn is_self_instance_eligible(
+    store: lms.enrol.EnrolStore,
+    courses: lms.courses.CourseStore,
+    inst: lms.enrol.EnrolInstance,
+    user_id: i64,
+    now: i64,
+) -> bool {
+    if inst.method != lms.enrol.EnrolMethod.r#Self ||
+        inst.status != lms.enrol.EnrolInstanceStatus.Enabled ||
+        !inst.newenrols {
+        return false
+    }
+    if inst.enrolstartdate > 0i64 && now < inst.enrolstartdate {
+        return false
+    }
+    if inst.enrolenddate > 0i64 && now > inst.enrolenddate {
+        return false
+    }
+    if store.get_user_enrolment(inst.id, user_id).is_some() {
+        return false
+    }
+    if inst.max_enrolled > 0i64 && store.count_instance_enrolments(inst.id) >= inst.max_enrolled {
+        return false
+    }
+    if inst.cohort_id > 0i64 && !user_in_cohort(courses, inst.cohort_id, user_id) {
+        return false
+    }
+    true
+}
+
+priv fn find_available_self_instance(
+    store: lms.enrol.EnrolStore,
+    courses: lms.courses.CourseStore,
+    users: lms.auth.UserStore,
+    course_id: i64,
+    user_id: i64,
+    preferred_id: Option<i64>,
+    now: i64,
+) -> Option<i64> {
+    if !users.is_active(user_id) {
+        return .None
+    }
+    if preferred_id is .Some(pref_id) {
+        if store.get_instance(pref_id) is .Some(inst) {
+            if inst.course_id == course_id && is_self_instance_eligible(store, courses, inst, user_id, now) {
+                return .Some(pref_id)
+            }
+        }
+    }
+    let insts = store.list_course_instances(course_id)
+    for inst in insts {
+        if is_self_instance_eligible(store, courses, inst, user_id, now) {
+            return .Some(inst.id)
+        }
+    }
+    .None
+}
+
+priv fn is_paid_instance_ready(
+    store: lms.enrol.EnrolStore,
+    inst: lms.enrol.EnrolInstance,
+    gateway: lms.enrol.PaymentGatewayKind,
+) -> bool {
+    if inst.method != lms.enrol.EnrolMethod.Fee && inst.method != lms.enrol.EnrolMethod.Paypal {
+        return false
+    }
+    if inst.status != lms.enrol.EnrolInstanceStatus.Enabled {
+        return false
+    }
+    if inst.cost_cents <= 0i64 || inst.currency.trim().is_empty() {
+        return false
+    }
+    let gws = store.get_available_gateways(inst.payment_account_id)
+    for cfg in gws {
+        if cfg.gateway == gateway && cfg.enabled {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_ready_paid_instance(
+    store: lms.enrol.EnrolStore,
+    users: lms.auth.UserStore,
+    course_id: i64,
+    user_id: i64,
+    preferred_id: Option<i64>,
+    gateway: lms.enrol.PaymentGatewayKind,
+) -> Option<i64> {
+    if !users.is_active(user_id) {
+        return .None
+    }
+    if preferred_id is .Some(pref_id) {
+        if store.get_instance(pref_id) is .Some(inst) {
+            if inst.course_id == course_id && is_paid_instance_ready(store, inst, gateway) {
+                return .Some(pref_id)
+            }
+        }
+    }
+    let insts = store.list_course_instances(course_id)
+    for inst in insts {
+        if is_paid_instance_ready(store, inst, gateway) {
+            return .Some(inst.id)
+        }
+    }
+    .None
+}
+
+priv fn find_self_unenrol_instance(
+    store: lms.enrol.EnrolStore,
+    course_id: i64,
+    user_id: i64,
+    preferred_id: Option<i64>,
+) -> Option<i64> {
+    if preferred_id is .Some(pref_id) {
+        if store.get_user_enrolment(pref_id, user_id) is .Some(ue) {
+            if ue.course_id == course_id {
+                if store.get_instance(pref_id) is .Some(inst) {
+                    if inst.method == lms.enrol.EnrolMethod.r#Self && inst.allow_self_unenrol {
+                        return .Some(pref_id)
+                    }
+                }
+            }
+        }
+    }
+    let ues = store.list_user_enrolments_in_course(course_id, user_id)
+    for ue in ues {
+        if store.get_instance(ue.enrol_id) is .Some(inst) {
+            if inst.method == lms.enrol.EnrolMethod.r#Self && inst.allow_self_unenrol {
+                return .Some(inst.id)
+            }
+        }
+    }
+    .None
+}
+
+priv fn guest_access_status(
+    store: lms.enrol.EnrolStore,
+    course_id: i64,
+) -> str {
+    let insts = store.list_course_instances(course_id)
+    let has_guest = false
+    for inst in insts {
+        if inst.method == lms.enrol.EnrolMethod.Guest {
+            has_guest = true
+            if inst.status == lms.enrol.EnrolInstanceStatus.Enabled {
+                return if inst.password.is_empty() {
+                    "open"
+                } else {
+                    "password_required"
+                }
+            }
+        }
+    }
+    if has_guest { "disabled" } else { "unavailable" }
+}
+
+priv fn find_pending_payment_for_user(
+    store: lms.enrol.EnrolStore,
+    course_id: i64,
+    user_id: i64,
+    preferred_id: Option<i64>,
+) -> Option<lms.enrol.PaymentRecord> {
+    if preferred_id is .Some(pid) {
+        if store.get_payment(pid) is .Some(rec) {
+            if rec.course_id == course_id && rec.user_id == user_id && rec.status == .Pending {
+                return .Some(rec.clone())
+            }
+        }
+    }
+    let list = store.list_user_payments(course_id, user_id)
+    for rec in list {
+        if rec.status == .Pending {
+            return .Some(rec.clone())
+        }
+    }
+    .None
+}
+
+priv fn selected_pair_valid(
+    store: lms.enrol.EnrolStore,
+    course_id: i64,
+    enrol_id: Option<i64>,
+    user_id: Option<i64>,
+) -> bool {
+    let (.Some(eid), .Some(uid)) = (enrol_id, user_id) else {
+        return false
+    }
+    match store.get_user_enrolment(eid, uid) {
+        .Some(ue) => ue.course_id == course_id,
+        .None => false,
+    }
+}
+
+priv fn resolve_visible_payment(
+    s: EnrolUiState,
+    course_id: i64,
+    can_manage: bool,
+) -> (bool, Option<lms.enrol.PaymentRecord>) {
+    let target_uid = if s.target_payment_user_id > 0i64 {
+        s.target_payment_user_id
+    } else if s.active_payment_id is .Some(pid) {
+        match s.store.get_payment(pid) {
+            .Some(rec) => rec.user_id,
+            .None => s.actor_id,
+        }
+    } else {
+        s.actor_id
+    }
+    let actor_valid = s.actor_id > 0i64
+    let allowed = actor_valid && (can_manage || (s.role == .Student && s.actor_id == target_uid))
+    if !allowed {
+        return (false, .None)
+    }
+    if s.active_payment_id is .Some(pid) {
+        if s.store.get_payment(pid) is .Some(rec) {
+            if rec.course_id == course_id && (can_manage || rec.user_id == s.actor_id) {
+                return (true, .Some(move rec))
+            }
+        }
+    }
+    let user_payments = s.store.list_user_payments(course_id, target_uid)
+    if user_payments.is_empty() {
+        return (true, .None)
+    }
+    let last_idx = user_payments.len() - 1u64
+    (true, user_payments.get_cloned(last_idx))
+}
+
+pub fn action_allowed(
+    status: lms.enrol.EnrolUserLifecycleState,
+    role: lms.ui_model.Role,
+    perms: EnrolUiPerms,
+    action_key: str,
+) -> bool {
+    if !perms.has_course || !perms.actor_valid || perms.in_flight {
+        return false
+    }
+    let is_mgr = perms.can_manage_course && (role == .Admin || role == .Teacher)
+    match action_key {
+        "wf_w8_method_add"
+        | "wf_w8_method_toggle"
+        | "wf_w8_manual_enrol"
+        | "wf_w8_sync_run" => is_mgr,
+        "wf_w8_participant_suspend"
+        | "wf_w8_participant_unenrol" => is_mgr && perms.has_selected_participant,
+        "wf_w8_self_enrol" => {
+            role == .Student &&
+                perms.can_self_enrol &&
+                (status == .NotEnrolled || status == .Expired)
+        }
+        "wf_w8_pay_start" => {
+            role == .Student &&
+                perms.paid_method_ready &&
+                (status == .NotEnrolled || status == .Expired)
+        }
+        "wf_w8_pay_confirm" | "wf_w8_pay_cancel" => {
+            role == .Student && status == .PaymentPending
+        }
+        "wf_w8_self_unenrol" => {
+            role == .Student &&
+                perms.can_self_unenrol &&
+                (status == .Active || status == .Suspended || status == .Expired)
+        }
+        _ => false,
+    }
+}
+
+pub fn required_actions(
+    status: lms.enrol.EnrolUserLifecycleState,
+    role: lms.ui_model.Role,
+    perms: EnrolUiPerms,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in all_action_keys() {
+        if action_allowed(status, role, perms, k) {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+pub fn forbidden_actions(
+    status: lms.enrol.EnrolUserLifecycleState,
+    role: lms.ui_model.Role,
+    perms: EnrolUiPerms,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in all_action_keys() {
+        if !action_allowed(status, role, perms, k) {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+priv fn default_focus_key(
+    status: lms.enrol.EnrolUserLifecycleState,
+    role: lms.ui_model.Role,
+    perms: EnrolUiPerms,
+) -> str {
+    for k in all_action_keys() {
+        if action_allowed(status, role, perms, k) {
+            return k.clone()
+        }
+    }
+    KEY_ROOT
+}
+
+priv fn lifecycle_state_name(st: lms.enrol.EnrolUserLifecycleState) -> str {
+    match st {
+        .NotEnrolled => "NotEnrolled",
+        .PaymentPending => "PaymentPending",
+        .Active => "Active",
+        .Suspended => "Suspended",
+        .Expired => "Expired",
+    }
+}
+
+priv fn payment_status_name(st: lms.enrol.PaymentStatus) -> str {
+    match st {
+        .Pending => "Pending",
+        .Completed => "Completed",
+        .Failed => "Failed",
+        .Refunded => "Refunded",
+    }
+}
+
+priv fn enrol_end_text(end: lms.enrol.EnrolEndOutcome) -> str {
+    match end {
+        .NotActive => "none",
+        .Unlimited => "unlimited",
+        .Until(ts) => "until:$ts",
+    }
+}
+
+pub fn EnrolUiState.with_stores(
+    role: lms.ui_model.Role,
+    actor_id: i64,
+    move store: lms.enrol.EnrolStore,
+    move courses: lms.courses.CourseStore,
+    move users: lms.auth.UserStore,
+    move rbac: lms.auth.RbacStore,
+    now: i64,
+) -> EnrolUiState {
+    let state = EnrolUiState {
+        active_course_id: .None,
+        course_owner_id: 0i64,
+        role,
+        actor_id,
+        subject_user_id: actor_id,
+        status: lms.enrol.EnrolUserLifecycleState.NotEnrolled,
+        subject_enrol_end: lms.enrol.EnrolEndOutcome.NotActive,
+        locale: lms.ui_model.Locale.En,
+        motion: lms.ui_model.MotionPref.Full,
+        now,
+        default_student_role_id: 5i64,
+        selected_participant_enrol_id: .None,
+        selected_participant_user_id: .None,
+        has_selected_participant: false,
+        in_flight: false,
+        guard: lms.ui_model.DoubleActivateGuard.new(),
+        active_payment_id: .None,
+        target_payment_user_id: actor_id,
+        last_payment_duplicate: false,
+        pending_method: lms.enrol.EnrolMethod.r#Self,
+        pending_role_id: 0i64,
+        pending_enrol_name: "",
+        pending_enrolstartdate: 0i64,
+        pending_enrolenddate: 0i64,
+        pending_enrolperiod: 0i64,
+        pending_max_enrolled: 0i64,
+        pending_cohort_id: 0i64,
+        pending_linked_course_id: 0i64,
+        pending_send_welcome: true,
+        pending_allow_self_unenrol: true,
+        pending_password: "",
+        pending_payment_account_id: 0i64,
+        pending_cost_cents: 0i64,
+        pending_currency: "USD",
+        pending_unenrol_action: lms.enrol.UnenrolAction.UnenrolRemove,
+        pending_external_course_idnumber: "",
+        pending_toggle_enrol_id: .None,
+        pending_manual_enrol_id: .None,
+        pending_target_user_id: 0i64,
+        pending_self_enrol_id: .None,
+        pending_self_enrol_key: "",
+        pending_self_unenrol_id: .None,
+        pending_paid_enrol_id: .None,
+        pending_gateway: lms.enrol.PaymentGatewayKind.Paypal,
+        pending_idempotency_key: "",
+        pending_external_tx_id: "",
+        pending_sync_enrol_id: .None,
+        pending_category_context_id: 0i64,
+        pending_category_candidates: [],
+        pending_db_rows: [],
+        pending_placeholder_style: lms.enrol.PlaceholderStyle.QuestionMark,
+        pending_dbsybasequoting: false,
+        pending_ldap_rows: [],
+        pending_ims_rows: [],
+        payment_seq: 0u64,
+        ext_tx_seq: 0u64,
+        focus_key: KEY_ROOT,
+        last_error: "",
+        last_sync_changes: 0u64,
+        method_add_count: 0u64,
+        method_toggle_count: 0u64,
+        manual_enrol_count: 0u64,
+        participant_suspend_count: 0u64,
+        participant_unenrol_count: 0u64,
+        sync_run_count: 0u64,
+        self_enrol_count: 0u64,
+        pay_start_count: 0u64,
+        pay_confirm_count: 0u64,
+        pay_cancel_count: 0u64,
+        self_unenrol_count: 0u64,
+        payment_duplicate_count: 0u64,
+        payment_conflict_count: 0u64,
+        double_activate_blocked_count: 0u64,
+        role_denied_count: 0u64,
+        blocked_count: 0u64,
+        store,
+        courses,
+        users,
+        rbac,
+    }
+    state
+}
+
+pub fn EnrolUiState.new(role: lms.ui_model.Role, actor_id: i64, now: i64) -> EnrolUiState {
+    EnrolUiState.with_stores(
+        role,
+        actor_id,
+        lms.enrol.EnrolStore.new(1i64, 1i64),
+        lms.courses.CourseStore.new(1i64),
+        lms.auth.UserStore.new(1i64),
+        lms.auth.RbacStore.new(),
+        now,
+    )
+}
+
+pub fn EnrolUiState.perms(s: EnrolUiState) -> EnrolUiPerms {
+    let actor_valid = s.actor_id > 0i64
+    let .Some(cid) = s.active_course_id else {
+        return EnrolUiPerms {
+            actor_valid,
+            has_course: false,
+            can_manage_course: false,
+            can_self_enrol: false,
+            paid_method_ready: false,
+            can_self_unenrol: false,
+            has_selected_participant: false,
+            in_flight: s.in_flight,
+        }
+    }
+    let .Some((course, can_mgr)) = course_accessible(s.courses, cid, s.actor_id, s.role) else {
+        return EnrolUiPerms {
+            actor_valid,
+            has_course: false,
+            can_manage_course: false,
+            can_self_enrol: false,
+            paid_method_ready: false,
+            can_self_unenrol: false,
+            has_selected_participant: false,
+            in_flight: s.in_flight,
+        }
+    }
+    let _ = course
+    let has_sel = can_mgr && selected_pair_valid(
+        s.store,
+        cid,
+        s.selected_participant_enrol_id,
+        s.selected_participant_user_id,
+    )
+    let is_student = actor_valid && s.role == .Student
+    let can_self = is_student && find_available_self_instance(
+        s.store,
+        s.courses,
+        s.users,
+        cid,
+        s.actor_id,
+        s.pending_self_enrol_id,
+        s.now,
+    ).is_some()
+    let paid_ready = is_student && find_ready_paid_instance(
+        s.store,
+        s.users,
+        cid,
+        s.actor_id,
+        s.pending_paid_enrol_id,
+        s.pending_gateway,
+    ).is_some()
+    let can_unenrol = is_student && find_self_unenrol_instance(
+        s.store,
+        cid,
+        s.actor_id,
+        s.pending_self_unenrol_id,
+    ).is_some()
+    EnrolUiPerms {
+        actor_valid,
+        has_course: true,
+        can_manage_course: can_mgr,
+        can_self_enrol: can_self,
+        paid_method_ready: paid_ready,
+        can_self_unenrol: can_unenrol,
+        has_selected_participant: has_sel,
+        in_flight: s.in_flight,
+    }
+}
+
+pub fn EnrolUiState.sync_from_store(mut s: EnrolUiState) {
+    let .Some(cid) = s.active_course_id else {
+        s.course_owner_id = 0i64
+        s.subject_user_id = s.actor_id
+        s.target_payment_user_id = s.actor_id
+        s.status = .NotEnrolled
+        s.subject_enrol_end = .NotActive
+        s.selected_participant_enrol_id = .None
+        s.selected_participant_user_id = .None
+        s.has_selected_participant = false
+        s.focus_key = default_focus_key(s.status, s.role, s.perms())
+        return
+    }
+    let .Some((course, can_mgr)) = course_accessible(s.courses, cid, s.actor_id, s.role) else {
+        s.course_owner_id = 0i64
+        s.subject_user_id = s.actor_id
+        s.target_payment_user_id = s.actor_id
+        s.status = .NotEnrolled
+        s.subject_enrol_end = .NotActive
+        s.selected_participant_enrol_id = .None
+        s.selected_participant_user_id = .None
+        s.has_selected_participant = false
+        s.focus_key = default_focus_key(s.status, s.role, s.perms())
+        return
+    }
+    s.course_owner_id = course.owner_id
+    if !can_mgr {
+        s.subject_user_id = s.actor_id
+        s.target_payment_user_id = s.actor_id
+    }
+    let subj = if can_mgr && s.subject_user_id > 0i64 { s.subject_user_id } else { s.actor_id }
+    s.status = if subj > 0i64 {
+        s.store.get_enrol_lifecycle_state(s.courses, s.users, cid, subj, s.now)
+    } else {
+        .NotEnrolled
+    }
+    s.subject_enrol_end = if subj > 0i64 {
+        s.store.enrol_get_enrolment_end(s.courses, s.users, cid, subj, s.now)
+    } else {
+        .NotActive
+    }
+    if can_mgr && selected_pair_valid(
+        s.store,
+        cid,
+        s.selected_participant_enrol_id,
+        s.selected_participant_user_id,
+    ) {
+        s.has_selected_participant = true
+    } else {
+        s.selected_participant_enrol_id = .None
+        s.selected_participant_user_id = .None
+        s.has_selected_participant = false
+    }
+    s.focus_key = default_focus_key(s.status, s.role, s.perms())
+}
+
+pub fn EnrolUiState.select_course(mut s: EnrolUiState, course_id: Option<i64>) {
+    s.active_course_id = course_id
+    s.selected_participant_enrol_id = .None
+    s.selected_participant_user_id = .None
+    s.has_selected_participant = false
+    s.active_payment_id = .None
+    s.last_payment_duplicate = false
+    s.last_error = ""
+    s.sync_from_store()
+}
+
+pub fn EnrolUiState.set_actor(mut s: EnrolUiState, role: lms.ui_model.Role, actor_id: i64) {
+    s.role = role
+    s.actor_id = actor_id
+    let can_mgr = match s.active_course_id {
+        .Some(cid) => match course_accessible(s.courses, cid, actor_id, role) {
+            .Some((_, mgr)) => mgr,
+            .None => false,
+        },
+        .None => false,
+    }
+    if !can_mgr || s.subject_user_id <= 0i64 {
+        s.subject_user_id = actor_id
+    }
+    if !can_mgr || s.target_payment_user_id <= 0i64 {
+        s.target_payment_user_id = actor_id
+    }
+    s.last_error = ""
+    s.sync_from_store()
+}
+
+pub fn EnrolUiState.select_participant(
+    mut s: EnrolUiState,
+    enrol_id: Option<i64>,
+    user_id: Option<i64>,
+) {
+    if s.active_course_id is .Some(cid) {
+        if selected_pair_valid(s.store, cid, enrol_id, user_id) {
+            s.selected_participant_enrol_id = enrol_id
+            s.selected_participant_user_id = user_id
+            s.has_selected_participant = true
+            s.focus_key = default_focus_key(s.status, s.role, s.perms())
+            return
+        }
+    }
+    s.selected_participant_enrol_id = .None
+    s.selected_participant_user_id = .None
+    s.has_selected_participant = false
+    s.focus_key = default_focus_key(s.status, s.role, s.perms())
+}
+
+pub fn EnrolUiState.set_in_flight(mut s: EnrolUiState, value: bool) {
+    s.in_flight = value
+    if value {
+        let _ = s.guard.try_acquire("wf_w8_action")
+    } else {
+        s.guard.clear()
+    }
+    s.focus_key = default_focus_key(s.status, s.role, s.perms())
+}
+
+pub fn EnrolUiState.set_target_payment_user(mut s: EnrolUiState, user_id: i64) {
+    s.target_payment_user_id = user_id
+}
+
+pub fn control_id(action_key: str) -> ui.Id {
+    let root = ui.key(KEY_ROOT)
+    let scroll = root.child("enrol_scroll")
+    match action_key {
+        "wf_w8_root" => root,
+        "wf_w8_method_add" => scroll.child("manager_actions").child(KEY_METHOD_ADD),
+        "wf_w8_method_toggle" => scroll.child("manager_actions").child(KEY_METHOD_TOGGLE),
+        "wf_w8_manual_enrol" => scroll.child("manager_actions").child(KEY_MANUAL_ENROL),
+        "wf_w8_sync_run" => scroll.child("manager_actions").child(KEY_SYNC_RUN),
+        "wf_w8_participant_suspend" => scroll.child("participant_actions").child(KEY_PARTICIPANT_SUSPEND),
+        "wf_w8_participant_unenrol" => scroll.child("participant_actions").child(KEY_PARTICIPANT_UNENROL),
+        "wf_w8_self_enrol" => scroll.child("self_enrol_section").child("self_enrol_actions").child(KEY_SELF_ENROL),
+        "wf_w8_pay_start" => scroll.child("self_enrol_section").child("self_enrol_actions").child(KEY_PAY_START),
+        "wf_w8_pay_confirm" => scroll.child("self_enrol_section").child("self_enrol_actions").child(KEY_PAY_CONFIRM),
+        "wf_w8_pay_cancel" => scroll.child("self_enrol_section").child("self_enrol_actions").child(KEY_PAY_CANCEL),
+        "wf_w8_self_unenrol" => scroll.child("self_enrol_section").child("self_enrol_actions").child(KEY_SELF_UNENROL),
+        _ => ui.Id.none(),
+    }
+}
+
+pub fn control_key_path(action_key: str) -> str {
+    match action_key {
+        "wf_w8_root" => "wf_w8_root",
+        "wf_w8_method_add" => "wf_w8_root/enrol_scroll/manager_actions/wf_w8_method_add",
+        "wf_w8_method_toggle" => "wf_w8_root/enrol_scroll/manager_actions/wf_w8_method_toggle",
+        "wf_w8_manual_enrol" => "wf_w8_root/enrol_scroll/manager_actions/wf_w8_manual_enrol",
+        "wf_w8_sync_run" => "wf_w8_root/enrol_scroll/manager_actions/wf_w8_sync_run",
+        "wf_w8_participant_suspend" => "wf_w8_root/enrol_scroll/participant_actions/wf_w8_participant_suspend",
+        "wf_w8_participant_unenrol" => "wf_w8_root/enrol_scroll/participant_actions/wf_w8_participant_unenrol",
+        "wf_w8_self_enrol" => "wf_w8_root/enrol_scroll/self_enrol_section/self_enrol_actions/wf_w8_self_enrol",
+        "wf_w8_pay_start" => "wf_w8_root/enrol_scroll/self_enrol_section/self_enrol_actions/wf_w8_pay_start",
+        "wf_w8_pay_confirm" => "wf_w8_root/enrol_scroll/self_enrol_section/self_enrol_actions/wf_w8_pay_confirm",
+        "wf_w8_pay_cancel" => "wf_w8_root/enrol_scroll/self_enrol_section/self_enrol_actions/wf_w8_pay_cancel",
+        "wf_w8_self_unenrol" => "wf_w8_root/enrol_scroll/self_enrol_section/self_enrol_actions/wf_w8_self_unenrol",
+        _ => "",
+    }
+}
+
+pub fn control_key_from_id(id: ui.Id) -> str {
+    if id == ui.Id.none() {
+        return ""
+    }
+    if control_id(KEY_ROOT) == id {
+        return KEY_ROOT
+    }
+    for k in all_action_keys() {
+        if control_id(k) == id {
+            return k.clone()
+        }
+    }
+    ""
+}
+
+pub fn a11y_role_for(action_key: str) -> str {
+    match action_key {
+        "wf_w8_root" => "region",
+        "wf_w8_method_add"
+        | "wf_w8_method_toggle"
+        | "wf_w8_manual_enrol"
+        | "wf_w8_participant_suspend"
+        | "wf_w8_participant_unenrol"
+        | "wf_w8_sync_run"
+        | "wf_w8_self_enrol"
+        | "wf_w8_pay_start"
+        | "wf_w8_pay_confirm"
+        | "wf_w8_pay_cancel"
+        | "wf_w8_self_unenrol" => "button",
+        _ => "",
+    }
+}
+
+pub fn a11y_name_for(action_key: str) -> str {
+    match action_key {
+        "wf_w8_root" => "Enrolment methods, participants, sync and payments",
+        "wf_w8_method_add" => "Add enrolment method",
+        "wf_w8_method_toggle" => "Toggle enrolment method",
+        "wf_w8_manual_enrol" => "Manual enrol user",
+        "wf_w8_participant_suspend" => "Toggle participant suspension",
+        "wf_w8_participant_unenrol" => "Unenrol participant",
+        "wf_w8_sync_run" => "Run enrolment sync",
+        "wf_w8_self_enrol" => "Self enrol",
+        "wf_w8_pay_start" => "Start payment",
+        "wf_w8_pay_confirm" => "Confirm payment",
+        "wf_w8_pay_cancel" => "Cancel payment",
+        "wf_w8_self_unenrol" => "Self unenrol",
+        _ => "",
+    }
+}
+
+pub fn localized_label(locale: lms.ui_model.Locale, action_key: str) -> str {
+    match locale {
+        .En => a11y_name_for(action_key),
+        .Ru => match action_key {
+            "wf_w8_root" => "Способы записи, участники, синхронизация и платежи",
+            "wf_w8_method_add" => "Добавить способ записи",
+            "wf_w8_method_toggle" => "Вкл/выкл способ записи",
+            "wf_w8_manual_enrol" => "Записать вручную",
+            "wf_w8_participant_suspend" => "Приостановить/возобновить",
+            "wf_w8_participant_unenrol" => "Отчислить участника",
+            "wf_w8_sync_run" => "Запустить синхронизацию",
+            "wf_w8_self_enrol" => "Записаться",
+            "wf_w8_pay_start" => "Начать оплату",
+            "wf_w8_pay_confirm" => "Подтвердить оплату",
+            "wf_w8_pay_cancel" => "Отменить оплату",
+            "wf_w8_self_unenrol" => "Отчислиться",
+            _ => "",
+        },
+        .Ar => match action_key {
+            "wf_w8_root" => "طرق التسجيل والمشاركون والمزامنة والمدفوعات",
+            "wf_w8_method_add" => "إضافة طريقة تسجيل",
+            "wf_w8_method_toggle" => "تبديل طريقة التسجيل",
+            "wf_w8_manual_enrol" => "تسجيل يدوي",
+            "wf_w8_participant_suspend" => "تعليق أو تفعيل المشارك",
+            "wf_w8_participant_unenrol" => "إلغاء تسجيل المشارك",
+            "wf_w8_sync_run" => "تشغيل المزامنة",
+            "wf_w8_self_enrol" => "تسجيل ذاتي",
+            "wf_w8_pay_start" => "بدء الدفع",
+            "wf_w8_pay_confirm" => "تأكيد الدفع",
+            "wf_w8_pay_cancel" => "إلغاء الدفع",
+            "wf_w8_self_unenrol" => "إلغاء التسجيل الذاتي",
+            _ => "",
+        },
+    }
+}
+
+pub fn control_visible(w: ui.Scene<EnrolUiMsg>, action_key: str) -> bool {
+    let id = control_id(action_key)
+    if id == ui.Id.none() {
+        return false
+    }
+    w.rect_of(id).is_some()
+}
+
+pub fn control_enabled(w: ui.Scene<EnrolUiMsg>, action_key: str) -> bool {
+    let id = control_id(action_key)
+    if id == ui.Id.none() {
+        return false
+    }
+    w.control(id).is_some()
+}
+
+priv fn enrol_error_code(err: lms.enrol.EnrolError) -> str {
+    match err {
+        .NotFound => "not_found",
+        .AccessDenied => "access_denied",
+        .InvalidInput => "invalid_input",
+        .SiteCourseForbidden => "site_course_forbidden",
+        .CourseDeletionInProgress => "course_deletion_in_progress",
+        .DuplicateMethodNotAllowed => "duplicate_method_not_allowed",
+        .DuplicateEnrolmentPair => "duplicate_enrolment_pair",
+        .InstanceDisabled => "instance_disabled",
+        .NewEnrolsDisabled => "new_enrols_disabled",
+        .EnrolmentWindowClosed => "enrolment_window_closed",
+        .MaxEnrolledReached => "max_enrolled_reached",
+        .CohortRestricted => "cohort_restricted",
+        .InvalidPassword => "invalid_password",
+        .GuestNotAllowed => "guest_not_allowed",
+        .SelfUnenrolForbidden => "self_unenrol_forbidden",
+        .MetaCycleOrSelfForbidden => "meta_cycle_or_self_forbidden",
+        .LegacySettingRemoved => "legacy_setting_removed",
+        .InvalidSqlIdentifier => "invalid_sql_identifier",
+        .PaymentAccountUnavailable => "payment_account_unavailable",
+        .PaymentGatewayUnavailable => "payment_gateway_unavailable",
+        .PaymentAmountMismatch => "payment_amount_mismatch",
+        .PaymentConflict => "payment_conflict",
+        .PaymentNotPending => "payment_not_pending",
+        .PaymentNotCompleted => "payment_not_completed",
+        .PaymentRequired => "payment_required",
+        .UserNotActive => "user_not_active",
+        .RbacFailed => "rbac_failed",
+        .CourseOpFailed => "course_op_failed",
+        .CourseContextNotRegistered => "course_context_not_registered",
+    }
+}
+
+priv fn record_enrol_error(mut s: EnrolUiState, err: lms.enrol.EnrolError) {
+    s.blocked_count += 1u64
+    s.last_error = enrol_error_code(err)
+    match err {
+        .AccessDenied => { s.role_denied_count += 1u64 }
+        .PaymentConflict => { s.payment_conflict_count += 1u64 }
+        _ => {}
+    }
+}
+
+priv fn action_button(
+    mut v: ui.View<EnrolUiMsg>,
+    locale: lms.ui_model.Locale,
+    key: str,
+    style: ui.StyleId,
+    msg: EnrolUiMsg,
+) {
+    v.button_styled(key, localized_label(locale, key), style, msg)
+    v.describe_label(a11y_name_for(key))
+    v.on_click(msg)
+}
+
+pub fn draw(s: EnrolUiState, mut v: ui.View<EnrolUiMsg>) {
+    let dir = lms.ui_model.locale_direction(s.locale)
+    let ui_dir = to_ui_direction(dir)
+    let loc_code = lms.ui_model.locale_code(s.locale)
+
+    let bg = ui.Color.srgb(248u8, 250u8, 252u8, 1.0)
+    let panel_bg = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let row_bg = ui.Color.srgb(241u8, 245u8, 249u8, 1.0)
+    let fg = ui.Color.srgb(15u8, 23u8, 42u8, 1.0)
+    let muted = ui.Color.srgb(71u8, 85u8, 105u8, 1.0)
+    let err_color = ui.Color.srgb(185u8, 28u8, 28u8, 1.0)
+    let border = ui.Color.srgb(203u8, 213u8, 225u8, 1.0)
+    let btn_bg = ui.Color.srgb(226u8, 232u8, 240u8, 1.0)
+    let btn_hover = ui.Color.srgb(203u8, 213u8, 225u8, 1.0)
+    let btn_pressed = ui.Color.srgb(148u8, 163u8, 184u8, 1.0)
+    let primary_bg = ui.Color.srgb(37u8, 99u8, 235u8, 1.0)
+    let primary_hover = ui.Color.srgb(29u8, 78u8, 216u8, 1.0)
+    let primary_pressed = ui.Color.srgb(30u8, 64u8, 175u8, 1.0)
+    let primary_fg = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let danger_bg = ui.Color.srgb(220u8, 38u8, 38u8, 1.0)
+    let danger_hover = ui.Color.srgb(185u8, 28u8, 28u8, 1.0)
+    let danger_pressed = ui.Color.srgb(153u8, 27u8, 27u8, 1.0)
+
+    let root_style = v.style(ui.Style {
+        direction: ui_dir,
+        pad: ui.Insets { left: 12.0, top: 12.0, right: 12.0, bottom: 12.0, specified: true },
+        bg: .Some(bg),
+        color: .Some(fg),
+    })
+    let section_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0, specified: true },
+        radius: 6.0,
+        border_w: 1.0,
+        bg: .Some(panel_bg),
+        border: .Some(border),
+        color: .Some(fg),
+    })
+    let row_style = v.style(ui.Style {
+        pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0, specified: true },
+        radius: 4.0,
+        bg: .Some(row_bg),
+        color: .Some(fg),
+    })
+    let text_style = v.style(ui.Style { color: .Some(fg) })
+    let muted_style = v.style(ui.Style { color: .Some(muted) })
+    let error_style = v.style(ui.Style { color: .Some(err_color) })
+    let btn_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true },
+        radius: 4.0,
+        border_w: 1.0,
+        bg: .Some(btn_bg),
+        hover_bg: .Some(btn_hover),
+        pressed_bg: .Some(btn_pressed),
+        border: .Some(border),
+        color: .Some(fg),
+    })
+    let primary_btn_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true },
+        radius: 4.0,
+        border_w: 1.0,
+        bg: .Some(primary_bg),
+        hover_bg: .Some(primary_hover),
+        pressed_bg: .Some(primary_pressed),
+        border: .Some(border),
+        color: .Some(primary_fg),
+    })
+    let danger_btn_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true },
+        radius: 4.0,
+        border_w: 1.0,
+        bg: .Some(danger_bg),
+        hover_bg: .Some(danger_hover),
+        pressed_bg: .Some(danger_pressed),
+        border: .Some(border),
+        color: .Some(primary_fg),
+    })
+
+    let eff_perms = s.perms()
+    let eff_course_id = 0i64
+    let eff_course_title = ""
+    let eff_status = lms.enrol.EnrolUserLifecycleState.NotEnrolled
+    let eff_enrol_end = lms.enrol.EnrolEndOutcome.NotActive
+    if eff_perms.has_course {
+        if s.active_course_id is .Some(cid) {
+            eff_course_id = cid
+            if s.courses.get_course(cid) is .Some(c) {
+                eff_course_title = c.fullname.clone()
+            }
+            let subj = if eff_perms.can_manage_course && s.subject_user_id > 0i64 { s.subject_user_id } else { s.actor_id }
+            if subj > 0i64 {
+                eff_status = s.store.get_enrol_lifecycle_state(s.courses, s.users, cid, subj, s.now)
+                eff_enrol_end = s.store.compute_enrolment_end_uncached(s.courses, s.users, cid, subj, s.now)
+            }
+        }
+    }
+
+    let can_method_add = action_allowed(eff_status, s.role, eff_perms, KEY_METHOD_ADD)
+    let can_method_toggle = action_allowed(eff_status, s.role, eff_perms, KEY_METHOD_TOGGLE)
+    let can_manual_enrol = action_allowed(eff_status, s.role, eff_perms, KEY_MANUAL_ENROL)
+    let can_sync_run = action_allowed(eff_status, s.role, eff_perms, KEY_SYNC_RUN)
+    let can_part_suspend = action_allowed(eff_status, s.role, eff_perms, KEY_PARTICIPANT_SUSPEND)
+    let can_part_unenrol = action_allowed(eff_status, s.role, eff_perms, KEY_PARTICIPANT_UNENROL)
+    let can_self_enrol = action_allowed(eff_status, s.role, eff_perms, KEY_SELF_ENROL)
+    let can_pay_start = action_allowed(eff_status, s.role, eff_perms, KEY_PAY_START)
+    let can_pay_confirm = action_allowed(eff_status, s.role, eff_perms, KEY_PAY_CONFIRM)
+    let can_pay_cancel = action_allowed(eff_status, s.role, eff_perms, KEY_PAY_CANCEL)
+    let can_self_unenrol = action_allowed(eff_status, s.role, eff_perms, KEY_SELF_UNENROL)
+
+    v.col(KEY_ROOT, ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: root_style }) { mut v =>
+        v.describe_label(a11y_name_for(KEY_ROOT))
+        v.describe_locale(loc_code)
+
+        v.scroll("enrol_scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+            v.col("status_section", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: section_style }) { mut v =>
+                let heading = if eff_perms.has_course {
+                    "Enrolment State: ${lifecycle_state_name(eff_status)}"
+                } else {
+                    "Enrolment State: Unavailable"
+                }
+                v.text("enrol_heading", heading, text_style)
+                v.describe_heading()
+                v.describe_live_polite()
+
+                let cid_txt = if eff_perms.has_course { "$eff_course_id ($eff_course_title)" } else { "none" }
+                let inflight_txt = if s.in_flight { "yes" } else { "no" }
+                v.text(
+                    "enrol_meta",
+                    "Role: ${lms.ui_model.role_name(s.role)} | Actor: ${s.actor_id} | Course: $cid_txt | End: ${enrol_end_text(eff_enrol_end)} | InFlight: $inflight_txt | Locale: $loc_code (${lms.ui_model.direction_name(dir)}) | Motion: ${lms.ui_model.motion_name(s.motion)} | Blocked: ${s.blocked_count}",
+                    muted_style,
+                )
+                if !s.last_error.is_empty() {
+                    v.text("enrol_error", "Error: ${s.last_error}", error_style)
+                    v.describe_live_polite()
+                }
+            }
+
+            if !eff_perms.has_course {
+                v.col("empty_section", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: section_style }) { mut v =>
+                    let reason = match s.active_course_id {
+                        .None => "No course selected. Enrolment actions are unavailable.",
+                        .Some(cid) => {
+                            if cid == lms.enrol.SITEID {
+                                "Site home course (SITEID=1) does not allow enrolment."
+                            } else {
+                                "Course is hidden, unavailable, or deletion is in progress."
+                            }
+                        }
+                    }
+                    v.text("empty_notice", reason, muted_style)
+                }
+            } else {
+                // Manager controls row
+                if can_method_add || can_method_toggle || can_manual_enrol || can_sync_run {
+                    v.row("manager_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: section_style }) { mut v =>
+                        if can_method_add {
+                            action_button(mut v, s.locale, KEY_METHOD_ADD, primary_btn_style, .MethodAdd)
+                        }
+                        if can_method_toggle {
+                            action_button(mut v, s.locale, KEY_METHOD_TOGGLE, btn_style, .MethodToggle)
+                        }
+                        if can_manual_enrol {
+                            action_button(mut v, s.locale, KEY_MANUAL_ENROL, primary_btn_style, .ManualEnrol)
+                        }
+                        if can_sync_run {
+                            action_button(mut v, s.locale, KEY_SYNC_RUN, btn_style, .SyncRun)
+                        }
+                    }
+                }
+
+                // Selected participant actions row
+                if can_part_suspend || can_part_unenrol {
+                    v.row("participant_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: section_style }) { mut v =>
+                        if can_part_suspend {
+                            action_button(mut v, s.locale, KEY_PARTICIPANT_SUSPEND, btn_style, .ParticipantSuspend)
+                        }
+                        if can_part_unenrol {
+                            action_button(mut v, s.locale, KEY_PARTICIPANT_UNENROL, danger_btn_style, .ParticipantUnenrol)
+                        }
+                    }
+                }
+
+                // Section 1: Self-enrolment & read-only guest access
+                v.col("self_enrol_section", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: section_style }) { mut v =>
+                    v.text("self_enrol_heading", "Self-Enrolment Methods", text_style)
+                    v.describe_heading()
+                    let guest_st = guest_access_status(s.store, eff_course_id)
+                    v.text("guest_access_status", "Guest access (read-only): $guest_st", muted_style)
+
+                    let insts = s.store.list_course_instances(eff_course_id)
+                    v.col("self_enrol_methods", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                        let shown = 0u64
+                        for inst in insts {
+                            let is_self_like = inst.method == .r#Self ||
+                                inst.method == .Fee ||
+                                inst.method == .Paypal
+                            if is_self_like {
+                                shown += 1u64
+                                let st_txt = match inst.status {
+                                    .Enabled => "enabled",
+                                    .Disabled => "disabled",
+                                }
+                                let price_txt = if inst.method == .Fee || inst.method == .Paypal {
+                                    " | ${inst.cost_cents} ${inst.currency}"
+                                } else {
+                                    ""
+                                }
+                                v.row("method_${inst.id}", ui.Box { w: .Fill, h: .Hug, style: row_style }) { mut v =>
+                                    v.text(
+                                        "method_txt_${inst.id}",
+                                        "#${inst.id} ${lms.enrol.enrol_method_name(inst.method)} ($st_txt)$price_txt",
+                                        muted_style,
+                                    )
+                                }
+                            }
+                        }
+                        if shown == 0u64 {
+                            v.text("no_self_methods", "No self/paid enrolment methods configured.", muted_style)
+                        }
+                    }
+
+                    if can_self_enrol || can_pay_start || can_pay_confirm || can_pay_cancel || can_self_unenrol {
+                        v.row("self_enrol_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            if can_self_enrol {
+                                action_button(mut v, s.locale, KEY_SELF_ENROL, primary_btn_style, .SelfEnrol)
+                            }
+                            if can_pay_start {
+                                action_button(mut v, s.locale, KEY_PAY_START, primary_btn_style, .PayStart)
+                            }
+                            if can_pay_confirm {
+                                action_button(mut v, s.locale, KEY_PAY_CONFIRM, primary_btn_style, .PayConfirm)
+                            }
+                            if can_pay_cancel {
+                                action_button(mut v, s.locale, KEY_PAY_CANCEL, danger_btn_style, .PayCancel)
+                            }
+                            if can_self_unenrol {
+                                action_button(mut v, s.locale, KEY_SELF_UNENROL, danger_btn_style, .SelfUnenrol)
+                            }
+                        }
+                    }
+                }
+
+                // Section 2: Participants list (STRICTLY manager-only)
+                if eff_perms.can_manage_course {
+                    let participants = s.store.list_course_participants(s.courses, s.users, eff_course_id, s.now)
+                    v.col("participants_section", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: section_style }) { mut v =>
+                        v.text("participants_heading", "Participants (${participants.len()})", text_style)
+                        v.describe_heading()
+                        if participants.is_empty() {
+                            v.text("participants_empty", "No enrolled participants.", muted_style)
+                        } else {
+                            for prow in participants {
+                                let sel_mark = if s.has_selected_participant &&
+                                    s.selected_participant_enrol_id == .Some(prow.enrol_id) &&
+                                    s.selected_participant_user_id == .Some(prow.user_id) {
+                                    "*"
+                                } else {
+                                    " "
+                                }
+                                let st_txt = match prow.enrol_status {
+                                    .Active => "Active",
+                                    .Suspended => "Suspended",
+                                }
+                                let act_txt = if prow.is_active { "active" } else { "inactive" }
+                                let end_txt = enrol_end_text(
+                                    s.store.compute_enrolment_end_uncached(s.courses, s.users, eff_course_id, prow.user_id, s.now),
+                                )
+                                let row_key = "part_${prow.enrol_id}_${prow.user_id}"
+                                v.row(row_key, ui.Box { w: .Fill, h: .Hug, style: row_style }) { mut v =>
+                                    v.text(
+                                        "part_txt_${prow.enrol_id}_${prow.user_id}",
+                                        "$sel_mark (enrol=${prow.enrol_id}, user=${prow.user_id}) ${lms.enrol.enrol_method_name(prow.method)} | status=$st_txt | is_active=$act_txt | end=$end_txt",
+                                        muted_style,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    v.col("participants_restricted", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: section_style }) { mut v =>
+                        v.text("participants_restricted_notice", "Participant list is restricted to course managers.", muted_style)
+                    }
+                }
+
+                // Section 3: Payment status (STRICTLY owner/student-self or course manager)
+                let (pay_visible, pay_rec) = resolve_visible_payment(s, eff_course_id, eff_perms.can_manage_course)
+                if pay_visible {
+                    v.col("payment_section", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: section_style }) { mut v =>
+                        v.text("payment_heading", "Payment Status", text_style)
+                        v.describe_heading()
+                        match pay_rec {
+                            .Some(rec) => {
+                                v.text(
+                                    "payment_details",
+                                    "Status: ${payment_status_name(rec.status)} | Amount: ${rec.amount_cents} ${rec.currency} | Gateway: ${lms.enrol.payment_gateway_name(rec.gateway)} | Idempotency: ${rec.idempotency_key} | User: ${rec.user_id}",
+                                    muted_style,
+                                )
+                                if s.last_payment_duplicate {
+                                    v.text(
+                                        "payment_duplicate_marker",
+                                        "Duplicate confirmation suppressed (idempotent).",
+                                        muted_style,
+                                    )
+                                }
+                            }
+                            .None => {
+                                v.text("payment_empty", "No payment records for selected user.", muted_style)
+                            }
+                        }
+                    }
+                } else {
+                    v.col("payment_restricted", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: section_style }) { mut v =>
+                        v.text("payment_restricted_notice", "Payment details are masked.", muted_style)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn find_first_instance_by_method(
+    store: lms.enrol.EnrolStore,
+    course_id: i64,
+    method: lms.enrol.EnrolMethod,
+) -> Option<i64> {
+    let insts = store.list_course_instances(course_id)
+    for inst in insts {
+        if inst.method == method {
+            return .Some(inst.id)
+        }
+    }
+    .None
+}
+
+priv fn find_first_sync_instance(
+    store: lms.enrol.EnrolStore,
+    course_id: i64,
+) -> Option<lms.enrol.EnrolInstance> {
+    let insts = store.list_course_instances(course_id)
+    for inst in insts {
+        let syncable = match inst.method {
+            .Cohort | .Category | .Meta | .Database | .Flatfile | .Ldap | .ImsEnterprise | .Lti => true,
+            _ => false,
+        }
+        if syncable {
+            return .Some(inst.clone())
+        }
+    }
+    .None
+}
+
+priv fn finish_guarded(mut s: EnrolUiState, key: str, had_error: bool) {
+    let _ = had_error
+    s.guard.release(key)
+    s.in_flight = false
+}
+
+pub fn on(
+    mut s: EnrolUiState,
+    move msg: EnrolUiMsg,
+    move cmds: ui.Cmds<EnrolUiMsg>,
+) -> ui.Cmds<EnrolUiMsg> {
+    match msg {
+        .BeginGuardedAction => {
+            s.set_in_flight(true)
+            return cmds
+        }
+        .CompleteGuardedAction => {
+            s.set_in_flight(false)
+            return cmds
+        }
+        _ => {}
+    }
+
+    let prev_status = s.status
+    let prev_sel = s.has_selected_participant
+    let prev_in_flight = s.in_flight
+    let eff_perms = s.perms()
+
+    let eff_status = s.status
+    let eff_course_id = 0i64
+    if eff_perms.has_course {
+        if s.active_course_id is .Some(cid) {
+            eff_course_id = cid
+            let subj = if eff_perms.can_manage_course && s.subject_user_id > 0i64 { s.subject_user_id } else { s.actor_id }
+            if subj > 0i64 {
+                eff_status = s.store.get_enrol_lifecycle_state(s.courses, s.users, cid, subj, s.now)
+                s.status = eff_status
+            }
+        }
+    }
+
+    if s.in_flight {
+        s.blocked_count += 1u64
+        s.double_activate_blocked_count += 1u64
+        s.guard.record_blocked()
+        s.last_error = "in_flight"
+        return cmds
+    }
+
+    let had_error = false
+    let guard_key = "wf_w8_action"
+
+    match msg {
+        .MethodAdd => {
+            guard_key = KEY_METHOD_ADD
+            if !action_allowed(eff_status, s.role, eff_perms, KEY_METHOD_ADD) {
+                s.blocked_count += 1u64
+                if eff_perms.has_course { s.role_denied_count += 1u64 }
+                s.last_error = if eff_perms.has_course { "access_denied" } else { "site_or_course_unavailable" }
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let eff_role_id = if s.pending_role_id > 0i64 { s.pending_role_id } else { s.default_student_role_id }
+            let eff_name = if s.pending_enrol_name.trim().is_empty() {
+                lms.enrol.enrol_method_name(s.pending_method)
+            } else {
+                s.pending_enrol_name.clone()
+            }
+            let input = lms.enrol.NewEnrolInstance {
+                method: s.pending_method,
+                status: .Enabled,
+                course_id: eff_course_id,
+                name: eff_name,
+                role_id: eff_role_id,
+                enrolstartdate: s.pending_enrolstartdate,
+                enrolenddate: s.pending_enrolenddate,
+                enrolperiod: s.pending_enrolperiod,
+                newenrols: true,
+                allow_self_unenrol: s.pending_allow_self_unenrol,
+                max_enrolled: s.pending_max_enrolled,
+                cohort_id: s.pending_cohort_id,
+                linked_course_id: s.pending_linked_course_id,
+                send_welcome: s.pending_send_welcome,
+                password: s.pending_password.clone(),
+                group_keys: [],
+                payment_account_id: s.pending_payment_account_id,
+                cost_cents: s.pending_cost_cents,
+                currency: s.pending_currency.clone(),
+                unenrol_action: s.pending_unenrol_action,
+                external_course_idnumber: s.pending_external_course_idnumber.clone(),
+            }
+            let res: Result<lms.enrol.EnrolInstance, lms.enrol.EnrolError> = try {
+                s.store.add_instance(s.courses, input, s.actor_id, s.role, s.now)?
+            }
+            match res {
+                .Ok(_) => {
+                    s.method_add_count += 1u64
+                    s.last_error = ""
+                    s.sync_from_store()
+                }
+                .Err(err) => {
+                    had_error = true
+                    record_enrol_error(mut s, err)
+                }
+            }
+            finish_guarded(mut s, guard_key, had_error)
+        }
+        .MethodToggle => {
+            guard_key = KEY_METHOD_TOGGLE
+            if !action_allowed(eff_status, s.role, eff_perms, KEY_METHOD_TOGGLE) {
+                s.blocked_count += 1u64
+                if eff_perms.has_course { s.role_denied_count += 1u64 }
+                s.last_error = if eff_perms.has_course { "access_denied" } else { "site_or_course_unavailable" }
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let target_eid: Option<i64> = match s.pending_toggle_enrol_id {
+                .Some(eid) => .Some(eid),
+                .None => {
+                    let insts = s.store.list_course_instances(eff_course_id)
+                    match insts.get_view(0u64) {
+                        .Some(first) => .Some(first.id),
+                        .None => .None,
+                    }
+                }
+            }
+            let .Some(eid) = target_eid else {
+                had_error = true
+                record_enrol_error(mut s, .NotFound)
+                finish_guarded(mut s, guard_key, had_error)
+                return cmds
+            }
+            let next_status = match s.store.get_instance(eid) {
+                .Some(inst) => match inst.status {
+                    .Enabled => lms.enrol.EnrolInstanceStatus.Disabled,
+                    .Disabled => lms.enrol.EnrolInstanceStatus.Enabled,
+                },
+                .None => lms.enrol.EnrolInstanceStatus.Disabled,
+            }
+            let res: Result<lms.enrol.EnrolInstance, lms.enrol.EnrolError> = try {
+                s.store.set_instance_status(s.courses, eid, next_status, s.actor_id, s.role, s.now)?
+            }
+            match res {
+                .Ok(_) => {
+                    s.method_toggle_count += 1u64
+                    s.last_error = ""
+                    s.sync_from_store()
+                }
+                .Err(err) => {
+                    had_error = true
+                    record_enrol_error(mut s, err)
+                }
+            }
+            finish_guarded(mut s, guard_key, had_error)
+        }
+        .ManualEnrol => {
+            guard_key = KEY_MANUAL_ENROL
+            if !action_allowed(eff_status, s.role, eff_perms, KEY_MANUAL_ENROL) {
+                s.blocked_count += 1u64
+                if eff_perms.has_course { s.role_denied_count += 1u64 }
+                s.last_error = if eff_perms.has_course { "access_denied" } else { "site_or_course_unavailable" }
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let manual_eid: Option<i64> = match s.pending_manual_enrol_id {
+                .Some(eid) => .Some(eid),
+                .None => find_first_instance_by_method(s.store, eff_course_id, .Manual),
+            }
+            let target_uid = if s.pending_target_user_id > 0i64 {
+                s.pending_target_user_id
+            } else {
+                s.subject_user_id
+            }
+            let .Some(eid) = manual_eid else {
+                had_error = true
+                record_enrol_error(mut s, .NotFound)
+                finish_guarded(mut s, guard_key, had_error)
+                return cmds
+            }
+            let res: Result<lms.enrol.EnrolEnsureOutcome, lms.enrol.EnrolError> = try {
+                s.store.manual_enrol_user(
+                    s.courses,
+                    s.users,
+                    mut s.rbac,
+                    eid,
+                    target_uid,
+                    lms.enrol.EnrolUpdateSpec {
+                        status: .Active,
+                        timestart: s.now,
+                        timeend: 0i64,
+                    },
+                    s.actor_id,
+                    s.role,
+                    s.now,
+                )?
+            }
+            match res {
+                .Ok(_) => {
+                    s.manual_enrol_count += 1u64
+                    s.last_error = ""
+                    s.sync_from_store()
+                }
+                .Err(err) => {
+                    had_error = true
+                    record_enrol_error(mut s, err)
+                }
+            }
+            finish_guarded(mut s, guard_key, had_error)
+        }
+        .ParticipantSuspend => {
+            guard_key = KEY_PARTICIPANT_SUSPEND
+            if !action_allowed(eff_status, s.role, eff_perms, KEY_PARTICIPANT_SUSPEND) {
+                s.blocked_count += 1u64
+                if eff_perms.has_course && !eff_perms.can_manage_course { s.role_denied_count += 1u64 }
+                s.last_error = if eff_perms.has_course { "access_denied" } else { "site_or_course_unavailable" }
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let (.Some(eid), .Some(uid)) = (s.selected_participant_enrol_id, s.selected_participant_user_id) else {
+                had_error = true
+                record_enrol_error(mut s, .NotFound)
+                finish_guarded(mut s, guard_key, had_error)
+                return cmds
+            }
+            let .Some(existing) = s.store.get_user_enrolment(eid, uid) else {
+                had_error = true
+                record_enrol_error(mut s, .NotFound)
+                finish_guarded(mut s, guard_key, had_error)
+                return cmds
+            }
+            let next_st = match existing.status {
+                .Active => lms.enrol.UserEnrolmentStatus.Suspended,
+                .Suspended => lms.enrol.UserEnrolmentStatus.Active,
+            }
+            let res: Result<lms.enrol.UserEnrolment, lms.enrol.EnrolError> = try {
+                s.store.manual_update_user_enrol(
+                    s.courses,
+                    s.users,
+                    mut s.rbac,
+                    eid,
+                    uid,
+                    lms.enrol.EnrolUpdateSpec {
+                        status: next_st,
+                        timestart: existing.timestart,
+                        timeend: existing.timeend,
+                    },
+                    s.actor_id,
+                    s.role,
+                    s.now,
+                )?
+            }
+            match res {
+                .Ok(_) => {
+                    s.participant_suspend_count += 1u64
+                    s.last_error = ""
+                    s.sync_from_store()
+                }
+                .Err(err) => {
+                    had_error = true
+                    record_enrol_error(mut s, err)
+                }
+            }
+            finish_guarded(mut s, guard_key, had_error)
+        }
+        .ParticipantUnenrol => {
+            guard_key = KEY_PARTICIPANT_UNENROL
+            if !action_allowed(eff_status, s.role, eff_perms, KEY_PARTICIPANT_UNENROL) {
+                s.blocked_count += 1u64
+                if eff_perms.has_course && !eff_perms.can_manage_course { s.role_denied_count += 1u64 }
+                s.last_error = if eff_perms.has_course { "access_denied" } else { "site_or_course_unavailable" }
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let (.Some(eid), .Some(uid)) = (s.selected_participant_enrol_id, s.selected_participant_user_id) else {
+                had_error = true
+                record_enrol_error(mut s, .NotFound)
+                finish_guarded(mut s, guard_key, had_error)
+                return cmds
+            }
+            let res: Result<bool, lms.enrol.EnrolError> = try {
+                s.store.unenrol_user(mut s.courses, mut s.rbac, eid, uid, s.actor_id, s.role, s.now)?
+            }
+            match res {
+                .Ok(removed) => {
+                    if removed {
+                        s.participant_unenrol_count += 1u64
+                        s.last_error = ""
+                    } else {
+                        had_error = true
+                        record_enrol_error(mut s, .NotFound)
+                    }
+                    s.sync_from_store()
+                }
+                .Err(err) => {
+                    had_error = true
+                    record_enrol_error(mut s, err)
+                }
+            }
+            finish_guarded(mut s, guard_key, had_error)
+        }
+        .SyncRun => {
+            guard_key = KEY_SYNC_RUN
+            if !action_allowed(eff_status, s.role, eff_perms, KEY_SYNC_RUN) {
+                s.blocked_count += 1u64
+                if eff_perms.has_course { s.role_denied_count += 1u64 }
+                s.last_error = if eff_perms.has_course { "access_denied" } else { "site_or_course_unavailable" }
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let opt_sync_inst: Option<lms.enrol.EnrolInstance> = match s.pending_sync_enrol_id {
+                .Some(eid) => s.store.get_instance(eid),
+                .None => find_first_sync_instance(s.store, eff_course_id),
+            }
+            let res: Result<u64, lms.enrol.EnrolError> = try {
+                let ch: u64 = match opt_sync_inst {
+                    .Some(inst) => match inst.method {
+                        .Cohort => s.store.sync_cohort_enrolments(mut s.courses, s.users, mut s.rbac, inst.id, s.now)?,
+                        .Category => s.store.sync_category_enrolments(
+                            mut s.courses,
+                            s.users,
+                            mut s.rbac,
+                            inst.id,
+                            s.pending_category_context_id,
+                            s.pending_category_candidates.view_of(),
+                            s.now,
+                        )?,
+                        .Meta => s.store.sync_meta_enrolments(mut s.courses, s.users, mut s.rbac, inst.id, s.now)?,
+                        .Database => {
+                            let (_, db_ch) = s.store.sync_database_enrolments(
+                                mut s.courses,
+                                s.users,
+                                mut s.rbac,
+                                inst.id,
+                                s.pending_db_rows.view_of(),
+                                s.pending_placeholder_style,
+                                s.pending_dbsybasequoting,
+                                s.now,
+                            )?
+                            db_ch
+                        }
+                        .Flatfile => s.store.process_flatfile_batch(mut s.courses, s.users, mut s.rbac, inst.id, s.now)?,
+                        .Ldap => s.store.sync_ldap_enrolments(
+                            mut s.courses,
+                            s.users,
+                            mut s.rbac,
+                            inst.id,
+                            s.pending_ldap_rows.view_of(),
+                            s.now,
+                        )?,
+                        .ImsEnterprise => s.store.sync_imsenterprise_batch(
+                            mut s.courses,
+                            s.users,
+                            mut s.rbac,
+                            inst.id,
+                            s.pending_ims_rows.view_of(),
+                            s.now,
+                        )?,
+                        _ => 0u64,
+                    },
+                    .None => 0u64,
+                }
+                let exp_ch = s.store.process_expirations(mut s.courses, mut s.rbac, s.now)
+                ch + exp_ch
+            }
+            match res {
+                .Ok(total_ch) => {
+                    s.last_sync_changes = total_ch
+                    s.sync_run_count += 1u64
+                    s.last_error = ""
+                    s.sync_from_store()
+                }
+                .Err(err) => {
+                    had_error = true
+                    record_enrol_error(mut s, err)
+                }
+            }
+            finish_guarded(mut s, guard_key, had_error)
+        }
+        .SelfEnrol => {
+            guard_key = KEY_SELF_ENROL
+            if !action_allowed(eff_status, s.role, eff_perms, KEY_SELF_ENROL) {
+                s.blocked_count += 1u64
+                if eff_perms.has_course && s.role != .Student { s.role_denied_count += 1u64 }
+                s.last_error = if eff_perms.has_course { "self_enrol_unavailable" } else { "site_or_course_unavailable" }
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let opt_eid = find_available_self_instance(
+                s.store,
+                s.courses,
+                s.users,
+                eff_course_id,
+                s.actor_id,
+                s.pending_self_enrol_id,
+                s.now,
+            )
+            let .Some(eid) = opt_eid else {
+                had_error = true
+                record_enrol_error(mut s, .NotFound)
+                finish_guarded(mut s, guard_key, had_error)
+                return cmds
+            }
+            let res: Result<lms.enrol.UserEnrolment, lms.enrol.EnrolError> = try {
+                s.store.self_enrol_user(
+                    mut s.courses,
+                    s.users,
+                    mut s.rbac,
+                    eid,
+                    s.actor_id,
+                    s.pending_self_enrol_key,
+                    s.now,
+                )?
+            }
+            match res {
+                .Ok(_) => {
+                    s.self_enrol_count += 1u64
+                    s.last_error = ""
+                    s.sync_from_store()
+                }
+                .Err(err) => {
+                    had_error = true
+                    record_enrol_error(mut s, err)
+                }
+            }
+            finish_guarded(mut s, guard_key, had_error)
+        }
+        .PayStart => {
+            guard_key = KEY_PAY_START
+            if !action_allowed(eff_status, s.role, eff_perms, KEY_PAY_START) {
+                s.blocked_count += 1u64
+                if eff_perms.has_course && s.role != .Student { s.role_denied_count += 1u64 }
+                s.last_error = if eff_perms.has_course { "paid_method_unavailable" } else { "site_or_course_unavailable" }
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let opt_eid = find_ready_paid_instance(
+                s.store,
+                s.users,
+                eff_course_id,
+                s.actor_id,
+                s.pending_paid_enrol_id,
+                s.pending_gateway,
+            )
+            let .Some(eid) = opt_eid else {
+                had_error = true
+                record_enrol_error(mut s, .PaymentGatewayUnavailable)
+                finish_guarded(mut s, guard_key, had_error)
+                return cmds
+            }
+            let next_seq = s.payment_seq + 1u64
+            let idem = if s.pending_idempotency_key.trim().is_empty() {
+                "idem-${s.actor_id}-$eid-$next_seq"
+            } else {
+                s.pending_idempotency_key.clone()
+            }
+            let res: Result<lms.enrol.PaymentRecord, lms.enrol.EnrolError> = try {
+                s.store.initiate_payment(
+                    s.courses,
+                    s.users,
+                    eid,
+                    s.actor_id,
+                    s.pending_gateway,
+                    idem,
+                    s.now,
+                )?
+            }
+            match res {
+                .Ok(rec) => {
+                    s.payment_seq = next_seq
+                    s.active_payment_id = .Some(rec.id)
+                    s.target_payment_user_id = rec.user_id
+                    s.last_payment_duplicate = false
+                    s.pay_start_count += 1u64
+                    s.last_error = ""
+                    s.sync_from_store()
+                }
+                .Err(err) => {
+                    had_error = true
+                    record_enrol_error(mut s, err)
+                }
+            }
+            finish_guarded(mut s, guard_key, had_error)
+        }
+        .PayConfirm => {
+            guard_key = KEY_PAY_CONFIRM
+            let retry_allowed = eff_perms.has_course &&
+                eff_perms.actor_valid &&
+                s.role == .Student &&
+                eff_status == .Active
+            let allowed_normal = action_allowed(eff_status, s.role, eff_perms, KEY_PAY_CONFIRM)
+            if !allowed_normal && !retry_allowed {
+                s.blocked_count += 1u64
+                if eff_perms.has_course && s.role != .Student { s.role_denied_count += 1u64 }
+                s.last_error = if eff_perms.has_course { "payment_not_pending" } else { "site_or_course_unavailable" }
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let opt_rec: Option<lms.enrol.PaymentRecord> = if allowed_normal {
+                find_pending_payment_for_user(s.store, eff_course_id, s.actor_id, s.active_payment_id)
+            } else {
+                match s.active_payment_id {
+                    .Some(pid) => match s.store.get_payment(pid) {
+                        .Some(rec) => if rec.course_id == eff_course_id && rec.user_id == s.actor_id {
+                            .Some(move rec)
+                        } else {
+                            .None
+                        },
+                        .None => .None,
+                    },
+                    .None => .None,
+                }
+            }
+            let .Some(rec) = opt_rec else {
+                had_error = true
+                record_enrol_error(mut s, .NotFound)
+                finish_guarded(mut s, guard_key, had_error)
+                return cmds
+            }
+            let idem = if s.pending_idempotency_key.trim().is_empty() {
+                rec.idempotency_key.clone()
+            } else {
+                s.pending_idempotency_key.clone()
+            }
+            let ext_tx = if s.pending_external_tx_id.trim().is_empty() {
+                if !rec.external_tx_id.is_empty() {
+                    rec.external_tx_id.clone()
+                } else {
+                    s.ext_tx_seq += 1u64
+                    "tx-${rec.id}-${s.ext_tx_seq}"
+                }
+            } else {
+                s.pending_external_tx_id.clone()
+            }
+            let res: Result<lms.enrol.PaymentConfirmOutcome, lms.enrol.EnrolError> = try {
+                s.store.confirm_payment(
+                    s.courses,
+                    s.users,
+                    mut s.rbac,
+                    lms.enrol.PaymentConfirmInput {
+                        payment_id: rec.id,
+                        gateway: rec.gateway,
+                        idempotency_key: idem,
+                        external_tx_id: ext_tx,
+                        amount_cents: rec.amount_cents,
+                        currency: rec.currency.clone(),
+                    },
+                    s.now,
+                )?
+            }
+            match res {
+                .Ok(outcome) => {
+                    match outcome {
+                        .CompletedAndEnrolled => {
+                            s.pay_confirm_count += 1u64
+                            s.last_payment_duplicate = false
+                            s.last_error = ""
+                        }
+                        .IdempotentDuplicate => {
+                            s.payment_duplicate_count += 1u64
+                            s.last_payment_duplicate = true
+                            s.last_error = ""
+                        }
+                    }
+                    s.sync_from_store()
+                }
+                .Err(err) => {
+                    had_error = true
+                    record_enrol_error(mut s, err)
+                }
+            }
+            finish_guarded(mut s, guard_key, had_error)
+        }
+        .PayCancel => {
+            guard_key = KEY_PAY_CANCEL
+            if !action_allowed(eff_status, s.role, eff_perms, KEY_PAY_CANCEL) {
+                s.blocked_count += 1u64
+                if eff_perms.has_course && s.role != .Student { s.role_denied_count += 1u64 }
+                s.last_error = if eff_perms.has_course { "payment_not_pending" } else { "site_or_course_unavailable" }
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let .Some(rec) = find_pending_payment_for_user(s.store, eff_course_id, s.actor_id, s.active_payment_id) else {
+                had_error = true
+                record_enrol_error(mut s, .NotFound)
+                finish_guarded(mut s, guard_key, had_error)
+                return cmds
+            }
+            let res: Result<lms.enrol.PaymentRecord, lms.enrol.EnrolError> = try {
+                s.store.fail_payment(rec.id, s.now)?
+            }
+            match res {
+                .Ok(_) => {
+                    s.pay_cancel_count += 1u64
+                    s.last_payment_duplicate = false
+                    s.last_error = ""
+                    s.sync_from_store()
+                }
+                .Err(err) => {
+                    had_error = true
+                    record_enrol_error(mut s, err)
+                }
+            }
+            finish_guarded(mut s, guard_key, had_error)
+        }
+        .SelfUnenrol => {
+            guard_key = KEY_SELF_UNENROL
+            if !action_allowed(eff_status, s.role, eff_perms, KEY_SELF_UNENROL) {
+                s.blocked_count += 1u64
+                if eff_perms.has_course && s.role != .Student { s.role_denied_count += 1u64 }
+                s.last_error = if eff_perms.has_course { "self_unenrol_forbidden" } else { "site_or_course_unavailable" }
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let opt_eid = find_self_unenrol_instance(
+                s.store,
+                eff_course_id,
+                s.actor_id,
+                s.pending_self_unenrol_id,
+            )
+            let .Some(eid) = opt_eid else {
+                had_error = true
+                record_enrol_error(mut s, .SelfUnenrolForbidden)
+                finish_guarded(mut s, guard_key, had_error)
+                return cmds
+            }
+            let res: Result<bool, lms.enrol.EnrolError> = try {
+                s.store.self_unenrol(mut s.courses, mut s.rbac, eid, s.actor_id, s.now)?
+            }
+            match res {
+                .Ok(removed) => {
+                    if removed {
+                        s.self_unenrol_count += 1u64
+                        s.last_error = ""
+                    } else {
+                        had_error = true
+                        record_enrol_error(mut s, .NotFound)
+                    }
+                    s.sync_from_store()
+                }
+                .Err(err) => {
+                    had_error = true
+                    record_enrol_error(mut s, err)
+                }
+            }
+            finish_guarded(mut s, guard_key, had_error)
+        }
+        .BeginGuardedAction | .CompleteGuardedAction => {}
+    }
+
+    if s.status != prev_status || s.has_selected_participant != prev_sel || s.in_flight != prev_in_flight {
+        s.focus_key = default_focus_key(s.status, s.role, s.perms())
+        let target = control_id(s.focus_key)
+        if target != ui.Id.none() {
+            cmds.focus(target)
+        }
+    }
+    cmds
+}

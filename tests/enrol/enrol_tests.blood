@@ -1,0 +1,1570 @@
+namespace lms.enrol
+
+priv struct W8Fixture {
+    pub courses: lms.courses.CourseStore,
+    pub users: lms.auth.UserStore,
+    pub rbac: lms.auth.RbacStore,
+    pub store: EnrolStore,
+    pub cat_id: i64,
+    pub cat_ctx_id: i64,
+    pub site_id: i64,
+    pub course2_id: i64,
+    pub course2_ctx_id: i64,
+    pub course3_id: i64,
+    pub course3_ctx_id: i64,
+    pub admin_id: i64,
+    pub teacher_id: i64,
+    pub other_teacher_id: i64,
+    pub student1_id: i64,
+    pub student2_id: i64,
+    pub student_role_id: i64,
+    pub teacher_role_id: i64,
+    pub extra_role_id: i64,
+}
+
+priv fn mk_user(
+    mut users: lms.auth.UserStore,
+    username: str,
+    email: str,
+    now: i64,
+) -> i64 fails { lms.auth.AuthError } {
+    let u = users.create_user(
+        lms.auth.NewUser {
+            username: username.clone(),
+            email: email.clone(),
+            firstname: username.clone(),
+            lastname: "Test",
+            password_hash: "hash",
+            auth_plugin: "manual",
+        },
+        now,
+    )?
+    u.id
+}
+
+priv fn mk_fixture() -> W8Fixture fails { lms.auth.AuthError, lms.courses.CourseError, EnrolError } {
+    let users = lms.auth.UserStore.new(1i64)
+    let admin_id = mk_user(mut users, "admin", "admin@example.org", 10i64)?
+    let teacher_id = mk_user(mut users, "teacher1", "t1@example.org", 10i64)?
+    let other_teacher_id = mk_user(mut users, "teacher2", "t2@example.org", 10i64)?
+    let student1_id = mk_user(mut users, "student1", "s1@example.org", 10i64)?
+    let student2_id = mk_user(mut users, "student2", "s2@example.org", 10i64)?
+
+    let rbac = lms.auth.RbacStore.new()
+    let cat_ctx_id = 10i64
+    let course2_ctx_id = 20i64
+    let course3_ctx_id = 30i64
+    let _ = rbac.add_context(cat_ctx_id, lms.auth.ContextLevel.Category, 1i64, .Some(lms.auth.SYSTEM_CONTEXT_ID))?
+    let _ = rbac.add_context(course2_ctx_id, lms.auth.ContextLevel.Course, 2i64, .Some(cat_ctx_id))?
+    let _ = rbac.add_context(course3_ctx_id, lms.auth.ContextLevel.Course, 3i64, .Some(cat_ctx_id))?
+
+    let student_role_id = 5i64
+    let teacher_role_id = 3i64
+    let extra_role_id = 7i64
+    let _ = rbac.create_role(student_role_id, "student", "Student")?
+    let _ = rbac.create_role(teacher_role_id, "editingteacher", "Teacher")?
+    let _ = rbac.create_role(extra_role_id, "observer", "Observer")?
+    rbac.register_capability("enrol/category:synchronised")?
+    rbac.set_role_permission(teacher_role_id, "enrol/category:synchronised", lms.auth.Permission.Allow)?
+
+    // Reserve id = 1i64 for SITEID; real courses get id >= 2i64.
+    let courses = lms.courses.CourseStore.new(1i64)
+    let cat = courses.create_category(
+        lms.courses.NewCategory.basic("Main", 0i64),
+        lms.ui_model.Role.Admin,
+        10i64,
+    )?
+    let site = courses.create_course(
+        lms.courses.NewCourse.basic(cat.id, admin_id, "Site Home", "site"),
+        lms.ui_model.Role.Admin,
+        10i64,
+    )?
+    let c2 = courses.create_course(
+        lms.courses.NewCourse.basic(cat.id, teacher_id, "Course Two", "c2"),
+        lms.ui_model.Role.Admin,
+        10i64,
+    )?
+    let c3 = courses.create_course(
+        lms.courses.NewCourse.basic(cat.id, teacher_id, "Course Three", "c3"),
+        lms.ui_model.Role.Admin,
+        10i64,
+    )?
+
+    let store = EnrolStore.new(1i64, admin_id)
+    store.register_course_context(c2.id, course2_ctx_id)?
+    store.register_course_context(c3.id, course3_ctx_id)?
+
+    W8Fixture {
+        courses,
+        users,
+        rbac,
+        store,
+        cat_id: cat.id,
+        cat_ctx_id,
+        site_id: site.id,
+        course2_id: c2.id,
+        course2_ctx_id,
+        course3_id: c3.id,
+        course3_ctx_id,
+        admin_id,
+        teacher_id,
+        other_teacher_id,
+        student1_id,
+        student2_id,
+        student_role_id,
+        teacher_role_id,
+        extra_role_id,
+    }
+}
+
+test "site course forbidden and filtered across queries" {
+    let fx = mk_fixture()?
+    assert fx.site_id == SITEID
+    assert fx.course2_id == 2i64
+    assert fx.course3_id == 3i64
+
+    assert (try fx.store.register_course_context(SITEID, 99i64)) == .Err(EnrolError.SiteCourseForbidden)
+    assert (try fx.store.add_instance(
+        fx.courses,
+        NewEnrolInstance.basic(EnrolMethod.Manual, SITEID, fx.student_role_id),
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        100i64,
+    )) == .Err(EnrolError.SiteCourseForbidden)
+    assert (try fx.store.queue_flatfile_line(
+        "add",
+        FlatfileLineInput {
+            role_id: fx.student_role_id,
+            user_id: fx.student1_id,
+            course_id: SITEID,
+            timestart: 100i64,
+            timeend: 0i64,
+        },
+    )) == .Err(EnrolError.SiteCourseForbidden)
+
+    assert !fx.store.is_enrolled(fx.courses, fx.users, SITEID, fx.student1_id, true, 100i64)
+    assert !fx.store.is_enrolled(fx.courses, fx.users, SITEID, fx.student1_id, false, 100i64)
+    assert fx.store.enrol_get_enrolment_end(fx.courses, fx.users, SITEID, fx.student1_id, 100i64) == EnrolEndOutcome.NotActive
+    assert fx.store.list_course_participants(fx.courses, fx.users, SITEID, 100i64).is_empty()
+    assert fx.store.get_users_courses(fx.courses, fx.users, fx.student1_id, false, 100i64).is_empty()
+}
+
+test "manual single instance acl and activity vs existence separation" {
+    let fx = mk_fixture()?
+    // Non-owner teacher, student, guest cannot add instance
+    assert (try fx.store.add_instance(
+        fx.courses,
+        NewEnrolInstance.basic(EnrolMethod.Manual, fx.course2_id, fx.student_role_id),
+        fx.other_teacher_id,
+        lms.ui_model.Role.Teacher,
+        100i64,
+    )) == .Err(EnrolError.AccessDenied)
+    assert (try fx.store.add_instance(
+        fx.courses,
+        NewEnrolInstance.basic(EnrolMethod.Manual, fx.course2_id, fx.student_role_id),
+        fx.student1_id,
+        lms.ui_model.Role.Student,
+        100i64,
+    )) == .Err(EnrolError.AccessDenied)
+
+    let manual = fx.store.add_instance(
+        fx.courses,
+        NewEnrolInstance.basic(EnrolMethod.Manual, fx.course2_id, fx.student_role_id),
+        fx.teacher_id,
+        lms.ui_model.Role.Teacher,
+        100i64,
+    )?
+    // Second manual instance forbidden
+    assert (try fx.store.add_instance(
+        fx.courses,
+        NewEnrolInstance.basic(EnrolMethod.Manual, fx.course2_id, fx.student_role_id),
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        101i64,
+    )) == .Err(EnrolError.DuplicateMethodNotAllowed)
+
+    // Future enrolment: exists (only_active=false) but not active (only_active=true)
+    let _ = fx.store.manual_enrol_user(
+        fx.courses,
+        fx.users,
+        mut fx.rbac,
+        manual.id,
+        fx.student1_id,
+        EnrolUpdateSpec {
+            status: UserEnrolmentStatus.Active,
+            timestart: 200i64,
+            timeend: 500i64,
+        },
+        fx.teacher_id,
+        lms.ui_model.Role.Teacher,
+        100i64,
+    )?
+    assert fx.store.is_enrolled(fx.courses, fx.users, fx.course2_id, fx.student1_id, false, 150i64)
+    assert !fx.store.is_enrolled(fx.courses, fx.users, fx.course2_id, fx.student1_id, true, 150i64)
+    assert fx.store.is_enrolled(fx.courses, fx.users, fx.course2_id, fx.student1_id, true, 200i64)
+    assert fx.store.is_enrolled(fx.courses, fx.users, fx.course2_id, fx.student1_id, true, 499i64)
+    assert !fx.store.is_enrolled(fx.courses, fx.users, fx.course2_id, fx.student1_id, true, 500i64)
+    assert fx.store.is_enrolled(fx.courses, fx.users, fx.course2_id, fx.student1_id, false, 500i64)
+
+    // Disabled instance hides activity while preserving existence
+    let _ = fx.store.set_instance_status(
+        fx.courses,
+        manual.id,
+        EnrolInstanceStatus.Disabled,
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        250i64,
+    )?
+    assert fx.store.is_enrolled(fx.courses, fx.users, fx.course2_id, fx.student1_id, false, 250i64)
+    assert !fx.store.is_enrolled(fx.courses, fx.users, fx.course2_id, fx.student1_id, true, 250i64)
+
+    // Re-enable, then suspend user enrolment row
+    let _ = fx.store.set_instance_status(
+        fx.courses,
+        manual.id,
+        EnrolInstanceStatus.Enabled,
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        260i64,
+    )?
+    let _ = fx.store.manual_update_user_enrol(
+        fx.courses,
+        fx.users,
+        mut fx.rbac,
+        manual.id,
+        fx.student1_id,
+        EnrolUpdateSpec {
+            status: UserEnrolmentStatus.Suspended,
+            timestart: 200i64,
+            timeend: 500i64,
+        },
+        fx.teacher_id,
+        lms.ui_model.Role.Teacher,
+        270i64,
+    )?
+    assert fx.store.is_enrolled(fx.courses, fx.users, fx.course2_id, fx.student1_id, false, 280i64)
+    assert !fx.store.is_enrolled(fx.courses, fx.users, fx.course2_id, fx.student1_id, true, 280i64)
+    assert fx.store.get_enrol_lifecycle_state(fx.courses, fx.users, fx.course2_id, fx.student1_id, 280i64) == EnrolUserLifecycleState.Suspended
+
+    // Re-activate row, then suspend user account
+    let _ = fx.store.manual_update_user_enrol(
+        fx.courses,
+        fx.users,
+        mut fx.rbac,
+        manual.id,
+        fx.student1_id,
+        EnrolUpdateSpec {
+            status: UserEnrolmentStatus.Active,
+            timestart: 200i64,
+            timeend: 500i64,
+        },
+        fx.teacher_id,
+        lms.ui_model.Role.Teacher,
+        290i64,
+    )?
+    assert fx.store.is_enrolled(fx.courses, fx.users, fx.course2_id, fx.student1_id, true, 300i64)
+    let _ = fx.users.set_status(fx.student1_id, lms.auth.UserStatus.Suspended, 310i64)?
+    assert fx.store.is_enrolled(fx.courses, fx.users, fx.course2_id, fx.student1_id, false, 310i64)
+    assert !fx.store.is_enrolled(fx.courses, fx.users, fx.course2_id, fx.student1_id, true, 310i64)
+    assert fx.store.enrol_get_enrolment_end(fx.courses, fx.users, fx.course2_id, fx.student1_id, 310i64) == EnrolEndOutcome.NotActive
+}
+
+test "enrol_get_enrolment_end cache valid_until multi_instance and deletioninprogress" {
+    let fx = mk_fixture()?
+    let m1 = fx.store.add_instance(
+        fx.courses,
+        NewEnrolInstance.basic(EnrolMethod.Manual, fx.course2_id, fx.student_role_id),
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        10i64,
+    )?
+    let s1 = fx.store.add_instance(
+        fx.courses,
+        NewEnrolInstance.basic(EnrolMethod.r#Self, fx.course2_id, fx.student_role_id),
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        10i64,
+    )?
+
+    // Future active row starting at 200, ending at 800
+    let _ = fx.store.manual_enrol_user(
+        fx.courses,
+        fx.users,
+        mut fx.rbac,
+        m1.id,
+        fx.student1_id,
+        EnrolUpdateSpec { status: UserEnrolmentStatus.Active, timestart: 200i64, timeend: 800i64 },
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        10i64,
+    )?
+    // At now=100: NotActive, valid_until=200 (future timestart boundary!)
+    assert fx.store.enrol_get_enrolment_end(fx.courses, fx.users, fx.course2_id, fx.student1_id, 100i64) == EnrolEndOutcome.NotActive
+    assert fx.store.cache_miss_count() == 1u64
+    // At now=150: cache HIT still NotActive
+    assert fx.store.enrol_get_enrolment_end(fx.courses, fx.users, fx.course2_id, fx.student1_id, 150i64) == EnrolEndOutcome.NotActive
+    assert fx.store.cache_hit_count() == 1u64
+    // At now=200: cache boundary reached -> MISS -> Until(800)
+    assert fx.store.enrol_get_enrolment_end(fx.courses, fx.users, fx.course2_id, fx.student1_id, 200i64) == EnrolEndOutcome.Until(800i64)
+    assert fx.store.cache_miss_count() == 2u64
+
+    // Add second active row ending earlier at 500 -> max is 800, valid_until is 500
+    let _ = fx.store.self_enrol_user(
+        mut fx.courses,
+        fx.users,
+        mut fx.rbac,
+        s1.id,
+        fx.student1_id,
+        "",
+        210i64,
+    )?
+    // Note: s1 has enrolperiod=0 so it's Unlimited! Let's check Unlimited beats Until(800).
+    assert fx.store.enrol_get_enrolment_end(fx.courses, fx.users, fx.course2_id, fx.student1_id, 220i64) == EnrolEndOutcome.Unlimited
+    // get_users_courses deduplicates course2 despite 2 rows
+    assert fx.store.get_users_courses(fx.courses, fx.users, fx.student1_id, true, 220i64).len() == 1u64
+
+    // Shorten s1 row to end at 500 -> outcome is Until(800), valid_until=500
+    let _ = fx.store.manual_update_user_enrol(
+        fx.courses,
+        fx.users,
+        mut fx.rbac,
+        s1.id,
+        fx.student1_id,
+        EnrolUpdateSpec { status: UserEnrolmentStatus.Active, timestart: 210i64, timeend: 500i64 },
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        230i64,
+    )?
+    let prev_misses = fx.store.cache_miss_count()
+    let prev_hits = fx.store.cache_hit_count()
+    assert fx.store.enrol_get_enrolment_end(fx.courses, fx.users, fx.course2_id, fx.student1_id, 250i64) == EnrolEndOutcome.Until(800i64)
+    assert fx.store.cache_miss_count() == prev_misses + 1u64
+    assert fx.store.enrol_get_enrolment_end(fx.courses, fx.users, fx.course2_id, fx.student1_id, 499i64) == EnrolEndOutcome.Until(800i64)
+    assert fx.store.cache_hit_count() == prev_hits + 1u64
+    assert fx.store.enrol_get_enrolment_end(fx.courses, fx.users, fx.course2_id, fx.student1_id, 500i64) == EnrolEndOutcome.Until(800i64)
+    assert fx.store.cache_miss_count() == prev_misses + 2u64
+    assert fx.store.enrol_get_enrolment_end(fx.courses, fx.users, fx.course2_id, fx.student1_id, 800i64) == EnrolEndOutcome.NotActive
+    assert fx.store.enrol_get_enrolment_end(fx.courses, fx.users, fx.course2_id, fx.student1_id, 800i64) ==
+        fx.store.compute_enrolment_end_uncached(fx.courses, fx.users, fx.course2_id, fx.student1_id, 800i64)
+
+    // Warm cache at 600, disable instance -> immediately NotActive, re-enable -> Until(800)
+    assert fx.store.enrol_get_enrolment_end(fx.courses, fx.users, fx.course2_id, fx.student1_id, 600i64) == EnrolEndOutcome.Until(800i64)
+    let _ = fx.store.set_instance_status(fx.courses, m1.id, EnrolInstanceStatus.Disabled, fx.admin_id, lms.ui_model.Role.Admin, 605i64)?
+    assert fx.store.enrol_get_enrolment_end(fx.courses, fx.users, fx.course2_id, fx.student1_id, 605i64) == EnrolEndOutcome.NotActive
+    let _ = fx.store.set_instance_status(fx.courses, m1.id, EnrolInstanceStatus.Enabled, fx.admin_id, lms.ui_model.Role.Admin, 606i64)?
+    assert fx.store.enrol_get_enrolment_end(fx.courses, fx.users, fx.course2_id, fx.student1_id, 606i64) == EnrolEndOutcome.Until(800i64)
+    // Mark course deletioninprogress -> immediately NotActive!
+    let _ = fx.courses.begin_delete_course(fx.course2_id, lms.ui_model.Role.Admin, 610i64)?
+    assert fx.store.enrol_get_enrolment_end(fx.courses, fx.users, fx.course2_id, fx.student1_id, 610i64) == EnrolEndOutcome.NotActive
+    assert !fx.store.is_enrolled(fx.courses, fx.users, fx.course2_id, fx.student1_id, false, 610i64)
+    assert fx.store.get_users_courses(fx.courses, fx.users, fx.student1_id, false, 610i64).is_empty()
+}
+
+test "self enrol constraints group key welcome and partial vs final course cleanup" {
+    let fx = mk_fixture()?
+    fx.store.subscribe_event(EVENT_FINAL_COURSE_CLEANUP, "cleanup_spy")
+    fx.store.subscribe_event(EVENT_WELCOME_SENT, "welcome_spy")
+
+    let cohort = fx.courses.create_cohort(
+        lms.courses.NewCohort {
+            context_level: lms.auth.ContextLevel.System,
+            context_id: lms.auth.SYSTEM_CONTEXT_ID,
+            name: "Cohort A",
+            idnumber: "CA",
+            description: "",
+            visible: true,
+        },
+        lms.ui_model.Role.Admin,
+        10i64,
+    )?
+    let _ = fx.courses.add_cohort_member(cohort.id, fx.student1_id, lms.ui_model.Role.Admin, 10i64)?
+
+    let g_key = fx.courses.create_group(
+        lms.courses.NewGroup {
+            course_id: fx.course2_id,
+            name: "KeyGroup",
+            idnumber: "KG",
+            description: "",
+            visibility: lms.courses.GroupVisibility.All,
+            participation: true,
+        },
+        fx.teacher_id,
+        lms.ui_model.Role.Teacher,
+        10i64,
+    )?
+    let g_extra = fx.courses.create_group(
+        lms.courses.NewGroup {
+            course_id: fx.course2_id,
+            name: "ExtraGroup",
+            idnumber: "EG",
+            description: "",
+            visibility: lms.courses.GroupVisibility.All,
+            participation: true,
+        },
+        fx.teacher_id,
+        lms.ui_model.Role.Teacher,
+        10i64,
+    )?
+    let _ = fx.courses.add_group_member(g_extra.id, fx.student1_id, fx.admin_id, lms.ui_model.Role.Admin, 10i64)?
+    // Assign an extra direct role outside enrol_id links
+    fx.rbac.assign_role(fx.student1_id, fx.extra_role_id, fx.course2_ctx_id)?
+
+    let manual = fx.store.add_instance(
+        fx.courses,
+        NewEnrolInstance.basic(EnrolMethod.Manual, fx.course2_id, fx.student_role_id),
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        10i64,
+    )?
+    let self_cfg = NewEnrolInstance {
+        method: EnrolMethod.r#Self,
+        status: EnrolInstanceStatus.Enabled,
+        course_id: fx.course2_id,
+        name: "Self Restricted",
+        role_id: fx.student_role_id,
+        enrolstartdate: 100i64,
+        enrolenddate: 200i64,
+        enrolperiod: 500i64,
+        newenrols: true,
+        allow_self_unenrol: true,
+        max_enrolled: 1i64,
+        cohort_id: cohort.id,
+        linked_course_id: 0i64,
+        send_welcome: true,
+        password: "coursepass",
+        group_keys: [GroupKeyEntry { key: "grpsecret", group_id: g_key.id }],
+        payment_account_id: 0i64,
+        cost_cents: 0i64,
+        currency: "USD",
+        unenrol_action: UnenrolAction.UnenrolRemove,
+        external_course_idnumber: "",
+    }
+    let self_inst = fx.store.add_instance(fx.courses, self_cfg, fx.admin_id, lms.ui_model.Role.Admin, 10i64)?
+
+    // Window closed
+    assert (try fx.store.self_enrol_user(mut fx.courses, fx.users, mut fx.rbac, self_inst.id, fx.student1_id, "grpsecret", 99i64)) ==
+        .Err(EnrolError.EnrolmentWindowClosed)
+    assert (try fx.store.self_enrol_user(mut fx.courses, fx.users, mut fx.rbac, self_inst.id, fx.student1_id, "grpsecret", 201i64)) ==
+        .Err(EnrolError.EnrolmentWindowClosed)
+    // Wrong password
+    assert (try fx.store.self_enrol_user(mut fx.courses, fx.users, mut fx.rbac, self_inst.id, fx.student1_id, "wrong", 120i64)) ==
+        .Err(EnrolError.InvalidPassword)
+
+    // Enrol student1 via group key -> joins g_key, enrolperiod applied, welcome sent once
+    let row = fx.store.self_enrol_user(mut fx.courses, fx.users, mut fx.rbac, self_inst.id, fx.student1_id, "grpsecret", 120i64)?
+    assert row.timeend == 620i64
+    assert fx.store.has_welcome_sent(self_inst.id, fx.student1_id)
+    assert fx.store.notification_count() == 1u64
+    assert fx.courses.get_visible_group_members(g_key.id, fx.admin_id, lms.ui_model.Role.Admin)?.len() == 1u64
+
+    // DuplicateEnrolmentPair even if suspended!
+    let _ = fx.store.manual_update_user_enrol(
+        fx.courses,
+        fx.users,
+        mut fx.rbac,
+        self_inst.id,
+        fx.student1_id,
+        EnrolUpdateSpec { status: UserEnrolmentStatus.Suspended, timestart: 120i64, timeend: 620i64 },
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        125i64,
+    )?
+    assert (try fx.store.self_enrol_user(mut fx.courses, fx.users, mut fx.rbac, self_inst.id, fx.student1_id, "grpsecret", 130i64)) ==
+        .Err(EnrolError.DuplicateEnrolmentPair)
+
+    // Capacity customint3=1 counts Suspended row -> student2 blocked!
+    let _ = fx.courses.add_cohort_member(cohort.id, fx.student2_id, lms.ui_model.Role.Admin, 130i64)?
+    assert (try fx.store.self_enrol_user(mut fx.courses, fx.users, mut fx.rbac, self_inst.id, fx.student2_id, "grpsecret", 130i64)) ==
+        .Err(EnrolError.MaxEnrolledReached)
+
+    // Cohort restriction check on another instance without capacity limit
+    let self_cohort_cfg = NewEnrolInstance {
+        method: EnrolMethod.r#Self,
+        status: EnrolInstanceStatus.Enabled,
+        course_id: fx.course3_id,
+        name: "Cohort Self",
+        role_id: fx.student_role_id,
+        enrolstartdate: 0i64,
+        enrolenddate: 0i64,
+        enrolperiod: 0i64,
+        newenrols: true,
+        allow_self_unenrol: false,
+        max_enrolled: 0i64,
+        cohort_id: cohort.id,
+        linked_course_id: 0i64,
+        send_welcome: false,
+        password: "",
+        group_keys: [],
+        payment_account_id: 0i64,
+        cost_cents: 0i64,
+        currency: "USD",
+        unenrol_action: UnenrolAction.UnenrolRemove,
+        external_course_idnumber: "",
+    }
+    let self_c3 = fx.store.add_instance(fx.courses, self_cohort_cfg, fx.admin_id, lms.ui_model.Role.Admin, 10i64)?
+    assert (try fx.store.self_enrol_user(mut fx.courses, fx.users, mut fx.rbac, self_c3.id, fx.other_teacher_id, "", 130i64)) ==
+        .Err(EnrolError.CohortRestricted)
+    assert (try fx.store.self_unenrol(mut fx.courses, mut fx.rbac, self_c3.id, fx.student1_id, 130i64)) ==
+        .Err(EnrolError.SelfUnenrolForbidden)
+
+    // Add sibling manual enrolment for student1 on course2
+    let _ = fx.store.manual_enrol_user(
+        fx.courses,
+        fx.users,
+        mut fx.rbac,
+        manual.id,
+        fx.student1_id,
+        EnrolUpdateSpec { status: UserEnrolmentStatus.Active, timestart: 130i64, timeend: 0i64 },
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        130i64,
+    )?
+    assert fx.rbac.user_role_ids(fx.student1_id).contains(fx.student_role_id)
+    assert fx.rbac.user_role_ids(fx.student1_id).contains(fx.extra_role_id)
+
+    // Partial unenrol (self_inst only): sibling manual row, student_role_id, extra_role_id and g_extra stay! g_key removed!
+    assert fx.store.self_unenrol(mut fx.courses, mut fx.rbac, self_inst.id, fx.student1_id, 140i64)?
+    assert fx.store.get_user_enrolment(manual.id, fx.student1_id).is_some()
+    assert fx.courses.get_visible_group_members(g_key.id, fx.admin_id, lms.ui_model.Role.Admin)?.is_empty()
+    assert fx.courses.get_visible_group_members(g_extra.id, fx.admin_id, lms.ui_model.Role.Admin)?.len() == 1u64
+    assert fx.rbac.user_role_ids(fx.student1_id).contains(fx.student_role_id)
+    assert fx.rbac.user_role_ids(fx.student1_id).contains(fx.extra_role_id)
+
+    // Final unenrol (last row on course2): final_course_cleanup revokes ALL course roles & removes ALL course groups!
+    assert fx.store.unenrol_user(mut fx.courses, mut fx.rbac, manual.id, fx.student1_id, fx.admin_id, lms.ui_model.Role.Admin, 150i64)?
+    assert !fx.rbac.user_role_ids(fx.student1_id).contains(fx.student_role_id)
+    assert !fx.rbac.user_role_ids(fx.student1_id).contains(fx.extra_role_id)
+    assert fx.courses.get_visible_group_members(g_extra.id, fx.admin_id, lms.ui_model.Role.Admin)?.is_empty()
+    assert fx.store.event_delivery_count() >= 2u64
+}
+
+test "guest cohort category meta and cycle protection" {
+    let fx = mk_fixture()?
+    // Guest access does not create user_enrolments
+    let guest_cfg = NewEnrolInstance {
+        method: EnrolMethod.Guest,
+        status: EnrolInstanceStatus.Enabled,
+        course_id: fx.course2_id,
+        name: "Guest",
+        role_id: 0i64,
+        enrolstartdate: 0i64,
+        enrolenddate: 0i64,
+        enrolperiod: 0i64,
+        newenrols: true,
+        allow_self_unenrol: false,
+        max_enrolled: 0i64,
+        cohort_id: 0i64,
+        linked_course_id: 0i64,
+        send_welcome: false,
+        password: "open",
+        group_keys: [],
+        payment_account_id: 0i64,
+        cost_cents: 0i64,
+        currency: "USD",
+        unenrol_action: UnenrolAction.UnenrolRemove,
+        external_course_idnumber: "",
+    }
+    let guest = fx.store.add_instance(fx.courses, guest_cfg, fx.admin_id, lms.ui_model.Role.Admin, 10i64)?
+    assert (try fx.store.guest_validate_access(fx.courses, guest.id, "nope")) == .Err(EnrolError.InvalidPassword)
+    assert fx.store.guest_validate_access(fx.courses, guest.id, "open")?
+    assert fx.store.enrolment_count() == 0u64
+
+    // Cohort sync with SuspendAndRemoveRoles
+    let coh = fx.courses.create_cohort(
+        lms.courses.NewCohort {
+            context_level: lms.auth.ContextLevel.System,
+            context_id: lms.auth.SYSTEM_CONTEXT_ID,
+            name: "Cohort Sync",
+            idnumber: "CS",
+            description: "",
+            visible: true,
+        },
+        lms.ui_model.Role.Admin,
+        10i64,
+    )?
+    let _ = fx.courses.add_cohort_member(coh.id, fx.student1_id, lms.ui_model.Role.Admin, 10i64)?
+    let coh_inst = fx.store.add_instance(
+        fx.courses,
+        NewEnrolInstance {
+            method: EnrolMethod.Cohort,
+            status: EnrolInstanceStatus.Enabled,
+            course_id: fx.course2_id,
+            name: "Cohort",
+            role_id: fx.student_role_id,
+            enrolstartdate: 0i64,
+            enrolenddate: 0i64,
+            enrolperiod: 0i64,
+            newenrols: true,
+            allow_self_unenrol: false,
+            max_enrolled: 0i64,
+            cohort_id: coh.id,
+            linked_course_id: 0i64,
+            send_welcome: false,
+            password: "",
+            group_keys: [],
+            payment_account_id: 0i64,
+            cost_cents: 0i64,
+            currency: "USD",
+            unenrol_action: UnenrolAction.SuspendAndRemoveRoles,
+            external_course_idnumber: "",
+        },
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        10i64,
+    )?
+    assert fx.store.sync_cohort_enrolments(mut fx.courses, fx.users, mut fx.rbac, coh_inst.id, 20i64)? == 1u64
+    assert fx.store.is_enrolled(fx.courses, fx.users, fx.course2_id, fx.student1_id, true, 20i64)
+    let _ = fx.courses.remove_cohort_member(coh.id, fx.student1_id, lms.ui_model.Role.Admin)?
+    assert fx.store.sync_cohort_enrolments(mut fx.courses, fx.users, mut fx.rbac, coh_inst.id, 30i64)? == 1u64
+    assert fx.store.is_enrolled(fx.courses, fx.users, fx.course2_id, fx.student1_id, false, 30i64)
+    assert !fx.store.is_enrolled(fx.courses, fx.users, fx.course2_id, fx.student1_id, true, 30i64)
+    assert !fx.rbac.user_role_ids(fx.student1_id).contains(fx.student_role_id)
+
+    // Category sync checks enrol/category:synchronised capability
+    fx.rbac.assign_role(fx.teacher_id, fx.teacher_role_id, fx.cat_ctx_id)?
+    let cat_inst = fx.store.add_instance(
+        fx.courses,
+        NewEnrolInstance.basic(EnrolMethod.Category, fx.course2_id, fx.teacher_role_id),
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        10i64,
+    )?
+    let synced_cat = fx.store.sync_category_enrolments(
+        mut fx.courses,
+        fx.users,
+        mut fx.rbac,
+        cat_inst.id,
+        fx.cat_ctx_id,
+        [fx.teacher_id, fx.student2_id],
+        40i64,
+    )?
+    assert synced_cat == 1u64
+    assert fx.store.get_user_enrolment(cat_inst.id, fx.teacher_id).is_some()
+    assert fx.store.get_user_enrolment(cat_inst.id, fx.student2_id).is_none()
+
+    // Meta self-link & cycle protection + sync
+    assert (try fx.store.add_instance(
+        fx.courses,
+        NewEnrolInstance {
+            method: EnrolMethod.Meta,
+            status: EnrolInstanceStatus.Enabled,
+            course_id: fx.course2_id,
+            name: "Self Meta",
+            role_id: fx.student_role_id,
+            enrolstartdate: 0i64,
+            enrolenddate: 0i64,
+            enrolperiod: 0i64,
+            newenrols: true,
+            allow_self_unenrol: false,
+            max_enrolled: 0i64,
+            cohort_id: 0i64,
+            linked_course_id: fx.course2_id,
+            send_welcome: false,
+            password: "",
+            group_keys: [],
+            payment_account_id: 0i64,
+            cost_cents: 0i64,
+            currency: "USD",
+            unenrol_action: UnenrolAction.UnenrolRemove,
+            external_course_idnumber: "",
+        },
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        10i64,
+    )) == .Err(EnrolError.MetaCycleOrSelfForbidden)
+
+    let meta_3_to_2 = fx.store.add_instance(
+        fx.courses,
+        NewEnrolInstance {
+            method: EnrolMethod.Meta,
+            status: EnrolInstanceStatus.Enabled,
+            course_id: fx.course3_id,
+            name: "Meta 3<-2",
+            role_id: fx.student_role_id,
+            enrolstartdate: 0i64,
+            enrolenddate: 0i64,
+            enrolperiod: 0i64,
+            newenrols: true,
+            allow_self_unenrol: false,
+            max_enrolled: 0i64,
+            cohort_id: 0i64,
+            linked_course_id: fx.course2_id,
+            send_welcome: false,
+            password: "",
+            group_keys: [],
+            payment_account_id: 0i64,
+            cost_cents: 0i64,
+            currency: "USD",
+            unenrol_action: UnenrolAction.UnenrolRemove,
+            external_course_idnumber: "",
+        },
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        10i64,
+    )?
+    // Reverse link 2 <- 3 creates cycle!
+    assert (try fx.store.add_instance(
+        fx.courses,
+        NewEnrolInstance {
+            method: EnrolMethod.Meta,
+            status: EnrolInstanceStatus.Enabled,
+            course_id: fx.course2_id,
+            name: "Cycle Meta 2<-3",
+            role_id: fx.student_role_id,
+            enrolstartdate: 0i64,
+            enrolenddate: 0i64,
+            enrolperiod: 0i64,
+            newenrols: true,
+            allow_self_unenrol: false,
+            max_enrolled: 0i64,
+            cohort_id: 0i64,
+            linked_course_id: fx.course3_id,
+            send_welcome: false,
+            password: "",
+            group_keys: [],
+            payment_account_id: 0i64,
+            cost_cents: 0i64,
+            currency: "USD",
+            unenrol_action: UnenrolAction.UnenrolRemove,
+            external_course_idnumber: "",
+        },
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        10i64,
+    )) == .Err(EnrolError.MetaCycleOrSelfForbidden)
+
+    assert fx.store.sync_meta_enrolments(mut fx.courses, fx.users, mut fx.rbac, meta_3_to_2.id, 50i64)? == 1u64
+    assert fx.store.is_enrolled(fx.courses, fx.users, fx.course3_id, fx.teacher_id, true, 50i64)
+}
+
+test "database db_get_query placeholders identifier check and dbsybasequoting fail closed" {
+    let fx = mk_fixture()?
+    let evil = "O'Reilly'; DROP TABLE mdl_enrol; --"
+
+    let q_mark = db_get_query("ext_enrol", ["user_id", "role_id"], "course_idnumber", evil, PlaceholderStyle.QuestionMark, false)?
+    assert q_mark.sql == "SELECT user_id, role_id FROM ext_enrol WHERE course_idnumber = ?"
+    assert q_mark.params.len() == 1u64
+    assert q_mark.params[0] == evil
+
+    let q_dollar = db_get_query("ext_enrol", ["user_id"], "course_idnumber", evil, PlaceholderStyle.DollarIndexed, false)?
+    assert q_dollar.sql == "SELECT user_id FROM ext_enrol WHERE course_idnumber = $1"
+    assert q_dollar.params[0] == evil
+
+    assert (try db_get_query("ext_enrol", ["user_id"], "course_idnumber", "C1", PlaceholderStyle.QuestionMark, true)) ==
+        .Err(EnrolError.LegacySettingRemoved)
+    assert (try db_get_query("ext; DROP", ["user_id"], "course_idnumber", "C1", PlaceholderStyle.QuestionMark, false)) ==
+        .Err(EnrolError.InvalidSqlIdentifier)
+    assert (try db_get_query("ext_enrol", ["1bad"], "course_idnumber", "C1", PlaceholderStyle.QuestionMark, false)) ==
+        .Err(EnrolError.InvalidSqlIdentifier)
+
+    let db_inst = fx.store.add_instance(
+        fx.courses,
+        NewEnrolInstance {
+            method: EnrolMethod.Database,
+            status: EnrolInstanceStatus.Enabled,
+            course_id: fx.course2_id,
+            name: "Ext DB",
+            role_id: fx.student_role_id,
+            enrolstartdate: 0i64,
+            enrolenddate: 0i64,
+            enrolperiod: 0i64,
+            newenrols: true,
+            allow_self_unenrol: false,
+            max_enrolled: 0i64,
+            cohort_id: 0i64,
+            linked_course_id: 0i64,
+            send_welcome: false,
+            password: "",
+            group_keys: [],
+            payment_account_id: 0i64,
+            cost_cents: 0i64,
+            currency: "USD",
+            unenrol_action: UnenrolAction.UnenrolRemove,
+            external_course_idnumber: evil.clone(),
+        },
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        10i64,
+    )?
+    let rows = [
+        ExternalDbRow { course_idnumber: evil, user_id: fx.student1_id, role_id: fx.student_role_id },
+        ExternalDbRow { course_idnumber: "O'Reilly", user_id: fx.student2_id, role_id: fx.student_role_id },
+    ]
+    let (used_q, changes1) = fx.store.sync_database_enrolments(
+        mut fx.courses,
+        fx.users,
+        mut fx.rbac,
+        db_inst.id,
+        rows,
+        PlaceholderStyle.DollarIndexed,
+        false,
+        20i64,
+    )?
+    assert used_q.sql.contains("$1")
+    assert changes1 == 1u64
+    assert fx.store.get_user_enrolment(db_inst.id, fx.student1_id).is_some()
+    assert fx.store.get_user_enrolment(db_inst.id, fx.student2_id).is_none()
+
+    // Repeat sync is idempotent
+    let (_, changes2) = fx.store.sync_database_enrolments(
+        mut fx.courses,
+        fx.users,
+        mut fx.rbac,
+        db_inst.id,
+        rows,
+        PlaceholderStyle.DollarIndexed,
+        false,
+        25i64,
+    )?
+    assert changes2 == 0u64
+}
+
+test "flatfile ldap imsenterprise lti and process_expirations" {
+    let fx = mk_fixture()?
+
+    // Flatfile add + del
+    let ff = fx.store.add_instance(
+        fx.courses,
+        NewEnrolInstance.basic(EnrolMethod.Flatfile, fx.course2_id, fx.student_role_id),
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        10i64,
+    )?
+    let _ = fx.store.queue_flatfile_line(
+        "add",
+        FlatfileLineInput {
+            role_id: fx.student_role_id,
+            user_id: fx.student1_id,
+            course_id: fx.course2_id,
+            timestart: 10i64,
+            timeend: 100i64,
+        },
+    )?
+    assert fx.store.flatfile_queue_len() == 1u64
+    assert fx.store.process_flatfile_batch(mut fx.courses, fx.users, mut fx.rbac, ff.id, 20i64)? == 1u64
+    assert fx.store.flatfile_queue_len() == 0u64
+    assert fx.store.is_enrolled(fx.courses, fx.users, fx.course2_id, fx.student1_id, true, 50i64)
+
+    // Expiration processing suspends/removes expired rows
+    assert fx.store.process_expirations(mut fx.courses, mut fx.rbac, 100i64) == 1u64
+    assert !fx.store.is_enrolled(fx.courses, fx.users, fx.course2_id, fx.student1_id, false, 100i64)
+
+    // LDAP
+    let ldap = fx.store.add_instance(
+        fx.courses,
+        NewEnrolInstance {
+            method: EnrolMethod.Ldap,
+            status: EnrolInstanceStatus.Enabled,
+            course_id: fx.course2_id,
+            name: "LDAP",
+            role_id: fx.student_role_id,
+            enrolstartdate: 0i64,
+            enrolenddate: 0i64,
+            enrolperiod: 0i64,
+            newenrols: true,
+            allow_self_unenrol: false,
+            max_enrolled: 0i64,
+            cohort_id: 0i64,
+            linked_course_id: 0i64,
+            send_welcome: false,
+            password: "",
+            group_keys: [],
+            payment_account_id: 0i64,
+            cost_cents: 0i64,
+            currency: "USD",
+            unenrol_action: UnenrolAction.SuspendOnly,
+            external_course_idnumber: "LDAP-2",
+        },
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        10i64,
+    )?
+    assert fx.store.sync_ldap_enrolments(
+        mut fx.courses,
+        fx.users,
+        mut fx.rbac,
+        ldap.id,
+        [LdapMemberRow { course_idnumber: "LDAP-2", user_id: fx.student2_id, role_id: fx.student_role_id }],
+        110i64,
+    )? == 1u64
+    assert fx.store.is_enrolled(fx.courses, fx.users, fx.course2_id, fx.student2_id, true, 110i64)
+    assert fx.store.sync_ldap_enrolments(mut fx.courses, fx.users, mut fx.rbac, ldap.id, [], 120i64)? == 1u64
+    assert fx.store.is_enrolled(fx.courses, fx.users, fx.course2_id, fx.student2_id, false, 120i64)
+    assert !fx.store.is_enrolled(fx.courses, fx.users, fx.course2_id, fx.student2_id, true, 120i64)
+
+    // IMS Enterprise idempotent add/delete
+    let ims = fx.store.add_instance(
+        fx.courses,
+        NewEnrolInstance {
+            method: EnrolMethod.ImsEnterprise,
+            status: EnrolInstanceStatus.Enabled,
+            course_id: fx.course3_id,
+            name: "IMS",
+            role_id: fx.student_role_id,
+            enrolstartdate: 0i64,
+            enrolenddate: 0i64,
+            enrolperiod: 0i64,
+            newenrols: true,
+            allow_self_unenrol: false,
+            max_enrolled: 0i64,
+            cohort_id: 0i64,
+            linked_course_id: 0i64,
+            send_welcome: false,
+            password: "",
+            group_keys: [],
+            payment_account_id: 0i64,
+            cost_cents: 0i64,
+            currency: "USD",
+            unenrol_action: UnenrolAction.UnenrolRemove,
+            external_course_idnumber: "IMS-3",
+        },
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        10i64,
+    )?
+    let ims_rows = [
+        ImsMembershipRow { action: "add", course_idnumber: "IMS-3", user_id: fx.student1_id, role_id: fx.student_role_id },
+        ImsMembershipRow { action: "add", course_idnumber: "IMS-3", user_id: fx.student1_id, role_id: fx.student_role_id },
+    ]
+    assert fx.store.sync_imsenterprise_batch(mut fx.courses, fx.users, mut fx.rbac, ims.id, ims_rows, 130i64)? == 1u64
+    assert fx.store.sync_imsenterprise_batch(
+        mut fx.courses,
+        fx.users,
+        mut fx.rbac,
+        ims.id,
+        [ImsMembershipRow { action: "delete", course_idnumber: "IMS-3", user_id: fx.student1_id, role_id: fx.student_role_id }],
+        140i64,
+    )? == 1u64
+    assert !fx.store.is_enrolled(fx.courses, fx.users, fx.course3_id, fx.student1_id, false, 140i64)
+
+    // LTI tool + user sync
+    let lti = fx.store.add_instance(
+        fx.courses,
+        NewEnrolInstance.basic(EnrolMethod.Lti, fx.course3_id, fx.student_role_id),
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        10i64,
+    )?
+    let tool = fx.store.register_lti_tool(fx.courses, lti.id, "lti_secret_1", fx.student_role_id, fx.admin_id, lms.ui_model.Role.Admin)?
+    let lti_u1 = fx.store.sync_lti_user(fx.courses, fx.users, mut fx.rbac, tool.id, fx.student1_id, "ck1", 85i64, 150i64)?
+    let lti_u2 = fx.store.sync_lti_user(fx.courses, fx.users, mut fx.rbac, tool.id, fx.student1_id, "ck1", 95i64, 160i64)?
+    assert lti_u1.id == lti_u2.id
+    assert lti_u2.last_grade == 95i64
+    assert fx.store.lti_tool_count() == 1u64
+    assert fx.store.lti_user_count() == 1u64
+}
+
+test "payments paygw_paypal idempotency conflict fail and refund preserving sibling" {
+    let fx = mk_fixture()?
+    let acc = fx.store.create_payment_account(
+        "Main Account",
+        "ACC-1",
+        lms.auth.SYSTEM_CONTEXT_ID,
+        PaymentAccountState.Enabled,
+        lms.ui_model.Role.Admin,
+        10i64,
+    )?
+    let _ = fx.store.configure_payment_gateway(acc.id, PaymentGatewayKind.Paypal, true, "{}", lms.ui_model.Role.Admin, 10i64)?
+    assert fx.store.get_available_gateways(acc.id).len() == 1u64
+
+    // Archived account exposes 0 gateways
+    let _ = fx.store.set_payment_account_state(acc.id, PaymentAccountState.Archived, lms.ui_model.Role.Admin, 11i64)?
+    assert fx.store.get_available_gateways(acc.id).is_empty()
+    let _ = fx.store.set_payment_account_state(acc.id, PaymentAccountState.Enabled, lms.ui_model.Role.Admin, 12i64)?
+
+    // Sibling manual row on course2
+    let manual = fx.store.add_instance(
+        fx.courses,
+        NewEnrolInstance.basic(EnrolMethod.Manual, fx.course2_id, fx.student_role_id),
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        12i64,
+    )?
+    let _ = fx.store.manual_enrol_user(
+        fx.courses,
+        fx.users,
+        mut fx.rbac,
+        manual.id,
+        fx.student1_id,
+        EnrolUpdateSpec { status: UserEnrolmentStatus.Active, timestart: 12i64, timeend: 0i64 },
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        12i64,
+    )?
+
+    let fee = fx.store.add_instance(
+        fx.courses,
+        NewEnrolInstance {
+            method: EnrolMethod.Fee,
+            status: EnrolInstanceStatus.Enabled,
+            course_id: fx.course2_id,
+            name: "Course Fee",
+            role_id: fx.student_role_id,
+            enrolstartdate: 0i64,
+            enrolenddate: 0i64,
+            enrolperiod: 1000i64,
+            newenrols: true,
+            allow_self_unenrol: false,
+            max_enrolled: 0i64,
+            cohort_id: 0i64,
+            linked_course_id: 0i64,
+            send_welcome: false,
+            password: "",
+            group_keys: [],
+            payment_account_id: acc.id,
+            cost_cents: 4900i64,
+            currency: "USD",
+            unenrol_action: UnenrolAction.UnenrolRemove,
+            external_course_idnumber: "",
+        },
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        12i64,
+    )?
+
+    // Initiate payment creates PaygwPaypalOrder separately from EnrolPaypalTx
+    let p1 = fx.store.initiate_payment(fx.courses, fx.users, fee.id, fx.student1_id, PaymentGatewayKind.Paypal, "idem-1", 20i64)?
+    assert fx.store.get_paygw_order(p1.id).is_some()
+    assert fx.store.paygw_order_count() == 1u64
+    assert fx.store.paypal_tx_count() == 0u64
+
+    // Refund on Pending fails
+    assert (try fx.store.refund_payment(fx.courses, p1.id, 21i64)) == .Err(EnrolError.PaymentNotCompleted)
+
+    // Amount mismatch rejected
+    assert (try fx.store.confirm_payment(
+        fx.courses,
+        fx.users,
+        mut fx.rbac,
+        PaymentConfirmInput {
+            payment_id: p1.id,
+            gateway: PaymentGatewayKind.Paypal,
+            idempotency_key: "idem-1",
+            external_tx_id: "TX-100",
+            amount_cents: 1000i64,
+            currency: "USD",
+        },
+        22i64,
+    )) == .Err(EnrolError.PaymentAmountMismatch)
+
+    // First confirm succeeds
+    let c1 = fx.store.confirm_payment(
+        fx.courses,
+        fx.users,
+        mut fx.rbac,
+        PaymentConfirmInput {
+            payment_id: p1.id,
+            gateway: PaymentGatewayKind.Paypal,
+            idempotency_key: "idem-1",
+            external_tx_id: "TX-100",
+            amount_cents: 4900i64,
+            currency: "USD",
+        },
+        25i64,
+    )?
+    assert c1 == PaymentConfirmOutcome.CompletedAndEnrolled
+    assert fx.store.notification_count() == 1u64
+    assert fx.store.get_user_enrolment(fee.id, fx.student1_id).is_some()
+
+    // Duplicate confirm with SAME idempotency_key -> IdempotentDuplicate, 0 extra notifications
+    let c2 = fx.store.confirm_payment(
+        fx.courses,
+        fx.users,
+        mut fx.rbac,
+        PaymentConfirmInput {
+            payment_id: p1.id,
+            gateway: PaymentGatewayKind.Paypal,
+            idempotency_key: "idem-1",
+            external_tx_id: "TX-100",
+            amount_cents: 4900i64,
+            currency: "USD",
+        },
+        26i64,
+    )?
+    assert c2 == PaymentConfirmOutcome.IdempotentDuplicate
+    assert fx.store.notification_count() == 1u64
+
+    // Duplicate confirm with DIFFERENT idempotency_key but SAME external_tx_id -> IdempotentDuplicate!
+    let c3 = fx.store.confirm_payment(
+        fx.courses,
+        fx.users,
+        mut fx.rbac,
+        PaymentConfirmInput {
+            payment_id: p1.id,
+            gateway: PaymentGatewayKind.Paypal,
+            idempotency_key: "idem-retry-other",
+            external_tx_id: "TX-100",
+            amount_cents: 4900i64,
+            currency: "USD",
+        },
+        27i64,
+    )?
+    assert c3 == PaymentConfirmOutcome.IdempotentDuplicate
+    assert fx.store.notification_count() == 1u64
+
+    // Conflict when another payment tries to reuse TX-100 for a different user
+    let p2 = fx.store.initiate_payment(fx.courses, fx.users, fee.id, fx.student2_id, PaymentGatewayKind.Paypal, "idem-2", 28i64)?
+    assert (try fx.store.confirm_payment(
+        fx.courses,
+        fx.users,
+        mut fx.rbac,
+        PaymentConfirmInput {
+            payment_id: p2.id,
+            gateway: PaymentGatewayKind.Paypal,
+            idempotency_key: "idem-2",
+            external_tx_id: "TX-100",
+            amount_cents: 4900i64,
+            currency: "USD",
+        },
+        29i64,
+    )) == .Err(EnrolError.PaymentConflict)
+
+    // fail_payment marks Pending -> Failed without enrolling student2
+    let p2_failed = fx.store.fail_payment(p2.id, 30i64)?
+    assert p2_failed.status == PaymentStatus.Failed
+    assert fx.store.get_user_enrolment(fee.id, fx.student2_id).is_none()
+    assert (try fx.store.refund_payment(fx.courses, p2.id, 31i64)) == .Err(EnrolError.PaymentNotCompleted)
+
+    // Refund suspends ONLY the paid fee row; sibling manual row stays Active!
+    let r1 = fx.store.refund_payment(fx.courses, p1.id, 35i64)?
+    assert r1.status == PaymentStatus.Refunded
+    let .Some(fee_row) = fx.store.get_user_enrolment(fee.id, fx.student1_id) else {
+        assert false
+        return
+    }
+    assert fee_row.status == UserEnrolmentStatus.Suspended
+    let .Some(manual_row) = fx.store.get_user_enrolment(manual.id, fx.student1_id) else {
+        assert false
+        return
+    }
+    assert manual_row.status == UserEnrolmentStatus.Active
+    assert fx.store.is_enrolled(fx.courses, fx.users, fx.course2_id, fx.student1_id, true, 35i64)
+    // Idempotent second refund
+    let r2 = fx.store.refund_payment(fx.courses, p1.id, 36i64)?
+    assert r2.status == PaymentStatus.Refunded
+
+    // Legacy enrol_paypal records EnrolPaypalTx separately from paygw_paypal
+    let pp = fx.store.add_instance(
+        fx.courses,
+        NewEnrolInstance {
+            method: EnrolMethod.Paypal,
+            status: EnrolInstanceStatus.Enabled,
+            course_id: fx.course3_id,
+            name: "Legacy PayPal",
+            role_id: fx.student_role_id,
+            enrolstartdate: 0i64,
+            enrolenddate: 0i64,
+            enrolperiod: 0i64,
+            newenrols: true,
+            allow_self_unenrol: false,
+            max_enrolled: 0i64,
+            cohort_id: 0i64,
+            linked_course_id: 0i64,
+            send_welcome: false,
+            password: "",
+            group_keys: [],
+            payment_account_id: acc.id,
+            cost_cents: 2500i64,
+            currency: "USD",
+            unenrol_action: UnenrolAction.UnenrolRemove,
+            external_course_idnumber: "",
+        },
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        40i64,
+    )?
+    let pp_out = fx.store.complete_paypal_transaction(
+        fx.courses,
+        fx.users,
+        mut fx.rbac,
+        PaypalCompleteInput {
+            user_id: fx.student2_id,
+            enrol_id: pp.id,
+            idempotency_key: "pp-idem-1",
+            external_tx_id: "PP-TX-1",
+            amount_cents: 2500i64,
+            currency: "USD",
+            business: "biz@example.org",
+            receiver_email: "rx@example.org",
+        },
+        45i64,
+    )?
+    assert pp_out == PaymentConfirmOutcome.CompletedAndEnrolled
+    assert fx.store.paypal_tx_count() == 1u64
+    assert fx.store.paygw_order_count() == 3u64
+    assert fx.store.list_paypal_txs(fx.course3_id).len() == 1u64
+    assert fx.store.complete_paypal_transaction(
+        fx.courses,
+        fx.users,
+        mut fx.rbac,
+        PaypalCompleteInput {
+            user_id: fx.student2_id,
+            enrol_id: pp.id,
+            idempotency_key: "pp-idem-different",
+            external_tx_id: "PP-TX-1",
+            amount_cents: 2500i64,
+            currency: "USD",
+            business: "biz@example.org",
+            receiver_email: "rx@example.org",
+        },
+        46i64,
+    )? == PaymentConfirmOutcome.IdempotentDuplicate
+    assert fx.store.paypal_tx_count() == 1u64
+
+    // Pre-initiated Pending PayPal payment completed via complete_paypal_transaction still records EnrolPaypalTx
+    let _ = fx.store.initiate_payment(fx.courses, fx.users, pp.id, fx.student1_id, PaymentGatewayKind.Paypal, "pp-idem-pre", 47i64)?
+    assert fx.store.complete_paypal_transaction(
+        fx.courses,
+        fx.users,
+        mut fx.rbac,
+        PaypalCompleteInput {
+            user_id: fx.student1_id,
+            enrol_id: pp.id,
+            idempotency_key: "pp-idem-pre",
+            external_tx_id: "PP-TX-2",
+            amount_cents: 2500i64,
+            currency: "USD",
+            business: "biz@example.org",
+            receiver_email: "rx@example.org",
+        },
+        48i64,
+    )? == PaymentConfirmOutcome.CompletedAndEnrolled
+    assert fx.store.paypal_tx_count() == 2u64
+}
+
+test "da_gate fixes atomic enrol flatfile preserve negative time cache meta deletion payment conflict refund tx lti ctx and external role" {
+    let fx = mk_fixture()?
+
+    // MEDIUM-1: missing course context leaves zero orphan user_enrolments/pair_index rows
+    let c4 = fx.courses.create_course(
+        lms.courses.NewCourse.basic(fx.cat_id, fx.teacher_id, "Course Four", "c4"),
+        lms.ui_model.Role.Admin,
+        10i64,
+    )?
+    let m4 = fx.store.add_instance(
+        fx.courses,
+        NewEnrolInstance.basic(EnrolMethod.Manual, c4.id, fx.student_role_id),
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        10i64,
+    )?
+    assert (try fx.store.manual_enrol_user(
+        fx.courses,
+        fx.users,
+        mut fx.rbac,
+        m4.id,
+        fx.student1_id,
+        EnrolUpdateSpec { status: UserEnrolmentStatus.Active, timestart: 10i64, timeend: 0i64 },
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        10i64,
+    )) == .Err(EnrolError.CourseContextNotRegistered)
+    assert fx.store.get_user_enrolment(m4.id, fx.student1_id).is_none()
+    assert fx.store.enrolment_count() == 0u64
+
+    // LOW-5: register_lti_tool requires registered course context
+    let lti4 = fx.store.add_instance(
+        fx.courses,
+        NewEnrolInstance.basic(EnrolMethod.Lti, c4.id, fx.student_role_id),
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        10i64,
+    )?
+    assert (try fx.store.register_lti_tool(fx.courses, lti4.id, "sec", fx.student_role_id, fx.admin_id, lms.ui_model.Role.Admin)) ==
+        .Err(EnrolError.CourseContextNotRegistered)
+
+    // MEDIUM-1 + LOW-5: self_enrol_user rejects cross-course group key BEFORE inserting user_enrolments
+    let g_c3 = fx.courses.create_group(
+        lms.courses.NewGroup {
+            course_id: fx.course3_id,
+            name: "OtherCourseGrp",
+            idnumber: "OCG",
+            description: "",
+            visibility: lms.courses.GroupVisibility.All,
+            participation: true,
+        },
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        10i64,
+    )?
+    let self_cross = fx.store.add_instance(
+        fx.courses,
+        NewEnrolInstance {
+            method: EnrolMethod.r#Self,
+            status: EnrolInstanceStatus.Enabled,
+            course_id: fx.course2_id,
+            name: "Self Cross Group",
+            role_id: fx.student_role_id,
+            enrolstartdate: 0i64,
+            enrolenddate: 0i64,
+            enrolperiod: 0i64,
+            newenrols: true,
+            allow_self_unenrol: true,
+            max_enrolled: 0i64,
+            cohort_id: 0i64,
+            linked_course_id: 0i64,
+            send_welcome: false,
+            password: "",
+            group_keys: [GroupKeyEntry { key: "crosskey", group_id: g_c3.id }],
+            payment_account_id: 0i64,
+            cost_cents: 0i64,
+            currency: "USD",
+            unenrol_action: UnenrolAction.UnenrolRemove,
+            external_course_idnumber: "",
+        },
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        10i64,
+    )?
+    assert (try fx.store.self_enrol_user(mut fx.courses, fx.users, mut fx.rbac, self_cross.id, fx.student1_id, "crosskey", 20i64)) ==
+        .Err(EnrolError.CourseOpFailed)
+    assert fx.store.get_user_enrolment(self_cross.id, fx.student1_id).is_none()
+
+    // MEDIUM-2: process_flatfile_batch preserves failing and remaining entries on error
+    let ff4 = fx.store.add_instance(
+        fx.courses,
+        NewEnrolInstance.basic(EnrolMethod.Flatfile, c4.id, fx.student_role_id),
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        10i64,
+    )?
+    let _ = fx.store.queue_flatfile_line(
+        "add",
+        FlatfileLineInput { role_id: fx.student_role_id, user_id: fx.student1_id, course_id: fx.course3_id, timestart: 10i64, timeend: 0i64 },
+    )?
+    let _ = fx.store.queue_flatfile_line(
+        "add",
+        FlatfileLineInput { role_id: fx.student_role_id, user_id: fx.student1_id, course_id: c4.id, timestart: 10i64, timeend: 0i64 },
+    )?
+    let _ = fx.store.queue_flatfile_line(
+        "add",
+        FlatfileLineInput { role_id: fx.student_role_id, user_id: fx.student2_id, course_id: c4.id, timestart: 10i64, timeend: 0i64 },
+    )?
+    assert fx.store.flatfile_queue_len() == 3u64
+    assert (try fx.store.process_flatfile_batch(mut fx.courses, fx.users, mut fx.rbac, ff4.id, 20i64)) ==
+        .Err(EnrolError.CourseContextNotRegistered)
+    assert fx.store.flatfile_queue_len() == 3u64
+
+    // LOW-1: enrol_get_enrolment_end cache handles timestart==0 with now<0 via has_valid_until
+    let m2 = fx.store.add_instance(
+        fx.courses,
+        NewEnrolInstance.basic(EnrolMethod.Manual, fx.course2_id, fx.student_role_id),
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        10i64,
+    )?
+    let _ = fx.store.manual_enrol_user(
+        fx.courses,
+        fx.users,
+        mut fx.rbac,
+        m2.id,
+        fx.student2_id,
+        EnrolUpdateSpec { status: UserEnrolmentStatus.Active, timestart: 0i64, timeend: 0i64 },
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        0i64,
+    )?
+    let misses_before = fx.store.cache_miss_count()
+    let hits_before = fx.store.cache_hit_count()
+    assert fx.store.enrol_get_enrolment_end(fx.courses, fx.users, fx.course2_id, fx.student2_id, -10i64) == EnrolEndOutcome.NotActive
+    assert fx.store.cache_miss_count() == misses_before + 1u64
+    assert fx.store.enrol_get_enrolment_end(fx.courses, fx.users, fx.course2_id, fx.student2_id, -5i64) == EnrolEndOutcome.NotActive
+    assert fx.store.cache_hit_count() == hits_before + 1u64
+    assert fx.store.enrol_get_enrolment_end(fx.courses, fx.users, fx.course2_id, fx.student2_id, 0i64) == EnrolEndOutcome.Unlimited
+    assert fx.store.cache_miss_count() == misses_before + 2u64
+
+    // LOW-6: pre-existing external role assignment preserved on partial unenrol, revoked on final cleanup
+    fx.rbac.assign_role(fx.student1_id, fx.student_role_id, fx.course2_ctx_id)?
+    assert fx.rbac.has_role_assignment(fx.student1_id, fx.student_role_id, fx.course2_ctx_id)
+    let _ = fx.store.manual_enrol_user(
+        fx.courses,
+        fx.users,
+        mut fx.rbac,
+        m2.id,
+        fx.student1_id,
+        EnrolUpdateSpec { status: UserEnrolmentStatus.Active, timestart: 10i64, timeend: 0i64 },
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        10i64,
+    )?
+    let self2 = fx.store.add_instance(
+        fx.courses,
+        NewEnrolInstance {
+            method: EnrolMethod.r#Self,
+            status: EnrolInstanceStatus.Enabled,
+            course_id: fx.course2_id,
+            name: "Self Sibling NoRole",
+            role_id: 0i64,
+            enrolstartdate: 0i64,
+            enrolenddate: 0i64,
+            enrolperiod: 0i64,
+            newenrols: true,
+            allow_self_unenrol: true,
+            max_enrolled: 0i64,
+            cohort_id: 0i64,
+            linked_course_id: 0i64,
+            send_welcome: false,
+            password: "",
+            group_keys: [],
+            payment_account_id: 0i64,
+            cost_cents: 0i64,
+            currency: "USD",
+            unenrol_action: UnenrolAction.UnenrolRemove,
+            external_course_idnumber: "",
+        },
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        10i64,
+    )?
+    let _ = fx.store.self_enrol_user(mut fx.courses, fx.users, mut fx.rbac, self2.id, fx.student1_id, "", 11i64)?
+    // Partial unenrol of m2 removes the only EnrolRoleLink for student_role_id,
+    // but preserves the pre-existing external manual role while self2 remains on the course!
+    assert fx.store.unenrol_user(mut fx.courses, mut fx.rbac, m2.id, fx.student1_id, fx.admin_id, lms.ui_model.Role.Admin, 12i64)?
+    assert fx.rbac.has_role_assignment(fx.student1_id, fx.student_role_id, fx.course2_ctx_id)
+    // Final unenrol of self2 cleans all course roles
+    assert fx.store.self_unenrol(mut fx.courses, mut fx.rbac, self2.id, fx.student1_id, 13i64)?
+    assert !fx.rbac.has_role_assignment(fx.student1_id, fx.student_role_id, fx.course2_ctx_id)
+
+    // LOW-3 + LOW-4: duplicate Pending payment marked Failed, external_tx_id conflict on Completed, refund updates EnrolPaypalTx
+    let acc = fx.store.create_payment_account("Acc2", "ACC2", lms.auth.SYSTEM_CONTEXT_ID, PaymentAccountState.Enabled, lms.ui_model.Role.Admin, 10i64)?
+    let _ = fx.store.configure_payment_gateway(acc.id, PaymentGatewayKind.Paypal, true, "{}", lms.ui_model.Role.Admin, 10i64)?
+    let pp3 = fx.store.add_instance(
+        fx.courses,
+        NewEnrolInstance {
+            method: EnrolMethod.Paypal,
+            status: EnrolInstanceStatus.Enabled,
+            course_id: fx.course3_id,
+            name: "PP3",
+            role_id: fx.student_role_id,
+            enrolstartdate: 0i64,
+            enrolenddate: 0i64,
+            enrolperiod: 0i64,
+            newenrols: true,
+            allow_self_unenrol: false,
+            max_enrolled: 0i64,
+            cohort_id: 0i64,
+            linked_course_id: 0i64,
+            send_welcome: false,
+            password: "",
+            group_keys: [],
+            payment_account_id: acc.id,
+            cost_cents: 1500i64,
+            currency: "USD",
+            unenrol_action: UnenrolAction.UnenrolRemove,
+            external_course_idnumber: "",
+        },
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        10i64,
+    )?
+    let p_a = fx.store.initiate_payment(fx.courses, fx.users, pp3.id, fx.student1_id, PaymentGatewayKind.Paypal, "dup-a", 20i64)?
+    let p_b = fx.store.initiate_payment(fx.courses, fx.users, pp3.id, fx.student1_id, PaymentGatewayKind.Paypal, "dup-b", 21i64)?
+    assert fx.store.complete_paypal_transaction(
+        fx.courses,
+        fx.users,
+        mut fx.rbac,
+        PaypalCompleteInput {
+            user_id: fx.student1_id,
+            enrol_id: pp3.id,
+            idempotency_key: "dup-a",
+            external_tx_id: "EXT-A",
+            amount_cents: 1500i64,
+            currency: "USD",
+            business: "biz@example.org",
+            receiver_email: "rx@example.org",
+        },
+        22i64,
+    )? == PaymentConfirmOutcome.CompletedAndEnrolled
+    // LOW-4: same idempotency_key with conflicting external_tx_id on Completed payment -> PaymentConflict
+    assert (try fx.store.confirm_payment(
+        fx.courses,
+        fx.users,
+        mut fx.rbac,
+        PaymentConfirmInput {
+            payment_id: p_a.id,
+            gateway: PaymentGatewayKind.Paypal,
+            idempotency_key: "dup-a",
+            external_tx_id: "EXT-DIFFERENT",
+            amount_cents: 1500i64,
+            currency: "USD",
+        },
+        23i64,
+    )) == .Err(EnrolError.PaymentConflict)
+    assert (try fx.store.complete_paypal_transaction(
+        fx.courses,
+        fx.users,
+        mut fx.rbac,
+        PaypalCompleteInput {
+            user_id: fx.student1_id,
+            enrol_id: pp3.id,
+            idempotency_key: "dup-a",
+            external_tx_id: "EXT-DIFFERENT",
+            amount_cents: 1500i64,
+            currency: "USD",
+            business: "biz@example.org",
+            receiver_email: "rx@example.org",
+        },
+        24i64,
+    )) == .Err(EnrolError.PaymentConflict)
+
+    // LOW-3: confirming second Pending p_b with matching EXT-A marks p_b Failed so lifecycle shows Suspended after refund
+    assert fx.store.confirm_payment(
+        fx.courses,
+        fx.users,
+        mut fx.rbac,
+        PaymentConfirmInput {
+            payment_id: p_b.id,
+            gateway: PaymentGatewayKind.Paypal,
+            idempotency_key: "dup-b",
+            external_tx_id: "EXT-A",
+            amount_cents: 1500i64,
+            currency: "USD",
+        },
+        25i64,
+    )? == PaymentConfirmOutcome.IdempotentDuplicate
+    let .Some(pb_after) = fx.store.get_payment(p_b.id) else {
+        assert false
+        return
+    }
+    assert pb_after.status == PaymentStatus.Failed
+    let _ = fx.store.refund_payment(fx.courses, p_a.id, 26i64)?
+    assert fx.store.get_enrol_lifecycle_state(fx.courses, fx.users, fx.course3_id, fx.student1_id, 26i64) == EnrolUserLifecycleState.Suspended
+    // LOW-4: refund updates EnrolPaypalTx.payment_status to "Refunded"
+    let txs = fx.store.list_paypal_txs(fx.course3_id)
+    assert txs.len() == 1u64
+    assert txs[0].payment_status == "Refunded"
+
+    // LOW-2: sync_meta_enrolments rejects linked course with deletioninprogress
+    let meta_inst = fx.store.add_instance(
+        fx.courses,
+        NewEnrolInstance {
+            method: EnrolMethod.Meta,
+            status: EnrolInstanceStatus.Enabled,
+            course_id: fx.course2_id,
+            name: "Meta Del Test",
+            role_id: fx.student_role_id,
+            enrolstartdate: 0i64,
+            enrolenddate: 0i64,
+            enrolperiod: 0i64,
+            newenrols: true,
+            allow_self_unenrol: false,
+            max_enrolled: 0i64,
+            cohort_id: 0i64,
+            linked_course_id: fx.course3_id,
+            send_welcome: false,
+            password: "",
+            group_keys: [],
+            payment_account_id: 0i64,
+            cost_cents: 0i64,
+            currency: "USD",
+            unenrol_action: UnenrolAction.UnenrolRemove,
+            external_course_idnumber: "",
+        },
+        fx.admin_id,
+        lms.ui_model.Role.Admin,
+        27i64,
+    )?
+    let _ = fx.courses.begin_delete_course(fx.course3_id, lms.ui_model.Role.Admin, 28i64)?
+    assert (try fx.store.sync_meta_enrolments(mut fx.courses, fx.users, mut fx.rbac, meta_inst.id, 29i64)) ==
+        .Err(EnrolError.CourseDeletionInProgress)
+}

@@ -1,0 +1,382 @@
+namespace lms
+
+priv fn enrol_test_assert_keys_in_order(json_line: str, keys: [str]) fails { std.NotFound } {
+    let prev: u64 = 0u64
+    for i in 0u64..keys.len() {
+        let pos = json_line.find(keys[i])?
+        if i > 0u64 {
+            assert pos > prev
+        }
+        prev = pos
+    }
+}
+
+priv fn enrol_test_assert_valid_jsonl(trace: str, seed: i64) fails { std.json.Bad, std.NotFound } {
+    let lines = trace.trim().split("\n")
+    assert lines.len() >= 18u64
+
+    // Validate header fields and strict alphabetical key ordering.
+    let header = lines[0]
+    let hc = std.json.Cursor.new(std.bytes.of_str(header).view_of())
+    assert hc.field("record")?.as_str()? == "header"
+    assert hc.field("format_version")?.as_str()? == "w8-jsonl-1"
+    assert hc.field("blood_version")?.as_str()? == "0.0.28"
+    assert hc.field("moodle_version")?.as_str()? == "2026100502.02"
+    assert hc.field("profile")?.as_str()? == "enrol-ui"
+    assert hc.field("scenario")?.as_str()? == "w8-enrol-ui-dst"
+    assert hc.field("seed")?.as_i64()? == seed
+    assert hc.field("actor_budget")?.as_u64()? == DST_W8_ACTOR_BUDGET
+    assert hc.field("step_budget")?.as_u64()? == DST_W8_STEP_BUDGET
+    assert hc.field("fonts")?.as_str()? == DST_W8_FONTS
+    let sc_val = hc.field("scale")?.as_f64()?
+    assert sc_val == 1.0 || sc_val == 2.0
+    assert hc.field("viewport_w")?.as_u64()? >= 800u64
+    assert hc.field("viewport_h")?.as_u64()? >= 600u64
+    assert header.contains("\"fixture_hash\":\"blake3:")
+
+    let header_keys = [
+        "\"actor_budget\":",
+        "\"blood_version\":",
+        "\"fixture_hash\":",
+        "\"fonts\":",
+        "\"format_version\":",
+        "\"locale\":",
+        "\"moodle_version\":",
+        "\"motion\":",
+        "\"profile\":",
+        "\"record\":",
+        "\"revision\":",
+        "\"scale\":",
+        "\"scenario\":",
+        "\"seed\":",
+        "\"step_budget\":",
+        "\"theme\":",
+        "\"viewport_h\":",
+        "\"viewport_w\":",
+    ]
+    enrol_test_assert_keys_in_order(header, header_keys)?
+
+    // Validate every JSONL line parses cleanly and contains no memory addresses or wall-clock timestamps.
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        assert !line.is_empty()
+        assert !line.contains("0x")
+        assert !line.contains("T00:")
+        assert !line.contains("Z\"")
+        let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+        let rec = cur.field("record")?.as_str()?
+        assert rec == "header" || rec == "step" || rec == "summary"
+    }
+
+    // Validate step key ordering (top-level + nested input/invariants/state) and all 7 invariants on every step.
+    let step_keys = [
+        "\"a11y_name\":",
+        "\"a11y_role\":",
+        "\"action\":",
+        "\"action_enabled\":",
+        "\"action_visible\":",
+        "\"actor\":",
+        "\"delivery_order\":",
+        "\"fault\":",
+        "\"focus_after\":",
+        "\"focus_before\":",
+        "\"input\":",
+        "\"input_kind\":",
+        "\"invariants\":",
+        "\"key_path\":",
+        "\"observed\":",
+        "\"record\":",
+        "\"state\":",
+        "\"step\":",
+        "\"vtime\":",
+    ]
+    let input_keys = ["\"key\":", "\"msg\":", "\"role\":"]
+    let inv_keys = [
+        "\"activity_separated_from_existence\":",
+        "\"db_query_parameterized_no_sybase\":",
+        "\"enrol_end_cache_consistent\":",
+        "\"multi_instance_rows_preserved\":",
+        "\"payment_idempotent_single_charge\":",
+        "\"role_and_ui_actions_enforced\":",
+        "\"unique_enrol_user_pair\":",
+    ]
+    let state_keys = [
+        "\"active_enrolments\":",
+        "\"enrol_instances\":",
+        "\"payments\":",
+        "\"status\":",
+        "\"total_enrolments\":",
+    ]
+    for si in 1u64..(lines.len() - 1u64) {
+        let sline = lines[si]
+        enrol_test_assert_keys_in_order(sline, step_keys)?
+        enrol_test_assert_keys_in_order(sline, input_keys)?
+        enrol_test_assert_keys_in_order(sline, inv_keys)?
+        enrol_test_assert_keys_in_order(sline, state_keys)?
+        assert sline.contains("\"activity_separated_from_existence\":true")
+        assert sline.contains("\"db_query_parameterized_no_sybase\":true")
+        assert sline.contains("\"enrol_end_cache_consistent\":true")
+        assert sline.contains("\"multi_instance_rows_preserved\":true")
+        assert sline.contains("\"payment_idempotent_single_charge\":true")
+        assert sline.contains("\"role_and_ui_actions_enforced\":true")
+        assert sline.contains("\"unique_enrol_user_pair\":true")
+        let st_cur = std.json.Cursor.new(std.bytes.of_str(sline).view_of())
+        let st_actor = st_cur.field("actor")?.as_u64()?
+        let st_role = st_cur.field("input")?.field("role")?.as_str()?
+        if st_role == "admin" {
+            assert st_actor == 0u64
+        } else if st_role == "teacher" {
+            assert st_actor == 1u64
+        } else if st_role == "student" {
+            assert st_actor == 2u64
+        } else if st_role == "guest" {
+            assert st_actor == 3u64
+        } else {
+            assert false
+        }
+    }
+
+    // Validate summary fields, sorted keys, replay_cmd, and all 7 mandatory fault markers.
+    let summary = lines[lines.len() - 1u64]
+    let sc = std.json.Cursor.new(std.bytes.of_str(summary).view_of())
+    assert sc.field("record")?.as_str()? == "summary"
+    assert sc.field("status")?.as_str()? == "PASS"
+    assert sc.field("first_divergence")?.as_str()? == ""
+    assert sc.field("expected")?.as_str()? == ""
+    assert sc.field("observed")?.as_str()? == "ok"
+    assert sc.field("seed")?.as_i64()? == seed
+    assert sc.field("steps")?.as_u64()? == lines.len() - 2u64
+    assert sc.field("vtime")?.as_i64()? > 0i64
+    assert sc.field("replay_cmd")?.as_str()? == "DST_MODE=w8 DST_SEED=$seed ./scripts/dst"
+    assert summary.contains("\"state_digest\":\"blake3:")
+
+    let summary_keys = [
+        "\"expected\":",
+        "\"faults_hit\":",
+        "\"first_divergence\":",
+        "\"observed\":",
+        "\"record\":",
+        "\"replay_cmd\":",
+        "\"seed\":",
+        "\"state_digest\":",
+        "\"status\":",
+        "\"steps\":",
+        "\"vtime\":",
+    ]
+    enrol_test_assert_keys_in_order(summary, summary_keys)?
+
+    let required_faults = [
+        "db_query_injection_neutralized",
+        "duplicate_payment_confirm_idempotent",
+        "lost_response_retry_idempotent",
+        "multi_instance_independent_rows",
+        "self_capacity_race_enforced",
+        "site_or_window_blocked",
+        "unauthorized_or_payment_conflict_denied",
+    ]
+    // Verify sorted order inside faults_hit and presence on trace steps
+    enrol_test_assert_keys_in_order(summary, [
+        "\"db_query_injection_neutralized\"",
+        "\"duplicate_payment_confirm_idempotent\"",
+        "\"lost_response_retry_idempotent\"",
+        "\"multi_instance_independent_rows\"",
+        "\"self_capacity_race_enforced\"",
+        "\"site_or_window_blocked\"",
+        "\"unauthorized_or_payment_conflict_denied\"",
+    ])?
+    for i in 0u64..required_faults.len() {
+        let marker = required_faults[i]
+        assert summary.contains("\"$marker\"")
+        assert trace.contains("\"fault\":\"$marker\"")
+    }
+}
+
+test "w8 enrol dst determinism, all 7 fault markers, all 7 invariants, sorted jsonl and protocol" {
+    let first = simulate_enrol_jsonl(42i64)
+    let second = simulate_enrol_jsonl(42i64)
+    assert first == second
+    assert first != simulate_enrol_jsonl(43i64)
+
+    enrol_test_assert_valid_jsonl(first, 42i64)?
+
+    // Verify core W8 enrol/payment/UI DST actions are present.
+    assert first.contains("\"action\":\"empty_guest_and_siteid_blocked\"")
+    assert first.contains("\"action\":\"manual_add_dup_and_acl_denied\"")
+    assert first.contains("\"action\":\"self_window_capacity_and_guest\"")
+    assert first.contains("\"action\":\"multi_instance_toggle_and_suspend\"")
+    assert first.contains("\"action\":\"enrol_end_cache_timestart_user_status\"")
+    assert first.contains("\"action\":\"db_query_injection_and_sybase_rejected\"")
+    assert first.contains("\"action\":\"sync_all_external_methods\"")
+    assert first.contains("\"action\":\"fee_payment_start_cancel_isolation\"")
+    assert first.contains("\"action\":\"payment_confirm_dup_idempotent_and_conflict\"")
+    assert first.contains("\"action\":\"paypal_lost_response_retry_and_refund\"")
+    assert first.contains("\"action\":\"double_activate_guard_and_keyboard\"")
+    assert first.contains("\"action\":\"partial_unenrol_vs_final_course_cleanup\"")
+    assert first.contains("\"action\":\"course_deletion_in_progress_probe\"")
+
+    // Public dispatcher w8 mode matches simulate_enrol_jsonl byte-for-byte; unknown mode fails closed.
+    assert dst_run_enrol_mode("w8", 42i64) == first
+    assert dst_run_enrol_mode("unknown-mode", 42i64).starts_with("FAIL ")
+}
+
+test "w8 enrol dst seeded property holds deterministically across seeds" (seed: u64) {
+    let sim_seed = (seed % 1000u64).to_i64() + 1i64
+    let first = simulate_enrol_jsonl(sim_seed)
+    let second = simulate_enrol_jsonl(sim_seed)
+    assert first == second
+    enrol_test_assert_valid_jsonl(first, sim_seed)?
+}
+
+test "w8 enrol dst 100-seed sweep is deterministic with at least 90 unique digests" {
+    let sum = sweep_enrol_dst(1i64, 100u64)
+    assert sum.deterministic
+    assert sum.failed == 0u64
+    assert sum.passed == 100u64
+    assert sum.digests.len() == 100u64
+    assert sum.unique_digests >= 90u64
+    assert sum.unique_digests == 100u64
+    assert sum.digests[0] != sum.digests[1]
+
+    // Verify public w8-sweep dispatcher TSV output format and PASS trailer.
+    let tsv = dst_run_enrol_mode("w8-sweep", 1i64)
+    let tsv_lines = tsv.trim().split("\n")
+    assert tsv_lines.len() == 102u64
+    assert tsv_lines[0] == "seed\tdigest"
+    assert tsv.contains("1\tblake3:")
+    assert tsv.contains("100\tblake3:")
+    assert tsv_lines[101] == "PASS profile=enrol-ui passed=100 unique=100 deterministic=true"
+    assert !tsv.contains("FAIL ")
+}
+
+test "w8 enrol dst invariant checker detects corruption across all 7 invariants" {
+    let (s, _) = enrol_dst_init_state(42i64, DST_W8_REVISION)?
+    let ok_flags = enrol_checks_all_true()
+
+    // Baseline empty state passes all 7 invariants.
+    let (inv0, _, div0, _, _) = enrol_dst_check_invariants(mut s, lms.ui.enrol.KEY_ROOT, ok_flags)
+    assert inv0.activity_separated_from_existence &&
+        inv0.db_query_parameterized_no_sybase &&
+        inv0.enrol_end_cache_consistent &&
+        inv0.multi_instance_rows_preserved &&
+        inv0.payment_idempotent_single_charge &&
+        inv0.role_and_ui_actions_enforced &&
+        inv0.unique_enrol_user_pair
+    assert div0 == ""
+
+    // Populate a course, manual instance, and enrolled student.
+    let cid = enrol_dst_mk_course(mut s, "Check Course", "CHK-W8", 50i64)?
+    let m_inst = s.ui.store.add_instance(
+        s.ui.courses,
+        enrol_dst_basic_instance(.Manual, cid, s.oracle.student_role_id),
+        s.oracle.admin_id,
+        .Admin,
+        s.vtime,
+    )?
+    let _ = s.ui.store.manual_enrol_user(
+        s.ui.courses,
+        s.ui.users,
+        mut s.ui.rbac,
+        m_inst.id,
+        s.oracle.student1_id,
+        lms.enrol.EnrolUpdateSpec { status: .Active, timestart: s.vtime, timeend: 0i64 },
+        s.oracle.admin_id,
+        .Admin,
+        s.vtime,
+    )?
+    enrol_dst_track_pair(mut s.oracle, m_inst.id, s.oracle.student1_id)
+    s.ui.select_course(.Some(cid))
+    enrol_dst_sync_and_step(mut s)
+
+    let (inv_ok, _, div_ok, _, _) = enrol_dst_check_invariants(mut s, lms.ui.enrol.KEY_ROOT, ok_flags)
+    assert inv_ok.activity_separated_from_existence &&
+        inv_ok.db_query_parameterized_no_sybase &&
+        inv_ok.enrol_end_cache_consistent &&
+        inv_ok.multi_instance_rows_preserved &&
+        inv_ok.payment_idempotent_single_charge &&
+        inv_ok.role_and_ui_actions_enforced &&
+        inv_ok.unique_enrol_user_pair
+    assert div_ok == ""
+
+    // 1. Corrupt site_id to point at a real enrolled course -> activity_separated_from_existence must fail via store.is_enrolled.
+    let orig_site_id = s.oracle.site_id
+    s.oracle.site_id = cid
+    let (inv_act, _, div_act, _, _) = enrol_dst_check_invariants(mut s, lms.ui.enrol.KEY_ROOT, ok_flags)
+    assert !inv_act.activity_separated_from_existence
+    assert div_act == "invariant:activity_separated_from_existence"
+    s.oracle.site_id = orig_site_id
+
+    // 2. Corrupt db_query table identifier (and validate injected SQL / accepted sybase directly) -> db_query_parameterized_no_sybase must fail.
+    let bad_sql_q = lms.enrol.BoundSqlQuery {
+        sql: "SELECT course_idnumber FROM ext_enrolments WHERE course_idnumber = 'O'Reilly'; DROP TABLE mdl_enrol; --'",
+        params: [],
+    }
+    let inj_payload = "O'Reilly'; DROP TABLE mdl_enrol; --"
+    let good_dollar: Result<lms.enrol.BoundSqlQuery, lms.enrol.EnrolError> = try {
+        lms.enrol.db_get_query("ext_enrolments", ["course_idnumber", "user_id"], "course_idnumber", inj_payload, .DollarIndexed, false)?
+    }
+    let bad_id_err: Result<lms.enrol.BoundSqlQuery, lms.enrol.EnrolError> = try {
+        lms.enrol.db_get_query("ext;DROP", ["course_idnumber"], "course_idnumber", "CS101", .QuestionMark, false)?
+    }
+    assert !enrol_dst_validate_db_query(.Ok(bad_sql_q.clone()), good_dollar, .Err(.LegacySettingRemoved), bad_id_err, inj_payload)
+    let good_mark: Result<lms.enrol.BoundSqlQuery, lms.enrol.EnrolError> = try {
+        lms.enrol.db_get_query("ext_enrolments", ["course_idnumber", "user_id"], "course_idnumber", inj_payload, .QuestionMark, false)?
+    }
+    assert !enrol_dst_validate_db_query(good_mark, good_dollar, .Ok(bad_sql_q), bad_id_err, inj_payload)
+
+    s.oracle.db_query_table = "ext;DROP"
+    let (inv_db, _, div_db, _, _) = enrol_dst_check_invariants(mut s, lms.ui.enrol.KEY_ROOT, ok_flags)
+    assert !inv_db.db_query_parameterized_no_sybase
+    assert div_db == "invariant:db_query_parameterized_no_sybase"
+    s.oracle.db_query_table = "ext_enrolments"
+
+    // 3. Corrupt expected_enrol_ends vs live enrol_get_enrolment_end (and test comparator) -> enrol_end_cache_consistent must fail.
+    let live_end = s.ui.store.enrol_get_enrolment_end(s.ui.courses, s.ui.users, cid, s.oracle.student1_id, s.vtime)
+    assert live_end == .Unlimited
+    assert !enrol_dst_cache_matches(live_end, .Until(999999i64))
+    let cu_key = lms.enrol.CourseUserKey { course_id: cid, user_id: s.oracle.student1_id }
+    s.oracle.expected_enrol_ends.insert(cu_key, .NotActive)
+    let (inv_cache, _, div_cache, _, _) = enrol_dst_check_invariants(mut s, lms.ui.enrol.KEY_ROOT, ok_flags)
+    assert !inv_cache.enrol_end_cache_consistent
+    assert div_cache == "invariant:enrol_end_cache_consistent"
+    let _ = s.oracle.expected_enrol_ends.remove(cu_key)
+
+    // 4. Corrupt expected_pairs (missing sibling) -> multi_instance_rows_preserved must fail.
+    enrol_dst_track_pair(mut s.oracle, m_inst.id + 99i64, s.oracle.student1_id)
+    let (inv_mul, _, div_mul, _, _) = enrol_dst_check_invariants(mut s, lms.ui.enrol.KEY_ROOT, ok_flags)
+    assert !inv_mul.multi_instance_rows_preserved
+    assert div_mul == "invariant:multi_instance_rows_preserved"
+    enrol_dst_untrack_pair(mut s.oracle, m_inst.id + 99i64, s.oracle.student1_id)
+
+    // 5. Corrupt expected_notifications -> payment_idempotent_single_charge must fail.
+    s.oracle.expected_notifications = 7u64
+    let (inv_pay, _, div_pay, _, _) = enrol_dst_check_invariants(mut s, lms.ui.enrol.KEY_ROOT, ok_flags)
+    assert !inv_pay.payment_idempotent_single_charge
+    assert div_pay == "invariant:payment_idempotent_single_charge"
+    s.oracle.expected_notifications = 0u64
+
+    // 6. Desync UI role without re-rendering scene -> role_and_ui_actions_enforced must fail.
+    s.ui.role = .Guest
+    let (inv_role, _, div_role, _, _) = enrol_dst_check_invariants(mut s, lms.ui.enrol.KEY_ROOT, ok_flags)
+    assert !inv_role.role_and_ui_actions_enforced
+    assert div_role == "invariant:role_and_ui_actions_enforced"
+    s.ui.role = .Admin
+    enrol_dst_sync_and_step(mut s)
+
+    // 7. Inject duplicate real (enrol_id, user_id) pair -> unique_enrol_user_pair must fail via seen_pairs collision.
+    let .Some(real_ue) = s.ui.store.get_user_enrolment(m_inst.id, s.oracle.student1_id) else {
+        assert false
+        return
+    }
+    assert !enrol_dst_check_unique_pair_list([real_ue.clone(), real_ue])
+    s.oracle.extra_pair_probe.push(lms.enrol.EnrolUserKey { enrol_id: m_inst.id, user_id: s.oracle.student1_id })
+    let (inv_uniq, _, div_uniq, _, _) = enrol_dst_check_invariants(mut s, lms.ui.enrol.KEY_ROOT, ok_flags)
+    assert !inv_uniq.unique_enrol_user_pair
+    assert div_uniq == "invariant:unique_enrol_user_pair"
+    s.oracle.extra_pair_probe = []
+
+    // 8. Corrupt expected_final_cleanups -> multi_instance_rows_preserved must fail.
+    s.oracle.expected_final_cleanups = 3u64
+    let (inv_fc, _, div_fc, _, _) = enrol_dst_check_invariants(mut s, lms.ui.enrol.KEY_ROOT, ok_flags)
+    assert !inv_fc.multi_instance_rows_preserved
+    assert div_fc == "invariant:multi_instance_rows_preserved"
+}

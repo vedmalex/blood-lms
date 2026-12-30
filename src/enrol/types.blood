@@ -1,0 +1,677 @@
+namespace lms.enrol
+
+pub const SITEID: i64 = 1i64
+pub const ENROL_PLUGIN_VERSION: str = "2026100500"
+pub const DEFAULT_SYSTEM_ACTOR_ID: i64 = 1i64
+
+pub const EVENT_USER_ENROLMENT_CREATED: str = "user_enrolment_created"
+pub const EVENT_USER_ENROLMENT_UPDATED: str = "user_enrolment_updated"
+pub const EVENT_USER_ENROLMENT_DELETED: str = "user_enrolment_deleted"
+pub const EVENT_ENROL_INSTANCE_UPDATED: str = "enrol_instance_updated"
+pub const EVENT_PAYMENT_COMPLETED: str = "payment_completed"
+pub const EVENT_PAYMENT_REFUNDED: str = "payment_refunded"
+pub const EVENT_WELCOME_SENT: str = "welcome_sent"
+pub const EVENT_FINAL_COURSE_CLEANUP: str = "final_course_cleanup"
+
+@derive(Copy, Eq, Show)
+pub enum EnrolError {
+    NotFound,
+    AccessDenied,
+    InvalidInput,
+    SiteCourseForbidden,
+    CourseDeletionInProgress,
+    DuplicateMethodNotAllowed,
+    DuplicateEnrolmentPair,
+    InstanceDisabled,
+    NewEnrolsDisabled,
+    EnrolmentWindowClosed,
+    MaxEnrolledReached,
+    CohortRestricted,
+    InvalidPassword,
+    GuestNotAllowed,
+    SelfUnenrolForbidden,
+    MetaCycleOrSelfForbidden,
+    LegacySettingRemoved,
+    InvalidSqlIdentifier,
+    PaymentAccountUnavailable,
+    PaymentGatewayUnavailable,
+    PaymentAmountMismatch,
+    PaymentConflict,
+    PaymentNotPending,
+    PaymentNotCompleted,
+    PaymentRequired,
+    UserNotActive,
+    CourseContextNotRegistered,
+    RbacFailed,
+    CourseOpFailed,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EnrolMethod {
+    Manual,
+    r#Self,
+    Guest,
+    Cohort,
+    Category,
+    Meta,
+    Fee,
+    Paypal,
+    Database,
+    Flatfile,
+    Ldap,
+    ImsEnterprise,
+    Lti,
+}
+
+pub fn enrol_method_name(method: EnrolMethod) -> str {
+    match method {
+        EnrolMethod.Manual => "manual",
+        EnrolMethod.r#Self => "self",
+        EnrolMethod.Guest => "guest",
+        EnrolMethod.Cohort => "cohort",
+        EnrolMethod.Category => "category",
+        EnrolMethod.Meta => "meta",
+        EnrolMethod.Fee => "fee",
+        EnrolMethod.Paypal => "paypal",
+        EnrolMethod.Database => "database",
+        EnrolMethod.Flatfile => "flatfile",
+        EnrolMethod.Ldap => "ldap",
+        EnrolMethod.ImsEnterprise => "imsenterprise",
+        EnrolMethod.Lti => "lti",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum EnrolInstanceStatus {
+    Enabled,
+    Disabled,
+}
+
+@derive(Copy, Eq, Show)
+pub enum UserEnrolmentStatus {
+    Active,
+    Suspended,
+}
+
+@derive(Copy, Eq, Show)
+pub enum UnenrolAction {
+    UnenrolRemove,
+    SuspendOnly,
+    SuspendAndRemoveRoles,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PaymentGatewayKind {
+    Paypal,
+}
+
+pub fn payment_gateway_name(gateway: PaymentGatewayKind) -> str {
+    match gateway {
+        PaymentGatewayKind.Paypal => "paypal",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PaymentStatus {
+    Pending,
+    Completed,
+    Failed,
+    Refunded,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PaymentAccountState {
+    Enabled,
+    Disabled,
+    Archived,
+}
+
+@derive(Copy, Eq, Show)
+pub enum EnrolUserLifecycleState {
+    NotEnrolled,
+    PaymentPending,
+    Active,
+    Suspended,
+    Expired,
+}
+
+@derive(Copy, Eq, Show)
+pub enum EnrolEndOutcome {
+    NotActive,
+    Unlimited,
+    Until(i64),
+}
+
+@derive(Eq, Show)
+pub enum EnrolEnsureOutcome {
+    Created(UserEnrolment),
+    Existing(UserEnrolment),
+}
+
+@derive(Copy, Eq, Show)
+pub enum PaymentConfirmOutcome {
+    CompletedAndEnrolled,
+    IdempotentDuplicate,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlaceholderStyle {
+    QuestionMark,
+    DollarIndexed,
+}
+
+@derive(Eq, Show)
+pub struct GroupKeyEntry {
+    pub key: str,
+    pub group_id: i64,
+}
+
+@derive(Eq, Show)
+pub struct ExternalDbRow {
+    pub course_idnumber: str,
+    pub user_id: i64,
+    pub role_id: i64,
+}
+
+@derive(Eq, Show)
+pub struct LdapMemberRow {
+    pub course_idnumber: str,
+    pub user_id: i64,
+    pub role_id: i64,
+}
+
+@derive(Eq, Show)
+pub struct ImsMembershipRow {
+    pub action: str,
+    pub course_idnumber: str,
+    pub user_id: i64,
+    pub role_id: i64,
+}
+
+@derive(Eq, Show)
+pub struct EnrolInstance {
+    pub id: i64,
+    pub method: EnrolMethod,
+    pub status: EnrolInstanceStatus,
+    pub course_id: i64,
+    pub name: str,
+    pub role_id: i64,
+    pub enrolstartdate: i64,
+    pub enrolenddate: i64,
+    pub enrolperiod: i64,
+    pub newenrols: bool,
+    pub allow_self_unenrol: bool,
+    pub max_enrolled: i64,
+    pub cohort_id: i64,
+    pub linked_course_id: i64,
+    pub send_welcome: bool,
+    pub password: str,
+    pub group_keys: Vec<GroupKeyEntry>,
+    pub payment_account_id: i64,
+    pub cost_cents: i64,
+    pub currency: str,
+    pub unenrol_action: UnenrolAction,
+    pub external_course_idnumber: str,
+    pub timemodified: i64,
+}
+
+@derive(Eq, Show)
+pub struct NewEnrolInstance {
+    pub method: EnrolMethod,
+    pub status: EnrolInstanceStatus,
+    pub course_id: i64,
+    pub name: str,
+    pub role_id: i64,
+    pub enrolstartdate: i64,
+    pub enrolenddate: i64,
+    pub enrolperiod: i64,
+    pub newenrols: bool,
+    pub allow_self_unenrol: bool,
+    pub max_enrolled: i64,
+    pub cohort_id: i64,
+    pub linked_course_id: i64,
+    pub send_welcome: bool,
+    pub password: str,
+    pub group_keys: Vec<GroupKeyEntry>,
+    pub payment_account_id: i64,
+    pub cost_cents: i64,
+    pub currency: str,
+    pub unenrol_action: UnenrolAction,
+    pub external_course_idnumber: str,
+}
+
+pub fn NewEnrolInstance.basic(
+    method: EnrolMethod,
+    course_id: i64,
+    role_id: i64,
+) -> NewEnrolInstance {
+    NewEnrolInstance {
+        method,
+        status: EnrolInstanceStatus.Enabled,
+        course_id,
+        name: enrol_method_name(method),
+        role_id,
+        enrolstartdate: 0i64,
+        enrolenddate: 0i64,
+        enrolperiod: 0i64,
+        newenrols: true,
+        allow_self_unenrol: method == EnrolMethod.r#Self,
+        max_enrolled: 0i64,
+        cohort_id: 0i64,
+        linked_course_id: 0i64,
+        send_welcome: false,
+        password: "",
+        group_keys: [],
+        payment_account_id: 0i64,
+        cost_cents: 0i64,
+        currency: "USD",
+        unenrol_action: UnenrolAction.UnenrolRemove,
+        external_course_idnumber: "",
+    }
+}
+
+@derive(Eq, Show)
+pub struct UserEnrolment {
+    pub id: i64,
+    pub enrol_id: i64,
+    pub course_id: i64,
+    pub user_id: i64,
+    pub status: UserEnrolmentStatus,
+    pub timestart: i64,
+    pub timeend: i64,
+    pub modifier_id: i64,
+    pub timecreated: i64,
+    pub timemodified: i64,
+}
+
+@derive(Eq, Show)
+pub struct EnrolRoleLink {
+    pub id: i64,
+    pub enrol_id: i64,
+    pub user_id: i64,
+    pub course_id: i64,
+    pub context_id: i64,
+    pub role_id: i64,
+    pub component: str,
+    pub protected: bool,
+    pub preserved_external: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub struct EnrolGroupLink {
+    pub id: i64,
+    pub enrol_id: i64,
+    pub user_id: i64,
+    pub course_id: i64,
+    pub group_id: i64,
+}
+
+@derive(Eq, Show)
+pub struct PaymentAccount {
+    pub id: i64,
+    pub name: str,
+    pub idnumber: str,
+    pub context_id: i64,
+    pub enabled: bool,
+    pub archived: bool,
+    pub timemodified: i64,
+}
+
+@derive(Eq, Show)
+pub struct PaymentGatewayConfig {
+    pub id: i64,
+    pub account_id: i64,
+    pub gateway: PaymentGatewayKind,
+    pub enabled: bool,
+    pub config_json: str,
+    pub timemodified: i64,
+}
+
+@derive(Eq, Show)
+pub struct PaymentRecord {
+    pub id: i64,
+    pub account_id: i64,
+    pub gateway: PaymentGatewayKind,
+    pub component: str,
+    pub payment_area: str,
+    pub enrol_id: i64,
+    pub course_id: i64,
+    pub user_id: i64,
+    pub amount_cents: i64,
+    pub currency: str,
+    pub status: PaymentStatus,
+    pub idempotency_key: str,
+    pub external_tx_id: str,
+    pub timecreated: i64,
+    pub timemodified: i64,
+}
+
+@derive(Eq, Show)
+pub struct EnrolPaypalTx {
+    pub id: i64,
+    pub txnid: str,
+    pub business: str,
+    pub receiver_email: str,
+    pub payment_status: str,
+    pub course_id: i64,
+    pub user_id: i64,
+    pub instance_id: i64,
+    pub amount_cents: i64,
+    pub currency: str,
+    pub timeupdated: i64,
+}
+
+@derive(Eq, Show)
+pub struct PaygwPaypalOrder {
+    pub id: i64,
+    pub payment_id: i64,
+    pub pp_orderid: str,
+}
+
+@derive(Eq, Show)
+pub struct BoundSqlQuery {
+    pub sql: str,
+    pub params: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct FlatfileQueueEntry {
+    pub id: i64,
+    pub action: str,
+    pub role_id: i64,
+    pub user_id: i64,
+    pub course_id: i64,
+    pub timestart: i64,
+    pub timeend: i64,
+}
+
+@derive(Eq, Show)
+pub struct LtiToolEntry {
+    pub id: i64,
+    pub enrol_id: i64,
+    pub course_id: i64,
+    pub context_id: i64,
+    pub secret: str,
+    pub role_id: i64,
+    pub enabled: bool,
+}
+
+@derive(Eq, Show)
+pub struct LtiUserEntry {
+    pub id: i64,
+    pub tool_id: i64,
+    pub user_id: i64,
+    pub consumer_key: str,
+    pub last_grade: i64,
+    pub timecreated: i64,
+    pub timemodified: i64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ParticipantRow {
+    pub enrol_id: i64,
+    pub method: EnrolMethod,
+    pub instance_status: EnrolInstanceStatus,
+    pub user_id: i64,
+    pub enrol_status: UserEnrolmentStatus,
+    pub timestart: i64,
+    pub timeend: i64,
+    pub is_active: bool,
+    pub allow_self_unenrol: bool,
+}
+
+@derive(Eq, Show)
+pub struct EnrolAuditEvent {
+    pub seq: u64,
+    pub event_name: str,
+    pub course_id: i64,
+    pub enrol_id: i64,
+    pub user_id: i64,
+    pub detail: str,
+    pub vtime: i64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct EnrolUserKey {
+    pub enrol_id: i64,
+    pub user_id: i64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct CourseUserKey {
+    pub course_id: i64,
+    pub user_id: i64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct UserRoleContextKey {
+    pub user_id: i64,
+    pub role_id: i64,
+    pub context_id: i64,
+}
+
+@derive(Eq, Hash, Show)
+pub struct GatewayKey {
+    pub gateway: PaymentGatewayKind,
+    pub key: str,
+}
+
+@derive(Copy, Eq, Show)
+pub struct EnrolWindowPatch {
+    pub enrolstartdate: i64,
+    pub enrolenddate: i64,
+    pub enrolperiod: i64,
+    pub newenrols: bool,
+    pub max_enrolled: i64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct EnrolUpdateSpec {
+    pub status: UserEnrolmentStatus,
+    pub timestart: i64,
+    pub timeend: i64,
+}
+
+@derive(Eq, Show)
+pub struct PaymentConfirmInput {
+    pub payment_id: i64,
+    pub gateway: PaymentGatewayKind,
+    pub idempotency_key: str,
+    pub external_tx_id: str,
+    pub amount_cents: i64,
+    pub currency: str,
+}
+
+@derive(Eq, Show)
+pub struct PaypalCompleteInput {
+    pub user_id: i64,
+    pub enrol_id: i64,
+    pub idempotency_key: str,
+    pub external_tx_id: str,
+    pub amount_cents: i64,
+    pub currency: str,
+    pub business: str,
+    pub receiver_email: str,
+}
+
+@derive(Copy, Eq, Show)
+pub struct FlatfileLineInput {
+    pub role_id: i64,
+    pub user_id: i64,
+    pub course_id: i64,
+    pub timestart: i64,
+    pub timeend: i64,
+}
+
+pub struct EnrolStore {
+    priv system_actor_id: i64,
+    priv course_context_ids: Map<i64, i64>,
+    priv instances: Map<i64, EnrolInstance>,
+    priv user_enrolments: Map<i64, UserEnrolment>,
+    priv pair_index: Map<EnrolUserKey, i64>,
+    priv role_links: Map<i64, EnrolRoleLink>,
+    priv external_preserved_roles: Set<UserRoleContextKey>,
+    priv group_links: Map<i64, EnrolGroupLink>,
+    priv payment_accounts: Map<i64, PaymentAccount>,
+    priv payment_gateways: Map<i64, PaymentGatewayConfig>,
+    priv payments: Map<i64, PaymentRecord>,
+    priv payment_idem_index: Map<GatewayKey, i64>,
+    priv payment_ext_tx_index: Map<GatewayKey, i64>,
+    priv paypal_txs: Map<i64, EnrolPaypalTx>,
+    priv paygw_paypal_orders: Map<i64, PaygwPaypalOrder>,
+    priv flatfile_queue: Vec<FlatfileQueueEntry>,
+    priv lti_tools: Map<i64, LtiToolEntry>,
+    priv lti_users: Map<i64, LtiUserEntry>,
+    priv enrol_end_cache: lms.core.Cache,
+    priv enrol_end_epochs: Map<CourseUserKey, u64>,
+    priv cached_users_by_course: Map<i64, Vec<i64>>,
+    priv welcome_sent_pairs: Set<EnrolUserKey>,
+    priv audit_log: Vec<EnrolAuditEvent>,
+    priv events: lms.core.EventBus,
+    priv next_instance_id: i64,
+    priv next_ue_id: i64,
+    priv next_role_link_id: i64,
+    priv next_group_link_id: i64,
+    priv next_account_id: i64,
+    priv next_gateway_id: i64,
+    priv next_payment_id: i64,
+    priv next_paypal_tx_id: i64,
+    priv next_paygw_order_id: i64,
+    priv next_flatfile_id: i64,
+    priv next_lti_tool_id: i64,
+    priv next_lti_user_id: i64,
+    priv next_audit_seq: u64,
+    priv next_cache_epoch: u64,
+    priv cache_hits: u64,
+    priv cache_misses: u64,
+    priv notification_count: u64,
+}
+
+pub fn EnrolStore.new(start_id: i64 = 1i64, system_actor_id: i64 = DEFAULT_SYSTEM_ACTOR_ID) -> EnrolStore {
+    let init_id = if start_id > 0i64 { start_id } else { 1i64 }
+    let sys_id = if system_actor_id > 0i64 { system_actor_id } else { DEFAULT_SYSTEM_ACTOR_ID }
+    EnrolStore {
+        system_actor_id: sys_id,
+        course_context_ids: Map.new(),
+        instances: Map.new(),
+        user_enrolments: Map.new(),
+        pair_index: Map.new(),
+        role_links: Map.new(),
+        external_preserved_roles: Set.new(),
+        group_links: Map.new(),
+        payment_accounts: Map.new(),
+        payment_gateways: Map.new(),
+        payments: Map.new(),
+        payment_idem_index: Map.new(),
+        payment_ext_tx_index: Map.new(),
+        paypal_txs: Map.new(),
+        paygw_paypal_orders: Map.new(),
+        flatfile_queue: [],
+        lti_tools: Map.new(),
+        lti_users: Map.new(),
+        enrol_end_cache: lms.core.Cache.new(),
+        enrol_end_epochs: Map.new(),
+        cached_users_by_course: Map.new(),
+        welcome_sent_pairs: Set.new(),
+        audit_log: [],
+        events: lms.core.EventBus.new(),
+        next_instance_id: init_id,
+        next_ue_id: init_id,
+        next_role_link_id: init_id,
+        next_group_link_id: init_id,
+        next_account_id: init_id,
+        next_gateway_id: init_id,
+        next_payment_id: init_id,
+        next_paypal_tx_id: init_id,
+        next_paygw_order_id: init_id,
+        next_flatfile_id: init_id,
+        next_lti_tool_id: init_id,
+        next_lti_user_id: init_id,
+        next_audit_seq: 1u64,
+        next_cache_epoch: 1u64,
+        cache_hits: 0u64,
+        cache_misses: 0u64,
+        notification_count: 0u64,
+    }
+}
+
+pub fn EnrolStore.instance_count(store: EnrolStore) -> u64 {
+    store.instances.len()
+}
+
+pub fn EnrolStore.enrolment_count(store: EnrolStore) -> u64 {
+    store.user_enrolments.len()
+}
+
+pub fn EnrolStore.role_link_count(store: EnrolStore) -> u64 {
+    store.role_links.len()
+}
+
+pub fn EnrolStore.group_link_count(store: EnrolStore) -> u64 {
+    store.group_links.len()
+}
+
+pub fn EnrolStore.payment_count(store: EnrolStore) -> u64 {
+    store.payments.len()
+}
+
+pub fn EnrolStore.paypal_tx_count(store: EnrolStore) -> u64 {
+    store.paypal_txs.len()
+}
+
+pub fn EnrolStore.paygw_order_count(store: EnrolStore) -> u64 {
+    store.paygw_paypal_orders.len()
+}
+
+pub fn EnrolStore.flatfile_queue_len(store: EnrolStore) -> u64 {
+    store.flatfile_queue.len()
+}
+
+pub fn EnrolStore.lti_tool_count(store: EnrolStore) -> u64 {
+    store.lti_tools.len()
+}
+
+pub fn EnrolStore.lti_user_count(store: EnrolStore) -> u64 {
+    store.lti_users.len()
+}
+
+pub fn EnrolStore.audit_log_len(store: EnrolStore) -> u64 {
+    store.audit_log.len()
+}
+
+pub fn EnrolStore.event_delivery_count(store: EnrolStore) -> u64 {
+    store.events.delivery_count()
+}
+
+pub fn EnrolStore.cache_hit_count(store: EnrolStore) -> u64 {
+    store.cache_hits
+}
+
+pub fn EnrolStore.cache_miss_count(store: EnrolStore) -> u64 {
+    store.cache_misses
+}
+
+pub fn EnrolStore.notification_count(store: EnrolStore) -> u64 {
+    store.notification_count
+}
+
+priv fn saturating_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a > std.i64.MAX - b {
+        std.i64.MAX
+    } else if b < 0i64 && a < std.i64.MIN - b {
+        std.i64.MIN
+    } else {
+        a + b
+    }
+}
+
+priv fn has_control_char(s: str) -> bool {
+    let n = s.len()
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    false
+}

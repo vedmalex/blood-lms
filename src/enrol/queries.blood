@@ -1,0 +1,494 @@
+namespace lms.enrol
+
+priv fn compare_participant_rows(a: ParticipantRow, b: ParticipantRow) -> Ordering {
+    if a.user_id < b.user_id {
+        Ordering.Less
+    } else if a.user_id > b.user_id {
+        Ordering.Greater
+    } else if a.enrol_id < b.enrol_id {
+        Ordering.Less
+    } else if a.enrol_id > b.enrol_id {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn compare_courses_by_id(a: lms.courses.Course, b: lms.courses.Course) -> Ordering {
+    if a.id < b.id {
+        Ordering.Less
+    } else if a.id > b.id {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn compare_instances_by_id(a: EnrolInstance, b: EnrolInstance) -> Ordering {
+    if a.id < b.id {
+        Ordering.Less
+    } else if a.id > b.id {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn compare_ue_by_enrol_id(a: UserEnrolment, b: UserEnrolment) -> Ordering {
+    if a.enrol_id < b.enrol_id {
+        Ordering.Less
+    } else if a.enrol_id > b.enrol_id {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+pub fn EnrolStore.is_enrolled(
+    store: EnrolStore,
+    courses: lms.courses.CourseStore,
+    users: lms.auth.UserStore,
+    course_id: i64,
+    user_id: i64,
+    only_active: bool,
+    now: i64,
+) -> bool {
+    if course_id == SITEID {
+        return false
+    }
+    let .Some(course) = courses.get_course(course_id) else {
+        return false
+    }
+    if course.deletioninprogress {
+        return false
+    }
+    if only_active && !users.is_active(user_id) {
+        return false
+    }
+    let keys = store.user_enrolments.keys_view().to_vec()
+    for ueid in keys {
+        if store.user_enrolments.lookup(ueid) is .Some(ue) {
+            if ue.course_id == course_id && ue.user_id == user_id {
+                if !only_active {
+                    return true
+                }
+                if store.instances.lookup(ue.enrol_id) is .Some(inst) {
+                    if is_row_active(inst, ue, now) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn update_min_boundary(
+    has_curr: bool,
+    curr: i64,
+    candidate: i64,
+    now: i64,
+) -> (bool, i64) {
+    if candidate <= now {
+        (has_curr, curr)
+    } else if !has_curr || candidate < curr {
+        (true, candidate)
+    } else {
+        (has_curr, curr)
+    }
+}
+
+priv fn compute_enrolment_end_with_validity(
+    store: EnrolStore,
+    courses: lms.courses.CourseStore,
+    users: lms.auth.UserStore,
+    course_id: i64,
+    user_id: i64,
+    now: i64,
+) -> (EnrolEndOutcome, bool, i64) {
+    if course_id == SITEID {
+        return (EnrolEndOutcome.NotActive, false, 0i64)
+    }
+    let .Some(course) = courses.get_course(course_id) else {
+        return (EnrolEndOutcome.NotActive, false, 0i64)
+    }
+    if course.deletioninprogress || !users.is_active(user_id) {
+        return (EnrolEndOutcome.NotActive, false, 0i64)
+    }
+
+    let has_active = false
+    let has_unlimited = false
+    let max_end: i64 = 0i64
+    let has_valid_until = false
+    let valid_until: i64 = 0i64
+
+    let keys = store.user_enrolments.keys_view().to_vec()
+    for ueid in keys {
+        if store.user_enrolments.lookup(ueid) is .Some(ue) {
+            if ue.course_id == course_id && ue.user_id == user_id {
+                if store.instances.lookup(ue.enrol_id) is .Some(inst) {
+                    if inst.status == EnrolInstanceStatus.Enabled && ue.status == UserEnrolmentStatus.Active {
+                        if ue.timestart <= now && (ue.timeend == 0i64 || now < ue.timeend) {
+                            has_active = true
+                            if ue.timeend == 0i64 {
+                                has_unlimited = true
+                            } else {
+                                if ue.timeend > max_end {
+                                    max_end = ue.timeend
+                                }
+                                let (hv, vu) = update_min_boundary(has_valid_until, valid_until, ue.timeend, now)
+                                has_valid_until = hv
+                                valid_until = vu
+                            }
+                        } else if ue.timestart > now && (ue.timeend == 0i64 || ue.timeend > ue.timestart) {
+                            let (hv, vu) = update_min_boundary(has_valid_until, valid_until, ue.timestart, now)
+                            has_valid_until = hv
+                            valid_until = vu
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let outcome = if !has_active {
+        EnrolEndOutcome.NotActive
+    } else if has_unlimited {
+        EnrolEndOutcome.Unlimited
+    } else {
+        EnrolEndOutcome.Until(max_end)
+    }
+    (outcome, has_valid_until, valid_until)
+}
+
+pub fn EnrolStore.compute_enrolment_end_uncached(
+    store: EnrolStore,
+    courses: lms.courses.CourseStore,
+    users: lms.auth.UserStore,
+    course_id: i64,
+    user_id: i64,
+    now: i64,
+) -> EnrolEndOutcome {
+    let (outcome, _, _) = compute_enrolment_end_with_validity(store, courses, users, course_id, user_id, now)
+    outcome
+}
+
+priv fn encode_enrol_end_cache(
+    epoch: u64,
+    cached_at: i64,
+    has_valid_until: bool,
+    valid_until: i64,
+    outcome: EnrolEndOutcome,
+) -> str {
+    let vu_flag = if has_valid_until { "1" } else { "0" }
+    let (tag, val): (str, i64) = match outcome {
+        EnrolEndOutcome.NotActive => ("N", 0i64),
+        EnrolEndOutcome.Unlimited => ("U", 0i64),
+        EnrolEndOutcome.Until(ts) => ("T", ts),
+    }
+    "$epoch|$cached_at|$vu_flag|$valid_until|$tag|$val"
+}
+
+priv fn decode_enrol_end_cache(raw: str) -> Option<(u64, i64, bool, i64, EnrolEndOutcome)> {
+    let parts = raw.split("|")
+    if parts.len() != 6u64 {
+        return .None
+    }
+    let epoch: u64 = std.num.parse_u64(parts[0]) catch {
+        Malformed { at: _ } | std.Overflow => return .None,
+    }
+    let cached_at: i64 = std.num.parse_i64(parts[1]) catch {
+        Malformed { at: _ } | std.Overflow => return .None,
+    }
+    let has_valid_until = match parts[2] {
+        "1" => true,
+        "0" => false,
+        _ => return .None,
+    }
+    let valid_until: i64 = std.num.parse_i64(parts[3]) catch {
+        Malformed { at: _ } | std.Overflow => return .None,
+    }
+    let val: i64 = std.num.parse_i64(parts[5]) catch {
+        Malformed { at: _ } | std.Overflow => return .None,
+    }
+    let outcome: EnrolEndOutcome = match parts[4] {
+        "N" => EnrolEndOutcome.NotActive,
+        "U" => EnrolEndOutcome.Unlimited,
+        "T" => EnrolEndOutcome.Until(val),
+        _ => return .None,
+    }
+    .Some((epoch, cached_at, has_valid_until, valid_until, outcome))
+}
+
+pub fn EnrolStore.enrol_get_enrolment_end(
+    mut store: EnrolStore,
+    courses: lms.courses.CourseStore,
+    users: lms.auth.UserStore,
+    course_id: i64,
+    user_id: i64,
+    now: i64,
+) -> EnrolEndOutcome {
+    if course_id == SITEID {
+        return EnrolEndOutcome.NotActive
+    }
+    let .Some(course) = courses.get_course(course_id) else {
+        return EnrolEndOutcome.NotActive
+    }
+    if course.deletioninprogress || !users.is_active(user_id) {
+        return EnrolEndOutcome.NotActive
+    }
+
+    let key = enrol_end_cache_key(course_id, user_id)
+    let expected_epoch = current_enrol_end_epoch(store, course_id, user_id)
+    if store.enrol_end_cache.get(key) is .Some(raw) {
+        if decode_enrol_end_cache(raw) is .Some((cached_epoch, cached_at, has_valid_until, valid_until, outcome)) {
+            let boundary_ok = !has_valid_until || now < valid_until
+            if cached_epoch == expected_epoch && now >= cached_at && boundary_ok {
+                store.cache_hits += 1u64
+                return outcome
+            }
+        }
+    }
+
+    store.cache_misses += 1u64
+    let (outcome, has_valid_until, valid_until) = compute_enrolment_end_with_validity(
+        store,
+        courses,
+        users,
+        course_id,
+        user_id,
+        now,
+    )
+    let encoded = encode_enrol_end_cache(expected_epoch, now, has_valid_until, valid_until, outcome)
+    let ver = store.enrol_end_cache.version(key)
+    let _ = store.enrol_end_cache.set_if_version(key, encoded, ver)
+    track_cached_course_user(mut store, course_id, user_id)
+    outcome
+}
+
+pub fn EnrolStore.get_users_courses(
+    store: EnrolStore,
+    courses: lms.courses.CourseStore,
+    users: lms.auth.UserStore,
+    user_id: i64,
+    only_active: bool,
+    now: i64,
+) -> Vec<lms.courses.Course> {
+    if only_active && !users.is_active(user_id) {
+        return []
+    }
+    let seen: Set<i64> = Set.new()
+    let out: Vec<lms.courses.Course> = []
+    let keys = store.user_enrolments.keys_view().to_vec()
+    for ueid in keys {
+        if store.user_enrolments.lookup(ueid) is .Some(ue) {
+            if ue.user_id == user_id && ue.course_id != SITEID && !seen.contains(ue.course_id) {
+                if courses.get_course(ue.course_id) is .Some(course) {
+                    if !course.deletioninprogress {
+                        let include = if !only_active {
+                            true
+                        } else if store.instances.lookup(ue.enrol_id) is .Some(inst) {
+                            is_row_active(inst, ue, now)
+                        } else {
+                            false
+                        }
+                        if include {
+                            let _ = seen.insert(course.id)
+                            out.push(move course)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by(compare_courses_by_id)
+    out
+}
+
+pub fn EnrolStore.get_instance(store: EnrolStore, enrol_id: i64) -> Option<EnrolInstance> {
+    store.instances.lookup(enrol_id)
+}
+
+pub fn EnrolStore.list_course_instances(store: EnrolStore, course_id: i64) -> Vec<EnrolInstance> {
+    let out: Vec<EnrolInstance> = []
+    let keys = store.instances.keys_view().to_vec()
+    for eid in keys {
+        if store.instances.lookup(eid) is .Some(inst) {
+            if inst.course_id == course_id {
+                out.push(move inst)
+            }
+        }
+    }
+    out.sort_by(compare_instances_by_id)
+    out
+}
+
+pub fn EnrolStore.get_user_enrolment(
+    store: EnrolStore,
+    enrol_id: i64,
+    user_id: i64,
+) -> Option<UserEnrolment> {
+    let .Some(ue_id) = store.pair_index.lookup(EnrolUserKey { enrol_id, user_id }) else {
+        return .None
+    }
+    store.user_enrolments.lookup(ue_id)
+}
+
+pub fn EnrolStore.list_user_enrolments_in_course(
+    store: EnrolStore,
+    course_id: i64,
+    user_id: i64,
+) -> Vec<UserEnrolment> {
+    let out: Vec<UserEnrolment> = []
+    let keys = store.user_enrolments.keys_view().to_vec()
+    for ueid in keys {
+        if store.user_enrolments.lookup(ueid) is .Some(ue) {
+            if ue.course_id == course_id && ue.user_id == user_id {
+                out.push(move ue)
+            }
+        }
+    }
+    out.sort_by(compare_ue_by_enrol_id)
+    out
+}
+
+pub fn EnrolStore.list_course_participants(
+    store: EnrolStore,
+    courses: lms.courses.CourseStore,
+    users: lms.auth.UserStore,
+    course_id: i64,
+    now: i64,
+) -> Vec<ParticipantRow> {
+    if course_id == SITEID {
+        return []
+    }
+    let .Some(course) = courses.get_course(course_id) else {
+        return []
+    }
+    if course.deletioninprogress {
+        return []
+    }
+    let out: Vec<ParticipantRow> = []
+    let keys = store.user_enrolments.keys_view().to_vec()
+    for ueid in keys {
+        if store.user_enrolments.lookup(ueid) is .Some(ue) {
+            if ue.course_id == course_id {
+                if store.instances.lookup(ue.enrol_id) is .Some(inst) {
+                    let active = users.is_active(ue.user_id) && is_row_active(inst, ue, now)
+                    out.push(ParticipantRow {
+                        enrol_id: ue.enrol_id,
+                        method: inst.method,
+                        instance_status: inst.status,
+                        user_id: ue.user_id,
+                        enrol_status: ue.status,
+                        timestart: ue.timestart,
+                        timeend: ue.timeend,
+                        is_active: active,
+                        allow_self_unenrol: inst.allow_self_unenrol,
+                    })
+                }
+            }
+        }
+    }
+    out.sort_by(compare_participant_rows)
+    out
+}
+
+pub fn EnrolStore.count_instance_enrolments(store: EnrolStore, enrol_id: i64) -> i64 {
+    let count: i64 = 0i64
+    let keys = store.user_enrolments.keys_view().to_vec()
+    for ueid in keys {
+        if store.user_enrolments.lookup(ueid) is .Some(ue) {
+            if ue.enrol_id == enrol_id {
+                count = saturating_add_i64(count, 1i64)
+            }
+        }
+    }
+    count
+}
+
+pub fn EnrolStore.get_enrol_lifecycle_state(
+    store: EnrolStore,
+    courses: lms.courses.CourseStore,
+    users: lms.auth.UserStore,
+    course_id: i64,
+    user_id: i64,
+    now: i64,
+) -> EnrolUserLifecycleState {
+    if store.is_enrolled(courses, users, course_id, user_id, true, now) {
+        return EnrolUserLifecycleState.Active
+    }
+    let pkeys = store.payments.keys_view().to_vec()
+    for pid in pkeys {
+        if store.payments.lookup(pid) is .Some(p) {
+            if p.course_id == course_id && p.user_id == user_id && p.status == PaymentStatus.Pending {
+                return EnrolUserLifecycleState.PaymentPending
+            }
+        }
+    }
+    let has_suspended = false
+    let has_expired = false
+    let ukeys = store.user_enrolments.keys_view().to_vec()
+    for ueid in ukeys {
+        if store.user_enrolments.lookup(ueid) is .Some(ue) {
+            if ue.course_id == course_id && ue.user_id == user_id {
+                if ue.status == UserEnrolmentStatus.Suspended {
+                    has_suspended = true
+                } else if ue.timeend > 0i64 && now >= ue.timeend {
+                    has_expired = true
+                }
+            }
+        }
+    }
+    if has_suspended {
+        EnrolUserLifecycleState.Suspended
+    } else if has_expired {
+        EnrolUserLifecycleState.Expired
+    } else {
+        EnrolUserLifecycleState.NotEnrolled
+    }
+}
+
+pub fn EnrolStore.has_welcome_sent(store: EnrolStore, enrol_id: i64, user_id: i64) -> bool {
+    store.welcome_sent_pairs.contains(EnrolUserKey { enrol_id, user_id })
+}
+
+pub fn EnrolStore.get_role_links_for_course_user(
+    store: EnrolStore,
+    course_id: i64,
+    user_id: i64,
+) -> Vec<EnrolRoleLink> {
+    let out: Vec<EnrolRoleLink> = []
+    let keys = store.role_links.keys_view().to_vec()
+    keys.sort()
+    for lid in keys {
+        if store.role_links.lookup(lid) is .Some(rl) {
+            if rl.course_id == course_id && rl.user_id == user_id {
+                out.push(move rl)
+            }
+        }
+    }
+    out
+}
+
+pub fn EnrolStore.get_group_links_for_course_user(
+    store: EnrolStore,
+    course_id: i64,
+    user_id: i64,
+) -> Vec<EnrolGroupLink> {
+    let out: Vec<EnrolGroupLink> = []
+    let keys = store.group_links.keys_view().to_vec()
+    keys.sort()
+    for lid in keys {
+        if store.group_links.lookup(lid) is .Some(gl) {
+            if gl.course_id == course_id && gl.user_id == user_id {
+                out.push(gl)
+            }
+        }
+    }
+    out
+}
+
+pub fn EnrolStore.get_audit_log(store: EnrolStore) -> Vec<EnrolAuditEvent> {
+    store.audit_log.clone()
+}

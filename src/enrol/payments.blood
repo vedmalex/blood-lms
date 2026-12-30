@@ -1,0 +1,726 @@
+namespace lms.enrol
+
+priv fn currency_matches(a: str, b: str) -> bool {
+    std.text.ascii_lower_str(a.trim()) == std.text.ascii_lower_str(b.trim())
+}
+
+priv fn payment_matches_tuple(
+    p: PaymentRecord,
+    user_id: i64,
+    enrol_id: i64,
+    amount_cents: i64,
+    currency: str,
+) -> bool {
+    p.user_id == user_id &&
+        p.enrol_id == enrol_id &&
+        p.amount_cents == amount_cents &&
+        currency_matches(p.currency, currency)
+}
+
+pub fn EnrolStore.create_payment_account(
+    mut store: EnrolStore,
+    name: str,
+    idnumber: str,
+    context_id: i64,
+    state: PaymentAccountState,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> PaymentAccount fails { EnrolError } {
+    if actor_role != lms.ui_model.Role.Admin {
+        fail EnrolError.AccessDenied
+    }
+    let clean_name = name.trim()
+    if clean_name.is_empty() || has_control_char(clean_name) || context_id <= 0i64 {
+        fail EnrolError.InvalidInput
+    }
+    let (enabled, archived) = match state {
+        PaymentAccountState.Enabled => (true, false),
+        PaymentAccountState.Disabled => (false, false),
+        PaymentAccountState.Archived => (false, true),
+    }
+    let id = store.next_account_id
+    store.next_account_id = saturating_add_i64(store.next_account_id, 1i64)
+    let acc = PaymentAccount {
+        id,
+        name: clean_name,
+        idnumber: idnumber.trim(),
+        context_id,
+        enabled,
+        archived,
+        timemodified: now,
+    }
+    store.payment_accounts.insert(id, acc.clone())
+    acc
+}
+
+pub fn EnrolStore.set_payment_account_state(
+    mut store: EnrolStore,
+    account_id: i64,
+    state: PaymentAccountState,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> PaymentAccount fails { EnrolError } {
+    if actor_role != lms.ui_model.Role.Admin {
+        fail EnrolError.AccessDenied
+    }
+    let .Some(existing) = store.payment_accounts.lookup(account_id) else {
+        fail EnrolError.NotFound
+    }
+    let (enabled, archived) = match state {
+        PaymentAccountState.Enabled => (true, false),
+        PaymentAccountState.Disabled => (false, false),
+        PaymentAccountState.Archived => (false, true),
+    }
+    let updated = PaymentAccount {
+        id: existing.id,
+        name: existing.name,
+        idnumber: existing.idnumber,
+        context_id: existing.context_id,
+        enabled,
+        archived,
+        timemodified: now,
+    }
+    store.payment_accounts.insert(account_id, updated.clone())
+    updated
+}
+
+pub fn EnrolStore.configure_payment_gateway(
+    mut store: EnrolStore,
+    account_id: i64,
+    gateway: PaymentGatewayKind,
+    enabled: bool,
+    config_json: str,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) -> PaymentGatewayConfig fails { EnrolError } {
+    if actor_role != lms.ui_model.Role.Admin {
+        fail EnrolError.AccessDenied
+    }
+    if store.payment_accounts.lookup(account_id) is .None {
+        fail EnrolError.NotFound
+    }
+    let keys = store.payment_gateways.keys_view().to_vec()
+    for gid in keys {
+        if store.payment_gateways.lookup(gid) is .Some(existing) {
+            if existing.account_id == account_id && existing.gateway == gateway {
+                let updated = PaymentGatewayConfig {
+                    id: existing.id,
+                    account_id,
+                    gateway,
+                    enabled,
+                    config_json: config_json.clone(),
+                    timemodified: now,
+                }
+                store.payment_gateways.insert(gid, updated.clone())
+                return updated
+            }
+        }
+    }
+    let id = store.next_gateway_id
+    store.next_gateway_id = saturating_add_i64(store.next_gateway_id, 1i64)
+    let cfg = PaymentGatewayConfig {
+        id,
+        account_id,
+        gateway,
+        enabled,
+        config_json: config_json.clone(),
+        timemodified: now,
+    }
+    store.payment_gateways.insert(id, cfg.clone())
+    cfg
+}
+
+pub fn EnrolStore.get_available_gateways(
+    store: EnrolStore,
+    account_id: i64,
+) -> Vec<PaymentGatewayConfig> {
+    let .Some(acc) = store.payment_accounts.lookup(account_id) else {
+        return []
+    }
+    if !acc.enabled || acc.archived {
+        return []
+    }
+    let out: Vec<PaymentGatewayConfig> = []
+    let keys = store.payment_gateways.keys_view().to_vec()
+    keys.sort()
+    for gid in keys {
+        if store.payment_gateways.lookup(gid) is .Some(cfg) {
+            if cfg.account_id == account_id && cfg.enabled {
+                out.push(move cfg)
+            }
+        }
+    }
+    out
+}
+
+priv fn validate_paid_instance_and_gateway(
+    store: EnrolStore,
+    courses: lms.courses.CourseStore,
+    users: lms.auth.UserStore,
+    enrol_id: i64,
+    user_id: i64,
+    gateway: PaymentGatewayKind,
+) -> EnrolInstance fails { EnrolError } {
+    let .Some(inst) = store.instances.lookup(enrol_id) else {
+        fail EnrolError.NotFound
+    }
+    if inst.method != EnrolMethod.Fee && inst.method != EnrolMethod.Paypal {
+        fail EnrolError.InvalidInput
+    }
+    let _ = require_non_site_mutable_course(courses, inst.course_id)?
+    if !users.is_active(user_id) {
+        fail EnrolError.UserNotActive
+    }
+    if inst.status != EnrolInstanceStatus.Enabled {
+        fail EnrolError.InstanceDisabled
+    }
+    if inst.cost_cents <= 0i64 || inst.currency.trim().is_empty() {
+        fail EnrolError.PaymentAmountMismatch
+    }
+    let .Some(acc) = store.payment_accounts.lookup(inst.payment_account_id) else {
+        fail EnrolError.PaymentAccountUnavailable
+    }
+    if !acc.enabled || acc.archived {
+        fail EnrolError.PaymentAccountUnavailable
+    }
+    let gw_ok = false
+    let gkeys = store.payment_gateways.keys_view().to_vec()
+    for gid in gkeys {
+        if store.payment_gateways.lookup(gid) is .Some(cfg) {
+            if cfg.account_id == acc.id && cfg.gateway == gateway && cfg.enabled {
+                gw_ok = true
+            }
+        }
+    }
+    if !gw_ok {
+        fail EnrolError.PaymentGatewayUnavailable
+    }
+    inst
+}
+
+pub fn EnrolStore.initiate_payment(
+    mut store: EnrolStore,
+    courses: lms.courses.CourseStore,
+    users: lms.auth.UserStore,
+    enrol_id: i64,
+    user_id: i64,
+    gateway: PaymentGatewayKind,
+    idempotency_key: str,
+    now: i64,
+) -> PaymentRecord fails { EnrolError } {
+    let idem = idempotency_key.trim()
+    if idem.is_empty() || has_control_char(idem) {
+        fail EnrolError.InvalidInput
+    }
+    let inst = validate_paid_instance_and_gateway(store, courses, users, enrol_id, user_id, gateway)?
+
+    let idem_key = GatewayKey { gateway, key: idem.clone() }
+    if store.payment_idem_index.lookup(idem_key) is .Some(existing_id) {
+        let .Some(existing) = store.payments.lookup(existing_id) else {
+            fail EnrolError.NotFound
+        }
+        if payment_matches_tuple(existing, user_id, enrol_id, inst.cost_cents, inst.currency) {
+            return existing
+        }
+        fail EnrolError.PaymentConflict
+    }
+
+    let pid = store.next_payment_id
+    store.next_payment_id = saturating_add_i64(store.next_payment_id, 1i64)
+    let component = "enrol_${enrol_method_name(inst.method)}"
+    let rec = PaymentRecord {
+        id: pid,
+        account_id: inst.payment_account_id,
+        gateway,
+        component,
+        payment_area: "fee",
+        enrol_id,
+        course_id: inst.course_id,
+        user_id,
+        amount_cents: inst.cost_cents,
+        currency: inst.currency.clone(),
+        status: PaymentStatus.Pending,
+        idempotency_key: idem,
+        external_tx_id: "",
+        timecreated: now,
+        timemodified: now,
+    }
+    store.payments.insert(pid, rec.clone())
+    store.payment_idem_index.insert(move idem_key, pid)
+
+    if gateway == PaymentGatewayKind.Paypal {
+        let oid = store.next_paygw_order_id
+        store.next_paygw_order_id = saturating_add_i64(store.next_paygw_order_id, 1i64)
+        store.paygw_paypal_orders.insert(
+            oid,
+            PaygwPaypalOrder {
+                id: oid,
+                payment_id: pid,
+                pp_orderid: "PP-ORD-$pid",
+            },
+        )
+    }
+
+    rec
+}
+
+priv fn finalize_payment_enrolment(
+    mut store: EnrolStore,
+    courses: lms.courses.CourseStore,
+    users: lms.auth.UserStore,
+    mut rbac: lms.auth.RbacStore,
+    inst: EnrolInstance,
+    user_id: i64,
+    now: i64,
+) fails { EnrolError } {
+    let timeend = if inst.enrolperiod > 0i64 {
+        saturating_add_i64(now, inst.enrolperiod)
+    } else {
+        0i64
+    }
+    let _ = upsert_enrolment_internal(
+        mut store,
+        courses,
+        users,
+        mut rbac,
+        inst.id,
+        user_id,
+        EnrolUpdateSpec {
+            status: UserEnrolmentStatus.Active,
+            timestart: now,
+            timeend,
+        },
+        store.system_actor_id,
+        now,
+    )?
+}
+
+pub fn EnrolStore.confirm_payment(
+    mut store: EnrolStore,
+    courses: lms.courses.CourseStore,
+    users: lms.auth.UserStore,
+    mut rbac: lms.auth.RbacStore,
+    input: PaymentConfirmInput,
+    now: i64,
+) -> PaymentConfirmOutcome fails { EnrolError } {
+    let .Some(target) = store.payments.lookup(input.payment_id) else {
+        fail EnrolError.NotFound
+    }
+    let idem = input.idempotency_key.trim()
+    let ext = input.external_tx_id.trim()
+    let curr = input.currency.trim()
+    if idem.is_empty() || input.amount_cents <= 0i64 || curr.is_empty() {
+        fail EnrolError.InvalidInput
+    }
+    if target.gateway != input.gateway {
+        fail EnrolError.PaymentConflict
+    }
+
+    // Independent uniqueness check on (gateway, idempotency_key)
+    let idem_key = GatewayKey { gateway: input.gateway, key: idem.clone() }
+    if store.payment_idem_index.lookup(idem_key) is .Some(other_id) {
+        if other_id != input.payment_id {
+            let .Some(other) = store.payments.lookup(other_id) else {
+                fail EnrolError.PaymentConflict
+            }
+            if other.status == PaymentStatus.Completed &&
+                payment_matches_tuple(other, target.user_id, target.enrol_id, input.amount_cents, curr) &&
+                (ext.is_empty() || other.external_tx_id == ext) {
+                if target.status == PaymentStatus.Pending {
+                    let _ = store.fail_payment(target.id, now)?
+                }
+                return PaymentConfirmOutcome.IdempotentDuplicate
+            }
+            fail EnrolError.PaymentConflict
+        }
+    }
+
+    // Independent uniqueness check on non-empty (gateway, external_tx_id)
+    if !ext.is_empty() {
+        let ext_key = GatewayKey { gateway: input.gateway, key: ext.clone() }
+        if store.payment_ext_tx_index.lookup(ext_key) is .Some(other_id) {
+            if other_id != input.payment_id {
+                let .Some(other) = store.payments.lookup(other_id) else {
+                    fail EnrolError.PaymentConflict
+                }
+                if other.status == PaymentStatus.Completed &&
+                    payment_matches_tuple(other, target.user_id, target.enrol_id, input.amount_cents, curr) {
+                    if target.status == PaymentStatus.Pending {
+                        let _ = store.fail_payment(target.id, now)?
+                    }
+                    return PaymentConfirmOutcome.IdempotentDuplicate
+                }
+                fail EnrolError.PaymentConflict
+            }
+        }
+    }
+
+    if !payment_matches_tuple(target, target.user_id, target.enrol_id, input.amount_cents, curr) {
+        fail EnrolError.PaymentAmountMismatch
+    }
+
+    if target.status == PaymentStatus.Completed {
+        let ext_conflict = !ext.is_empty() && !target.external_tx_id.is_empty() && target.external_tx_id != ext
+        if ext_conflict {
+            fail EnrolError.PaymentConflict
+        }
+        let idem_hit = target.idempotency_key == idem
+        let ext_hit = !ext.is_empty() && !target.external_tx_id.is_empty() && target.external_tx_id == ext
+        if idem_hit || ext_hit {
+            return PaymentConfirmOutcome.IdempotentDuplicate
+        }
+        fail EnrolError.PaymentConflict
+    }
+    if target.status != PaymentStatus.Pending {
+        fail EnrolError.PaymentNotPending
+    }
+    if target.idempotency_key != idem {
+        fail EnrolError.PaymentConflict
+    }
+
+    let inst = validate_paid_instance_and_gateway(
+        store,
+        courses,
+        users,
+        target.enrol_id,
+        target.user_id,
+        input.gateway,
+    )?
+
+    let completed = PaymentRecord {
+        id: target.id,
+        account_id: target.account_id,
+        gateway: target.gateway,
+        component: target.component,
+        payment_area: target.payment_area,
+        enrol_id: target.enrol_id,
+        course_id: target.course_id,
+        user_id: target.user_id,
+        amount_cents: target.amount_cents,
+        currency: target.currency,
+        status: PaymentStatus.Completed,
+        idempotency_key: target.idempotency_key,
+        external_tx_id: ext.clone(),
+        timecreated: target.timecreated,
+        timemodified: now,
+    }
+    store.payments.insert(target.id, completed)
+    if !ext.is_empty() {
+        store.payment_ext_tx_index.insert(GatewayKey { gateway: input.gateway, key: ext }, target.id)
+    }
+
+    finalize_payment_enrolment(mut store, courses, users, mut rbac, inst, target.user_id, now)?
+    store.notification_count += 1u64
+    record_audit_and_event(
+        mut store,
+        EVENT_PAYMENT_COMPLETED,
+        target.course_id,
+        target.enrol_id,
+        target.user_id,
+        "payment_${target.id}",
+        now,
+    )
+    PaymentConfirmOutcome.CompletedAndEnrolled
+}
+
+pub fn EnrolStore.complete_paypal_transaction(
+    mut store: EnrolStore,
+    courses: lms.courses.CourseStore,
+    users: lms.auth.UserStore,
+    mut rbac: lms.auth.RbacStore,
+    input: PaypalCompleteInput,
+    now: i64,
+) -> PaymentConfirmOutcome fails { EnrolError } {
+    let idem = input.idempotency_key.trim()
+    let ext = input.external_tx_id.trim()
+    let curr = input.currency.trim()
+    if idem.is_empty() || input.amount_cents <= 0i64 || curr.is_empty() {
+        fail EnrolError.InvalidInput
+    }
+    let gateway = PaymentGatewayKind.Paypal
+
+    // Check independent uniqueness on (gateway, idempotency_key)
+    let idem_key = GatewayKey { gateway, key: idem.clone() }
+    if store.payment_idem_index.lookup(idem_key) is .Some(existing_id) {
+        let .Some(existing) = store.payments.lookup(existing_id) else {
+            fail EnrolError.PaymentConflict
+        }
+        if !payment_matches_tuple(existing, input.user_id, input.enrol_id, input.amount_cents, curr) {
+            fail EnrolError.PaymentConflict
+        }
+        if existing.status == PaymentStatus.Completed {
+            if !ext.is_empty() && !existing.external_tx_id.is_empty() && existing.external_tx_id != ext {
+                fail EnrolError.PaymentConflict
+            }
+            return PaymentConfirmOutcome.IdempotentDuplicate
+        }
+        let outcome = store.confirm_payment(
+            courses,
+            users,
+            mut rbac,
+            PaymentConfirmInput {
+                payment_id: existing.id,
+                gateway,
+                idempotency_key: idem,
+                external_tx_id: ext.clone(),
+                amount_cents: input.amount_cents,
+                currency: curr.clone(),
+            },
+            now,
+        )?
+        if outcome == PaymentConfirmOutcome.CompletedAndEnrolled {
+            if store.instances.lookup(existing.enrol_id) is .Some(inst) {
+                if inst.method == EnrolMethod.Paypal {
+                    let tx_row_id = store.next_paypal_tx_id
+                    store.next_paypal_tx_id = saturating_add_i64(store.next_paypal_tx_id, 1i64)
+                    store.paypal_txs.insert(
+                        tx_row_id,
+                        EnrolPaypalTx {
+                            id: tx_row_id,
+                            txnid: ext,
+                            business: input.business.trim(),
+                            receiver_email: input.receiver_email.trim(),
+                            payment_status: "Completed",
+                            course_id: inst.course_id,
+                            user_id: input.user_id,
+                            instance_id: inst.id,
+                            amount_cents: input.amount_cents,
+                            currency: curr,
+                            timeupdated: now,
+                        },
+                    )
+                }
+            }
+        }
+        return outcome
+    }
+
+    // Check independent uniqueness on non-empty (gateway, external_tx_id)
+    if !ext.is_empty() {
+        let ext_key = GatewayKey { gateway, key: ext.clone() }
+        if store.payment_ext_tx_index.lookup(ext_key) is .Some(existing_id) {
+            let .Some(existing) = store.payments.lookup(existing_id) else {
+                fail EnrolError.PaymentConflict
+            }
+            if existing.status == PaymentStatus.Completed &&
+                payment_matches_tuple(existing, input.user_id, input.enrol_id, input.amount_cents, curr) {
+                return PaymentConfirmOutcome.IdempotentDuplicate
+            }
+            fail EnrolError.PaymentConflict
+        }
+    }
+
+    let inst = validate_paid_instance_and_gateway(store, courses, users, input.enrol_id, input.user_id, gateway)?
+    if input.amount_cents != inst.cost_cents || !currency_matches(curr, inst.currency) {
+        fail EnrolError.PaymentAmountMismatch
+    }
+
+    let pending = store.initiate_payment(courses, users, input.enrol_id, input.user_id, gateway, idem, now)?
+    let outcome = store.confirm_payment(
+        courses,
+        users,
+        mut rbac,
+        PaymentConfirmInput {
+            payment_id: pending.id,
+            gateway,
+            idempotency_key: idem,
+            external_tx_id: ext.clone(),
+            amount_cents: input.amount_cents,
+            currency: curr.clone(),
+        },
+        now,
+    )?
+
+    if inst.method == EnrolMethod.Paypal {
+        let tx_row_id = store.next_paypal_tx_id
+        store.next_paypal_tx_id = saturating_add_i64(store.next_paypal_tx_id, 1i64)
+        store.paypal_txs.insert(
+            tx_row_id,
+            EnrolPaypalTx {
+                id: tx_row_id,
+                txnid: ext,
+                business: input.business.trim(),
+                receiver_email: input.receiver_email.trim(),
+                payment_status: "Completed",
+                course_id: inst.course_id,
+                user_id: input.user_id,
+                instance_id: inst.id,
+                amount_cents: input.amount_cents,
+                currency: curr,
+                timeupdated: now,
+            },
+        )
+    }
+    outcome
+}
+
+pub fn EnrolStore.fail_payment(
+    mut store: EnrolStore,
+    payment_id: i64,
+    now: i64,
+) -> PaymentRecord fails { EnrolError } {
+    let .Some(target) = store.payments.lookup(payment_id) else {
+        fail EnrolError.NotFound
+    }
+    if target.status == PaymentStatus.Failed {
+        return target
+    }
+    if target.status != PaymentStatus.Pending {
+        fail EnrolError.PaymentNotPending
+    }
+    let failed = PaymentRecord {
+        id: target.id,
+        account_id: target.account_id,
+        gateway: target.gateway,
+        component: target.component,
+        payment_area: target.payment_area,
+        enrol_id: target.enrol_id,
+        course_id: target.course_id,
+        user_id: target.user_id,
+        amount_cents: target.amount_cents,
+        currency: target.currency,
+        status: PaymentStatus.Failed,
+        idempotency_key: target.idempotency_key,
+        external_tx_id: target.external_tx_id,
+        timecreated: target.timecreated,
+        timemodified: now,
+    }
+    store.payments.insert(payment_id, failed.clone())
+    failed
+}
+
+pub fn EnrolStore.refund_payment(
+    mut store: EnrolStore,
+    courses: lms.courses.CourseStore,
+    payment_id: i64,
+    now: i64,
+) -> PaymentRecord fails { EnrolError } {
+    let .Some(target) = store.payments.lookup(payment_id) else {
+        fail EnrolError.NotFound
+    }
+    if target.status == PaymentStatus.Refunded {
+        return target
+    }
+    if target.status != PaymentStatus.Completed {
+        fail EnrolError.PaymentNotCompleted
+    }
+    let _ = require_non_site_mutable_course(courses, target.course_id)?
+
+    let refunded = PaymentRecord {
+        id: target.id,
+        account_id: target.account_id,
+        gateway: target.gateway,
+        component: target.component,
+        payment_area: target.payment_area,
+        enrol_id: target.enrol_id,
+        course_id: target.course_id,
+        user_id: target.user_id,
+        amount_cents: target.amount_cents,
+        currency: target.currency,
+        status: PaymentStatus.Refunded,
+        idempotency_key: target.idempotency_key,
+        external_tx_id: target.external_tx_id.clone(),
+        timecreated: target.timecreated,
+        timemodified: now,
+    }
+    store.payments.insert(payment_id, refunded.clone())
+    // Mark matching legacy enrol_paypal transactions as Refunded.
+    let pp_keys = store.paypal_txs.keys_view().to_vec()
+    for txid_key in pp_keys {
+        if store.paypal_txs.lookup(txid_key) is .Some(tx) {
+            let ext_match = !target.external_tx_id.is_empty() && tx.txnid == target.external_tx_id
+            if tx.course_id == target.course_id && tx.instance_id == target.enrol_id && tx.user_id == target.user_id && ext_match {
+                store.paypal_txs.insert(
+                    txid_key,
+                    EnrolPaypalTx {
+                        id: tx.id,
+                        txnid: tx.txnid,
+                        business: tx.business,
+                        receiver_email: tx.receiver_email,
+                        payment_status: "Refunded",
+                        course_id: tx.course_id,
+                        user_id: tx.user_id,
+                        instance_id: tx.instance_id,
+                        amount_cents: tx.amount_cents,
+                        currency: tx.currency,
+                        timeupdated: now,
+                    },
+                )
+            }
+        }
+    }
+    // Refund suspends ONLY the target paid row; sibling enrol_id rows stay untouched.
+    let _ = suspend_user_internal(mut store, target.enrol_id, target.user_id, store.system_actor_id, now)
+    record_audit_and_event(
+        mut store,
+        EVENT_PAYMENT_REFUNDED,
+        target.course_id,
+        target.enrol_id,
+        target.user_id,
+        "refunded_$payment_id",
+        now,
+    )
+    refunded
+}
+
+pub fn EnrolStore.get_payment(store: EnrolStore, payment_id: i64) -> Option<PaymentRecord> {
+    store.payments.lookup(payment_id)
+}
+
+pub fn EnrolStore.list_user_payments(
+    store: EnrolStore,
+    course_id: i64,
+    user_id: i64,
+) -> Vec<PaymentRecord> {
+    let out: Vec<PaymentRecord> = []
+    let keys = store.payments.keys_view().to_vec()
+    keys.sort()
+    for pid in keys {
+        if store.payments.lookup(pid) is .Some(p) {
+            if p.course_id == course_id && p.user_id == user_id {
+                out.push(move p)
+            }
+        }
+    }
+    out
+}
+
+pub fn EnrolStore.list_course_payments(store: EnrolStore, course_id: i64) -> Vec<PaymentRecord> {
+    let out: Vec<PaymentRecord> = []
+    let keys = store.payments.keys_view().to_vec()
+    keys.sort()
+    for pid in keys {
+        if store.payments.lookup(pid) is .Some(p) {
+            if p.course_id == course_id {
+                out.push(move p)
+            }
+        }
+    }
+    out
+}
+
+pub fn EnrolStore.get_paygw_order(store: EnrolStore, payment_id: i64) -> Option<PaygwPaypalOrder> {
+    let keys = store.paygw_paypal_orders.keys_view().to_vec()
+    for oid in keys {
+        if store.paygw_paypal_orders.lookup(oid) is .Some(ord) {
+            if ord.payment_id == payment_id {
+                return .Some(ord)
+            }
+        }
+    }
+    .None
+}
+
+pub fn EnrolStore.list_paypal_txs(store: EnrolStore, course_id: i64) -> Vec<EnrolPaypalTx> {
+    let out: Vec<EnrolPaypalTx> = []
+    let keys = store.paypal_txs.keys_view().to_vec()
+    keys.sort()
+    for tid in keys {
+        if store.paypal_txs.lookup(tid) is .Some(tx) {
+            if tx.course_id == course_id {
+                out.push(move tx)
+            }
+        }
+    }
+    out
+}

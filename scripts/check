@@ -64,3 +64,9 @@ if [[ -f docs/evidence/w7-replay.tsv ]]; then
     cmp docs/evidence/w7-replay.tsv build/w7-replay.tsv
     echo "PASS: W7 100 seeds Courses/UI DST baseline match"
 fi
+if [[ -f docs/evidence/w8-replay.tsv ]]; then
+    DST_MODE=w8-sweep DST_SEED=1 ./build/dst > build/w8-raw.tsv
+    { printf "seed\tdigest\n"; awk -F'\t' 'NR>1 && NF==2 {print $1"\t"$2}' build/w8-raw.tsv; } > build/w8-replay.tsv
+    cmp docs/evidence/w8-replay.tsv build/w8-replay.tsv
+    echo "PASS: W8 100 seeds Enrolment/Payment/UI DST baseline match"
+fi

@@ -328,6 +328,15 @@ pub fn RbacStore.revoke_role(
     rbac.assignments.remove(AssignmentKey { userid, role_id, context_id })
 }
 
+pub fn RbacStore.has_role_assignment(
+    rbac: RbacStore,
+    userid: i64,
+    role_id: i64,
+    context_id: i64,
+) -> bool {
+    rbac.assignments.contains(AssignmentKey { userid, role_id, context_id })
+}
+
 pub fn RbacStore.revoke_all_user_roles(mut rbac: RbacStore, userid: i64) -> u64 {
     let to_remove: Vec<AssignmentKey> = []
     let items = rbac.assignments.items_view()

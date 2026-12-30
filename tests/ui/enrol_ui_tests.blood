@@ -1,0 +1,852 @@
+namespace lms.ui.enrol
+
+priv const STUDENT_ROLE_ID: i64 = 5i64
+priv const TEACHER_ROLE_ID: i64 = 3i64
+
+priv fn mk_user(
+    mut users: lms.auth.UserStore,
+    username: str,
+    email: str,
+    now: i64,
+) -> i64 fails { lms.auth.AuthError } {
+    let u = users.create_user(
+        lms.auth.NewUser {
+            username: username.clone(),
+            email: email.clone(),
+            firstname: username.clone(),
+            lastname: "W8",
+            password_hash: "hash",
+            auth_plugin: "manual",
+        },
+        now,
+    )?
+    u.id
+}
+
+priv struct W8UiFixture {
+    pub state: EnrolUiState,
+    pub admin_id: i64,
+    pub teacher_id: i64,
+    pub other_teacher_id: i64,
+    pub student1_id: i64,
+    pub student2_id: i64,
+    pub site_id: i64,
+    pub course_id: i64,
+    pub course_ctx_id: i64,
+    pub pay_account_id: i64,
+    pub manual_id: i64,
+    pub self1_id: i64,
+    pub fee_id: i64,
+    pub guest_id: i64,
+}
+
+priv fn build_fixture(
+    role: lms.ui_model.Role,
+    actor_kind: str,
+    now: i64,
+) -> W8UiFixture fails { lms.auth.AuthError, lms.courses.CourseError, lms.enrol.EnrolError } {
+    let users = lms.auth.UserStore.new(1i64)
+    let admin_id = mk_user(mut users, "admin", "admin@example.org", 10i64)?
+    let teacher_id = mk_user(mut users, "owner_t", "t1@example.org", 10i64)?
+    let other_teacher_id = mk_user(mut users, "other_t", "t2@example.org", 10i64)?
+    let student1_id = mk_user(mut users, "student1", "s1@example.org", 10i64)?
+    let student2_id = mk_user(mut users, "student2", "s2@example.org", 10i64)?
+
+    let rbac = lms.auth.RbacStore.new()
+    let cat_ctx_id = 10i64
+    let course_ctx_id = 20i64
+    let _ = rbac.add_context(cat_ctx_id, .Category, 1i64, .Some(lms.auth.SYSTEM_CONTEXT_ID))?
+    let _ = rbac.add_context(course_ctx_id, .Course, 2i64, .Some(cat_ctx_id))?
+    let _ = rbac.create_role(STUDENT_ROLE_ID, "student", "Student")?
+    let _ = rbac.create_role(TEACHER_ROLE_ID, "editingteacher", "Teacher")?
+
+    // Reserve id = 1i64 for SITEID; real courses get id >= 2i64.
+    let courses = lms.courses.CourseStore.new(1i64)
+    let cat = courses.create_category(lms.courses.NewCategory.basic("Main", 0i64), .Admin, 10i64)?
+    let site = courses.create_course(
+        lms.courses.NewCourse.basic(cat.id, admin_id, "Site Home", "site"),
+        .Admin,
+        10i64,
+    )?
+    let course = courses.create_course(
+        lms.courses.NewCourse.basic(cat.id, teacher_id, "Blood 101", "BLD101"),
+        .Admin,
+        10i64,
+    )?
+
+    let store = lms.enrol.EnrolStore.new(1i64, admin_id)
+    store.register_course_context(course.id, course_ctx_id)?
+
+    let acc = store.create_payment_account("Main Account", "ACC1", lms.auth.SYSTEM_CONTEXT_ID, .Enabled, .Admin, 10i64)?
+    let _ = store.configure_payment_gateway(acc.id, .Paypal, true, "{}", .Admin, 10i64)?
+
+    let manual = store.add_instance(
+        courses,
+        lms.enrol.NewEnrolInstance.basic(.Manual, course.id, STUDENT_ROLE_ID),
+        admin_id,
+        .Admin,
+        10i64,
+    )?
+
+    let self_input = lms.enrol.NewEnrolInstance.basic(.r#Self, course.id, STUDENT_ROLE_ID)
+    let self1 = store.add_instance(
+        courses,
+        lms.enrol.NewEnrolInstance {
+            method: .r#Self,
+            status: .Enabled,
+            course_id: course.id,
+            name: "Self Free",
+            role_id: STUDENT_ROLE_ID,
+            enrolstartdate: 0i64,
+            enrolenddate: 0i64,
+            enrolperiod: 0i64,
+            newenrols: true,
+            allow_self_unenrol: true,
+            max_enrolled: 0i64,
+            cohort_id: 0i64,
+            linked_course_id: 0i64,
+            send_welcome: true,
+            password: self_input.password,
+            group_keys: [],
+            payment_account_id: 0i64,
+            cost_cents: 0i64,
+            currency: "USD",
+            unenrol_action: .UnenrolRemove,
+            external_course_idnumber: "",
+        },
+        admin_id,
+        .Admin,
+        10i64,
+    )?
+
+    let fee = store.add_instance(
+        courses,
+        lms.enrol.NewEnrolInstance {
+            method: .Fee,
+            status: .Enabled,
+            course_id: course.id,
+            name: "Paid Fee",
+            role_id: STUDENT_ROLE_ID,
+            enrolstartdate: 0i64,
+            enrolenddate: 0i64,
+            enrolperiod: 0i64,
+            newenrols: true,
+            allow_self_unenrol: false,
+            max_enrolled: 0i64,
+            cohort_id: 0i64,
+            linked_course_id: 0i64,
+            send_welcome: false,
+            password: "",
+            group_keys: [],
+            payment_account_id: acc.id,
+            cost_cents: 1500i64,
+            currency: "USD",
+            unenrol_action: .UnenrolRemove,
+            external_course_idnumber: "",
+        },
+        admin_id,
+        .Admin,
+        10i64,
+    )?
+
+    let guest = store.add_instance(
+        courses,
+        lms.enrol.NewEnrolInstance.basic(.Guest, course.id, STUDENT_ROLE_ID),
+        admin_id,
+        .Admin,
+        10i64,
+    )?
+
+    let actor_id = match actor_kind {
+        "admin" => admin_id,
+        "owner" => teacher_id,
+        "other" => other_teacher_id,
+        "student1" => student1_id,
+        "student2" => student2_id,
+        _ => 0i64,
+    }
+
+    let state = EnrolUiState.with_stores(role, actor_id, move store, move courses, move users, move rbac, now)
+    state.pending_payment_account_id = acc.id
+    state.select_course(.Some(course.id))
+
+    W8UiFixture {
+        state,
+        admin_id,
+        teacher_id,
+        other_teacher_id,
+        student1_id,
+        student2_id,
+        site_id: site.id,
+        course_id: course.id,
+        course_ctx_id,
+        pay_account_id: acc.id,
+        manual_id: manual.id,
+        self1_id: self1.id,
+        fee_id: fee.id,
+        guest_id: guest.id,
+    }
+}
+
+priv fn step_scene(
+    mut w: ui.Scene<EnrolUiMsg>,
+    s: EnrolUiState,
+    mut sh: ui.FakeShell,
+) {
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+}
+
+priv fn click_control(
+    mut w: ui.Scene<EnrolUiMsg>,
+    mut s: EnrolUiState,
+    mut sh: ui.FakeShell,
+    action_key: str,
+) {
+    let id = control_id(action_key)
+    let .Some(rect) = w.rect_of(id) else {
+        assert false
+        return
+    }
+    let cx = rect.x + rect.w * 0.5
+    let cy = rect.y + rect.h * 0.5
+    w.input_with(mut s, .Move { x: cx, y: cy }, draw, on)
+    w.input_with(mut s, .Down { x: cx, y: cy }, draw, on)
+    w.input_with(mut s, .Up { x: cx, y: cy }, draw, on)
+    step_scene(mut w, s, mut sh)
+}
+
+priv fn activate_control(
+    mut w: ui.Scene<EnrolUiMsg>,
+    mut s: EnrolUiState,
+    mut sh: ui.FakeShell,
+    action_key: str,
+) {
+    w.input_with(mut s, .Activate { id: control_id(action_key) }, draw, on)
+    step_scene(mut w, s, mut sh)
+}
+
+priv fn press_key(
+    mut w: ui.Scene<EnrolUiMsg>,
+    mut s: EnrolUiState,
+    mut sh: ui.FakeShell,
+    key: ui.KeyIn,
+    mods: ui.Mods,
+) {
+    w.input_with(mut s, .Key { key, mods }, draw, on)
+    step_scene(mut w, s, mut sh)
+}
+
+priv fn assert_ui_actions_gate(
+    w: ui.Scene<EnrolUiMsg>,
+    status: lms.enrol.EnrolUserLifecycleState,
+    role: lms.ui_model.Role,
+    perms: EnrolUiPerms,
+) {
+    let req = required_actions(status, role, perms)
+    let forb = forbidden_actions(status, role, perms)
+    let all = all_action_keys()
+    assert req.len() + forb.len() == all.len()
+    for k in req {
+        assert !forb.contains(k)
+        assert control_visible(w, k)
+        assert control_enabled(w, k)
+        assert a11y_role_for(k) == "button"
+        assert !a11y_name_for(k).is_empty()
+    }
+    for k in forb {
+        assert !req.contains(k)
+        assert !control_visible(w, k)
+        assert !control_enabled(w, k)
+    }
+}
+
+test "w8 ui actions matrix all states roles flags siteid hidden deletion and invalid actor" {
+    let all_statuses: Vec<lms.enrol.EnrolUserLifecycleState> = [
+        .NotEnrolled,
+        .PaymentPending,
+        .Active,
+        .Suspended,
+        .Expired,
+    ]
+    let roles: Vec<lms.ui_model.Role> = [.Admin, .Teacher, .Student, .Guest]
+    let bools: Vec<bool> = [false, true]
+
+    // Exhaustive pure matrix verification matching docs/WAVE8_PLAN.md
+    for st in all_statuses {
+        for r in roles {
+            for has_c in bools {
+                for act_v in bools {
+                    for infl in bools {
+                        for can_mgr in bools {
+                            for has_sel in bools {
+                                let p = EnrolUiPerms {
+                                    actor_valid: act_v,
+                                    has_course: has_c,
+                                    can_manage_course: can_mgr,
+                                    can_self_enrol: true,
+                                    paid_method_ready: true,
+                                    can_self_unenrol: true,
+                                    has_selected_participant: has_sel,
+                                    in_flight: infl,
+                                }
+                                let req = required_actions(st, r, p)
+                                let forb = forbidden_actions(st, r, p)
+                                assert req.len() + forb.len() == 11u64
+
+                                if !has_c || !act_v || infl {
+                                    assert req.is_empty()
+                                } else if (r == .Admin || r == .Teacher) && can_mgr {
+                                    let expected_len = if has_sel { 6u64 } else { 4u64 }
+                                    assert req.len() == expected_len
+                                    assert req.contains(KEY_METHOD_ADD)
+                                    assert req.contains(KEY_METHOD_TOGGLE)
+                                    assert req.contains(KEY_MANUAL_ENROL)
+                                    assert req.contains(KEY_SYNC_RUN)
+                                    assert req.contains(KEY_PARTICIPANT_SUSPEND) == has_sel
+                                    assert req.contains(KEY_PARTICIPANT_UNENROL) == has_sel
+                                } else if r == .Student {
+                                    match st {
+                                        .NotEnrolled => {
+                                            assert req.len() == 2u64
+                                            assert req.contains(KEY_SELF_ENROL)
+                                            assert req.contains(KEY_PAY_START)
+                                        }
+                                        .PaymentPending => {
+                                            assert req.len() == 2u64
+                                            assert req.contains(KEY_PAY_CONFIRM)
+                                            assert req.contains(KEY_PAY_CANCEL)
+                                        }
+                                        .Active | .Suspended => {
+                                            assert req.len() == 1u64
+                                            assert req.contains(KEY_SELF_UNENROL)
+                                        }
+                                        .Expired => {
+                                            assert req.len() == 3u64
+                                            assert req.contains(KEY_SELF_ENROL)
+                                            assert req.contains(KEY_PAY_START)
+                                            assert req.contains(KEY_SELF_UNENROL)
+                                        }
+                                    }
+                                } else {
+                                    assert req.is_empty()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Student flag combinations in NotEnrolled and Expired
+    for st in [lms.enrol.EnrolUserLifecycleState.NotEnrolled, lms.enrol.EnrolUserLifecycleState.Expired] {
+        for cse in bools {
+            for pmr in bools {
+                for csu in bools {
+                    let p = EnrolUiPerms {
+                        actor_valid: true,
+                        has_course: true,
+                        can_manage_course: false,
+                        can_self_enrol: cse,
+                        paid_method_ready: pmr,
+                        can_self_unenrol: csu,
+                        has_selected_participant: false,
+                        in_flight: false,
+                    }
+                    let req = required_actions(st, .Student, p)
+                    assert req.contains(KEY_SELF_ENROL) == cse
+                    assert req.contains(KEY_PAY_START) == pmr
+                    assert req.contains(KEY_SELF_UNENROL) == (st == .Expired && csu)
+                }
+            }
+        }
+    }
+
+    // Real Scene checks: !has_course (None), SITEID=1, DeletionPending, Hidden, actor_id=0, Guest, non-owner Teacher
+    let fx = build_fixture(.Admin, "admin", 1000i64)?
+    let w = ui.Scene.open<EnrolUiMsg>(256u64, 1024.0, 768.0)
+    let sh = ui.FakeShell {}
+
+    // No course selected
+    fx.state.select_course(.None)
+    step_scene(mut w, fx.state, mut sh)
+    assert !fx.state.perms().has_course
+    assert_ui_actions_gate(w, fx.state.status, fx.state.role, fx.state.perms())
+
+    // SITEID=1 forbidden even for Admin
+    fx.state.select_course(.Some(fx.site_id))
+    assert fx.site_id == lms.enrol.SITEID
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert !fx.state.perms().has_course
+    assert_ui_actions_gate(w, fx.state.status, fx.state.role, fx.state.perms())
+
+    // Hidden course: Admin & owner see it, Student / Guest / non-owner Teacher get has_course=false
+    fx.state.select_course(.Some(fx.course_id))
+    let _ = fx.state.courses.set_course_visibility(fx.course_id, false, fx.admin_id, .Admin, 1005i64)?
+    fx.state.sync_from_store()
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert fx.state.perms().has_course
+    assert_ui_actions_gate(w, fx.state.status, .Admin, fx.state.perms())
+
+    fx.state.set_actor(.Teacher, fx.teacher_id)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert fx.state.perms().has_course
+    assert_ui_actions_gate(w, fx.state.status, .Teacher, fx.state.perms())
+
+    fx.state.set_actor(.Teacher, fx.other_teacher_id)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert !fx.state.perms().has_course
+    assert_ui_actions_gate(w, fx.state.status, .Teacher, fx.state.perms())
+
+    fx.state.set_actor(.Student, fx.student1_id)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert !fx.state.perms().has_course
+    assert_ui_actions_gate(w, fx.state.status, .Student, fx.state.perms())
+
+    // Restore visibility, check DeletionPending blocks even Admin
+    let _ = fx.state.courses.set_course_visibility(fx.course_id, true, fx.admin_id, .Admin, 1010i64)?
+    fx.state.set_actor(.Admin, fx.admin_id)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert fx.state.perms().has_course
+    assert_ui_actions_gate(w, fx.state.status, .Admin, fx.state.perms())
+
+    // Invalid actor_id == 0 blocks all controls even for Admin
+    fx.state.set_actor(.Admin, 0i64)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert !fx.state.perms().actor_valid
+    assert_ui_actions_gate(w, fx.state.status, .Admin, fx.state.perms())
+
+    // DeletionPending blocks even valid Admin
+    fx.state.set_actor(.Admin, fx.admin_id)
+    let _ = fx.state.courses.begin_delete_course(fx.course_id, .Admin, 1015i64)?
+    fx.state.sync_from_store()
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert !fx.state.perms().has_course
+    assert_ui_actions_gate(w, fx.state.status, .Admin, fx.state.perms())
+}
+
+test "w8 ui double activate guard and in_flight reset on error" {
+    let fx = build_fixture(.Student, "student1", 2000i64)?
+    let w = ui.Scene.open<EnrolUiMsg>(256u64, 1024.0, 768.0)
+    let sh = ui.FakeShell {}
+    step_scene(mut w, fx.state, mut sh)
+
+    assert control_visible(w, KEY_SELF_ENROL)
+    assert !fx.state.in_flight
+
+    // Simulate in-flight request via BeginGuardedAction -> all 11 buttons hidden/blocked
+    w.input_with(mut fx.state, .Activate { id: control_id(KEY_ROOT) }, draw, on)
+    let _ = on(mut fx.state, .BeginGuardedAction, ui.Cmds.new<EnrolUiMsg>())
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert fx.state.in_flight
+    for k in all_action_keys() {
+        assert !control_visible(w, k)
+        assert !control_enabled(w, k)
+    }
+
+    // Dispatching SelfEnrol while in_flight is blocked cleanly
+    let _ = on(mut fx.state, .SelfEnrol, ui.Cmds.new<EnrolUiMsg>())
+    assert fx.state.double_activate_blocked_count == 1u64
+    assert fx.state.self_enrol_count == 0u64
+    assert fx.state.last_error == "in_flight"
+    assert fx.state.store.enrolment_count() == 0u64
+
+    // Complete guarded action -> button returns and works
+    let _ = on(mut fx.state, .CompleteGuardedAction, ui.Cmds.new<EnrolUiMsg>())
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert !fx.state.in_flight
+    assert control_visible(w, KEY_SELF_ENROL)
+
+    // Force an error on a guarded action (duplicate Manual instance add as Admin) -> in_flight MUST reset to false!
+    fx.state.set_actor(.Admin, fx.admin_id)
+    fx.state.pending_method = .Manual
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    click_control(mut w, mut fx.state, mut sh, KEY_METHOD_ADD)
+    assert fx.state.last_error == "duplicate_method_not_allowed"
+    assert !fx.state.in_flight
+    assert control_visible(w, KEY_METHOD_ADD)
+    assert control_enabled(w, KEY_METHOD_ADD)
+}
+
+test "w8 ui payment confirm idempotent duplicate and pay cancel flow" {
+    let fx = build_fixture(.Student, "student1", 3000i64)?
+    let w = ui.Scene.open<EnrolUiMsg>(256u64, 1024.0, 768.0)
+    let sh = ui.FakeShell {}
+    step_scene(mut w, fx.state, mut sh)
+
+    // 1. PAY_START -> PaymentPending -> PAY_CANCEL -> NotEnrolled (no user_enrolment created)
+    fx.state.pending_idempotency_key = "idem-cancel-1"
+    click_control(mut w, mut fx.state, mut sh, KEY_PAY_START)
+    assert fx.state.status == .PaymentPending
+    assert fx.state.store.payment_count() == 1u64
+    assert fx.state.store.enrolment_count() == 0u64
+    assert_ui_actions_gate(w, .PaymentPending, .Student, fx.state.perms())
+
+    click_control(mut w, mut fx.state, mut sh, KEY_PAY_CANCEL)
+    assert fx.state.status == .NotEnrolled
+    assert fx.state.pay_cancel_count == 1u64
+    assert fx.state.store.enrolment_count() == 0u64
+    let .Some(cancelled_pid) = fx.state.active_payment_id else {
+        assert false
+        return
+    }
+    let .Some(cancelled_rec) = fx.state.store.get_payment(cancelled_pid) else {
+        assert false
+        return
+    }
+    assert cancelled_rec.status == .Failed
+    assert !fx.state.in_flight
+
+    // 2. PAY_START -> PAY_CONFIRM -> Active; duplicate PAY_CONFIRM retry -> IdempotentDuplicate
+    fx.state.pending_idempotency_key = "idem-pay-1"
+    fx.state.pending_external_tx_id = "ext-tx-100"
+    click_control(mut w, mut fx.state, mut sh, KEY_PAY_START)
+    assert fx.state.status == .PaymentPending
+    assert fx.state.store.payment_count() == 2u64
+
+    click_control(mut w, mut fx.state, mut sh, KEY_PAY_CONFIRM)
+    assert fx.state.status == .Active
+    assert fx.state.pay_confirm_count == 1u64
+    assert fx.state.payment_duplicate_count == 0u64
+    assert !fx.state.last_payment_duplicate
+    assert fx.state.store.payment_count() == 2u64
+    assert fx.state.store.enrolment_count() == 1u64
+    let notif_after_first = fx.state.store.notification_count()
+    assert notif_after_first == 1u64
+
+    // Repeat PAY_CONFIRM (retry path) -> 1 payment row for this attempt, 1 (enrol_id, user_id), no extra notification
+    let _ = on(mut fx.state, .PayConfirm, ui.Cmds.new<EnrolUiMsg>())
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert fx.state.status == .Active
+    assert fx.state.pay_confirm_count == 1u64
+    assert fx.state.payment_duplicate_count == 1u64
+    assert fx.state.last_payment_duplicate
+    assert fx.state.store.payment_count() == 2u64
+    assert fx.state.store.enrolment_count() == 1u64
+    assert fx.state.store.notification_count() == notif_after_first
+    assert !fx.state.in_flight
+
+    let dup_marker_id = ui.key(KEY_ROOT).child("enrol_scroll").child("payment_section").child("payment_duplicate_marker")
+    assert w.rect_of(dup_marker_id).is_some()
+}
+
+test "w8 ui two independent enrol instances and participant unenrol clears selection" {
+    let fx = build_fixture(.Admin, "admin", 4000i64)?
+    // Enrol student1 via manual AND via self1 on the same course
+    let _ = fx.state.store.manual_enrol_user(
+        fx.state.courses,
+        fx.state.users,
+        mut fx.state.rbac,
+        fx.manual_id,
+        fx.student1_id,
+        lms.enrol.EnrolUpdateSpec { status: .Active, timestart: 4000i64, timeend: 0i64 },
+        fx.admin_id,
+        .Admin,
+        4000i64,
+    )?
+    let _ = fx.state.store.self_enrol_user(
+        mut fx.state.courses,
+        fx.state.users,
+        mut fx.state.rbac,
+        fx.self1_id,
+        fx.student1_id,
+        "",
+        4000i64,
+    )?
+    assert fx.state.store.enrolment_count() == 2u64
+
+    let w = ui.Scene.open<EnrolUiMsg>(256u64, 1024.0, 768.0)
+    let sh = ui.FakeShell {}
+    fx.state.select_participant(.Some(fx.manual_id), .Some(fx.student1_id))
+    step_scene(mut w, fx.state, mut sh)
+    assert fx.state.has_selected_participant
+    assert_ui_actions_gate(w, fx.state.status, .Admin, fx.state.perms())
+
+    // Both independent rows appear in participants_section
+    let psec = ui.key(KEY_ROOT).child("enrol_scroll").child("participants_section")
+    assert w.rect_of(psec.child("part_${fx.manual_id}_${fx.student1_id}")).is_some()
+    assert w.rect_of(psec.child("part_${fx.self1_id}_${fx.student1_id}")).is_some()
+
+    // Suspend manual row -> self1 row stays Active and student remains enrolled(only_active=true)
+    click_control(mut w, mut fx.state, mut sh, KEY_PARTICIPANT_SUSPEND)
+    assert fx.state.participant_suspend_count == 1u64
+    let .Some(manual_ue) = fx.state.store.get_user_enrolment(fx.manual_id, fx.student1_id) else {
+        assert false
+        return
+    }
+    let .Some(self_ue) = fx.state.store.get_user_enrolment(fx.self1_id, fx.student1_id) else {
+        assert false
+        return
+    }
+    assert manual_ue.status == .Suspended
+    assert self_ue.status == .Active
+    assert fx.state.store.is_enrolled(fx.state.courses, fx.state.users, fx.course_id, fx.student1_id, true, 4001i64)
+
+    // Unenrol manual row -> self1 row stays Active AND selection is cleared!
+    click_control(mut w, mut fx.state, mut sh, KEY_PARTICIPANT_UNENROL)
+    assert fx.state.participant_unenrol_count == 1u64
+    assert !fx.state.has_selected_participant
+    assert fx.state.selected_participant_enrol_id.is_none()
+    assert fx.state.selected_participant_user_id.is_none()
+    assert !control_visible(w, KEY_PARTICIPANT_SUSPEND)
+    assert !control_visible(w, KEY_PARTICIPANT_UNENROL)
+    assert fx.state.store.get_user_enrolment(fx.manual_id, fx.student1_id).is_none()
+    assert fx.state.store.get_user_enrolment(fx.self1_id, fx.student1_id).is_some()
+    assert fx.state.store.is_enrolled(fx.state.courses, fx.state.users, fx.course_id, fx.student1_id, true, 4002i64)
+}
+
+test "w8 ui strict isolation of participants and payment sections" {
+    let fx = build_fixture(.Student, "student1", 5000i64)?
+    let w = ui.Scene.open<EnrolUiMsg>(256u64, 1024.0, 768.0)
+    let sh = ui.FakeShell {}
+    step_scene(mut w, fx.state, mut sh)
+
+    let scroll = ui.key(KEY_ROOT).child("enrol_scroll")
+    let part_sec = scroll.child("participants_section")
+    let part_rest = scroll.child("participants_restricted")
+    let pay_sec = scroll.child("payment_section")
+    let pay_rest = scroll.child("payment_restricted")
+    let self_sec = scroll.child("self_enrol_section")
+    let guest_txt = self_sec.child("guest_access_status")
+
+    // Student1 creates a payment
+    click_control(mut w, mut fx.state, mut sh, KEY_PAY_START)
+    assert w.rect_of(self_sec).is_some()
+    assert w.rect_of(guest_txt).is_some()
+    assert w.rect_of(part_sec).is_none()
+    assert w.rect_of(part_rest).is_some()
+    assert w.rect_of(pay_sec).is_some()
+    assert w.rect_of(pay_rest).is_none()
+
+    // Student2 cannot see Student1's payment OR participants list
+    fx.state.set_actor(.Student, fx.student2_id)
+    fx.state.set_target_payment_user(fx.student1_id)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert w.rect_of(part_sec).is_none()
+    assert w.rect_of(part_rest).is_some()
+    assert w.rect_of(pay_sec).is_none()
+    assert w.rect_of(pay_rest).is_some()
+
+    // Guest sees read-only guest status, NO participants, NO payment
+    fx.state.set_actor(.Guest, 0i64)
+    fx.state.set_target_payment_user(fx.student1_id)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert w.rect_of(guest_txt).is_some()
+    assert w.rect_of(part_sec).is_none()
+    assert w.rect_of(part_rest).is_some()
+    assert w.rect_of(pay_sec).is_none()
+    assert w.rect_of(pay_rest).is_some()
+
+    // Non-owner Teacher sees NO participants, NO payment
+    fx.state.set_actor(.Teacher, fx.other_teacher_id)
+    fx.state.set_target_payment_user(fx.student1_id)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert w.rect_of(part_sec).is_none()
+    assert w.rect_of(part_rest).is_some()
+    assert w.rect_of(pay_sec).is_none()
+    assert w.rect_of(pay_rest).is_some()
+
+    // Owner Teacher sees BOTH participants and payment
+    fx.state.set_actor(.Teacher, fx.teacher_id)
+    fx.state.set_target_payment_user(fx.student1_id)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert w.rect_of(part_sec).is_some()
+    assert w.rect_of(part_rest).is_none()
+    assert w.rect_of(pay_sec).is_some()
+    assert w.rect_of(pay_rest).is_none()
+
+    // Admin sees BOTH participants and payment
+    fx.state.set_actor(.Admin, fx.admin_id)
+    fx.state.set_target_payment_user(fx.student1_id)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert w.rect_of(part_sec).is_some()
+    assert w.rect_of(part_rest).is_none()
+    assert w.rect_of(pay_sec).is_some()
+    assert w.rect_of(pay_rest).is_none()
+
+    // SITEID=1 hides self_enrol_section, participants_section, and payment_section
+    fx.state.select_course(.Some(fx.site_id))
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert w.rect_of(self_sec).is_none()
+    assert w.rect_of(part_sec).is_none()
+    assert w.rect_of(pay_sec).is_none()
+}
+
+test "w8 ui keyboard mouse rtl arabic motion pref a11y and redraw allocs" {
+    let fx = build_fixture(.Admin, "admin", 6000i64)?
+    let w = ui.Scene.open<EnrolUiMsg>(256u64, 1024.0, 768.0)
+    let sh = ui.FakeShell {}
+    sync_motion_pref(mut w, fx.state.motion)
+    step_scene(mut w, fx.state, mut sh)
+
+    let no_mods = ui.Mods {}
+    let shift_mods = ui.Mods { shift: true }
+
+    // 1. Keyboard Tab / Shift+Tab navigation + Enter activation
+    press_key(mut w, mut fx.state, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(KEY_METHOD_ADD)
+    assert w.focus_visible()
+    press_key(mut w, mut fx.state, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(KEY_METHOD_TOGGLE)
+    press_key(mut w, mut fx.state, mut sh, .Tab, shift_mods)
+    assert w.focused() == control_id(KEY_METHOD_ADD)
+
+    // Activate MethodToggle via keyboard Tab + Enter
+    press_key(mut w, mut fx.state, mut sh, .Tab, no_mods)
+    fx.state.pending_toggle_enrol_id = .Some(fx.guest_id)
+    press_key(mut w, mut fx.state, mut sh, .Enter, no_mods)
+    assert fx.state.method_toggle_count == 1u64
+    assert fx.state.last_error.is_empty()
+
+    // 2. RTL Arabic geometry flips horizontal order in manager_actions
+    let .Some(r_add_ltr) = w.rect_of(control_id(KEY_METHOD_ADD)) else {
+        assert false
+        return
+    }
+    let .Some(r_tog_ltr) = w.rect_of(control_id(KEY_METHOD_TOGGLE)) else {
+        assert false
+        return
+    }
+    assert r_add_ltr.x < r_tog_ltr.x
+
+    fx.state.locale = .Ar
+    assert lms.ui_model.locale_direction(fx.state.locale) == .Rtl
+    assert to_ui_direction(.Rtl) == .RightToLeft
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    let .Some(r_add_rtl) = w.rect_of(control_id(KEY_METHOD_ADD)) else {
+        assert false
+        return
+    }
+    let .Some(r_tog_rtl) = w.rect_of(control_id(KEY_METHOD_TOGGLE)) else {
+        assert false
+        return
+    }
+    assert r_add_rtl.x > r_tog_rtl.x
+
+    // 3. MotionPref.Reduced & MotionPref.Instant + Russian locale labels
+    fx.state.locale = .Ru
+    assert !localized_label(.Ru, KEY_SELF_ENROL).is_empty()
+    assert !localized_label(.Ar, KEY_SELF_ENROL).is_empty()
+    fx.state.motion = .Reduced
+    sync_motion_pref(mut w, fx.state.motion)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    click_control(mut w, mut fx.state, mut sh, KEY_SYNC_RUN)
+    assert fx.state.sync_run_count == 1u64
+
+    fx.state.motion = .Instant
+    sync_motion_pref(mut w, fx.state.motion)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    activate_control(mut w, mut fx.state, mut sh, KEY_SYNC_RUN)
+    assert fx.state.sync_run_count == 2u64
+
+    // 4. Canonical IDs, key paths, and a11y metadata
+    assert control_id(KEY_ROOT) != ui.Id.none()
+    assert control_key_from_id(control_id(KEY_ROOT)) == KEY_ROOT
+    assert control_key_path(KEY_ROOT) == KEY_ROOT
+    assert a11y_role_for(KEY_ROOT) == "region"
+    assert !a11y_name_for(KEY_ROOT).is_empty()
+    for k in all_action_keys() {
+        let id = control_id(k)
+        assert id != ui.Id.none()
+        assert control_key_from_id(id) == k
+        assert control_key_path(k).starts_with(KEY_ROOT)
+        assert control_key_path(k).ends_with(k)
+        assert a11y_role_for(k) == "button"
+        assert !a11y_name_for(k).is_empty()
+    }
+    assert control_id("unknown_w8_key") == ui.Id.none()
+    assert control_key_from_id(ui.Id.none()) == ""
+
+    // 5. Redraw allocation stability (warm 2 frames, check d2 == d1)
+    fx.state.locale = .En
+    step_scene(mut w, fx.state, mut sh)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+
+    let presented_before = sh.presented
+    let a0 = std.perf.heap_allocs()
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    let a1 = std.perf.heap_allocs()
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    let a2 = std.perf.heap_allocs()
+
+    assert sh.presented == presented_before + 2u64
+    assert (a2 - a1) == (a1 - a0)
+}
+
+test "w8 ui non-owner teacher does not leak subject user status or enrolment end" {
+    let fx = build_fixture(.Admin, "admin", 7000i64)?
+    let _ = fx.state.store.manual_enrol_user(
+        fx.state.courses,
+        fx.state.users,
+        mut fx.state.rbac,
+        fx.manual_id,
+        fx.student1_id,
+        lms.enrol.EnrolUpdateSpec { status: .Active, timestart: 7000i64, timeend: 9000i64 },
+        fx.admin_id,
+        .Admin,
+        7000i64,
+    )?
+
+    // Admin inspects student1 -> sees Active + Until(9000)
+    fx.state.subject_user_id = fx.student1_id
+    fx.state.target_payment_user_id = fx.student1_id
+    fx.state.sync_from_store()
+    assert fx.state.status == .Active
+    assert fx.state.subject_enrol_end == .Until(9000i64)
+
+    // Switch to non-owner Teacher on the same visible active course -> MUST reset subject/target
+    fx.state.set_actor(.Teacher, fx.other_teacher_id)
+    assert !fx.state.perms().can_manage_course
+    assert fx.state.subject_user_id == fx.other_teacher_id
+    assert fx.state.target_payment_user_id == fx.other_teacher_id
+    assert fx.state.status == .NotEnrolled
+    assert fx.state.subject_enrol_end == .NotActive
+
+    // Even direct field mutation cannot bypass draw()/on() isolation for non-owner Teacher
+    fx.state.subject_user_id = fx.student1_id
+    fx.state.target_payment_user_id = fx.student1_id
+    let w = ui.Scene.open<EnrolUiMsg>(256u64, 1024.0, 768.0)
+    let sh = ui.FakeShell {}
+    step_scene(mut w, fx.state, mut sh)
+    let scroll = ui.key(KEY_ROOT).child("enrol_scroll")
+    assert w.rect_of(scroll.child("participants_section")).is_none()
+    assert w.rect_of(scroll.child("participants_restricted")).is_some()
+    assert w.rect_of(scroll.child("payment_section")).is_none()
+    assert w.rect_of(scroll.child("payment_restricted")).is_some()
+
+    // on() must also ignore foreign subject_user_id for non-owner Teacher
+    let _ = on(mut fx.state, .SyncRun, ui.Cmds.new<EnrolUiMsg>())
+    assert fx.state.status == .NotEnrolled
+    assert fx.state.last_error == "access_denied"
+
+    // Reset via sync_from_store() also cleans up direct field mutation
+    fx.state.sync_from_store()
+    assert fx.state.subject_user_id == fx.other_teacher_id
+    assert fx.state.target_payment_user_id == fx.other_teacher_id
+    assert fx.state.status == .NotEnrolled
+    assert fx.state.subject_enrol_end == .NotActive
+}

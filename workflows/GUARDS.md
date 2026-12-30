@@ -32,7 +32,3 @@
 | `hasResult` | `structural` | Вызов вернул непустой результат / отчёт | `result` (непустая строка) | Вызов не переходит в `RETURNED` |
 | `verdictApproves` | `critic` | Вердикт по конкретному артефакту — `PROCEED` / `PASS` | `artifact.lastVerdict` | Артефакт остаётся в `UNDER_REVIEW` |
 | `verdictRejects` | `critic` | Вердикт по конкретному артефакту — `REVISE` / `BLOCK` / `FAIL` | `artifact.lastVerdict` | Возврат артефакта в `DRAFT` не выполняется |
-
-## Дополнение blood-lms для wave-coding
-
-`waveChecksFailed` применяется только на auto-гейтах. Срабатывает при провале хотя бы одной обязательной проверки, пустом наборе, пропуске, отказе запуска или неполных доказательствах после окончания прогона. До окончания прогона ожидать результат. На critic-гейтах этой волны действуют только gateCriticApproved и gateCriticRejected. Универсальные обходы отключены.

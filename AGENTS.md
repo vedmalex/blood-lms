@@ -1,6 +1,6 @@
 # Blood LMS
 
-Workflow: https://github.com/vedmalex/workflow | version: 1.2.1
+Workflow: https://github.com/vedmalex/workflow | version: 1.3.0
 
 При команде «обнови workflow» выполнять Раздел 6 WORKFLOW_TEMPLATE.md. Сохранить дополнительный skills/blood и его лицензию. Локальные skills/ и workflows/ имеют приоритет над глобальными. Соблюдать Rules 1–9 из [шаблона](WORKFLOW_TEMPLATE.md).
 

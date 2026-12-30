@@ -62,3 +62,6 @@ DA/LV Luna первоначально отметил неполный охват
   - Матрица моделей (закрыт R4): Реализация и документация — `Gemini Neon (High)`, DA/LV и аудит — `Gemini Helium (High)`, координатор/планирование — текущая сессия.
   - W2 остаётся без UI (UI приложения и UI DST стартуют в W3) и разбивается на подволны **W2.1** (БД `pgsql`/`sqlite`, XMLDB-компаратор, паспорт, TLS `awslc`, `.Random` seam, чистый повтор W1 handoff) и **W2.2** (службы ядра, загрузчик `local_*`).
   - Целевые UI-платформы: Native `pkg/ui` (Desktop + Web/Wasm + iOS/Android) + HTTP/REST API совместимость с Moodle (без legacy HTML-шаблонов).
+
+## 2026-12-30 — Workflow Update (`v1.3.0`)
+- Обновлён workflow до `v1.3.0` (`WORKFLOW_TEMPLATE.md`, `workflows/`, 16 upstream `skills/` включая `actor-workflow-da`, `ui-workflow-qa` и `GENERAL_SPEED_CHECKLIST.md`, `AGENTS.md`).

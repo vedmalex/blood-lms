@@ -68,13 +68,13 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 
 | Package | Purpose | Authority |
 |---|---|---|
-| `bsqlite` | reads and writes SQLite 3 files, also from C and WebAssembly | `Clock`, `Fs`, `Stdio` |
-| `bsqlite.cabi` (workspace-only) | reads and writes SQLite 3 files, also from C and WebAssembly | `Clock`, `Fs`, `Stdio`, `ffi` |
+| `bsqlite` | reads and writes SQLite 3 files (plus C/Wasm) | `Clock`, `Fs`, `Random`, `Stdio` |
+| `bsqlite.cabi` (workspace-only) | reads and writes SQLite 3 files (plus C/Wasm) | `Clock`, `Fs`, `Random`, `Stdio`, `ffi` |
 | `kv` | an embedded key-value store | `Fs` |
 | `pg` | a PostgreSQL client | `Clock`, `Fs`, `Net`, `Random` |
 | `redis` (early) | a Redis client | `Clock`, `Fs`, `Net`, `Random` |
 | `sql` | one interface for SQL databases, on `bsqlite` or `pg` | `Clock` |
-| `sql.sqlite` | one interface for SQL databases, on `bsqlite` or `pg` | `Clock`, `Fs`, `Stdio` |
+| `sql.sqlite` | one interface for SQL databases, on `bsqlite` or `pg` | `Clock`, `Fs`, `Random`, `Stdio` |
 | `sql.pg` | one interface for SQL databases, on `bsqlite` or `pg` | `Clock`, `Fs`, `Net`, `Random` |
 
 ## Networking
@@ -100,7 +100,7 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `quic` (early) | QUIC through ngtcp2 and OpenSSL | `Clock`, `Fs`, `Net`, `ffi` |
 | `tls` | TLS 1.3 and certificate checks; only `tls.io` uses sockets (unaudited; not for production) | `Fs` |
 | `tls.io` | TLS 1.3 and certificate checks; only `tls.io` uses sockets (unaudited; not for production) | `Fs`, `Net` |
-| `tls.openssl` (early) | Linux OpenSSL 3 `tls.Tls` | `Fs`, `Random`, `ffi` |
+| `tls.awslc` (early) | AWS-LC `tls.Tls` | `Fs`, `Random`, `ffi` |
 
 ## Text and search
 
@@ -142,7 +142,7 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 |---|---|---|
 | `bls` (early) | BLS12-381 signatures, through the native `blst` library | `ffi` |
 | `crypto` (early) | swappable `Crypto` service | pure |
-| `crypto.openssl` (early) | Linux OpenSSL 3 `crypto.Crypto` | `ffi` |
+| `crypto.awslc` (early) | AWS-LC and Argon2 `crypto.Crypto` | `ffi` |
 | `kzg` (early) | KZG polynomial commitments, through `blst` | `ffi` |
 | `merkle` (early) | Merkle trees and inclusion proofs | pure |
 | `secp256k1` (early) | ECDSA verification and key recovery, through `libsecp256k1` | `ffi` |

@@ -1,0 +1,39 @@
+namespace smoke
+
+priv fn exercise(write: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("CREATE TABLE smoke_rows (id BIGINT PRIMARY KEY)", [])?
+    let inserted = sql.exec(write, [sql.Val.Int(42i64)])?
+    if inserted != 1i64 {
+        fail sql.Error.Internal
+    }
+    readback()?
+}
+
+priv fn readback() needs { sql.Db } fails { sql.Error } {
+    let found = sql.scalar<i64>("SELECT id FROM smoke_rows", [])?
+    if found != 42i64 {
+        fail sql.Error.Decode
+    }
+}
+
+pub fn main() fails { sql.Error, pg.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args[0] == "sqlite" {
+            provide { sql.sqlite.Open(args[1], sql.sqlite.OpenOptions {}) } {
+                exercise("INSERT INTO smoke_rows (id) VALUES (?)")?
+            }
+            provide { sql.sqlite.Open(args[1], sql.sqlite.OpenOptions {}) } {
+                readback()?
+            }
+            std.sys.Stdio.write_out("PASS SQLite create, insert, read, and reopen\n")?
+        } else {
+            let config = pg.Config.from_url(args[1])?
+            let pool = sql.pg.PoolConfig.from_pg(config)
+            provide { crypto.Unaudited, tls.Disabled, sql.pg.Open(pool) } {
+                exercise(r"INSERT INTO smoke_rows (id) VALUES ($1)")?
+            }
+            std.sys.Stdio.write_out("PASS PostgreSQL create, insert, and read\n")?
+        }
+    }
+}

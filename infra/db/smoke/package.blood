@@ -1,0 +1,17 @@
+Package {
+    name: "smoke"
+    version: "0.1.0"
+    entry: "smoke.main"
+    deps: [
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "crypto", source: .Blood }
+    ]
+    grants: [
+        Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Grant { via: ["pg", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

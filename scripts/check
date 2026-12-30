@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 version=$(blood --version)
 echo "$version"
-[[ $version == 'blood 0.0.27 '* ]] || { echo 'Expected Blood 0.0.27' >&2; exit 2; }
+[[ $version == 'blood 0.0.28 '* ]] || { echo 'Expected Blood 0.0.28' >&2; exit 2; }
 clang --version
 mkdir -p build
 blood check

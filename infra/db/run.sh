@@ -18,7 +18,7 @@ cd "$scratch/package"
 
 version=$(blood --version)
 echo "$version"
-[[ $version == "blood 0.0.27 "* ]] || exit 2
+[[ $version == "blood 0.0.28 "* ]] || exit 2
 blood check
 blood lint
 blood build -o "$scratch/smoke-db"

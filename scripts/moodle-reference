@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Disposable, CLI-only Moodle fixture. No published ports and no persistent database.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+rev=e1db652ad257c0343e3fbb2c16c70629f91a551c
+tmp=$(mktemp -d)
+net=
+db=
+app=
+cleanup() {
+    if [[ -n $app ]]; then docker rm -fv "$app" >/dev/null || true; fi
+    if [[ -n $db ]]; then docker rm -fv "$db" >/dev/null || true; fi
+    if [[ -n $net ]]; then docker network rm "$net" >/dev/null || true; fi
+    rm -r -- "$tmp"
+}
+trap cleanup EXIT
+archive=${MOODLE_ARCHIVE:-$tmp/source.tar.gz}
+if [[ -z ${MOODLE_ARCHIVE:-} ]]; then
+    curl -fsSL --retry 3 "https://codeload.github.com/moodle/moodle/tar.gz/$rev" -o "$archive"
+fi
+echo "5b09a535ec617c68792bc86ab8fc66155cc803b74d981fdcb70fb80e7f0357f3  $archive" | sha256sum -c -
+cp infra/moodle/Dockerfile "$tmp/"
+cp "${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}" "$tmp/ca-certificates.crt"
+printf '*\n!Dockerfile\n!ca-certificates.crt\n' >"$tmp/.dockerignore"
+image=$(docker build -q "$tmp")
+net=$(docker network create --internal "lms-${tmp##*/}")
+secret=$(openssl rand -hex 18)
+db=$(docker run -d --network "$net" --network-alias db --tmpfs /var/lib/postgresql/data \
+    -e POSTGRES_USER=moodle -e POSTGRES_PASSWORD="$secret" postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325)
+app=$(docker run -d --network "$net" --tmpfs /app:size=1g -w /app "$image" sleep 1800)
+docker exec -i "$app" tar xzf - --strip-components=1 < "$archive"
+docker exec "$app" cat /app/public/lib/db/install.xml | ./scripts/check-schema
+for attempt in {1..30}; do
+    if docker exec "$db" pg_isready -q -U moodle -h 127.0.0.1; then break; fi
+    sleep 1
+done
+docker exec "$db" pg_isready -U moodle -h 127.0.0.1
+docker exec "$app" php84 -d max_input_vars=5000 -d memory_limit=512M admin/cli/install.php \
+    --lang=en --wwwroot=http://localhost --dataroot=/tmp/moodledata --dbtype=pgsql --dbhost=db \
+    --dbname=moodle --dbuser=moodle --dbpass="$secret" --prefix=ref_ --fullname=Reference --shortname=Ref \
+    --adminuser=admin --adminpass="Q!9a$secret" --adminemail=admin@example.invalid --agree-license --non-interactive
+docker exec "$app" php84 admin/cli/check_database_schema.php
+docker exec -i "$app" php84 < infra/moodle/check.php

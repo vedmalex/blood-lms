@@ -1,0 +1,2 @@
+FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+RUN --mount=type=bind,source=ca-certificates.crt,target=/etc/ssl/certs/ca-certificates.crt apk add --no-cache php84 php84-pgsql php84-xml php84-xmlreader php84-xmlwriter php84-mbstring php84-curl php84-zip php84-dom php84-simplexml php84-iconv php84-intl php84-openssl php84-tokenizer php84-session php84-ctype php84-sodium php84-fileinfo php84-gd php84-phar php84-zlib php84-exif php84-soap php84-opcache

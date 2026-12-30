@@ -25,6 +25,7 @@ Live catalog-diff level:
 from __future__ import annotations
 
 import argparse
+from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 from pathlib import Path
@@ -764,6 +765,641 @@ def sqlite_type_compatible(xmldb_type: str, sqlite_type: str) -> bool:
     return False
 
 
+_TYPE_DIM_RE = re.compile(r"\(\s*(\d+(?:\s*,\s*\d+)*)\s*\)")
+
+
+def parse_type_dimensions(formatted_type: str) -> tuple[int, ...] | None:
+    m = _TYPE_DIM_RE.search(formatted_type or "")
+    if not m:
+        return None
+    return tuple(int(part.strip()) for part in m.group(1).split(","))
+
+
+def check_field_dimensions(
+    engine: str,
+    physical: str,
+    fname: str,
+    fdef: dict[str, str],
+    formatted_type: str,
+    errors: list[str],
+) -> None:
+    ftype = fdef["TYPE"]
+    dims = parse_type_dimensions(formatted_type)
+
+    if ftype == "char":
+        if "LENGTH" not in fdef:
+            return
+        exp_len = int(fdef["LENGTH"])
+        if engine == "pgsql":
+            if dims is None:
+                errors.append(
+                    f"{physical}.{fname}: PG char type {formatted_type!r} missing LENGTH({exp_len})"
+                )
+            elif len(dims) != 1 or dims[0] != exp_len:
+                errors.append(
+                    f"{physical}.{fname}: PG char type {formatted_type!r} LENGTH mismatch (expected {exp_len})"
+                )
+        else:
+            if dims is not None and (len(dims) != 1 or dims[0] != exp_len):
+                errors.append(
+                    f"{physical}.{fname}: SQLite char type {formatted_type!r} LENGTH mismatch (expected {exp_len})"
+                )
+        return
+
+    if ftype == "number":
+        has_len = "LENGTH" in fdef
+        has_dec = "DECIMALS" in fdef
+        if not has_len and not has_dec:
+            return
+        exp_len = int(fdef["LENGTH"]) if has_len else None
+        exp_dec = int(fdef["DECIMALS"]) if has_dec else 0
+        if engine == "pgsql":
+            if dims is None:
+                errors.append(
+                    f"{physical}.{fname}: PG number type {formatted_type!r} missing precision/scale "
+                    f"({exp_len},{exp_dec})"
+                )
+                return
+            if len(dims) > 2:
+                errors.append(
+                    f"{physical}.{fname}: PG number type {formatted_type!r} has invalid dimensions {dims}"
+                )
+                return
+            got_len = dims[0]
+            got_dec = dims[1] if len(dims) == 2 else 0
+            if exp_len is not None and got_len != exp_len:
+                errors.append(
+                    f"{physical}.{fname}: PG number type {formatted_type!r} LENGTH mismatch "
+                    f"(expected {exp_len}, got {got_len})"
+                )
+            if got_dec != exp_dec:
+                errors.append(
+                    f"{physical}.{fname}: PG number type {formatted_type!r} DECIMALS mismatch "
+                    f"(expected {exp_dec}, got {got_dec})"
+                )
+        else:
+            if dims is None:
+                return
+            if len(dims) > 2:
+                errors.append(
+                    f"{physical}.{fname}: SQLite number type {formatted_type!r} has invalid dimensions {dims}"
+                )
+                return
+            got_len = dims[0]
+            got_dec = dims[1] if len(dims) == 2 else 0
+            if exp_len is not None and got_len != exp_len:
+                errors.append(
+                    f"{physical}.{fname}: SQLite number type {formatted_type!r} LENGTH mismatch "
+                    f"(expected {exp_len}, got {got_len})"
+                )
+            if got_dec != exp_dec:
+                errors.append(
+                    f"{physical}.{fname}: SQLite number type {formatted_type!r} DECIMALS mismatch "
+                    f"(expected {exp_dec}, got {got_dec})"
+                )
+
+
+_PG_TYPE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_PG_QUOTED_TYPE_IDENT_RE = re.compile(r'^"[A-Za-z0-9_ ]+"$')
+_PG_TYPE_MOD_RE = re.compile(r"^\s*\d+(?:\s*,\s*\d+)*\s*$")
+_PG_TZ_TYPE_RE = re.compile(
+    r"^(?:time|timestamp)\s*(?:\(\s*\d+\s*\))?\s+(?:with|without)\s+time\s+zone$",
+    flags=re.IGNORECASE,
+)
+_PG_MULTIWORD_TYPES = frozenset({
+    "character varying",
+    "double precision",
+    "bit varying",
+})
+_PG_NON_TYPE_KEYWORDS = frozenset({
+    "and",
+    "between",
+    "case",
+    "else",
+    "end",
+    "false",
+    "from",
+    "ilike",
+    "in",
+    "is",
+    "like",
+    "not",
+    "null",
+    "or",
+    "select",
+    "then",
+    "true",
+    "when",
+    "where",
+})
+
+
+def _is_pg_type_ident(s: str) -> bool:
+    if not s:
+        return False
+    if _PG_QUOTED_TYPE_IDENT_RE.fullmatch(s):
+        return bool(s[1:-1].strip())
+    if not _PG_TYPE_IDENT_RE.fullmatch(s):
+        return False
+    return s.lower() not in _PG_NON_TYPE_KEYWORDS
+
+
+def _is_pg_type_name(raw: str) -> bool:
+    s = raw.strip()
+    if not s:
+        return False
+    while s.endswith("]"):
+        open_br = s.rfind("[")
+        if open_br == -1 or s[open_br + 1 : -1].strip():
+            return False
+        s = s[:open_br].strip()
+    if not s:
+        return False
+    if _PG_TZ_TYPE_RE.fullmatch(s):
+        return True
+    base = s
+    if s.endswith(")"):
+        open_idx = s.find("(")
+        if open_idx == -1:
+            return False
+        mod_part = s[open_idx + 1 : -1]
+        if not _PG_TYPE_MOD_RE.fullmatch(mod_part):
+            return False
+        base = s[:open_idx].strip()
+    if not base:
+        return False
+    if "." in base:
+        dot_idx = base.find(".")
+        schema_part = base[:dot_idx].strip()
+        type_part = base[dot_idx + 1 :].strip()
+        if not _is_pg_type_ident(schema_part):
+            return False
+        return _is_pg_type_ident(type_part)
+    if _is_pg_type_ident(base):
+        return True
+    return " ".join(base.lower().split()) in _PG_MULTIWORD_TYPES
+
+
+def _find_top_level_cast(expr: str) -> int:
+    depth = 0
+    in_single = False
+    in_double = False
+    last_cast = -1
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and expr[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        elif in_double:
+            if ch == '"':
+                if i + 1 < n and expr[i + 1] == '"':
+                    i += 2
+                    continue
+                in_double = False
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth < 0:
+                    return -1
+            elif depth == 0 and ch == ":" and i + 1 < n and expr[i + 1] == ":":
+                last_cast = i
+                i += 2
+                continue
+        i += 1
+    if in_single or in_double or depth != 0 or last_cast == -1:
+        return -1
+    lhs = expr[:last_cast].strip()
+    if not lhs:
+        return -1
+    rhs = expr[last_cast + 2 :].strip()
+    if not _is_pg_type_name(rhs):
+        return -1
+    return last_cast
+
+
+def _unquote_sql_single(expr: str) -> tuple[bool, str]:
+    if len(expr) < 2 or expr[0] != "'" or expr[-1] != "'":
+        return False, expr
+    out: list[str] = []
+    i = 1
+    end = len(expr) - 1
+    while i < end:
+        if expr[i] == "'":
+            if i + 1 < end and expr[i + 1] == "'":
+                out.append("'")
+                i += 2
+                continue
+            return False, expr
+        out.append(expr[i])
+        i += 1
+    return True, "".join(out)
+
+
+def normalize_live_default(engine: str, raw_default: Any) -> str | None:
+    if raw_default is None:
+        return None
+    if isinstance(raw_default, bool):
+        return "true" if raw_default else "false"
+    if isinstance(raw_default, (int, float)):
+        return str(raw_default)
+    s = str(raw_default).strip()
+    if not s:
+        return ""
+    while True:
+        prev = s
+        while s.startswith("(") and _find_matching_paren(s, 0) == len(s) - 1:
+            s = s[1:-1].strip()
+        if engine == "pgsql":
+            cast_idx = _find_top_level_cast(s)
+            if cast_idx != -1:
+                s = s[:cast_idx].strip()
+        if s == prev:
+            break
+    if s.upper() == "NULL":
+        return None
+    is_quoted, unquoted = _unquote_sql_single(s)
+    return unquoted if is_quoted else s
+
+
+def expected_xmldb_default(fdef: dict[str, str]) -> str | None:
+    if "DEFAULT" in fdef:
+        return fdef["DEFAULT"]
+    # Moodle DDL forces DEFAULT '' on NOTNULL char columns when XMLDB omits DEFAULT (e.g. config.name).
+    if fdef["TYPE"] == "char" and fdef.get("NOTNULL") == "true":
+        return ""
+    return None
+
+
+def defaults_match(xmldb_type: str, expected: str, actual: str) -> bool:
+    if actual == expected:
+        return True
+    if xmldb_type == "int":
+        try:
+            return int(expected) == int(actual)
+        except ValueError:
+            return False
+    if xmldb_type in ("number", "float"):
+        try:
+            d_exp = Decimal(expected)
+            d_act = Decimal(actual)
+            return d_exp.is_finite() and d_act.is_finite() and d_exp == d_act
+        except InvalidOperation:
+            return False
+    return False
+
+
+def _extract_pg_unqualified_ident(ident: str) -> str:
+    parts: list[str] = []
+    buf: list[str] = []
+    in_double = False
+    i = 0
+    n = len(ident)
+    while i < n:
+        ch = ident[i]
+        if in_double:
+            if ch == '"':
+                if i + 1 < n and ident[i + 1] == '"':
+                    buf.append('"')
+                    i += 2
+                    continue
+                in_double = False
+            else:
+                buf.append(ch)
+        else:
+            if ch == '"':
+                in_double = True
+            elif ch == ".":
+                parts.append("".join(buf).strip())
+                buf = []
+            else:
+                buf.append(ch)
+        i += 1
+    parts.append("".join(buf).strip())
+    return parts[-1] if parts else ""
+
+
+def extract_pg_nextval_sequence(raw_default: Any) -> str | None:
+    if not isinstance(raw_default, str):
+        return None
+    s = raw_default.strip()
+    while s.startswith("(") and _find_matching_paren(s, 0) == len(s) - 1:
+        s = s[1:-1].strip()
+    m = re.match(r"^nextval\s*\(", s, flags=re.IGNORECASE)
+    if not m:
+        return None
+    open_idx = s.find("(")
+    close_idx = _find_matching_paren(s, open_idx)
+    if close_idx == -1 or s[close_idx + 1 :].strip():
+        return None
+    inner = s[open_idx + 1 : close_idx].strip()
+    cast_idx = _find_top_level_cast(inner)
+    if cast_idx != -1:
+        inner = inner[:cast_idx].strip()
+    ok, unquoted = _unquote_sql_single(inner)
+    if not ok or not unquoted.strip():
+        return None
+    seq_name = _extract_pg_unqualified_ident(unquoted.strip())
+    return seq_name or None
+
+
+def _strip_sql_comments(sql_text: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(sql_text)
+    in_single = False
+    in_double = False
+    in_backtick = False
+    in_bracket = False
+    while i < n:
+        ch = sql_text[i]
+        if in_single:
+            out.append(ch)
+            if ch == "'":
+                if i + 1 < n and sql_text[i + 1] == "'":
+                    out.append(sql_text[i + 1])
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+        elif in_double:
+            out.append(ch)
+            if ch == '"':
+                if i + 1 < n and sql_text[i + 1] == '"':
+                    out.append(sql_text[i + 1])
+                    i += 2
+                    continue
+                in_double = False
+            i += 1
+        elif in_backtick:
+            out.append(ch)
+            if ch == "`":
+                if i + 1 < n and sql_text[i + 1] == "`":
+                    out.append(sql_text[i + 1])
+                    i += 2
+                    continue
+                in_backtick = False
+            i += 1
+        elif in_bracket:
+            out.append(ch)
+            if ch == "]":
+                in_bracket = False
+            i += 1
+        else:
+            if ch == "-" and i + 1 < n and sql_text[i + 1] == "-":
+                nl = sql_text.find("\n", i + 2)
+                if nl == -1:
+                    break
+                out.append("\n")
+                i = nl + 1
+            elif ch == "/" and i + 1 < n and sql_text[i + 1] == "*":
+                end = sql_text.find("*/", i + 2)
+                if end == -1:
+                    break
+                out.append(" ")
+                i = end + 2
+            else:
+                if ch == "'":
+                    in_single = True
+                elif ch == '"':
+                    in_double = True
+                elif ch == "`":
+                    in_backtick = True
+                elif ch == "[":
+                    in_bracket = True
+                out.append(ch)
+                i += 1
+    return "".join(out)
+
+
+def _read_sqlite_leading_ident(text: str) -> tuple[str, str]:
+    s = text.lstrip()
+    if not s:
+        return "", ""
+    ch = s[0]
+    if ch in ('"', "`"):
+        out: list[str] = []
+        i = 1
+        n = len(s)
+        while i < n:
+            if s[i] == ch:
+                if i + 1 < n and s[i + 1] == ch:
+                    out.append(ch)
+                    i += 2
+                    continue
+                return "".join(out), s[i + 1 :].lstrip()
+            out.append(s[i])
+            i += 1
+        return "".join(out), ""
+    if ch == "[":
+        end = s.find("]")
+        if end != -1:
+            return s[1:end], s[end + 1 :].lstrip()
+        return s[1:], ""
+    m = re.match(r"^([A-Za-z_][A-Za-z0-9_$]*)(.*)$", s, flags=re.S)
+    if not m:
+        return "", s
+    return m.group(1), m.group(2).lstrip()
+
+
+def _parse_sqlite_create_table(sql_text: str) -> tuple[dict[str, str], list[list[str]], bool] | None:
+    cleaned = _strip_sql_comments(sql_text).strip()
+    if not cleaned:
+        return None
+    open_idx = -1
+    in_single = False
+    in_double = False
+    for idx, ch in enumerate(cleaned):
+        if in_single:
+            if ch == "'":
+                in_single = False
+        elif in_double:
+            if ch == '"':
+                in_double = False
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == "(":
+                open_idx = idx
+                break
+    if open_idx == -1:
+        return None
+    close_idx = _find_matching_paren(cleaned, open_idx)
+    if close_idx == -1:
+        return None
+    tail = cleaned[close_idx + 1 :]
+    without_rowid = bool(re.search(r"\bWITHOUT\s+ROWID\b", tail, flags=re.IGNORECASE))
+
+    body = cleaned[open_idx + 1 : close_idx]
+    col_defs: dict[str, str] = {}
+    table_pks: list[list[str]] = []
+
+    for raw_part in _split_top_level_commas(body):
+        part = raw_part.strip()
+        if not part:
+            continue
+        rem = part
+        if re.match(r"^CONSTRAINT\b", rem, flags=re.IGNORECASE):
+            _, after_kw = _read_sqlite_leading_ident(rem)
+            _, rem = _read_sqlite_leading_ident(after_kw)
+        if re.match(r"^PRIMARY\s+KEY\b", rem, flags=re.IGNORECASE):
+            pk_open = rem.find("(")
+            if pk_open != -1:
+                pk_close = _find_matching_paren(rem, pk_open)
+                if pk_close != -1:
+                    pk_inner = rem[pk_open + 1 : pk_close]
+                    pk_cols: list[str] = []
+                    for col_item in _split_top_level_commas(pk_inner):
+                        cname, _ = _read_sqlite_leading_ident(col_item)
+                        if cname:
+                            pk_cols.append(cname.lower())
+                    if pk_cols:
+                        table_pks.append(pk_cols)
+            continue
+        if re.match(r"^(UNIQUE|CHECK|FOREIGN\s+KEY)\b", rem, flags=re.IGNORECASE):
+            continue
+        cname, col_rest = _read_sqlite_leading_ident(part)
+        if cname:
+            col_defs[cname.lower()] = col_rest
+
+    return col_defs, table_pks, without_rowid
+
+
+def check_field_sequence(
+    engine: str,
+    physical: str,
+    fname: str,
+    fdef: dict[str, str],
+    lc: dict[str, Any],
+    live_tbl: dict[str, Any],
+    pg_seq_names: set[str],
+    errors: list[str],
+) -> None:
+    expect_seq = fdef.get("SEQUENCE") == "true"
+
+    if engine == "pgsql":
+        ident = (lc.get("identity") or "").strip().lower()
+        is_identity = ident in ("a", "d")
+        nextval_seq = extract_pg_nextval_sequence(lc.get("default"))
+        if expect_seq:
+            if is_identity:
+                return
+            if nextval_seq is not None:
+                if nextval_seq not in pg_seq_names:
+                    errors.append(
+                        f"{physical}.{fname}: PG SEQUENCE nextval({nextval_seq!r}) not found in catalog sequences"
+                    )
+                return
+            errors.append(
+                f"{physical}.{fname}: expected PG SEQUENCE (identity or nextval default), "
+                f"got default={lc.get('default')!r}, identity={lc.get('identity')!r}"
+            )
+        else:
+            if is_identity or nextval_seq is not None:
+                errors.append(
+                    f"{physical}.{fname}: unexpected PG sequence/identity on SEQUENCE!=true column "
+                    f"(default={lc.get('default')!r}, identity={lc.get('identity')!r})"
+                )
+        return
+
+    # SQLite: rowid sequence requires single-column INTEGER PRIMARY KEY [AUTOINCREMENT] in sqlite_master.sql
+    sql_text = live_tbl.get("sql") or ""
+    parsed = _parse_sqlite_create_table(sql_text) if isinstance(sql_text, str) and sql_text.strip() else None
+    pk_cols = [c["name"] for c in live_tbl.get("columns", []) if c.get("pk")]
+
+    if expect_seq:
+        ftype_upper = (lc.get("formatted_type") or "").strip().upper()
+        if ftype_upper != "INTEGER":
+            errors.append(
+                f"{physical}.{fname}: SQLite SEQUENCE=true requires exact type INTEGER, got {lc.get('formatted_type')!r}"
+            )
+            return
+        if lc.get("pk") != 1 or len(pk_cols) != 1:
+            errors.append(
+                f"{physical}.{fname}: SQLite SEQUENCE=true requires single-column PRIMARY KEY, got pk={lc.get('pk')!r}, pk_cols={pk_cols}"
+            )
+            return
+        if parsed is None:
+            errors.append(
+                f"{physical}.{fname}: SQLite SEQUENCE=true requires sqlite_master.sql with PRIMARY KEY / AUTOINCREMENT"
+            )
+            return
+        col_defs, table_pks, without_rowid = parsed
+        if without_rowid:
+            errors.append(
+                f"{physical}.{fname}: SQLite SEQUENCE=true incompatible with WITHOUT ROWID"
+            )
+            return
+        col_def = col_defs.get(fname.lower())
+        if col_def is None:
+            errors.append(
+                f"{physical}.{fname}: column missing from sqlite_master.sql for SEQUENCE verification"
+            )
+            return
+        decl_is_integer = bool(re.match(r"^INTEGER\b", col_def, flags=re.IGNORECASE))
+        has_inline_pk = bool(re.search(r"\bPRIMARY\s+KEY\b", col_def, flags=re.IGNORECASE))
+        has_table_pk = [fname.lower()] in table_pks
+        if not decl_is_integer or not (has_inline_pk or has_table_pk):
+            errors.append(
+                f"{physical}.{fname}: SQLite sqlite_master.sql missing INTEGER PRIMARY KEY / AUTOINCREMENT "
+                f"(col_def={col_def!r})"
+            )
+    else:
+        if parsed is not None:
+            col_def = parsed[0].get(fname.lower(), "")
+            if re.search(r"\bAUTOINCREMENT\b", col_def, flags=re.IGNORECASE):
+                errors.append(
+                    f"{physical}.{fname}: unexpected SQLite AUTOINCREMENT on SEQUENCE!=true column"
+                )
+
+
+def check_field_default(
+    engine: str,
+    physical: str,
+    fname: str,
+    fdef: dict[str, str],
+    lc: dict[str, Any],
+    errors: list[str],
+) -> None:
+    if fdef.get("SEQUENCE") == "true":
+        return
+    exp_default = expected_xmldb_default(fdef)
+    raw_default = lc.get("default")
+    act_default = normalize_live_default(engine, raw_default)
+
+    if exp_default is None:
+        if act_default is not None:
+            errors.append(
+                f"{physical}.{fname}: unexpected live DEFAULT {raw_default!r} (normalized {act_default!r}); "
+                f"XMLDB defines no DEFAULT"
+            )
+        return
+
+    if act_default is None:
+        errors.append(
+            f"{physical}.{fname}: missing live DEFAULT (expected {exp_default!r})"
+        )
+        return
+
+    if not defaults_match(fdef["TYPE"], exp_default, act_default):
+        errors.append(
+            f"{physical}.{fname}: live DEFAULT mismatch: raw={raw_default!r} normalized={act_default!r} "
+            f"(expected {exp_default!r})"
+        )
+
+
 def _find_matching_paren(text: str, open_idx: int) -> int:
     depth = 0
     in_single = False
@@ -924,6 +1560,7 @@ def verify_live_catalog(
     catalog = load_catalog_json(snapshot_path)
     engine = catalog["engine"]
     live_tables = {t["name"]: t for t in catalog.get("tables", [])}
+    pg_seq_names = {s["name"] for s in catalog.get("sequences", [])} if engine == "pgsql" else set()
 
     if projection_path is not None:
         proj_root = ET.parse(projection_path).getroot()
@@ -970,11 +1607,16 @@ def verify_live_catalog(
             if expected_nn and not actual_nn:
                 errors.append(f"{physical}.{fname}: expected NOT NULL in live catalog")
             compat = pg_type_compatible if engine == "pgsql" else sqlite_type_compatible
-            if not compat(fdef["TYPE"], lc.get("formatted_type", "")):
+            formatted_type = lc.get("formatted_type", "")
+            if not compat(fdef["TYPE"], formatted_type):
                 errors.append(
-                    f"{physical}.{fname}: incompatible live type {lc.get('formatted_type')!r} "
+                    f"{physical}.{fname}: incompatible live type {formatted_type!r} "
                     f"for XMLDB TYPE={fdef['TYPE']!r}"
                 )
+            else:
+                check_field_dimensions(engine, physical, fname, fdef, formatted_type, errors)
+            check_field_sequence(engine, physical, fname, fdef, lc, live_tbl, pg_seq_names, errors)
+            check_field_default(engine, physical, fname, fdef, lc, errors)
 
         # Verify primary & unique keys and unique indexes logically exist in live catalog
         live_pk_cols: set[tuple[str, ...]] = set()

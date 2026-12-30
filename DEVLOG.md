@@ -84,5 +84,16 @@ DA/LV Luna первоначально отметил неполный охват
 - Независимый `DA_GATE` (`Gemini Helium High`) выдал **`PASS`** (0 CRITICAL/HIGH/MEDIUM, 6 LOW/advisory зафиксированы как follow-up на W2.3: проверка `blocked_batches` на `disk_j`, масштабирование `BatchJournal` append, проверка `passed == executed` в `scripts/check`, а также перенесённые пункты W2.3 из `WAVE2_2_PLAN.md`).
 - Финальная регрессия: `./scripts/check` (`36/36` тестов passed, W1/W2.1/W2.2 baseline match), `git diff --check` OK. W2.2 переведён в `ARCHIVED`.
 
+## 2026-12-30 · Интеграция и архивация W2.3 (завершение волны W2)
+
+- База `9ae1f0f`. `PLAN_GATE` W2.3 (`docs/WAVE2_3_PLAN.md`) пройден с вердиктом `PASS` (`Gemini Helium High`, `revise_count: 1`).
+- Реализованы и интегрированы 3 трека:
+  - **W2.3-A** (`src/storage/schema.blood`, `tests/storage/storage_tests.blood`, `src/dst/storage_sim.blood`): PG-паритет всех 9 `DEFAULT` (`normalize_postgres_default` с защитой от over-normalization) и валидных нечастичных индексов `pg_index` (`a.attnum = ix.indkey[0]`, `current_schema()`, `indisvalid = true`, `indpred IS NULL`) для 4 логических FK Moodle (в соответствии со штатным `public $foreign_keys = false` в Moodle `sql_generator.php:89`), 10/10 тестов RED → GREEN, `w2.1-replay.tsv` побайтово совпал.
+  - **W2.3-B** (`src/dst/core_sim.blood`, `tests/dst/core_sim_tests.blood`): проверка `disk_j.state(bid) == .Some(BatchState.Blocked)` после `BatchJournal.reload` + негативные RED → GREEN тесты, `w2.2-replay.tsv` побайтово совпал.
+  - **W2.3-C** (`scripts/check-xmldb`, `tests/scripts/test_check_xmldb.py`, `scripts/audit-moodle-w2`, `scripts/rehearsal-restore`): усиление `--verify-live-catalog` (`LENGTH`, `DECIMALS`, `DEFAULT` с строгой валидацией PG-кастов `_is_pg_type_name`, `SEQUENCE`), 38/38 Python-тестов OK; `audit-moodle-w2` офлайн + `--moodle-archive` (`events=29/96, hooks=23/71, messages=16/53, caches=24/104, upgrade=130: 49+81 [noop=81, active=0]`); `rehearsal-restore` (SQLite + `integrity_check=ok`, `foreign_key_check=0`, `catalog_diff=0`, `5/5` fail-closed negative journal tests).
+- В `scripts/check` добавлен жёсткий `awk` (`executed > 0 && passed == executed && failed=0 && skipped=0 && refused=0`).
+- Независимый `DA_GATE` (`Gemini Helium High`) после устранения HIGH #1 и MEDIUM #2 выдал **`PASS`** (0 CRITICAL/HIGH/MEDIUM). Advisory LOW зафиксированы как follow-up (fail-closed в `audit-moodle-w2` при `active > 0`, сверка `events/hooks/messages/caches` с TSV, проверка `canonical_rows_sha256` и негативный FK-тест в `rehearsal-restore`, `executed == picked` в `scripts/check`).
+- Финальная регрессия: `./scripts/check` (`39/39` Blood тестов, W1/W2.1/W2.2 baseline match), `38/38` Python-тестов `test_check_xmldb.py`, `git diff --check` OK. Волна **W2 (W2.1 + W2.2 + W2.3)** полностью завершена и переведена в `ARCHIVED`. Следующий этап — **W3** (нативный `pkg/ui`, UI DST, `ui-workflow-qa`, `actor-workflow-da`).
+
 ## 2026-12-30 — Workflow Update (`v1.3.0`)
 - Обновлён workflow до `v1.3.0` (`WORKFLOW_TEMPLATE.md`, `workflows/`, 16 upstream `skills/` включая `actor-workflow-da`, `ui-workflow-qa` и `GENERAL_SPEED_CHECKLIST.md`, `AGENTS.md`).

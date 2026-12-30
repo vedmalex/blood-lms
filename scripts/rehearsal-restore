@@ -1,0 +1,477 @@
+#!/usr/bin/env python3
+"""Isolated SQLite + external JSONL journal backup/corruption/restore rehearsal.
+
+Runs entirely inside an isolated temporary directory (mktemp -d under $TMPDIR):
+  1. Creates a non-empty SQLite database with the 5 Moodle W2 core tables
+     (PRAGMA foreign_keys = ON) and realistic user_enrolments rows plus an
+     external JSONL batch journal (wire format of src/core/journal.blood).
+  2. Captures baseline row digests, file SHA-256 hashes, PRAGMA integrity_check,
+     PRAGMA foreign_key_check, and a live SQLite catalog snapshot via
+     scripts/check-xmldb --snapshot-sqlite.
+  3. Takes a consistent SQLite backup + journal backup with SHA-256 manifest.
+  4. Mutates and physically corrupts the working DB and working journal, proving
+     corruption is detected.
+  5. Verifies backup manifest hashes and restores the working DB + journal
+     atomically from backup.
+  6. Re-verifies SHA-256 hashes, PRAGMA integrity_check, PRAGMA foreign_key_check,
+     row-by-row contents of all 5 tables, zero catalog drift via
+     scripts/check-xmldb --catalog-diff, and restored JSONL journal validity.
+  7. Runs fail-closed negative tests on truncated/corrupted JSONL journal files
+     and tampered backup manifests.
+
+Note: PublishedRollbackForbidden is verified directly by the real Blood SUT
+lms.core.BatchJournal (tests/core/core_tests.blood and src/dst/core_sim.blood).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from typing import Any
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CHECK_XMLDB = REPO_ROOT / "scripts/check-xmldb"
+PREFIX = "mdl_"
+TABLES = ("config", "user", "course", "enrol", "user_enrolments")
+VALID_JOURNAL_OPS = frozenset({"plan", "start", "verify", "publish", "block", "rollback"})
+
+
+def fail(msg: str) -> None:
+    sys.exit(f"FAIL: {msg}")
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def init_and_seed_db(db_path: Path) -> None:
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            f"""
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE "{PREFIX}config" (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL DEFAULT '',
+                value TEXT NOT NULL
+            );
+            CREATE UNIQUE INDEX "{PREFIX}conf_nam_uix" ON "{PREFIX}config" (name);
+
+            CREATE TABLE "{PREFIX}user" (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                deleted INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE "{PREFIX}course" (
+                id INTEGER PRIMARY KEY AUTOINCREMENT
+            );
+
+            CREATE TABLE "{PREFIX}enrol" (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                status INTEGER NOT NULL DEFAULT 0,
+                courseid INTEGER NOT NULL,
+                FOREIGN KEY (courseid) REFERENCES "{PREFIX}course" (id)
+            );
+
+            CREATE TABLE "{PREFIX}user_enrolments" (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                status INTEGER NOT NULL DEFAULT 0,
+                enrolid INTEGER NOT NULL,
+                userid INTEGER NOT NULL,
+                timestart INTEGER NOT NULL DEFAULT 0,
+                timeend INTEGER NOT NULL DEFAULT 2147483647,
+                modifierid INTEGER NOT NULL DEFAULT 0,
+                timecreated INTEGER NOT NULL DEFAULT 0,
+                timemodified INTEGER NOT NULL DEFAULT 0,
+                FOREIGN KEY (enrolid) REFERENCES "{PREFIX}enrol" (id),
+                FOREIGN KEY (userid) REFERENCES "{PREFIX}user" (id),
+                FOREIGN KEY (modifierid) REFERENCES "{PREFIX}user" (id),
+                UNIQUE (enrolid, userid)
+            );
+            """
+        )
+        conn.executemany(
+            f'INSERT INTO "{PREFIX}config" (name, value) VALUES (?, ?)',
+            [
+                ("version", "2026100502.02"),
+                ("release", "5.3.2+ (Build: 20261215)"),
+            ],
+        )
+        conn.executemany(
+            f'INSERT INTO "{PREFIX}user" (id, deleted) VALUES (?, ?)',
+            [
+                (2, 0),
+                (101, 0),
+                (102, 0),
+            ],
+        )
+        conn.executemany(
+            f'INSERT INTO "{PREFIX}course" (id) VALUES (?)',
+            [(10,), (20,)],
+        )
+        conn.executemany(
+            f'INSERT INTO "{PREFIX}enrol" (id, status, courseid) VALUES (?, ?, ?)',
+            [
+                (100, 0, 10),
+                (200, 0, 20),
+            ],
+        )
+        conn.executemany(
+            f'INSERT INTO "{PREFIX}user_enrolments" '
+            "(id, status, enrolid, userid, timestart, timeend, modifierid, timecreated, timemodified) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (1, 0, 100, 101, 1767000000, 2147483647, 2, 1767000000, 1767000000),
+                (2, 0, 100, 102, 1767000100, 2147483647, 2, 1767000100, 1767000100),
+                (3, 0, 200, 101, 1767000200, 1798536200, 2, 1767000200, 1767000200),
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def inspect_db(db_path: Path) -> dict[str, Any]:
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        fk_enabled = conn.execute("PRAGMA foreign_keys").fetchone()[0]
+        if fk_enabled != 1:
+            raise RuntimeError("PRAGMA foreign_keys did not enable")
+
+        integrity = [r[0] for r in conn.execute("PRAGMA integrity_check").fetchall()]
+        if integrity != ["ok"]:
+            raise RuntimeError(f"PRAGMA integrity_check failed: {integrity}")
+
+        fk_check = conn.execute("PRAGMA foreign_key_check").fetchall()
+        if fk_check:
+            raise RuntimeError(f"PRAGMA foreign_key_check failed: {fk_check}")
+
+        rows_by_table: dict[str, list[list[Any]]] = {}
+        for base in TABLES:
+            tname = f"{PREFIX}{base}"
+            rows = [list(r) for r in conn.execute(f'SELECT * FROM "{tname}" ORDER BY id').fetchall()]
+            rows_by_table[tname] = rows
+
+        canonical = json.dumps(rows_by_table, sort_keys=True, separators=(",", ":"))
+        return {
+            "rows": rows_by_table,
+            "row_counts": {k: len(v) for k, v in rows_by_table.items()},
+            "canonical_sha256": sha256_text(canonical),
+        }
+    finally:
+        conn.close()
+
+
+def write_valid_journal(path: Path) -> None:
+    entries = [
+        {"batch_id": "w2-batch-001", "op": "plan", "reason": ""},
+        {"batch_id": "w2-batch-001", "op": "start", "reason": ""},
+        {"batch_id": "w2-batch-001", "op": "verify", "reason": ""},
+        {"batch_id": "w2-batch-001", "op": "publish", "reason": ""},
+        {"batch_id": "w2-batch-002", "op": "plan", "reason": ""},
+        {"batch_id": "w2-batch-002", "op": "start", "reason": ""},
+        {"batch_id": "w2-batch-002", "op": "verify", "reason": ""},
+    ]
+    payload = "".join(json.dumps(e, separators=(",", ":")) + "\n" for e in entries)
+    path.write_text(payload, encoding="utf-8")
+
+
+def validate_journal_jsonl(path: Path) -> dict[str, str]:
+    """Fail-closed validation of external JSONL journal integrity and line syntax."""
+    if not path.exists():
+        raise ValueError(f"journal file missing: {path}")
+    raw_bytes = path.read_bytes()
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"journal invalid UTF-8: {exc}") from exc
+
+    if raw_bytes and not text.endswith("\n"):
+        raise ValueError("journal missing trailing newline (possible truncated write)")
+
+    states: dict[str, str] = {}
+    line_count = 0
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            raise ValueError(f"journal line {lineno}: unexpected blank line")
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"journal line {lineno}: malformed/truncated JSON: {exc}") from exc
+        if not isinstance(obj, dict):
+            raise ValueError(f"journal line {lineno}: expected JSON object")
+        if set(obj.keys()) != {"batch_id", "op", "reason"}:
+            raise ValueError(f"journal line {lineno}: unexpected keys {sorted(obj.keys())}")
+        if not all(isinstance(obj[k], str) for k in ("batch_id", "op", "reason")):
+            raise ValueError(f"journal line {lineno}: non-string journal field")
+
+        bid = obj["batch_id"]
+        op = obj["op"]
+        if not bid:
+            raise ValueError(f"journal line {lineno}: empty batch_id")
+        if op not in VALID_JOURNAL_OPS:
+            raise ValueError(f"journal line {lineno}: unknown op {op!r}")
+
+        cur = states.get(bid)
+        if op == "plan":
+            if cur is not None:
+                raise ValueError(f"journal line {lineno}: duplicate plan for {bid}")
+            states[bid] = "planned"
+        elif op == "start":
+            if cur != "planned":
+                raise ValueError(f"journal line {lineno}: invalid start from {cur!r}")
+            states[bid] = "running"
+        elif op == "verify":
+            if cur != "running":
+                raise ValueError(f"journal line {lineno}: invalid verify from {cur!r}")
+            states[bid] = "verified"
+        elif op == "publish":
+            if cur != "verified":
+                raise ValueError(f"journal line {lineno}: invalid publish from {cur!r}")
+            states[bid] = "published"
+        elif op == "block":
+            if cur not in ("planned", "running", "verified"):
+                raise ValueError(f"journal line {lineno}: invalid block from {cur!r}")
+            states[bid] = "blocked"
+        elif op == "rollback":
+            if cur not in ("running", "verified"):
+                raise ValueError(f"journal line {lineno}: invalid rollback from {cur!r}")
+            states[bid] = "planned"
+        line_count += 1
+
+    if line_count == 0:
+        raise ValueError("journal contains 0 entries")
+    return states
+
+
+def sqlite_consistent_backup(src_db: Path, dst_db: Path) -> None:
+    tmp_dst = dst_db.with_suffix(".tmp")
+    src_conn = sqlite3.connect(src_db)
+    dst_conn = sqlite3.connect(tmp_dst)
+    try:
+        src_conn.backup(dst_conn)
+    finally:
+        dst_conn.close()
+        src_conn.close()
+    os.replace(tmp_dst, dst_db)
+
+
+def atomic_copy(src: Path, dst: Path) -> None:
+    tmp_dst = dst.with_suffix(dst.suffix + ".tmp")
+    shutil.copy2(src, tmp_dst)
+    os.replace(tmp_dst, dst)
+
+
+def restore_from_backup(backup_dir: Path, work_dir: Path) -> None:
+    manifest_path = backup_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    backup_db = backup_dir / "moodle.sqlite"
+    backup_journal = backup_dir / "batch-journal.jsonl"
+
+    if sha256_file(backup_db) != manifest["db_sha256"]:
+        raise RuntimeError("backup DB SHA-256 mismatch against manifest")
+    if sha256_file(backup_journal) != manifest["journal_sha256"]:
+        raise RuntimeError("backup journal SHA-256 mismatch against manifest")
+
+    validate_journal_jsonl(backup_journal)
+    inspect_db(backup_db)
+
+    atomic_copy(backup_db, work_dir / "moodle.sqlite")
+    atomic_copy(backup_journal, work_dir / "batch-journal.jsonl")
+
+
+def run_check_xmldb(*args: str) -> None:
+    res = subprocess.run(
+        [sys.executable, str(CHECK_XMLDB), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        fail(f"check-xmldb {' '.join(args)} failed:\nstdout={res.stdout}\nstderr={res.stderr}")
+
+
+def main() -> int:
+    with tempfile.TemporaryDirectory(prefix="blood-lms-rehearsal-") as td:
+        root = Path(td)
+        work_dir = root / "work"
+        backup_dir = root / "backup"
+        work_dir.mkdir()
+        backup_dir.mkdir()
+
+        work_db = work_dir / "moodle.sqlite"
+        work_journal = work_dir / "batch-journal.jsonl"
+        backup_db = backup_dir / "moodle.sqlite"
+        backup_journal = backup_dir / "batch-journal.jsonl"
+        before_snap = root / "before_catalog.json"
+        after_snap = root / "after_catalog.json"
+
+        # 1. Create non-empty SQLite DB (5 Moodle tables + real user_enrolments rows) + external JSONL journal.
+        init_and_seed_db(work_db)
+        write_valid_journal(work_journal)
+
+        baseline_db = inspect_db(work_db)
+        if baseline_db["row_counts"][f"{PREFIX}user_enrolments"] != 3:
+            fail("expected 3 seeded user_enrolments rows")
+        baseline_states = validate_journal_jsonl(work_journal)
+        if baseline_states != {"w2-batch-001": "published", "w2-batch-002": "verified"}:
+            fail(f"unexpected baseline journal states: {baseline_states}")
+
+        run_check_xmldb("--snapshot-sqlite", str(work_db), "--output", str(before_snap))
+
+        # 2. Take consistent backup + manifest SHA-256.
+        sqlite_consistent_backup(work_db, backup_db)
+        atomic_copy(work_journal, backup_journal)
+
+        backup_db_sha = sha256_file(backup_db)
+        backup_journal_sha = sha256_file(backup_journal)
+        manifest = {
+            "db_sha256": backup_db_sha,
+            "journal_sha256": backup_journal_sha,
+            "canonical_rows_sha256": baseline_db["canonical_sha256"],
+        }
+        (backup_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+        # 3. Mutate logical data AND physically corrupt working DB + journal.
+        conn = sqlite3.connect(work_db)
+        try:
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute(f'DELETE FROM "{PREFIX}user_enrolments" WHERE id = 2')
+            conn.execute(f'UPDATE "{PREFIX}config" SET value = ? WHERE name = ?', ("CORRUPTED", "version"))
+            conn.commit()
+        finally:
+            conn.close()
+
+        mutated_info = inspect_db(work_db)
+        if mutated_info["canonical_sha256"] == baseline_db["canonical_sha256"]:
+            fail("logical mutation did not change canonical DB digest")
+
+        # Physically corrupt working DB payload so SQLite integrity_check fails.
+        db_bytes = bytearray(work_db.read_bytes())
+        if len(db_bytes) < 4096:
+            fail("unexpectedly small SQLite file")
+        for off in range(100, min(len(db_bytes), 4096)):
+            db_bytes[off] ^= 0xFF
+        work_db.write_bytes(bytes(db_bytes))
+
+        corrupted_detected = False
+        try:
+            inspect_db(work_db)
+        except (sqlite3.DatabaseError, RuntimeError):
+            corrupted_detected = True
+        if not corrupted_detected:
+            fail("physical DB corruption was NOT detected by PRAGMA integrity_check")
+
+        # Also corrupt working journal.
+        work_journal.write_text('{"batch_id":"w2-batch-001","op":"pl', encoding="utf-8")
+
+        # 4. Restore atomically from verified backup.
+        restore_from_backup(backup_dir, work_dir)
+
+        # 5. Post-restore verification: SHA-256, PRAGMA integrity_check & foreign_key_check,
+        #    row-by-row equality, zero catalog drift, and valid restored JSONL journal.
+        restored_db_sha = sha256_file(work_db)
+        restored_journal_sha = sha256_file(work_journal)
+        if restored_db_sha != backup_db_sha:
+            fail(f"restored DB SHA-256 mismatch: {restored_db_sha} != {backup_db_sha}")
+        if restored_journal_sha != backup_journal_sha:
+            fail(f"restored journal SHA-256 mismatch: {restored_journal_sha} != {backup_journal_sha}")
+
+        restored_db = inspect_db(work_db)
+        if restored_db["rows"] != baseline_db["rows"]:
+            fail("restored rows do not match baseline")
+        if restored_db["canonical_sha256"] != baseline_db["canonical_sha256"]:
+            fail("restored canonical row SHA-256 mismatch")
+
+        restored_states = validate_journal_jsonl(work_journal)
+        if restored_states != baseline_states:
+            fail(f"restored journal states mismatch: {restored_states} != {baseline_states}")
+
+        run_check_xmldb("--snapshot-sqlite", str(work_db), "--output", str(after_snap))
+        run_check_xmldb("--catalog-diff", str(before_snap), str(after_snap))
+
+        # 6. Negative fail-closed tests on truncated / corrupted JSONL journals & tampered backup manifest.
+        neg_truncated = root / "neg_truncated.jsonl"
+        full_journal_text = backup_journal.read_text(encoding="utf-8")
+        neg_truncated.write_text(full_journal_text[:-12], encoding="utf-8")
+        try:
+            validate_journal_jsonl(neg_truncated)
+            fail("truncated JSONL journal was NOT rejected fail-closed")
+        except ValueError:
+            pass
+
+        neg_no_newline = root / "neg_no_newline.jsonl"
+        neg_no_newline.write_text(full_journal_text.rstrip("\n"), encoding="utf-8")
+        try:
+            validate_journal_jsonl(neg_no_newline)
+            fail("unterminated JSONL journal (missing trailing LF) was NOT rejected fail-closed")
+        except ValueError:
+            pass
+
+        neg_corrupt_json = root / "neg_corrupt.jsonl"
+        neg_corrupt_json.write_text(full_journal_text + "{broken_json\n", encoding="utf-8")
+        try:
+            validate_journal_jsonl(neg_corrupt_json)
+            fail("corrupted JSONL journal was NOT rejected fail-closed")
+        except ValueError:
+            pass
+
+        neg_bad_transition = root / "neg_bad_transition.jsonl"
+        neg_bad_transition.write_text(
+            '{"batch_id":"b1","op":"plan","reason":""}\n'
+            '{"batch_id":"b1","op":"publish","reason":""}\n',
+            encoding="utf-8",
+        )
+        try:
+            validate_journal_jsonl(neg_bad_transition)
+            fail("invalid state transition in JSONL journal was NOT rejected fail-closed")
+        except ValueError:
+            pass
+
+        # Tampered backup journal must be refused by restore_from_backup via SHA-256 manifest check.
+        tampered_backup_dir = root / "tampered_backup"
+        shutil.copytree(backup_dir, tampered_backup_dir)
+        (tampered_backup_dir / "batch-journal.jsonl").write_text(full_journal_text[:-10], encoding="utf-8")
+        tampered_rejected = False
+        try:
+            restore_from_backup(tampered_backup_dir, root / "tampered_work")
+        except RuntimeError:
+            tampered_rejected = True
+        if not tampered_rejected:
+            fail("tampered backup journal was NOT rejected by manifest SHA-256 check")
+
+        print(
+            "PASS rehearsal-restore (sqlite, isolated mktemp): "
+            f"tables={len(TABLES)}, user_enrolments={restored_db['row_counts'][f'{PREFIX}user_enrolments']}, "
+            f"db_sha256={restored_db_sha[:16]}, rows_sha256={restored_db['canonical_sha256'][:16]}, "
+            f"journal_sha256={restored_journal_sha[:16]}, "
+            "integrity_check=ok, foreign_key_check=0, catalog_diff=0, "
+            "negative_journal_tests=5/5 fail-closed"
+        )
+        print(
+            "NOTE: PublishedRollbackForbidden is verified by real Blood SUT lms.core.BatchJournal "
+            "(tests/core/core_tests.blood, src/dst/core_sim.blood)."
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -265,7 +265,7 @@ priv fn pg_placeholders_to_sqlite(s: str, numbered: bool) -> str {
 }
 
 priv fn pg_catalog_columns(tname: str) -> sql.Rows needs { sql.Db } fails { sql.Error } {
-    let cols: Vec<str> = ["column_name", "data_type", "is_nullable"]
+    let cols: Vec<str> = ["column_name", "data_type", "is_nullable", "column_default"]
     let items: Vec<sql.Record> = []
     if !is_safe_sql_ident(tname) {
         return sql.Rows { columns: cols, items }
@@ -285,9 +285,43 @@ priv fn pg_catalog_columns(tname: str) -> sql.Rows needs { sql.Db } fails { sql.
             raw_type
         }
         let notnull = val_as_i64(rec.vals[3].clone())?
+        let dflt_val = rec.vals[4].clone()
         let pk = val_as_i64(rec.vals[5].clone())?
         let nullable = if notnull == 1i64 || pk > 0i64 { "NO" } else { "YES" }
-        items.push(sql.Record { vals: [.Text(col_name), .Text(pg_type), .Text(nullable)] })
+        items.push(sql.Record { vals: [.Text(col_name), .Text(pg_type), .Text(nullable), dflt_val] })
+    }
+    sql.Rows { columns: cols, items }
+}
+
+priv fn pg_catalog_leading_indexes(tname: str) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    let cols: Vec<str> = ["relname", "attname"]
+    let items: Vec<sql.Record> = []
+    if !is_safe_sql_ident(tname) {
+        return sql.Rows { columns: cols, items }
+    }
+    let idx_rows = dst_query_rows(.Auto, "PRAGMA index_list(\"$tname\")", [])?
+    for rec in idx_rows.items {
+        if rec.vals.len() < 5u64 {
+            fail sql.Error.Decode
+        }
+        let idx_name = val_as_str(rec.vals[1].clone())?
+        let is_partial = val_as_i64(rec.vals[4].clone())?
+        if is_partial != 0i64 || !is_safe_sql_ident(idx_name) {
+            continue
+        }
+        let col_rows = dst_query_rows(.Auto, "PRAGMA index_info(\"$idx_name\")", [])?
+        for crec in col_rows.items {
+            if crec.vals.len() < 3u64 {
+                fail sql.Error.Decode
+            }
+            let seqno = val_as_i64(crec.vals[0].clone())?
+            if seqno == 0i64 {
+                if crec.vals[2] is .Text(cname) {
+                    items.push(sql.Record { vals: [.Text(idx_name.clone()), .Text(cname.clone())] })
+                }
+                break
+            }
+        }
     }
     sql.Rows { columns: cols, items }
 }
@@ -390,6 +424,9 @@ pub layer DstSqlDb(profile: DstProfile): sql.Db, DstDbCtrl needs { sql.Db } {
                     fail sql.Error.Usage
                 }
                 let tname = val_as_str(params[0].clone())?
+                if s.contains("ix.indkey[0]") {
+                    return sql.BatchOut.Rows { rows: pg_catalog_leading_indexes(tname)? }
+                }
                 let primary_only = s.contains("ix.indisprimary = true")
                 let nkeyatts = if s.contains("ix.indnkeyatts = 1") { 1u64 } else { 2u64 }
                 return sql.BatchOut.Rows { rows: pg_catalog_indexes(tname, primary_only, nkeyatts)? }
@@ -776,7 +813,11 @@ priv fn dst_init_schema(f: DstFixture) needs { sql.Db, DstDbCtrl } fails { sql.E
     ddl.push("CREATE TABLE IF NOT EXISTS ${p}user (id INTEGER PRIMARY KEY, deleted INTEGER NOT NULL DEFAULT 0);\n")
     ddl.push("CREATE TABLE IF NOT EXISTS ${p}course (id INTEGER PRIMARY KEY);\n")
     ddl.push("CREATE TABLE IF NOT EXISTS ${p}enrol (id INTEGER PRIMARY KEY, courseid INTEGER NOT NULL REFERENCES ${p}course(id), status INTEGER NOT NULL DEFAULT 0);\n")
+    ddl.push("CREATE INDEX IF NOT EXISTS ${p}enro_cou_ix ON ${p}enrol (courseid);\n")
     ddl.push("CREATE TABLE IF NOT EXISTS ${p}user_enrolments (id INTEGER PRIMARY KEY, status INTEGER NOT NULL DEFAULT 0, enrolid INTEGER NOT NULL REFERENCES ${p}enrol(id), userid INTEGER NOT NULL REFERENCES ${p}user(id), timestart INTEGER NOT NULL DEFAULT 0, timeend INTEGER NOT NULL DEFAULT 2147483647, modifierid INTEGER NOT NULL DEFAULT 0 REFERENCES ${p}user(id), timecreated INTEGER NOT NULL DEFAULT 0, timemodified INTEGER NOT NULL DEFAULT 0, UNIQUE(enrolid, userid));\n")
+    ddl.push("CREATE INDEX IF NOT EXISTS ${p}userenro_enr_ix ON ${p}user_enrolments (enrolid);\n")
+    ddl.push("CREATE INDEX IF NOT EXISTS ${p}userenro_use_ix ON ${p}user_enrolments (userid);\n")
+    ddl.push("CREATE INDEX IF NOT EXISTS ${p}userenro_mod_ix ON ${p}user_enrolments (modifierid);\n")
     ddl.push("DELETE FROM ${p}user_enrolments;\n")
     ddl.push("DELETE FROM ${p}enrol;\n")
     ddl.push("DELETE FROM ${p}course;\n")

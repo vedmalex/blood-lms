@@ -201,3 +201,126 @@ test "w2.2 core dst 100-seed sweep is deterministic with at least 90 unique dige
     assert tsv_lines[101] == "PASS profile=core passed=100 unique=100 deterministic=true"
     assert !tsv.contains("FAIL ")
 }
+
+test "w2.3 core dst invariant fails when Blocked batch record is corrupted or deleted on MemFs" {
+    provide { std.sys.MemFs() } {
+        let rng = std.rand.seeded(42u64)
+        let fixture = core_dst_build_fixture(mut rng)
+        std.sys.Fs.make_dir_all("/dst")?
+
+        let journal = lms.core.BatchJournal.open(fixture.journal_path)?
+        journal.plan(fixture.batch_pub)?
+        journal.start(fixture.batch_pub)?
+        journal.verify(fixture.batch_pub)?
+        journal.publish(fixture.batch_pub)?
+        journal.plan(fixture.batch_blk)?
+        journal.block(fixture.batch_blk, "checksum_mismatch")?
+
+        let env = CoreDstEnv {
+            cache: lms.core.Cache.new(),
+            locks: lms.core.LockManager.new(),
+            events: lms.core.EventBus.new(),
+            hooks: lms.core.HookDispatcher.new(),
+            tasks: lms.core.TaskQueue.new(),
+            sessions: lms.core.SessionContract.new(),
+            logs: lms.core.LogstoreContract.new(),
+            plugins: lms.core.PluginRegistry.new(),
+            journal: move journal,
+        }
+        let oracle = CoreDstOracle {
+            expected_cache: std.OrderedMap.new(),
+            last_cache_versions: std.OrderedMap.new(),
+            last_lock_token: 0u64,
+            expected_event_deliveries: 0u64,
+            expected_log_count: 0u64,
+            expected_probe_data: .None,
+            probe_registered: false,
+            published_batches: [fixture.batch_pub.clone()],
+            blocked_batches: [fixture.batch_blk.clone()],
+            all_batches: [fixture.batch_blk.clone(), fixture.batch_pub.clone()],
+            completed_tasks: [],
+            failed_tasks: [],
+            inactive_sessions: [],
+            tracked_cache_keys: [],
+        }
+        let s = CoreDstState {
+            seed: 42i64,
+            revision: DST_W22_REVISION,
+            fixture,
+            env: move env,
+            oracle: move oracle,
+            vtime: 100i64,
+            step: 1u64,
+            delivery_order: 1u64,
+            faults_hit: [],
+            trace: "",
+        }
+
+        // Baseline: intact MemFs journal satisfies journal_durable_and_monotonic.
+        let (inv_ok, _, div_ok, _, _) = core_dst_check_invariants(
+            mut s, true, true, true, true, true, true, true, true, true,
+        )
+        assert inv_ok.journal_durable_and_monotonic
+        assert inv_ok.cache_no_resurrection &&
+            inv_ok.event_class_isolation &&
+            inv_ok.hook_order_and_stop &&
+            inv_ok.lock_fencing_safe &&
+            inv_ok.logstore_consistent &&
+            inv_ok.plugin_data_preserved &&
+            inv_ok.session_ttl_and_revoke &&
+            inv_ok.task_idempotent_and_bounded
+        assert div_ok == ""
+
+        // Case 1: Drop the "block" line on MemFs while keeping "plan" for batch_blk.
+        // disk_j.len() still matches s.env.journal.len() and batch_pub is still Published,
+        // but batch_blk silently regresses to Planned on reload.
+        let orig_text = std.sys.Fs.read_text(s.fixture.journal_path)?
+        let kept_without_block = std.bytes.Bytes.new()
+        let dropped_block = false
+        for raw_line in orig_text.lines() {
+            let line = raw_line.trim()
+            if line.is_empty() {
+                continue
+            }
+            if line.contains(s.fixture.batch_blk) && line.contains("\"op\":\"block\"") {
+                dropped_block = true
+                continue
+            }
+            kept_without_block.push_str(line)
+            kept_without_block.push_byte(10u8)
+        }
+        assert dropped_block
+        std.sys.Fs.write_atomic(s.fixture.journal_path, kept_without_block.view_of())?
+
+        let reloaded_corrupt = lms.core.BatchJournal.reload(s.fixture.journal_path)?
+        assert reloaded_corrupt.len() == s.env.journal.len()
+        assert reloaded_corrupt.state(s.fixture.batch_pub) == .Some(lms.core.BatchState.Published)
+        assert reloaded_corrupt.state(s.fixture.batch_blk) == .Some(lms.core.BatchState.Planned)
+
+        let (inv_corrupt, _, div_corrupt, _, _) = core_dst_check_invariants(
+            mut s, true, true, true, true, true, true, true, true, true,
+        )
+        assert !inv_corrupt.journal_durable_and_monotonic
+        assert inv_corrupt.cache_no_resurrection && inv_corrupt.lock_fencing_safe
+        assert div_corrupt == "invariant:journal_durable_and_monotonic"
+
+        // Case 2: Delete all journal lines for the Blocked batch on MemFs.
+        let kept_without_blk_batch = std.bytes.Bytes.new()
+        for raw_line in orig_text.lines() {
+            let line = raw_line.trim()
+            if line.is_empty() || line.contains(s.fixture.batch_blk) {
+                continue
+            }
+            kept_without_blk_batch.push_str(line)
+            kept_without_blk_batch.push_byte(10u8)
+        }
+        std.sys.Fs.write_atomic(s.fixture.journal_path, kept_without_blk_batch.view_of())?
+
+        let (inv_deleted, _, div_deleted, _, _) = core_dst_check_invariants(
+            mut s, true, true, true, true, true, true, true, true, true,
+        )
+        assert !inv_deleted.journal_durable_and_monotonic
+        assert inv_deleted.cache_no_resurrection && inv_deleted.lock_fencing_safe
+        assert div_deleted == "invariant:journal_durable_and_monotonic"
+    }
+}

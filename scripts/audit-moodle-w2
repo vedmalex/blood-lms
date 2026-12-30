@@ -1,0 +1,844 @@
+#!/usr/bin/env python3
+"""W2.3 Moodle inventory & archive auditor.
+
+Offline mode (default):
+  - Validates TSV registries:
+      * docs/moodle-inventory.tsv (3253 rows, unique (kind, name, source),
+        and unique (kind, name) for all non-event-class kinds)
+      * docs/core-waves.tsv (126 rows, unique (kind, name), disjoint kinds)
+      * 3253 + 126 == 3379 == docs/migration/checkpoints.tsv items for 5.3.2+
+      * docs/migration/feature-matrix.tsv key uniqueness & per-release totals
+      * docs/migration/coverage.tsv per-(release, adapter) sums & math
+      * docs/migration/savepoints.tsv uniqueness & 49 files for 5.3.2+
+  - Explicitly prints `ARCHIVE_AUDIT: UNVERIFIED (pass --moodle-archive <path>)`
+    when --moodle-archive is omitted.
+
+Archive mode (--moodle-archive <path>):
+  - Accepts a Moodle source directory or .tar.gz/.tgz/.tar archive.
+  - Builds the secondary-action graph across db/{events,hooks,messages,caches}.php.
+  - Audits all db/upgrade.php files, cross-checking the 49 savepoints.tsv files
+    and inspecting the remaining ~81 db/upgrade.php files without static savepoints
+    for hidden DDL, DML, conditional version checks, or dynamic savepoints.
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import csv
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import tarfile
+from typing import Any
+
+
+EXCLUDED_PATH_PARTS = frozenset({"tests", "fixtures", "vendor"})
+TARGET_RELEASE_DEFAULT = "5.3.2+"
+EXPECTED_INVENTORY_COUNT = 3253
+EXPECTED_CORE_WAVES_COUNT = 126
+EXPECTED_CHECKPOINT_532_ITEMS = 3379
+EXPECTED_SAVEPOINT_532_FILES = 49
+
+HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def fail(msg: str) -> None:
+    sys.exit(f"FAIL: {msg}")
+
+
+def read_tsv(path: Path, expected_header: list[str]) -> list[dict[str, str]]:
+    if not path.exists():
+        fail(f"Required TSV file not found: {path}")
+    with path.open("r", encoding="utf-8", newline="") as fh:
+        reader = csv.DictReader(fh, delimiter="\t")
+        if reader.fieldnames != expected_header:
+            fail(f"{path}: unexpected TSV header {reader.fieldnames!r} (expected {expected_header!r})")
+        rows: list[dict[str, str]] = []
+        for idx, row in enumerate(reader, start=2):
+            if None in row or any(v is None for v in row.values()):
+                fail(f"{path}:{idx}: malformed column count")
+            rows.append(row)
+        return rows
+
+
+def audit_offline_tsvs(repo_root: Path, release: str) -> dict[str, Any]:
+    errors: list[str] = []
+
+    inv_path = repo_root / "docs/moodle-inventory.tsv"
+    cw_path = repo_root / "docs/core-waves.tsv"
+    cp_path = repo_root / "docs/migration/checkpoints.tsv"
+    cov_path = repo_root / "docs/migration/coverage.tsv"
+    sp_path = repo_root / "docs/migration/savepoints.tsv"
+    fm_path = repo_root / "docs/migration/feature-matrix.tsv"
+
+    inv_rows = read_tsv(inv_path, ["kind", "name", "source", "wave"])
+    cw_rows = read_tsv(cw_path, ["kind", "name", "wave"])
+    cp_rows = read_tsv(cp_path, ["release", "core_version", "commit", "compare_from", "items", "schema_sha256", "status"])
+    cov_rows = read_tsv(cov_path, ["release", "kind", "adapter", "total", "verified", "unverified", "gate"])
+    sp_rows = read_tsv(sp_path, ["release", "source", "line", "kind", "version", "wave"])
+    fm_rows = read_tsv(fm_path, ["release", "kind", "name", "wave", "source", "upstream", "pgsql", "sqlite", "evidence"])
+
+    # 1. moodle-inventory.tsv
+    if len(inv_rows) != EXPECTED_INVENTORY_COUNT:
+        errors.append(
+            f"docs/moodle-inventory.tsv: expected {EXPECTED_INVENTORY_COUNT} rows, got {len(inv_rows)}"
+        )
+    seen_inv_kns: set[tuple[str, str, str]] = set()
+    seen_inv_kn_non_ev: set[tuple[str, str]] = set()
+    inv_kinds: collections.Counter[str] = collections.Counter()
+    for idx, r in enumerate(inv_rows, start=2):
+        kind, name, source, wave = r["kind"].strip(), r["name"].strip(), r["source"].strip(), r["wave"].strip()
+        if not (kind and name and source and wave):
+            errors.append(f"docs/moodle-inventory.tsv:{idx}: empty required field")
+            continue
+        kns = (kind, name, source)
+        if kns in seen_inv_kns:
+            errors.append(f"docs/moodle-inventory.tsv:{idx}: duplicate key (kind,name,source)={kns}")
+        seen_inv_kns.add(kns)
+        if kind != "event-class":
+            kn = (kind, name)
+            if kn in seen_inv_kn_non_ev:
+                errors.append(f"docs/moodle-inventory.tsv:{idx}: duplicate non-event key (kind,name)={kn}")
+            seen_inv_kn_non_ev.add(kn)
+        inv_kinds[kind] += 1
+
+    # 2. core-waves.tsv
+    if len(cw_rows) != EXPECTED_CORE_WAVES_COUNT:
+        errors.append(
+            f"docs/core-waves.tsv: expected {EXPECTED_CORE_WAVES_COUNT} rows, got {len(cw_rows)}"
+        )
+    seen_cw_kn: set[tuple[str, str]] = set()
+    cw_kinds: collections.Counter[str] = collections.Counter()
+    for idx, r in enumerate(cw_rows, start=2):
+        kind, name, wave = r["kind"].strip(), r["name"].strip(), r["wave"].strip()
+        if not (kind and name and wave):
+            errors.append(f"docs/core-waves.tsv:{idx}: empty required field")
+            continue
+        kn = (kind, name)
+        if kn in seen_cw_kn:
+            errors.append(f"docs/core-waves.tsv:{idx}: duplicate key (kind,name)={kn}")
+        seen_cw_kn.add(kn)
+        cw_kinds[kind] += 1
+
+    overlap_kinds = set(inv_kinds) & set(cw_kinds)
+    if overlap_kinds:
+        errors.append(f"kind overlap between moodle-inventory.tsv and core-waves.tsv: {sorted(overlap_kinds)}")
+
+    # 3. checkpoints.tsv
+    cp_by_rel: dict[str, dict[str, Any]] = {}
+    for idx, r in enumerate(cp_rows, start=2):
+        rel = r["release"].strip()
+        if not rel:
+            errors.append(f"docs/migration/checkpoints.tsv:{idx}: empty release")
+            continue
+        if rel in cp_by_rel:
+            errors.append(f"docs/migration/checkpoints.tsv:{idx}: duplicate release {rel!r}")
+            continue
+        if not r["items"].isdigit():
+            errors.append(f"docs/migration/checkpoints.tsv:{idx}: non-integer items {r['items']!r}")
+            continue
+        if not HEX40_RE.match(r["commit"]):
+            errors.append(f"docs/migration/checkpoints.tsv:{idx}: invalid commit SHA {r['commit']!r}")
+        if not HEX64_RE.match(r["schema_sha256"]):
+            errors.append(f"docs/migration/checkpoints.tsv:{idx}: invalid schema_sha256 {r['schema_sha256']!r}")
+        cp_by_rel[rel] = {**r, "items_int": int(r["items"])}
+
+    if release not in cp_by_rel:
+        errors.append(f"docs/migration/checkpoints.tsv: target release {release!r} not found")
+    else:
+        cp_items = cp_by_rel[release]["items_int"]
+        combined_count = len(inv_rows) + len(cw_rows)
+        if release == TARGET_RELEASE_DEFAULT and cp_items != EXPECTED_CHECKPOINT_532_ITEMS:
+            errors.append(
+                f"docs/migration/checkpoints.tsv: release {release} expected {EXPECTED_CHECKPOINT_532_ITEMS} items, got {cp_items}"
+            )
+        if combined_count != cp_items:
+            errors.append(
+                f"inventory+core-waves ({len(inv_rows)} + {len(cw_rows)} = {combined_count}) "
+                f"!= checkpoints[{release}].items ({cp_items})"
+            )
+
+    # 4. feature-matrix.tsv
+    fm_counts: dict[str, collections.Counter[str]] = collections.defaultdict(collections.Counter)
+    seen_fm: set[tuple[str, str, str]] = set()
+    for idx, r in enumerate(fm_rows, start=2):
+        rel, kind, name = r["release"].strip(), r["kind"].strip(), r["name"].strip()
+        key = (rel, kind, name)
+        if key in seen_fm:
+            errors.append(f"docs/migration/feature-matrix.tsv:{idx}: duplicate key {key}")
+        seen_fm.add(key)
+        fm_counts[rel][kind] += 1
+
+    for rel, cp_info in cp_by_rel.items():
+        fm_total = sum(fm_counts[rel].values())
+        if fm_total != cp_info["items_int"]:
+            errors.append(
+                f"docs/migration/feature-matrix.tsv: release {rel} has {fm_total} rows, "
+                f"expected checkpoints.items={cp_info['items_int']}"
+            )
+    if release in fm_counts:
+        combined_kinds = inv_kinds + cw_kinds
+        if combined_kinds != fm_counts[release]:
+            errors.append(
+                f"kind breakdown mismatch between inventory+core-waves and feature-matrix[{release}]"
+            )
+
+    # 5. coverage.tsv
+    seen_cov: set[tuple[str, str, str]] = set()
+    cov_sums: dict[tuple[str, str], int] = collections.defaultdict(int)
+    cov_by_rel_kind_adapter: dict[tuple[str, str, str], int] = {}
+    for idx, r in enumerate(cov_rows, start=2):
+        rel, kind, adapter = r["release"].strip(), r["kind"].strip(), r["adapter"].strip()
+        key = (rel, kind, adapter)
+        if key in seen_cov:
+            errors.append(f"docs/migration/coverage.tsv:{idx}: duplicate key {key}")
+        seen_cov.add(key)
+        if adapter not in ("pgsql", "sqlite"):
+            errors.append(f"docs/migration/coverage.tsv:{idx}: unexpected adapter {adapter!r}")
+        try:
+            tot = int(r["total"])
+            ver = int(r["verified"])
+            unv = int(r["unverified"])
+        except ValueError:
+            errors.append(f"docs/migration/coverage.tsv:{idx}: non-integer counts")
+            continue
+        if tot < 0 or ver < 0 or unv < 0 or ver + unv != tot:
+            errors.append(
+                f"docs/migration/coverage.tsv:{idx}: invalid counts total={tot} verified={ver} unverified={unv}"
+            )
+        if unv > 0 and r["gate"] != "blocked":
+            errors.append(
+                f"docs/migration/coverage.tsv:{idx}: unverified={unv} > 0 must keep gate='blocked', got {r['gate']!r}"
+            )
+        cov_sums[(rel, adapter)] += tot
+        cov_by_rel_kind_adapter[key] = tot
+
+    for rel, cp_info in cp_by_rel.items():
+        expected_items = cp_info["items_int"]
+        for adapter in ("pgsql", "sqlite"):
+            got = cov_sums.get((rel, adapter), -1)
+            if got != expected_items:
+                errors.append(
+                    f"docs/migration/coverage.tsv: sum(total) for ({rel}, {adapter}) = {got}, "
+                    f"expected checkpoints.items={expected_items}"
+                )
+            for kind, fm_n in fm_counts[rel].items():
+                cov_n = cov_by_rel_kind_adapter.get((rel, kind, adapter))
+                if cov_n != fm_n:
+                    errors.append(
+                        f"docs/migration/coverage.tsv: ({rel}, {kind}, {adapter}) total={cov_n} "
+                        f"!= feature-matrix count {fm_n}"
+                    )
+
+    # 6. savepoints.tsv
+    seen_sp: set[tuple[str, str, str]] = set()
+    sp_files_by_rel: dict[str, set[str]] = collections.defaultdict(set)
+    sp_rows_by_rel: collections.Counter[str] = collections.Counter()
+    for idx, r in enumerate(sp_rows, start=2):
+        rel, src, line_s, ver = r["release"].strip(), r["source"].strip(), r["line"].strip(), r["version"].strip()
+        if not (rel and src and line_s and ver):
+            errors.append(f"docs/migration/savepoints.tsv:{idx}: empty required field")
+            continue
+        if not line_s.isdigit() or int(line_s) <= 0:
+            errors.append(f"docs/migration/savepoints.tsv:{idx}: invalid line number {line_s!r}")
+        key = (rel, src, line_s)
+        if key in seen_sp:
+            errors.append(f"docs/migration/savepoints.tsv:{idx}: duplicate savepoint key {key}")
+        seen_sp.add(key)
+        sp_files_by_rel[rel].add(src)
+        sp_rows_by_rel[rel] += 1
+
+    target_sp_files = sp_files_by_rel.get(release, set())
+    if release == TARGET_RELEASE_DEFAULT and len(target_sp_files) != EXPECTED_SAVEPOINT_532_FILES:
+        errors.append(
+            f"docs/migration/savepoints.tsv: release {release} expected {EXPECTED_SAVEPOINT_532_FILES} "
+            f"distinct files, got {len(target_sp_files)}"
+        )
+
+    if errors:
+        detail = "\n".join(f"  - {e}" for e in errors[:40])
+        if len(errors) > 40:
+            detail += f"\n  ... ({len(errors) - 40} more errors)"
+        fail(f"Offline TSV audit failed ({len(errors)} errors):\n{detail}")
+
+    return {
+        "release": release,
+        "inventory_rows": len(inv_rows),
+        "core_waves_rows": len(cw_rows),
+        "checkpoint_items": cp_by_rel[release]["items_int"],
+        "checkpoints": {rel: info["items_int"] for rel, info in sorted(cp_by_rel.items())},
+        "coverage_rows": len(cov_rows),
+        "savepoint_files": sorted(target_sp_files),
+        "savepoint_file_count": len(target_sp_files),
+        "savepoint_rows": sp_rows_by_rel[release],
+    }
+
+
+def is_excluded_path(parts: tuple[str, ...]) -> bool:
+    return any(p in EXCLUDED_PATH_PARTS for p in parts)
+
+
+def load_archive_db_files(archive_spec: Path) -> dict[str, dict[str, str]]:
+    """Return mapping target_name -> {rel_path: php_source} for db/{events,hooks,messages,caches,upgrade}.php."""
+    targets = ("events.php", "hooks.php", "messages.php", "caches.php", "upgrade.php")
+    found: dict[str, dict[str, str]] = {t: {} for t in targets}
+
+    if not archive_spec.exists():
+        fail(f"Moodle archive/directory not found: {archive_spec}")
+
+    if archive_spec.is_dir():
+        target_set = set(targets)
+        skip_dirs = EXCLUDED_PATH_PARTS | {".git", "node_modules"}
+        for dirpath, dirnames, filenames in os.walk(archive_spec):
+            dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+            cur_dir = Path(dirpath)
+            if cur_dir.name != "db":
+                continue
+            for fname in sorted(filenames):
+                if fname not in target_set:
+                    continue
+                fpath = cur_dir / fname
+                rel_parts = fpath.relative_to(archive_spec).parts
+                if is_excluded_path(rel_parts):
+                    continue
+                rel = Path(*rel_parts).as_posix()
+                found[fname][rel] = fpath.read_text(encoding="utf-8", errors="replace")
+        return found
+
+    if archive_spec.name.endswith((".tar.gz", ".tgz", ".tar")):
+        try:
+            with tarfile.open(archive_spec, "r:*") as tf:
+                for member in sorted(tf.getmembers(), key=lambda m: m.name):
+                    if not member.isfile():
+                        continue
+                    parts = Path(member.name).parts
+                    rel_parts = parts[1:] if len(parts) > 1 else parts
+                    if len(rel_parts) < 2 or rel_parts[-2] != "db" or rel_parts[-1] not in found:
+                        continue
+                    if is_excluded_path(rel_parts):
+                        continue
+                    extracted = tf.extractfile(member)
+                    if extracted is None:
+                        continue
+                    rel = Path(*rel_parts).as_posix()
+                    found[rel_parts[-1]][rel] = extracted.read().decode("utf-8", errors="replace")
+        except tarfile.TarError as exc:
+            fail(f"Failed to read Moodle archive {archive_spec}: {exc}")
+        return found
+
+    fail(f"Unsupported --moodle-archive path (expected directory or .tar/.tar.gz/.tgz): {archive_spec}")
+    return found
+
+
+def strip_php_comments(src: str) -> str:
+    """Strip PHP //, #, and /* */ comments while preserving string literals."""
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    in_single = False
+    in_double = False
+    while i < n:
+        ch = src[i]
+        if in_single:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(src[i + 1])
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+        elif in_double:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(src[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+        else:
+            if ch == "'":
+                in_single = True
+                out.append(ch)
+                i += 1
+            elif ch == '"':
+                in_double = True
+                out.append(ch)
+                i += 1
+            elif ch == "/" and i + 1 < n and src[i + 1] == "/":
+                nl = src.find("\n", i + 2)
+                if nl == -1:
+                    break
+                out.append("\n")
+                i = nl + 1
+            elif ch == "#":
+                nl = src.find("\n", i + 1)
+                if nl == -1:
+                    break
+                out.append("\n")
+                i = nl + 1
+            elif ch == "/" and i + 1 < n and src[i + 1] == "*":
+                end = src.find("*/", i + 2)
+                if end == -1:
+                    break
+                out.append(" ")
+                i = end + 2
+            else:
+                out.append(ch)
+                i += 1
+    return "".join(out)
+
+
+def _find_matching_delim(text: str, open_idx: int, open_ch: str, close_ch: str) -> int:
+    depth = 0
+    in_single = False
+    in_double = False
+    i = open_idx
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_single:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+        elif in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == open_ch:
+                depth += 1
+            elif ch == close_ch:
+                depth -= 1
+                if depth == 0:
+                    return i
+        i += 1
+    return -1
+
+
+def _extract_php_array_body(cleaned: str, var_name: str) -> str | None:
+    m = re.search(rf"\${re.escape(var_name)}\s*=\s*(?:array\s*\(|\[)", cleaned)
+    if not m:
+        return None
+    open_ch = cleaned[m.end() - 1]
+    close_ch = ")" if open_ch == "(" else "]"
+    close_idx = _find_matching_delim(cleaned, m.end() - 1, open_ch, close_ch)
+    if close_idx == -1:
+        return None
+    return cleaned[m.end() : close_idx]
+
+
+def _extract_top_level_array_keys(body: str) -> list[str]:
+    keys: list[str] = []
+    depth_sq = 0
+    depth_par = 0
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if in_single:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+        elif in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+        else:
+            if ch == "[":
+                depth_sq += 1
+                i += 1
+            elif ch == "]":
+                depth_sq = max(0, depth_sq - 1)
+                i += 1
+            elif ch == "(":
+                depth_par += 1
+                i += 1
+            elif ch == ")":
+                depth_par = max(0, depth_par - 1)
+                i += 1
+            elif depth_sq == 0 and depth_par == 0 and ch in ("'", '"'):
+                quote = ch
+                j = i + 1
+                buf: list[str] = []
+                while j < n:
+                    if body[j] == "\\" and j + 1 < n:
+                        buf.append(body[j + 1])
+                        j += 2
+                        continue
+                    if body[j] == quote:
+                        break
+                    buf.append(body[j])
+                    j += 1
+                after = body[j + 1 :].lstrip()
+                if after.startswith("=>"):
+                    keys.append("".join(buf))
+                i = j + 1
+            else:
+                i += 1
+    return keys
+
+
+def _split_top_level_php_array_entries(body: str) -> list[str]:
+    entries: list[str] = []
+    depth_sq = 0
+    depth_par = 0
+    in_single = False
+    in_double = False
+    start = 0
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if in_single:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+        elif in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == "[":
+                depth_sq += 1
+            elif ch == "]":
+                depth_sq = max(0, depth_sq - 1)
+            elif ch == "(":
+                depth_par += 1
+            elif ch == ")":
+                depth_par = max(0, depth_par - 1)
+            elif ch == "," and depth_sq == 0 and depth_par == 0:
+                chunk = body[start:i].strip()
+                if chunk:
+                    entries.append(chunk)
+                start = i + 1
+        i += 1
+    tail = body[start:].strip()
+    if tail:
+        entries.append(tail)
+    return entries
+
+
+def _extract_php_kv(entry: str, key: str) -> str | None:
+    m = re.search(rf"['\"]{re.escape(key)}['\"]\s*=>\s*", entry)
+    if not m:
+        return None
+    i = m.end()
+    n = len(entry)
+    in_single = False
+    in_double = False
+    depth_sq = 0
+    depth_par = 0
+    while i < n:
+        ch = entry[i]
+        if in_single:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+        elif in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == "[":
+                depth_sq += 1
+            elif ch == "]":
+                if depth_sq == 0:
+                    break
+                depth_sq -= 1
+            elif ch == "(":
+                depth_par += 1
+            elif ch == ")":
+                if depth_par == 0:
+                    break
+                depth_par -= 1
+            elif ch == "," and depth_sq == 0 and depth_par == 0:
+                break
+        i += 1
+    val = " ".join(entry[m.end() : i].strip().split())
+    if not val:
+        return None
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+        return val[1:-1]
+    return val
+
+
+def parse_events_php(files: dict[str, str]) -> dict[str, Any]:
+    observers: list[dict[str, str]] = []
+    for rel, src in sorted(files.items()):
+        cleaned = strip_php_comments(src)
+        body = _extract_php_array_body(cleaned, "observers")
+        if not body:
+            continue
+        for entry in _split_top_level_php_array_entries(body):
+            ev = _extract_php_kv(entry, "eventname")
+            cb = _extract_php_kv(entry, "callback")
+            if ev or cb:
+                observers.append({"source": rel, "eventname": ev or "", "callback": cb or ""})
+    return {"files": len(files), "observer_count": len(observers), "observers": observers}
+
+
+def parse_hooks_php(files: dict[str, str]) -> dict[str, Any]:
+    callbacks: list[dict[str, str]] = []
+    for rel, src in sorted(files.items()):
+        cleaned = strip_php_comments(src)
+        body = _extract_php_array_body(cleaned, "callbacks")
+        if not body:
+            continue
+        for entry in _split_top_level_php_array_entries(body):
+            hk = _extract_php_kv(entry, "hook")
+            cb = _extract_php_kv(entry, "callback")
+            if hk or cb:
+                callbacks.append({"source": rel, "hook": hk or "", "callback": cb or ""})
+    return {"files": len(files), "callback_count": len(callbacks), "callbacks": callbacks}
+
+
+def parse_messages_php(files: dict[str, str]) -> dict[str, Any]:
+    providers: list[dict[str, str]] = []
+    for rel, src in sorted(files.items()):
+        cleaned = strip_php_comments(src)
+        body = _extract_php_array_body(cleaned, "messageproviders")
+        if not body:
+            continue
+        for key in _extract_top_level_array_keys(body):
+            providers.append({"source": rel, "provider": key})
+    return {"files": len(files), "provider_count": len(providers), "providers": providers}
+
+
+def parse_caches_php(files: dict[str, str]) -> dict[str, Any]:
+    definitions: list[dict[str, str]] = []
+    for rel, src in sorted(files.items()):
+        cleaned = strip_php_comments(src)
+        body = _extract_php_array_body(cleaned, "definitions")
+        if not body:
+            continue
+        for key in _extract_top_level_array_keys(body):
+            definitions.append({"source": rel, "definition": key})
+    return {"files": len(files), "definition_count": len(definitions), "definitions": definitions}
+
+
+_BOILERPLATE_STMT_RE = re.compile(
+    r"^(?:"
+    r"<\?php|"
+    r"defined\s*\(\s*['\"]MOODLE_INTERNAL['\"]\s*\)\s*\|\|\s*die\s*\(\s*\)\s*;|"
+    r"namespace\s+[^;]+;|"
+    r"use\s+[^;]+;|"
+    r"require(?:_once)?\s*[^;]+;|"
+    r"global\s+[^;]+;|"
+    r"\$dbman\s*=\s*\$DB->get_manager\s*\(\s*\)\s*;|"
+    r"return\s+true\s*;|"
+    r"function\s+[A-Za-z_][A-Za-z0-9_]*\s*\([^)]*\)\s*(?::\s*[A-Za-z_\\|?]+)?\s*\{?|"
+    r"\{|"
+    r"\}"
+    r")$"
+)
+
+_DDL_RE = re.compile(
+    r"\$dbman->(?:create_table|drop_table|rename_table|add_field|drop_field|"
+    r"change_field_\w+|rename_field|add_key|drop_key|add_index|drop_index)\s*\("
+)
+_DML_RE = re.compile(
+    r"(?:\$DB->(?:insert_record\w*|update_record\w*|delete_records\w*|set_field\w*|"
+    r"execute|get_record\w*|get_field\w*)|\b(?:set_config|unset_config)\s*\()"
+)
+_COND_VERSION_RE = re.compile(r"\bif\s*\([^)]*\$oldversion\b")
+_DYNAMIC_SP_RE = re.compile(r"\bupgrade_[a-z_]*savepoint\s*\(")
+
+
+def audit_upgrade_files(
+    upgrade_files: dict[str, str],
+    savepoint_files: set[str],
+) -> dict[str, Any]:
+    missing_from_archive = sorted(savepoint_files - set(upgrade_files))
+    without_static_sp = sorted(set(upgrade_files) - savepoint_files)
+
+    noop_files: list[str] = []
+    active_files: list[dict[str, Any]] = []
+
+    for rel in without_static_sp:
+        cleaned = strip_php_comments(upgrade_files[rel])
+        flags: list[str] = []
+        if _DDL_RE.search(cleaned):
+            flags.append("ddl")
+        if _DML_RE.search(cleaned):
+            flags.append("dml")
+        if _COND_VERSION_RE.search(cleaned):
+            flags.append("version_condition")
+        if _DYNAMIC_SP_RE.search(cleaned):
+            flags.append("dynamic_savepoint")
+
+        non_boilerplate: list[str] = []
+        for raw_line in cleaned.splitlines():
+            line = raw_line.strip()
+            if not line or _BOILERPLATE_STMT_RE.match(line):
+                continue
+            non_boilerplate.append(line)
+
+        if flags or non_boilerplate:
+            active_files.append(
+                {
+                    "source": rel,
+                    "flags": flags,
+                    "non_boilerplate_count": len(non_boilerplate),
+                    "sample": non_boilerplate[:5],
+                }
+            )
+        else:
+            noop_files.append(rel)
+
+    return {
+        "total_upgrade_files": len(upgrade_files),
+        "savepoint_indexed_files": len(savepoint_files),
+        "missing_savepoint_files_in_archive": missing_from_archive,
+        "without_static_savepoints_count": len(without_static_sp),
+        "without_static_savepoints_noop_count": len(noop_files),
+        "without_static_savepoints_active_count": len(active_files),
+        "without_static_savepoints_active": active_files,
+    }
+
+
+def audit_moodle_archive(archive_path: Path, offline_report: dict[str, Any]) -> dict[str, Any]:
+    files = load_archive_db_files(archive_path)
+    total_files = sum(len(v) for v in files.values())
+    if total_files == 0:
+        fail(f"No Moodle db/{{events,hooks,messages,caches,upgrade}}.php files found in {archive_path}")
+
+    events_rep = parse_events_php(files["events.php"])
+    hooks_rep = parse_hooks_php(files["hooks.php"])
+    messages_rep = parse_messages_php(files["messages.php"])
+    caches_rep = parse_caches_php(files["caches.php"])
+    upgrade_rep = audit_upgrade_files(files["upgrade.php"], set(offline_report["savepoint_files"]))
+
+    if upgrade_rep["missing_savepoint_files_in_archive"]:
+        fail(
+            f"Archive {archive_path} is missing {len(upgrade_rep['missing_savepoint_files_in_archive'])} "
+            f"upgrade.php files referenced by savepoints.tsv: "
+            f"{upgrade_rep['missing_savepoint_files_in_archive'][:5]}"
+        )
+
+    return {
+        "archive": str(archive_path),
+        "events": events_rep,
+        "hooks": hooks_rep,
+        "messages": messages_rep,
+        "caches": caches_rep,
+        "upgrade": upgrade_rep,
+    }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Audit Blood LMS W2 Moodle TSV registries and optional Moodle archive."
+    )
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=Path(__file__).resolve().parents[1],
+        help="Path to blood-lms repository root (default: auto-detected).",
+    )
+    parser.add_argument(
+        "--release",
+        default=TARGET_RELEASE_DEFAULT,
+        help=f"Target Moodle checkpoint release (default: {TARGET_RELEASE_DEFAULT}).",
+    )
+    parser.add_argument(
+        "--moodle-archive",
+        type=Path,
+        help="Optional Moodle source directory or .tar.gz/.tgz archive for secondary-action & upgrade.php audit.",
+    )
+    parser.add_argument(
+        "--json-out",
+        type=Path,
+        help="Optional path to write full JSON audit report.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    offline = audit_offline_tsvs(args.repo_root, args.release)
+
+    print(
+        f"PASS OFFLINE_TSV_AUDIT ({offline['release']}): "
+        f"inventory={offline['inventory_rows']} + core-waves={offline['core_waves_rows']} "
+        f"== checkpoints={offline['checkpoint_items']}; "
+        f"coverage_rows={offline['coverage_rows']}; "
+        f"savepoints={offline['savepoint_file_count']} files ({offline['savepoint_rows']} rows)"
+    )
+
+    report: dict[str, Any] = {
+        "offline": offline,
+        "archive_audit_status": "UNVERIFIED",
+        "archive": None,
+    }
+
+    if args.moodle_archive is None:
+        print("ARCHIVE_AUDIT: UNVERIFIED (pass --moodle-archive <path>)")
+    else:
+        archive_rep = audit_moodle_archive(args.moodle_archive, offline)
+        report["archive_audit_status"] = "VERIFIED"
+        report["archive"] = archive_rep
+        up = archive_rep["upgrade"]
+        print(
+            "ARCHIVE_AUDIT: VERIFIED ("
+            f"events={archive_rep['events']['files']} files/{archive_rep['events']['observer_count']} observers, "
+            f"hooks={archive_rep['hooks']['files']} files/{archive_rep['hooks']['callback_count']} callbacks, "
+            f"messages={archive_rep['messages']['files']} files/{archive_rep['messages']['provider_count']} providers, "
+            f"caches={archive_rep['caches']['files']} files/{archive_rep['caches']['definition_count']} defs, "
+            f"upgrade={up['total_upgrade_files']} files: "
+            f"{up['savepoint_indexed_files']} indexed + "
+            f"{up['without_static_savepoints_count']} without_static_savepoints "
+            f"[noop={up['without_static_savepoints_noop_count']}, "
+            f"active={up['without_static_savepoints_active_count']}])"
+        )
+        if up["without_static_savepoints_active"]:
+            for item in up["without_static_savepoints_active"]:
+                print(
+                    f"  UPGRADE_NON_NOOP: {item['source']} "
+                    f"flags={item['flags']} stmts={item['non_boilerplate_count']}"
+                )
+
+    if args.json_out is not None:
+        args.json_out.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

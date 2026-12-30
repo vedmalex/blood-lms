@@ -389,6 +389,12 @@ priv fn core_dst_check_invariants(
                 ok = false
             }
         }
+        for i in 0u64..s.oracle.blocked_batches.len() {
+            let bid = s.oracle.blocked_batches[i]
+            if disk_j.state(bid) != .Some(lms.core.BatchState.Blocked) {
+                ok = false
+            }
+        }
         .Ok(ok)
     } catch {
         e => .Err(e)

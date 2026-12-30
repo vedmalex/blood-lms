@@ -19,42 +19,110 @@ priv layer FailingPgDb: sql.Db {
     }
 }
 
-priv fn pg_col_record(name: str, data_type: str, is_nullable: str) -> sql.Record {
-    sql.Record { vals: [sql.text(name), sql.text(data_type), sql.text(is_nullable)] }
+priv fn pg_col_record(
+    name: str,
+    data_type: str,
+    is_nullable: str,
+    default_val: Option<str>,
+    include_default: bool,
+) -> sql.Record {
+    if !include_default {
+        return sql.Record { vals: [sql.text(name), sql.text(data_type), sql.text(is_nullable)] }
+    }
+    let dval = match default_val {
+        .Some(s) => sql.text(s),
+        .None => sql.Val.Null,
+    }
+    sql.Record { vals: [sql.text(name), sql.text(data_type), sql.text(is_nullable), dval] }
 }
 
-priv fn pg_rows_for_table(tname: str) -> Vec<sql.Record> {
+priv fn pg_rows_for_table(
+    tname: str,
+    scenario: MockPgScenario,
+    include_default: bool,
+) -> Vec<sql.Record> {
+    let config_name_dflt: Option<str> = match scenario {
+        .ValidAltDefaults => .Some("(''::character varying(255))"),
+        .ValidTextCastDefault => .Some("''::text"),
+        .WrongConfigNameDefault => .Some("''''::character varying"),
+        .MissingConfigNameDefault => .None,
+        _ => .Some("''::character varying"),
+    }
+    let user_deleted_dflt: Option<str> = match scenario {
+        .ValidAltDefaults => .Some("'0'::smallint"),
+        .InvalidKeywordCastDefault => .Some("'0'::bigint IS NOT NULL"),
+        .MissingUserDeletedDefault => .None,
+        _ => .Some("0"),
+    }
+    let enrol_status_dflt: Option<str> = match scenario {
+        .ValidAltDefaults => .Some("(0)::bigint"),
+        .MissingEnrolStatusDefault => .None,
+        _ => .Some("'0'::bigint"),
+    }
+    let ue_status_dflt: Option<str> = match scenario {
+        .ValidAltDefaults => .Some("0"),
+        .ExprStatusDefault => .Some("'0'::bigint + 1"),
+        .MissingUeStatusDefault => .None,
+        _ => .Some("'0'::bigint"),
+    }
+    let ue_timestart_dflt: Option<str> = match scenario {
+        .ValidAltDefaults => .Some("'0'::integer"),
+        .MissingUeTimestartDefault => .None,
+        _ => .Some("0"),
+    }
+    let ue_timeend_dflt: Option<str> = match scenario {
+        .ValidAltDefaults => .Some("2147483647"),
+        .WrongTimeendDefault => .Some("'0'::bigint"),
+        .MissingUeTimeendDefault => .None,
+        _ => .Some("'2147483647'::bigint"),
+    }
+    let ue_modifierid_dflt: Option<str> = match scenario {
+        .ValidAltDefaults => .Some("0::bigint"),
+        .MissingUeModifieridDefault => .None,
+        _ => .Some("'0'::bigint"),
+    }
+    let ue_timecreated_dflt: Option<str> = match scenario {
+        .ValidAltDefaults => .Some("('0'::bigint)"),
+        .MissingUeTimecreatedDefault => .None,
+        _ => .Some("0"),
+    }
+    let ue_timemodified_dflt: Option<str> = match scenario {
+        .ValidAltDefaults => .Some("0::int8"),
+        .MissingUeTimemodifiedDefault => .None,
+        _ => .Some("('0'::integer)::bigint"),
+    }
+
     match tname {
         "ref_config" => [
-            pg_col_record("id", "bigint", "NO"),
-            pg_col_record("name", "character varying", "NO"),
-            pg_col_record("value", "text", "NO"),
+            pg_col_record("id", "bigint", "NO", .Some("nextval('ref_config_id_seq'::regclass)"), include_default),
+            pg_col_record("name", "character varying", "NO", config_name_dflt, include_default),
+            pg_col_record("value", "text", "NO", .None, include_default),
         ],
         "ref_user" => [
-            pg_col_record("id", "bigint", "NO"),
-            pg_col_record("deleted", "smallint", "NO"),
-            pg_col_record("username", "character varying", "NO"),
+            pg_col_record("id", "bigint", "NO", .Some("nextval('ref_user_id_seq'::regclass)"), include_default),
+            pg_col_record("deleted", "smallint", "NO", user_deleted_dflt, include_default),
+            pg_col_record("username", "character varying", "NO", .Some("''::character varying"), include_default),
         ],
         "ref_course" => [
-            pg_col_record("id", "bigint", "NO"),
-            pg_col_record("fullname", "character varying", "NO"),
+            pg_col_record("id", "bigint", "NO", .Some("nextval('ref_course_id_seq'::regclass)"), include_default),
+            pg_col_record("fullname", "character varying", "NO", .Some("''::character varying"), include_default),
         ],
         "ref_enrol" => [
-            pg_col_record("id", "bigint", "NO"),
-            pg_col_record("enrol", "character varying", "NO"),
-            pg_col_record("status", "bigint", "NO"),
-            pg_col_record("courseid", "bigint", "NO"),
+            pg_col_record("id", "bigint", "NO", .Some("nextval('ref_enrol_id_seq'::regclass)"), include_default),
+            pg_col_record("enrol", "character varying", "NO", .Some("''::character varying"), include_default),
+            pg_col_record("status", "bigint", "NO", enrol_status_dflt, include_default),
+            pg_col_record("courseid", "bigint", "NO", .None, include_default),
         ],
         "ref_user_enrolments" => [
-            pg_col_record("id", "bigint", "NO"),
-            pg_col_record("status", "bigint", "NO"),
-            pg_col_record("enrolid", "bigint", "NO"),
-            pg_col_record("userid", "bigint", "NO"),
-            pg_col_record("timestart", "bigint", "NO"),
-            pg_col_record("timeend", "bigint", "NO"),
-            pg_col_record("modifierid", "bigint", "NO"),
-            pg_col_record("timecreated", "bigint", "NO"),
-            pg_col_record("timemodified", "bigint", "NO"),
+            pg_col_record("id", "bigint", "NO", .Some("nextval('ref_user_enrolments_id_seq'::regclass)"), include_default),
+            pg_col_record("status", "bigint", "NO", ue_status_dflt, include_default),
+            pg_col_record("enrolid", "bigint", "NO", .None, include_default),
+            pg_col_record("userid", "bigint", "NO", .None, include_default),
+            pg_col_record("timestart", "bigint", "NO", ue_timestart_dflt, include_default),
+            pg_col_record("timeend", "bigint", "NO", ue_timeend_dflt, include_default),
+            pg_col_record("modifierid", "bigint", "NO", ue_modifierid_dflt, include_default),
+            pg_col_record("timecreated", "bigint", "NO", ue_timecreated_dflt, include_default),
+            pg_col_record("timemodified", "bigint", "NO", ue_timemodified_dflt, include_default),
         ],
         _ => [],
     }
@@ -63,15 +131,43 @@ priv fn pg_rows_for_table(tname: str) -> Vec<sql.Record> {
 @derive(Copy, Eq)
 priv enum MockPgScenario {
     Valid,
+    ValidAltDefaults,
+    ValidTextCastDefault,
+    ValidEnrolidCoveredByUniqueOnly,
     InvalidEnrolmentIndex,
     IncludeEnrolmentIndex,
     MissingConfigUnique,
     InvalidConfigUnique,
     MissingUserPk,
     CompositeUserPk,
+    WrongTimeendDefault,
+    WrongConfigNameDefault,
+    ExprStatusDefault,
+    InvalidKeywordCastDefault,
+    MissingConfigNameDefault,
+    MissingUserDeletedDefault,
+    MissingEnrolStatusDefault,
+    MissingUeStatusDefault,
+    MissingUeTimestartDefault,
+    MissingUeTimeendDefault,
+    MissingUeModifieridDefault,
+    MissingUeTimecreatedDefault,
+    MissingUeTimemodifiedDefault,
+    MissingEnrolCourseFkIdx,
+    MissingUeEnrolFkIdx,
+    MissingUeUserFkIdx,
+    MissingUeModifierFkIdx,
+    InvalidEnrolCourseFkIdx,
+    InvalidUeEnrolFkIdx,
+    InvalidUeUserFkIdx,
+    InvalidUeModifierFkIdx,
+    PartialEnrolCourseFkIdx,
+    NonLeadingEnrolCourseFkIdx,
+    WrongSchemaEnrolCourseFkIdx,
 }
 
 priv struct MockPgIndex {
+    schema: str,
     table: str,
     relname: str,
     is_primary: bool,
@@ -84,6 +180,7 @@ priv struct MockPgIndex {
 
 priv fn mock_pg_pk(table: str, relname: str) -> MockPgIndex {
     MockPgIndex {
+        schema: "public",
         table: table.clone(),
         relname: relname.clone(),
         is_primary: true,
@@ -92,6 +189,20 @@ priv fn mock_pg_pk(table: str, relname: str) -> MockPgIndex {
         nkeyatts: 1i64,
         is_partial: false,
         cols: ["id"],
+    }
+}
+
+priv fn mock_pg_fk_idx(table: str, relname: str, col: str, is_valid: bool) -> MockPgIndex {
+    MockPgIndex {
+        schema: "public",
+        table: table.clone(),
+        relname: relname.clone(),
+        is_primary: false,
+        is_unique: false,
+        is_valid,
+        nkeyatts: 1i64,
+        is_partial: false,
+        cols: [col.clone()],
     }
 }
 
@@ -106,6 +217,7 @@ priv fn mock_pg_indexes(scenario: MockPgScenario) -> Vec<MockPgIndex> {
         .MissingUserPk => {},
         .CompositeUserPk => {
             items.push(MockPgIndex {
+                schema: "public",
                 table: "ref_user",
                 relname: "ref_user_pkey",
                 is_primary: true,
@@ -124,6 +236,7 @@ priv fn mock_pg_indexes(scenario: MockPgScenario) -> Vec<MockPgIndex> {
         .MissingConfigUnique => {},
         .InvalidConfigUnique => {
             items.push(MockPgIndex {
+                schema: "public",
                 table: "ref_config",
                 relname: "ref_conf_nam_uix",
                 is_primary: false,
@@ -136,6 +249,7 @@ priv fn mock_pg_indexes(scenario: MockPgScenario) -> Vec<MockPgIndex> {
         },
         _ => {
             items.push(MockPgIndex {
+                schema: "public",
                 table: "ref_config",
                 relname: "ref_conf_nam_uix",
                 is_primary: false,
@@ -150,6 +264,7 @@ priv fn mock_pg_indexes(scenario: MockPgScenario) -> Vec<MockPgIndex> {
     match scenario {
         .InvalidEnrolmentIndex => {
             items.push(MockPgIndex {
+                schema: "public",
                 table: "ref_user_enrolments",
                 relname: "ref_userenro_enruse_uix",
                 is_primary: false,
@@ -163,6 +278,7 @@ priv fn mock_pg_indexes(scenario: MockPgScenario) -> Vec<MockPgIndex> {
         .IncludeEnrolmentIndex => {
             // Simulates UNIQUE (enrolid) INCLUDE (userid): indnkeyatts = 1, indkey contains both columns.
             items.push(MockPgIndex {
+                schema: "public",
                 table: "ref_user_enrolments",
                 relname: "ref_userenro_enruse_uix",
                 is_primary: false,
@@ -173,8 +289,23 @@ priv fn mock_pg_indexes(scenario: MockPgScenario) -> Vec<MockPgIndex> {
                 cols: ["enrolid", "userid"],
             })
         },
+        .MissingUeEnrolFkIdx | .InvalidUeEnrolFkIdx => {
+            // Reversed UNIQUE (userid, enrolid) keeps unique pair without making enrolid the leading column.
+            items.push(MockPgIndex {
+                schema: "public",
+                table: "ref_user_enrolments",
+                relname: "ref_userenro_useenr_uix",
+                is_primary: false,
+                is_unique: true,
+                is_valid: true,
+                nkeyatts: 2i64,
+                is_partial: false,
+                cols: ["userid", "enrolid"],
+            })
+        },
         _ => {
             items.push(MockPgIndex {
+                schema: "public",
                 table: "ref_user_enrolments",
                 relname: "ref_userenro_enruse_uix",
                 is_primary: false,
@@ -186,27 +317,114 @@ priv fn mock_pg_indexes(scenario: MockPgScenario) -> Vec<MockPgIndex> {
             })
         },
     }
+    // Moodle 5.3.2+ non-unique indexes for XMLDB_KEY_FOREIGN ($foreign_keys = false in sql_generator.php).
+    match scenario {
+        .MissingEnrolCourseFkIdx => {},
+        .InvalidEnrolCourseFkIdx => {
+            items.push(mock_pg_fk_idx("ref_enrol", "ref_enro_cou_ix", "courseid", false))
+        },
+        .PartialEnrolCourseFkIdx => {
+            items.push(MockPgIndex {
+                schema: "public",
+                table: "ref_enrol",
+                relname: "ref_enro_cou_ix",
+                is_primary: false,
+                is_unique: false,
+                is_valid: true,
+                nkeyatts: 1i64,
+                is_partial: true,
+                cols: ["courseid"],
+            })
+        },
+        .NonLeadingEnrolCourseFkIdx => {
+            items.push(MockPgIndex {
+                schema: "public",
+                table: "ref_enrol",
+                relname: "ref_enro_stacou_ix",
+                is_primary: false,
+                is_unique: false,
+                is_valid: true,
+                nkeyatts: 2i64,
+                is_partial: false,
+                cols: ["status", "courseid"],
+            })
+        },
+        .WrongSchemaEnrolCourseFkIdx => {
+            items.push(MockPgIndex {
+                schema: "other_schema",
+                table: "ref_enrol",
+                relname: "ref_enro_cou_ix",
+                is_primary: false,
+                is_unique: false,
+                is_valid: true,
+                nkeyatts: 1i64,
+                is_partial: false,
+                cols: ["courseid"],
+            })
+        },
+        _ => {
+            items.push(mock_pg_fk_idx("ref_enrol", "ref_enro_cou_ix", "courseid", true))
+        },
+    }
+    match scenario {
+        .MissingUeEnrolFkIdx | .ValidEnrolidCoveredByUniqueOnly => {},
+        .InvalidUeEnrolFkIdx => {
+            items.push(mock_pg_fk_idx("ref_user_enrolments", "ref_userenro_enr_ix", "enrolid", false))
+        },
+        _ => {
+            items.push(mock_pg_fk_idx("ref_user_enrolments", "ref_userenro_enr_ix", "enrolid", true))
+        },
+    }
+    match scenario {
+        .MissingUeUserFkIdx => {},
+        .InvalidUeUserFkIdx => {
+            items.push(mock_pg_fk_idx("ref_user_enrolments", "ref_userenro_use_ix", "userid", false))
+        },
+        _ => {
+            items.push(mock_pg_fk_idx("ref_user_enrolments", "ref_userenro_use_ix", "userid", true))
+        },
+    }
+    match scenario {
+        .MissingUeModifierFkIdx => {},
+        .InvalidUeModifierFkIdx => {
+            items.push(mock_pg_fk_idx("ref_user_enrolments", "ref_userenro_mod_ix", "modifierid", false))
+        },
+        _ => {
+            items.push(mock_pg_fk_idx("ref_user_enrolments", "ref_userenro_mod_ix", "modifierid", true))
+        },
+    }
     items
 }
 
 priv fn filter_mock_pg_indexes(s: str, tname: str, indexes: [MockPgIndex]) -> Vec<sql.Record> {
+    let req_schema = s.contains("n.nspname = current_schema()")
     let req_primary = s.contains("ix.indisprimary = true")
     let req_unique = s.contains("ix.indisunique = true")
     let req_valid = s.contains("ix.indisvalid = true")
     let req_non_partial = s.contains("ix.indpred IS NULL")
     let req_nkey_1 = s.contains("ix.indnkeyatts = 1")
     let req_nkey_2 = s.contains("ix.indnkeyatts = 2")
+    let req_nkey_ge_1 = s.contains("ix.indnkeyatts >= 1")
+    let req_leading = s.contains("ix.indkey[0]")
     let out: Vec<sql.Record> = []
     for idx in indexes {
         if idx.table != tname { continue }
+        if req_schema && idx.schema != "public" { continue }
         if req_primary && !idx.is_primary { continue }
         if req_unique && !idx.is_unique { continue }
         if req_valid && !idx.is_valid { continue }
         if req_non_partial && idx.is_partial { continue }
         if req_nkey_1 && idx.nkeyatts != 1i64 { continue }
         if req_nkey_2 && idx.nkeyatts != 2i64 { continue }
-        for col in idx.cols {
-            out.push(sql.Record { vals: [sql.text(idx.relname), sql.text(col)] })
+        if req_nkey_ge_1 && idx.nkeyatts < 1i64 { continue }
+        if req_leading {
+            if !idx.cols.is_empty() {
+                out.push(sql.Record { vals: [sql.text(idx.relname), sql.text(idx.cols[0])] })
+            }
+        } else {
+            for col in idx.cols {
+                out.push(sql.Record { vals: [sql.text(idx.relname), sql.text(col)] })
+            }
         }
     }
     out
@@ -217,8 +435,16 @@ priv layer MockMoodlePgDb(scenario: MockPgScenario): sql.Db {
     fn run(_tx: sql.TxScope, _kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
         if s.contains("information_schema.columns") {
             let .Some(tname) = params[0].as_str() else { fail sql.Error.Decode }
-            return .Rows { rows: sql.Rows { columns: ["column_name", "data_type", "is_nullable"], items: pg_rows_for_table(tname.to_owned()) } }
+            let inc_dflt = s.contains("column_default")
+            let cols: Vec<str> = if inc_dflt {
+                ["column_name", "data_type", "is_nullable", "column_default"]
+            } else {
+                ["column_name", "data_type", "is_nullable"]
+            }
+            return .Rows { rows: sql.Rows { columns: cols, items: pg_rows_for_table(tname.to_owned(), scenario, inc_dflt) } }
         }
+        // Standard Moodle PG schema has zero physical pg_constraint contype='f' ($foreign_keys = false);
+        // verify_profile must rely on pg_index instead of pg_constraint.
         if s.contains("pg_index") {
             let .Some(tname) = params[0].as_str() else { fail sql.Error.Decode }
             let indexes = mock_pg_indexes(scenario)
@@ -1004,6 +1230,125 @@ test "verify_profile checks all 4 SQLite FOREIGN KEY constraints via PRAGMA fore
             assert res.err() == .Some(StorageError.SchemaMismatch {
                 table: "ref_user_enrolments",
                 detail: "missing FOREIGN KEY (enrolid) REFERENCES ref_enrol(id)",
+            })
+        }
+    }
+}
+
+test "verify_profile checks all 9 Postgres DEFAULT values and normalizes PG literal casts" {
+    let pg_passport = Passport.moodle_5_3_2(.Pgsql, "ref_")
+
+    // Positive normalization: alternate PG literal forms (casts, parens, varchar(255), text, smallint, int8, plain ints) pass.
+    provide { MockMoodlePgDb(.ValidAltDefaults) } {
+        let prof = verify_profile(pg_passport)?
+        assert prof.dialect == .Postgres
+    }
+    provide { MockMoodlePgDb(.ValidTextCastDefault) } {
+        let prof = verify_profile(pg_passport)?
+        assert prof.dialect == .Postgres
+    }
+
+    // Wrong DEFAULT on user_enrolments.timeend ('0'::bigint instead of 2147483647).
+    provide { MockMoodlePgDb(.WrongTimeendDefault) } {
+        let res = try verify_profile(pg_passport)
+        assert res.err() == .Some(StorageError.SchemaMismatch {
+            table: "ref_user_enrolments",
+            detail: "column timeend has unexpected DEFAULT '0'::bigint (expected 2147483647)",
+        })
+    }
+
+    // Wrong DEFAULT on config.name (''''::character varying is a literal apostrophe, not empty string).
+    provide { MockMoodlePgDb(.WrongConfigNameDefault) } {
+        let res = try verify_profile(pg_passport)
+        assert res.err() == .Some(StorageError.SchemaMismatch {
+            table: "ref_config",
+            detail: "column name has unexpected DEFAULT ''''::character varying (expected '')",
+        })
+    }
+
+    // Non-literal expression after cast ('0'::bigint + 1) must not normalize to 0.
+    provide { MockMoodlePgDb(.ExprStatusDefault) } {
+        let res = try verify_profile(pg_passport)
+        assert res.err() == .Some(StorageError.SchemaMismatch {
+            table: "ref_user_enrolments",
+            detail: "column status has unexpected DEFAULT '0'::bigint + 1 (expected 0)",
+        })
+    }
+
+    // Keyword expression after cast ('0'::bigint IS NOT NULL) must not normalize to 0.
+    provide { MockMoodlePgDb(.InvalidKeywordCastDefault) } {
+        let res = try verify_profile(pg_passport)
+        assert res.err() == .Some(StorageError.SchemaMismatch {
+            table: "ref_user",
+            detail: "column deleted has unexpected DEFAULT '0'::bigint IS NOT NULL (expected 0)",
+        })
+    }
+
+    // Missing DEFAULT (NULL) on all 9 expected defaulted columns.
+    let missing_cases: Vec<(MockPgScenario, str, str)> = [
+        (.MissingConfigNameDefault, "ref_config", "column name missing DEFAULT ''"),
+        (.MissingUserDeletedDefault, "ref_user", "column deleted missing DEFAULT 0"),
+        (.MissingEnrolStatusDefault, "ref_enrol", "column status missing DEFAULT 0"),
+        (.MissingUeStatusDefault, "ref_user_enrolments", "column status missing DEFAULT 0"),
+        (.MissingUeTimestartDefault, "ref_user_enrolments", "column timestart missing DEFAULT 0"),
+        (.MissingUeTimeendDefault, "ref_user_enrolments", "column timeend missing DEFAULT 2147483647"),
+        (.MissingUeModifieridDefault, "ref_user_enrolments", "column modifierid missing DEFAULT 0"),
+        (.MissingUeTimecreatedDefault, "ref_user_enrolments", "column timecreated missing DEFAULT 0"),
+        (.MissingUeTimemodifiedDefault, "ref_user_enrolments", "column timemodified missing DEFAULT 0"),
+    ]
+    for (sc, exp_table, exp_detail) in missing_cases {
+        provide { MockMoodlePgDb(sc) } {
+            let res = try verify_profile(pg_passport)
+            assert res.err() == .Some(StorageError.SchemaMismatch {
+                table: exp_table.clone(),
+                detail: exp_detail.clone(),
+            })
+        }
+    }
+}
+
+test "verify_profile checks all 4 Postgres logical FOREIGN KEY indexes via pg_index without physical pg_constraint" {
+    let pg_passport = Passport.moodle_5_3_2(.Pgsql, "ref_")
+
+    // Positive 1: Standard Moodle 5.3.2+ PG schema (zero physical pg_constraint contype='f',
+    // valid non-unique indexes on all 4 logical FK columns) passes verify_profile.
+    provide { MockMoodlePgDb(.Valid) } {
+        let prof = verify_profile(pg_passport)?
+        assert prof.dialect == .Postgres
+    }
+
+    // Positive 2: UNIQUE (enrolid, userid) alone covers leading logical FK column enrolid.
+    provide { MockMoodlePgDb(.ValidEnrolidCoveredByUniqueOnly) } {
+        let prof = verify_profile(pg_passport)?
+        assert prof.dialect == .Postgres
+    }
+
+    // Negative: missing index, indisvalid = false, partial index, non-leading composite index,
+    // or index in another schema fails closed.
+    let fk_idx_cases: Vec<(MockPgScenario, str, str)> = [
+        // Missing index on each of the 4 logical FK columns.
+        (.MissingEnrolCourseFkIdx, "ref_enrol", "missing valid index on logical FOREIGN KEY column courseid"),
+        (.MissingUeEnrolFkIdx, "ref_user_enrolments", "missing valid index on logical FOREIGN KEY column enrolid"),
+        (.MissingUeUserFkIdx, "ref_user_enrolments", "missing valid index on logical FOREIGN KEY column userid"),
+        (.MissingUeModifierFkIdx, "ref_user_enrolments", "missing valid index on logical FOREIGN KEY column modifierid"),
+        // Invalid index (indisvalid = false) on each of the 4 logical FK columns.
+        (.InvalidEnrolCourseFkIdx, "ref_enrol", "missing valid index on logical FOREIGN KEY column courseid"),
+        (.InvalidUeEnrolFkIdx, "ref_user_enrolments", "missing valid index on logical FOREIGN KEY column enrolid"),
+        (.InvalidUeUserFkIdx, "ref_user_enrolments", "missing valid index on logical FOREIGN KEY column userid"),
+        (.InvalidUeModifierFkIdx, "ref_user_enrolments", "missing valid index on logical FOREIGN KEY column modifierid"),
+        // Partial index (indpred IS NOT NULL) must not satisfy logical FK index check.
+        (.PartialEnrolCourseFkIdx, "ref_enrol", "missing valid index on logical FOREIGN KEY column courseid"),
+        // Non-leading composite index (status, courseid) must not satisfy courseid leading-column check.
+        (.NonLeadingEnrolCourseFkIdx, "ref_enrol", "missing valid index on logical FOREIGN KEY column courseid"),
+        // Index in another schema (n.nspname != current_schema()) must not satisfy check.
+        (.WrongSchemaEnrolCourseFkIdx, "ref_enrol", "missing valid index on logical FOREIGN KEY column courseid"),
+    ]
+    for (sc, exp_table, exp_detail) in fk_idx_cases {
+        provide { MockMoodlePgDb(sc) } {
+            let res = try verify_profile(pg_passport)
+            assert res.err() == .Some(StorageError.SchemaMismatch {
+                table: exp_table.clone(),
+                detail: exp_detail.clone(),
             })
         }
     }

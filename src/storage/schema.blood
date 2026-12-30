@@ -249,7 +249,221 @@ priv fn normalize_sqlite_default(raw: str) -> str {
     s
 }
 
-priv fn check_sqlite_defaults(
+priv fn find_byte(s: str, needle: u8) -> Option<u64> {
+    for i in 0u64..s.len() {
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn is_ascii_ident_start(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || b == 95u8
+}
+
+priv fn is_ascii_ident_part(b: u8) -> bool {
+    is_ascii_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn is_pg_type_ident(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    if s.len() >= 2u64 && s.byte(0u64) == 34u8 && s.byte(s.len() - 1u64) == 34u8 {
+        let inner = s[1u64..s.len() - 1u64]
+        if inner.is_empty() {
+            return false
+        }
+        for i in 0u64..inner.len() {
+            let b = inner.byte(i)
+            if !is_ascii_ident_part(b) && b != 32u8 {
+                return false
+            }
+        }
+        return true
+    }
+    if !is_ascii_ident_start(s.byte(0u64)) {
+        return false
+    }
+    for i in 1u64..s.len() {
+        if !is_ascii_ident_part(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_pg_type_mod(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let has_digit = false
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            has_digit = true
+        } else if b != 32u8 && b != 44u8 {
+            return false
+        }
+    }
+    has_digit
+}
+
+priv fn is_pg_type_name(raw: str) -> bool {
+    let s = raw.trim()
+    if s.is_empty() {
+        return false
+    }
+    let base = s.clone()
+    if s.byte(s.len() - 1u64) == 41u8 {
+        let .Some(open_idx) = find_byte(s, 40u8) else {
+            return false
+        }
+        let mod_part = s[open_idx + 1u64..s.len() - 1u64]
+        if !is_pg_type_mod(mod_part) {
+            return false
+        }
+        base = s[0u64..open_idx].trim()
+    }
+    if base.is_empty() {
+        return false
+    }
+    let name = if find_byte(base, 46u8) is .Some(dot_idx) {
+        let schema_part = base[0u64..dot_idx].trim()
+        let type_part = base[dot_idx + 1u64..base.len()].trim()
+        if !is_pg_type_ident(schema_part) {
+            return false
+        }
+        type_part
+    } else {
+        base.clone()
+    }
+    if is_pg_type_ident(name) {
+        return true
+    }
+    let lower = std.text.ascii_lower_str(name)
+    lower == "character varying" || lower == "double precision" || lower == "bit varying"
+}
+
+priv fn strip_outer_parens(raw: str) -> str {
+    let s = raw.trim()
+    if s.len() < 2u64 || s.byte(0u64) != 40u8 || s.byte(s.len() - 1u64) != 41u8 {
+        return s
+    }
+    let depth = 0i64
+    let in_quote = false
+    let i = 0u64
+    let last = s.len() - 1u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if in_quote {
+            if b == 39u8 {
+                if i + 1u64 < s.len() && s.byte(i + 1u64) == 39u8 {
+                    i += 2u64
+                    continue
+                }
+                in_quote = false
+            }
+        } else {
+            if b == 39u8 {
+                in_quote = true
+            } else if b == 40u8 {
+                depth += 1i64
+            } else if b == 41u8 {
+                depth -= 1i64
+                if depth == 0i64 && i < last {
+                    return s
+                }
+                if depth < 0i64 {
+                    return s
+                }
+            }
+        }
+        i += 1u64
+    }
+    if in_quote || depth != 0i64 {
+        return s
+    }
+    let inner = s[1u64..last].trim()
+    if inner.is_empty() {
+        return s
+    }
+    inner
+}
+
+priv fn strip_trailing_pg_cast(s: str) -> Option<str> {
+    let depth = 0i64
+    let in_quote = false
+    let last_cast: Option<u64> = .None
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if in_quote {
+            if b == 39u8 {
+                if i + 1u64 < s.len() && s.byte(i + 1u64) == 39u8 {
+                    i += 2u64
+                    continue
+                }
+                in_quote = false
+            }
+            i += 1u64
+        } else {
+            if b == 39u8 {
+                in_quote = true
+                i += 1u64
+            } else if b == 40u8 {
+                depth += 1i64
+                i += 1u64
+            } else if b == 41u8 {
+                depth -= 1i64
+                if depth < 0i64 {
+                    return .None
+                }
+                i += 1u64
+            } else if depth == 0i64 && b == 58u8 && i + 1u64 < s.len() && s.byte(i + 1u64) == 58u8 {
+                last_cast = .Some(i)
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        }
+    }
+    if in_quote || depth != 0i64 {
+        return .None
+    }
+    let .Some(cast_idx) = last_cast else {
+        return .None
+    }
+    let lhs = s[0u64..cast_idx].trim()
+    if lhs.is_empty() {
+        return .None
+    }
+    let rhs = s[cast_idx + 2u64..s.len()].trim()
+    if !is_pg_type_name(rhs) {
+        return .None
+    }
+    .Some(lhs)
+}
+
+priv fn normalize_postgres_default(raw: str) -> str {
+    let cur = raw.trim()
+    while true {
+        let unwrapped = strip_outer_parens(cur)
+        if unwrapped != cur {
+            cur = unwrapped
+            continue
+        }
+        let .Some(without_cast) = strip_trailing_pg_cast(cur) else {
+            break
+        }
+        cur = without_cast
+    }
+    normalize_sqlite_default(cur)
+}
+
+priv fn check_expected_defaults(
+    dialect: sql.Dialect,
     table: str,
     expected: [ExpectedCol],
     actual: [ActualCol],
@@ -268,7 +482,17 @@ priv fn check_sqlite_defaults(
                 detail: "column ${exp.name} missing DEFAULT $disp",
             }
         }
-        let norm = normalize_sqlite_default(raw_dflt)
+        if raw_dflt.trim().is_empty() {
+            fail StorageError.SchemaMismatch {
+                table: table.clone(),
+                detail: "column ${exp.name} has unexpected DEFAULT $raw_dflt (expected $disp)",
+            }
+        }
+        let norm = if dialect is .Postgres {
+            normalize_postgres_default(raw_dflt)
+        } else {
+            normalize_sqlite_default(raw_dflt)
+        }
         if norm != exp_dflt {
             fail StorageError.SchemaMismatch {
                 table: table.clone(),
@@ -359,6 +583,10 @@ pub fn init_sqlite_schema_with_version(prefix: str, moodle_version: str) needs {
     let t_enrol = quoted_table(prefix, "enrol")?
     let t_ue = quoted_table(prefix, "user_enrolments")?
     let idx_conf = quoted_table(prefix, "conf_nam_uix")?
+    let idx_enro_cou = quoted_table(prefix, "enro_cou_ix")?
+    let idx_ue_enr = quoted_table(prefix, "userenro_enr_ix")?
+    let idx_ue_use = quoted_table(prefix, "userenro_use_ix")?
+    let idx_ue_mod = quoted_table(prefix, "userenro_mod_ix")?
 
     let ddl = "PRAGMA foreign_keys = ON;\n"
     ddl.push("CREATE TABLE IF NOT EXISTS $t_config (\n")
@@ -380,6 +608,7 @@ pub fn init_sqlite_schema_with_version(prefix: str, moodle_version: str) needs {
     ddl.push("    courseid INTEGER NOT NULL,\n")
     ddl.push("    FOREIGN KEY (courseid) REFERENCES $t_course (id)\n")
     ddl.push(");\n")
+    ddl.push("CREATE INDEX IF NOT EXISTS $idx_enro_cou ON $t_enrol (courseid);\n")
     ddl.push("CREATE TABLE IF NOT EXISTS $t_ue (\n")
     ddl.push("    id INTEGER PRIMARY KEY AUTOINCREMENT,\n")
     ddl.push("    status INTEGER NOT NULL DEFAULT 0,\n")
@@ -395,6 +624,9 @@ pub fn init_sqlite_schema_with_version(prefix: str, moodle_version: str) needs {
     ddl.push("    FOREIGN KEY (modifierid) REFERENCES $t_user (id),\n")
     ddl.push("    UNIQUE (enrolid, userid)\n")
     ddl.push(");\n")
+    ddl.push("CREATE INDEX IF NOT EXISTS $idx_ue_enr ON $t_ue (enrolid);\n")
+    ddl.push("CREATE INDEX IF NOT EXISTS $idx_ue_use ON $t_ue (userid);\n")
+    ddl.push("CREATE INDEX IF NOT EXISTS $idx_ue_mod ON $t_ue (modifierid);\n")
 
     sql.exec_script(ddl) catch {
         err => fail map_sql_error(.InitSchema, err)
@@ -408,7 +640,7 @@ pub fn init_sqlite_schema_with_version(prefix: str, moodle_version: str) needs {
             err => fail map_sql_error(.InitSchema, err)
         }
         if existing.is_none() {
-            let ins_q = sql.begin(2u64, 64u64)
+            let ins_q = sql.begin(2u64, 96u64)
             ins_q.lit("INSERT INTO $t_config (name, value) VALUES (")
             ins_q.val("version")
             ins_q.lit(", ")
@@ -467,7 +699,7 @@ priv fn verify_sqlite_table(prefix: str, base: str) needs { sql.Db } fails { Sto
             detail: "missing PRIMARY KEY (id)",
         }
     }
-    check_sqlite_defaults(tname, expected.view_of(), actual.view_of())?
+    check_expected_defaults(.Sqlite, tname, expected.view_of(), actual.view_of())?
     verify_sqlite_foreign_keys(prefix, base)?
 }
 
@@ -549,7 +781,7 @@ priv fn query_postgres_indexes(
     primary_only: bool,
     nkeyatts: u64,
 ) -> sql.Rows needs { sql.Db } fails { StorageError } {
-    let q = sql.begin(1u64, 380u64)
+    let q = sql.begin(1u64, 512u64)
     q.lit("SELECT c.relname, a.attname FROM pg_class t ")
     q.lit("INNER JOIN pg_namespace n ON n.oid = t.relnamespace ")
     q.lit("INNER JOIN pg_index ix ON ix.indrelid = t.oid ")
@@ -609,10 +841,57 @@ priv fn verify_postgres_primary_key_id(tname: str) needs { sql.Db } fails { Stor
     }
 }
 
+priv fn query_postgres_fk_indexes(tname: str) -> sql.Rows needs { sql.Db } fails { StorageError } {
+    let q = sql.begin(1u64, 512u64)
+    q.lit("SELECT c.relname, a.attname FROM pg_class t ")
+    q.lit("INNER JOIN pg_namespace n ON n.oid = t.relnamespace ")
+    q.lit("INNER JOIN pg_index ix ON ix.indrelid = t.oid ")
+    q.lit("INNER JOIN pg_class c ON c.oid = ix.indexrelid ")
+    q.lit("INNER JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ix.indkey[0] ")
+    q.lit("WHERE n.nspname = current_schema() AND t.relname = ")
+    q.val(tname)
+    q.lit(" AND ix.indisvalid = true AND ix.indnkeyatts >= 1 AND ix.indpred IS NULL ")
+    q.lit("ORDER BY c.relname")
+    query_rows(.VerifyProfile, q.finish())?
+}
+
+priv fn verify_postgres_fk_indexes(prefix: str, base: str) needs { sql.Db } fails { StorageError } {
+    let expected = expected_fks_for(base)
+    if expected.is_empty() {
+        return
+    }
+    let tname = table_name(prefix, base)?
+    let rows = query_postgres_fk_indexes(tname)?
+    let indexed_cols: Vec<str> = []
+    for rec in rows.items {
+        if rec.vals.len() < 2u64 {
+            fail StorageError.Database { op: .VerifyProfile, cause: .Decode }
+        }
+        let _idx_name = val_to_str(.VerifyProfile, rec.vals[0])?
+        let col_name = val_to_str(.VerifyProfile, rec.vals[1])?
+        indexed_cols.push(col_name)
+    }
+    for exp in expected {
+        let matched = for col_name in indexed_cols {
+            if col_name == exp.from_col {
+                break true
+            }
+        } else {
+            false
+        }
+        if !matched {
+            fail StorageError.SchemaMismatch {
+                table: tname.clone(),
+                detail: "missing valid index on logical FOREIGN KEY column ${exp.from_col}",
+            }
+        }
+    }
+}
+
 priv fn verify_postgres_table(prefix: str, base: str) needs { sql.Db } fails { StorageError } {
     let tname = table_name(prefix, base)?
-    let q = sql.begin(1u64, 140u64)
-    q.lit("SELECT column_name, data_type, is_nullable FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ")
+    let q = sql.begin(1u64, 180u64)
+    q.lit("SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ")
     q.val(tname)
     let rows = query_rows(.VerifyProfile, q.finish())?
     if rows.is_empty() {
@@ -620,22 +899,25 @@ priv fn verify_postgres_table(prefix: str, base: str) needs { sql.Db } fails { S
     }
     let actual: Vec<ActualCol> = []
     for rec in rows.items {
-        if rec.vals.len() < 3u64 {
+        if rec.vals.len() < 4u64 {
             fail StorageError.Database { op: .VerifyProfile, cause: .Decode }
         }
         let col_name = val_to_str(.VerifyProfile, rec.vals[0])?
         let data_type = val_to_str(.VerifyProfile, rec.vals[1])?
         let is_nullable = val_to_str(.VerifyProfile, rec.vals[2])?
+        let default_val = val_to_opt_default(.VerifyProfile, rec.vals[3])?
         actual.push(ActualCol {
             name: col_name,
             col_type: data_type,
             not_null: is_nullable == "NO",
-            default_val: .None,
+            default_val,
         })
     }
     let expected = expected_columns_for(base)
     check_expected_columns(.Postgres, tname, expected.view_of(), actual.view_of())?
     verify_postgres_primary_key_id(tname)?
+    check_expected_defaults(.Postgres, tname, expected.view_of(), actual.view_of())?
+    verify_postgres_fk_indexes(prefix, base)?
 }
 
 priv fn verify_postgres_unique_config_index(prefix: str) needs { sql.Db } fails { StorageError } {

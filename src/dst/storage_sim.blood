@@ -1,0 +1,1635 @@
+namespace lms
+
+pub const DST_W21_FORMAT_VERSION: str = "w2.1-jsonl-1"
+pub const DST_W21_BLOOD_VERSION: str = "0.0.28"
+pub const DST_W21_MOODLE_VERSION: str = "2026100502.02"
+pub const DST_W21_REVISION: str = "b8f3dd3"
+pub const DST_W21_SCENARIO: str = "w2.1-storage-enrollment"
+pub const DST_W21_ACTOR_BUDGET: u64 = 3
+pub const DST_W21_STEP_BUDGET: u64 = 64
+pub const DST_W21_TIMEEND_DEFAULT: i64 = 2147483647
+
+@derive(Copy, Eq, Show)
+pub enum DstProfile {
+    Pgsql,
+    Sqlite,
+}
+
+@derive(Copy, Eq, Show)
+pub enum DstFault {
+    None,
+    ConnectRefused,
+    SqliteBusy,
+    PgConnectionDrop,
+    TxRollback,
+    PartialBeforeCommit,
+    LostResponseAfterCommit,
+}
+
+pub struct DstSweepSummary {
+    pub profile: DstProfile,
+    pub start_seed: i64,
+    pub count: u64,
+    pub passed: u64,
+    pub failed: u64,
+    pub deterministic: bool,
+    pub digests: Vec<str>,
+    pub first_error: str,
+}
+
+pub fn DstProfile.as_str(p: DstProfile) -> str {
+    match p {
+        .Pgsql => "pgsql"
+        .Sqlite => "sqlite"
+    }
+}
+
+pub fn DstProfile.expected_dialect(p: DstProfile) -> sql.Dialect {
+    match p {
+        .Pgsql => .Postgres
+        .Sqlite => .Sqlite
+    }
+}
+
+pub fn DstProfile.to_engine(p: DstProfile) -> lms.storage.Engine {
+    match p {
+        .Pgsql => lms.storage.Engine.Pgsql
+        .Sqlite => lms.storage.Engine.Sqlite
+    }
+}
+
+pub fn DstFault.as_str(f: DstFault) -> str {
+    match f {
+        .None => "none"
+        .ConnectRefused => "connect_refused"
+        .SqliteBusy => "sqlite_busy"
+        .PgConnectionDrop => "pg_connection_drop"
+        .TxRollback => "tx_rollback"
+        .PartialBeforeCommit => "partial_before_commit"
+        .LostResponseAfterCommit => "lost_response_after_commit"
+    }
+}
+
+priv fn fault_to_code(f: DstFault) -> u64 {
+    match f {
+        .None => 0u64
+        .ConnectRefused => 1u64
+        .SqliteBusy => 2u64
+        .PgConnectionDrop => 3u64
+        .TxRollback => 4u64
+        .PartialBeforeCommit => 5u64
+        .LostResponseAfterCommit => 6u64
+    }
+}
+
+priv fn code_to_fault(code: u64) -> DstFault {
+    match code {
+        1u64 => .ConnectRefused
+        2u64 => .SqliteBusy
+        3u64 => .PgConnectionDrop
+        4u64 => .TxRollback
+        5u64 => .PartialBeforeCommit
+        6u64 => .LostResponseAfterCommit
+        _ => .None
+    }
+}
+
+priv fn profile_to_code(p: DstProfile) -> u64 {
+    match p {
+        .Pgsql => 0u64
+        .Sqlite => 1u64
+    }
+}
+
+priv fn code_to_profile(code: u64) -> DstProfile {
+    if code == 0u64 { .Pgsql } else { .Sqlite }
+}
+
+priv fn dialect_str(d: sql.Dialect) -> str {
+    match d {
+        .Postgres => "postgres"
+        .Sqlite => "sqlite"
+        .Mysql => "mysql"
+        .Duckdb => "duckdb"
+    }
+}
+
+/// Observation and deterministic reseed control for the `.Random` seam.
+pub service DstRandomCtrl {
+    fn calls() -> u64
+    fn reseed(seed: u64)
+}
+
+priv fn atomic_u64(v: u64) -> std.sync.Atomic<u64> {
+    std.sync.Atomic.new<u64>(v)
+}
+
+priv fn atomic_i64(v: i64) -> std.sync.Atomic<i64> {
+    std.sync.Atomic.new<i64>(v)
+}
+
+priv fn atomic_profile(p: DstProfile) -> std.sync.Atomic<u64> {
+    std.sync.Atomic.new<u64>(profile_to_code(p))
+}
+
+/// Deterministic `std.sys.Random` layer derived strictly from `DST_SEED` + call index.
+/// Isolates `sql.sqlite` / `bsqlite` from OS entropy so repeated DST runs are byte-identical.
+pub layer DstRandom(seed: u64): std.sys.Random, DstRandomCtrl {
+    let seed_state: std.sync.Atomic<u64> = atomic_u64(seed)
+    let counter: std.sync.Atomic<u64> = atomic_u64(0u64)
+
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let seq = counter.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        let cur_seed = seed_state.load(std.sync.Ordering.Relaxed)
+        let derived = std.hash.mix64(cur_seed ^ std.hash.mix64(seq + 1u64))
+        std.rand.stream_bytes(derived, n)
+    }
+
+    fn calls() -> u64 {
+        counter.load(std.sync.Ordering.Relaxed)
+    }
+
+    fn reseed(new_seed: u64) {
+        seed_state.store(new_seed, std.sync.Ordering.Relaxed)
+        counter.store(0u64, std.sync.Ordering.Relaxed)
+    }
+}
+
+/// Control plane for the managed `sql.Db` fault-injection seam.
+pub service DstDbCtrl {
+    fn arm_fault(f: DstFault)
+    fn clear_fault()
+    fn active_fault() -> DstFault
+    fn configured_profile() -> DstProfile
+    fn active_profile() -> DstProfile
+    fn reset_pg_seq(start: i64)
+    fn next_pg_seq_id() -> i64
+    fn pg_seq_gaps() -> u64
+    fn record_pg_seq_gap()
+    fn fault_hits() -> u64
+}
+
+priv fn rollback_tx_after_fault(tx_id: u64) -> bool needs { sql.Db } fails { sql.Error } {
+    try {
+        sql.Db.rollback(tx_id)?
+        true
+    } catch {
+        sql.Error.Transaction | sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout => false
+        e => fail e
+    }
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_safe_sql_ident(name: str) -> bool {
+    if name.is_empty() || name.len() > 128u64 {
+        return false
+    }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) ||
+            (b >= 48u8 && b <= 57u8) || b == 95u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Convert PostgreSQL `$1`, `$2`, ... placeholders outside string/identifier literals to SQLite `?1` (or `?`).
+priv fn pg_placeholders_to_sqlite(s: str, numbered: bool) -> str {
+    let n = s.len()
+    let out = ""
+    let chunk_start: u64 = 0u64
+    let in_single = false
+    let in_double = false
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if in_single {
+            if b == 39u8 {
+                if i + 1u64 < n && s.byte(i + 1u64) == 39u8 {
+                    i += 2u64
+                    continue
+                }
+                in_single = false
+            }
+            i += 1u64
+            continue
+        }
+        if in_double {
+            if b == 34u8 {
+                if i + 1u64 < n && s.byte(i + 1u64) == 34u8 {
+                    i += 2u64
+                    continue
+                }
+                in_double = false
+            }
+            i += 1u64
+            continue
+        }
+        if b == 39u8 {
+            in_single = true
+            i += 1u64
+            continue
+        }
+        if b == 34u8 {
+            in_double = true
+            i += 1u64
+            continue
+        }
+        if b == 36u8 && i + 1u64 < n && is_ascii_digit(s.byte(i + 1u64)) {
+            let j = i + 1u64
+            while j < n && is_ascii_digit(s.byte(j)) {
+                j += 1u64
+            }
+            if i > chunk_start {
+                out.push(s[chunk_start..i])
+            }
+            out.push("?")
+            if numbered {
+                out.push(s[i + 1u64..j])
+            }
+            chunk_start = j
+            i = j
+            continue
+        }
+        i += 1u64
+    }
+    if chunk_start < n {
+        out.push(s[chunk_start..n])
+    }
+    out
+}
+
+priv fn pg_catalog_columns(tname: str) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    let cols: Vec<str> = ["column_name", "data_type", "is_nullable"]
+    let items: Vec<sql.Record> = []
+    if !is_safe_sql_ident(tname) {
+        return sql.Rows { columns: cols, items }
+    }
+    let info = dst_query_rows(.Auto, "PRAGMA table_info(\"$tname\")", [])?
+    for rec in info.items {
+        if rec.vals.len() < 6u64 {
+            fail sql.Error.Decode
+        }
+        let col_name = val_as_str(rec.vals[1].clone())?
+        let raw_type = std.text.ascii_lower_str(val_as_str(rec.vals[2].clone())?.trim())
+        let pg_type = if raw_type.contains("int") {
+            "bigint"
+        } else if raw_type.contains("text") || raw_type.contains("char") || raw_type.contains("clob") {
+            "text"
+        } else {
+            raw_type
+        }
+        let notnull = val_as_i64(rec.vals[3].clone())?
+        let pk = val_as_i64(rec.vals[5].clone())?
+        let nullable = if notnull == 1i64 || pk > 0i64 { "NO" } else { "YES" }
+        items.push(sql.Record { vals: [.Text(col_name), .Text(pg_type), .Text(nullable)] })
+    }
+    sql.Rows { columns: cols, items }
+}
+
+priv fn pg_catalog_indexes(
+    tname: str,
+    primary_only: bool,
+    nkeyatts: u64,
+) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    let cols: Vec<str> = ["relname", "attname"]
+    let items: Vec<sql.Record> = []
+    if !is_safe_sql_ident(tname) {
+        return sql.Rows { columns: cols, items }
+    }
+    if primary_only {
+        let info = dst_query_rows(.Auto, "PRAGMA table_info(\"$tname\")", [])?
+        let pk_cols: Vec<str> = []
+        for rec in info.items {
+            if rec.vals.len() < 6u64 {
+                fail sql.Error.Decode
+            }
+            let pk = val_as_i64(rec.vals[5].clone())?
+            if pk > 0i64 {
+                pk_cols.push(val_as_str(rec.vals[1].clone())?)
+            }
+        }
+        if pk_cols.len() == nkeyatts {
+            let pkey_name = "${tname}_pkey"
+            for i in 0u64..pk_cols.len() {
+                items.push(sql.Record { vals: [.Text(pkey_name.clone()), .Text(pk_cols[i].clone())] })
+            }
+        }
+        return sql.Rows { columns: cols, items }
+    }
+    let idx_rows = dst_query_rows(.Auto, "PRAGMA index_list(\"$tname\")", [])?
+    for rec in idx_rows.items {
+        if rec.vals.len() < 5u64 {
+            fail sql.Error.Decode
+        }
+        let idx_name = val_as_str(rec.vals[1].clone())?
+        let is_unique = val_as_i64(rec.vals[2].clone())?
+        let is_partial = val_as_i64(rec.vals[4].clone())?
+        if is_unique != 1i64 || is_partial != 0i64 || !is_safe_sql_ident(idx_name) {
+            continue
+        }
+        let col_rows = dst_query_rows(.Auto, "PRAGMA index_info(\"$idx_name\")", [])?
+        if col_rows.items.len() != nkeyatts {
+            continue
+        }
+        for crec in col_rows.items {
+            if crec.vals.len() < 3u64 {
+                fail sql.Error.Decode
+            }
+            let cname = val_as_str(crec.vals[2].clone())?
+            items.push(sql.Record { vals: [.Text(idx_name.clone()), .Text(cname)] })
+        }
+    }
+    sql.Rows { columns: cols, items }
+}
+
+/// Fault-injecting `sql.Db` seam wrapping an underlying SQL engine (`sql.sqlite.Memory`).
+/// Enforces strict profile affinity (no automatic fallback on failure), translates PostgreSQL
+/// placeholders/catalog probes against the underlying SQLite schema, simulates PostgreSQL
+/// non-transactional `BIGSERIAL` sequences with gaps on rollback/drop, and injects faults at
+/// exact `sql.Db` operation boundaries.
+pub layer DstSqlDb(profile: DstProfile): sql.Db, DstDbCtrl needs { sql.Db } {
+    let fault_code: std.sync.Atomic<u64> = atomic_u64(0u64)
+    let active_prof: std.sync.Atomic<u64> = atomic_profile(profile)
+    let pg_seq: std.sync.Atomic<i64> = atomic_i64(1i64)
+    let pg_gaps: std.sync.Atomic<u64> = atomic_u64(0u64)
+    let pg_tx_seq: std.sync.Atomic<u64> = atomic_u64(0u64)
+    let hits: std.sync.Atomic<u64> = atomic_u64(0u64)
+
+    fn dialect() -> sql.Dialect {
+        code_to_profile(active_prof.load(std.sync.Ordering.Relaxed)).expected_dialect()
+    }
+
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        let code = fault_code.load(std.sync.Ordering.Relaxed)
+        if code == 1u64 {
+            fault_code.store(0u64, std.sync.Ordering.Relaxed)
+            let _ = hits.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            fail sql.Error.Connection
+        }
+        if code == 2u64 {
+            fault_code.store(0u64, std.sync.Ordering.Relaxed)
+            let _ = hits.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            fail sql.Error.Busy
+        }
+        if code_to_profile(active_prof.load(std.sync.Ordering.Relaxed)) is .Pgsql {
+            if kind is .Query && s.contains("information_schema.columns") {
+                if params.is_empty() {
+                    fail sql.Error.Usage
+                }
+                let tname = val_as_str(params[0].clone())?
+                return sql.BatchOut.Rows { rows: pg_catalog_columns(tname)? }
+            }
+            if kind is .Query && s.contains("pg_index") {
+                if params.is_empty() {
+                    fail sql.Error.Usage
+                }
+                let tname = val_as_str(params[0].clone())?
+                let primary_only = s.contains("ix.indisprimary = true")
+                let nkeyatts = if s.contains("ix.indnkeyatts = 1") { 1u64 } else { 2u64 }
+                return sql.BatchOut.Rows { rows: pg_catalog_indexes(tname, primary_only, nkeyatts)? }
+            }
+            if kind is .Exec && s.starts_with("INSERT INTO ") && s.contains("user_enrolments") && s.contains("(status, ") {
+                let seq_id = pg_seq.fetch_add(1i64, std.sync.Ordering.Relaxed)
+                let rewritten = pg_placeholders_to_sqlite(s, false)
+                    .replace("(status, ", "(id, status, ")
+                    .replace("VALUES (", "VALUES (?, ")
+                let new_params: Vec<sql.Val> = Vec.with_capacity<sql.Val>(params.len() + 1u64)
+                new_params.push(.Int(seq_id))
+                for i in 0u64..params.len() {
+                    new_params.push(params[i].clone())
+                }
+                if tx is .In(_) {
+                    pg_tx_seq.store(1u64, std.sync.Ordering.Relaxed)
+                }
+                let out = try {
+                    sql.Db.run(tx, kind, rewritten, new_params.view_of(), 0u64)?
+                } catch { e => {
+                    pg_tx_seq.store(0u64, std.sync.Ordering.Relaxed)
+                    let _ = pg_gaps.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                    fail e
+                } }
+                return out
+            }
+            let translated = pg_placeholders_to_sqlite(s, true)
+            return sql.Db.run(tx, kind, translated, params, 0u64)?
+        }
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        let code = fault_code.load(std.sync.Ordering.Relaxed)
+        if code == 1u64 {
+            fault_code.store(0u64, std.sync.Ordering.Relaxed)
+            let _ = hits.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            fail sql.Error.Connection
+        }
+        if code == 2u64 {
+            fault_code.store(0u64, std.sync.Ordering.Relaxed)
+            let _ = hits.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            fail sql.Error.Busy
+        }
+        sql.Db.run_batch(tx, ops)?
+    }
+
+    fn exec_script(s: str) fails { sql.Error } {
+        let code = fault_code.load(std.sync.Ordering.Relaxed)
+        if code == 1u64 {
+            fault_code.store(0u64, std.sync.Ordering.Relaxed)
+            let _ = hits.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            fail sql.Error.Connection
+        }
+        sql.Db.exec_script(s)?
+    }
+
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        let code = fault_code.load(std.sync.Ordering.Relaxed)
+        if code == 1u64 {
+            fault_code.store(0u64, std.sync.Ordering.Relaxed)
+            let _ = hits.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            fail sql.Error.Connection
+        }
+        if code == 2u64 {
+            fault_code.store(0u64, std.sync.Ordering.Relaxed)
+            let _ = hits.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            fail sql.Error.Busy
+        }
+        pg_tx_seq.store(0u64, std.sync.Ordering.Relaxed)
+        sql.Db.begin(mode)?
+    }
+
+    fn commit(tx_id: u64) fails { sql.Error } {
+        let code = fault_code.load(std.sync.Ordering.Relaxed)
+        if code == 3u64 {
+            fault_code.store(0u64, std.sync.Ordering.Relaxed)
+            let _ = hits.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            let _ = rollback_tx_after_fault(tx_id)?
+            if pg_tx_seq.load(std.sync.Ordering.Relaxed) != 0u64 {
+                pg_tx_seq.store(0u64, std.sync.Ordering.Relaxed)
+                let _ = pg_gaps.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            }
+            fail sql.Error.Connection
+        }
+        if code == 4u64 {
+            fault_code.store(0u64, std.sync.Ordering.Relaxed)
+            let _ = hits.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            let _ = rollback_tx_after_fault(tx_id)?
+            if pg_tx_seq.load(std.sync.Ordering.Relaxed) != 0u64 {
+                pg_tx_seq.store(0u64, std.sync.Ordering.Relaxed)
+                let _ = pg_gaps.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            }
+            fail sql.Error.Transaction
+        }
+        if code == 5u64 {
+            fault_code.store(0u64, std.sync.Ordering.Relaxed)
+            let _ = hits.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            let _ = rollback_tx_after_fault(tx_id)?
+            if pg_tx_seq.load(std.sync.Ordering.Relaxed) != 0u64 {
+                pg_tx_seq.store(0u64, std.sync.Ordering.Relaxed)
+                let _ = pg_gaps.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            }
+            fail sql.Error.Transaction
+        }
+        if code == 6u64 {
+            fault_code.store(0u64, std.sync.Ordering.Relaxed)
+            let _ = hits.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            pg_tx_seq.store(0u64, std.sync.Ordering.Relaxed)
+            sql.Db.commit(tx_id)?
+            fail sql.Error.Timeout
+        }
+        pg_tx_seq.store(0u64, std.sync.Ordering.Relaxed)
+        sql.Db.commit(tx_id)?
+    }
+
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        if pg_tx_seq.load(std.sync.Ordering.Relaxed) != 0u64 {
+            pg_tx_seq.store(0u64, std.sync.Ordering.Relaxed)
+            let _ = pg_gaps.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        }
+        sql.Db.rollback(tx_id)?
+    }
+
+    fn arm_fault(f: DstFault) {
+        fault_code.store(fault_to_code(f), std.sync.Ordering.Relaxed)
+    }
+
+    fn clear_fault() {
+        fault_code.store(0u64, std.sync.Ordering.Relaxed)
+    }
+
+    fn active_fault() -> DstFault {
+        code_to_fault(fault_code.load(std.sync.Ordering.Relaxed))
+    }
+
+    fn configured_profile() -> DstProfile {
+        profile
+    }
+
+    fn active_profile() -> DstProfile {
+        code_to_profile(active_prof.load(std.sync.Ordering.Relaxed))
+    }
+
+    fn reset_pg_seq(start: i64) {
+        pg_seq.store(start, std.sync.Ordering.Relaxed)
+    }
+
+    fn next_pg_seq_id() -> i64 {
+        pg_seq.fetch_add(1i64, std.sync.Ordering.Relaxed)
+    }
+
+    fn pg_seq_gaps() -> u64 {
+        pg_gaps.load(std.sync.Ordering.Relaxed)
+    }
+
+    fn record_pg_seq_gap() {
+        let _ = pg_gaps.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    }
+
+    fn fault_hits() -> u64 {
+        hits.load(std.sync.Ordering.Relaxed)
+    }
+}
+
+priv struct DstFixture {
+    prefix: str,
+    user: i64,
+    other: i64,
+    deleted: i64,
+    course: i64,
+    control: i64,
+    primary: i64,
+    secondary: i64,
+    enabled: i64,
+    disabled: i64,
+    isolated: i64,
+    init_rows: Vec<UserEnrolment>,
+    fixture_hash: str,
+    seq_start: i64,
+}
+
+@derive(Copy)
+priv struct DstInvariants {
+    enrol_independence: bool,
+    no_profile_fallback: bool,
+    no_uncommitted_data: bool,
+    read_oracle: bool,
+    referential_integrity: bool,
+    retry_idempotency: bool,
+    unique_pair: bool,
+    valid_ids: bool,
+}
+
+priv fn DstInvariants.all_ok(inv: DstInvariants) -> bool {
+    inv.enrol_independence && inv.no_profile_fallback && inv.no_uncommitted_data &&
+        inv.read_oracle && inv.referential_integrity && inv.retry_idempotency &&
+        inv.unique_pair && inv.valid_ids
+}
+
+priv struct DstStateSnapshot {
+    active_profile: str,
+    committed_rows: u64,
+    dialect: str,
+    last_id: i64,
+    max_id: i64,
+    pg_seq_gaps: u64,
+    random_calls: u64,
+    rows_digest: str,
+}
+
+@derive(Copy)
+priv struct DstStepInput {
+    courseid: i64,
+    enrolid: i64,
+    modifierid: i64,
+    now: i64,
+    userid: i64,
+}
+
+priv struct DstSummaryVerdict {
+    status: str,
+    first_divergence: str,
+    expected: str,
+    observed: str,
+}
+
+priv struct DstSimState {
+    profile: DstProfile,
+    seed: i64,
+    revision: str,
+    fixture: DstFixture,
+    expected: Vec<UserEnrolment>,
+    vtime: i64,
+    step: u64,
+    delivery_order: u64,
+    last_id: i64,
+    faults_hit: Vec<str>,
+    trace: str,
+}
+
+priv fn dst_row(
+    id: i64,
+    enrolid: i64,
+    userid: i64,
+    status: i64,
+    timestart: i64,
+    timeend: i64,
+    modifierid: i64,
+    timecreated: i64,
+    timemodified: i64,
+) -> UserEnrolment {
+    UserEnrolment {
+        id: id,
+        enrolid: enrolid,
+        userid: userid,
+        status: status,
+        timestart: timestart,
+        timeend: timeend,
+        modifierid: modifierid,
+        timecreated: timecreated,
+        timemodified: timemodified,
+    }
+}
+
+priv fn dst_blake3_tag(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let digest = std.hash.blake3(bytes.view_of())
+    "blake3:${std.enc.hex_32(digest)}"
+}
+
+priv fn dst_same_row(a: UserEnrolment, b: UserEnrolment) -> bool {
+    a.id == b.id && a.enrolid == b.enrolid && a.userid == b.userid &&
+        a.status == b.status && a.timestart == b.timestart && a.timeend == b.timeend &&
+        a.modifierid == b.modifierid && a.timecreated == b.timecreated && a.timemodified == b.timemodified
+}
+
+priv fn dst_same_row_ignoring_id(a: UserEnrolment, b: UserEnrolment) -> bool {
+    a.enrolid == b.enrolid && a.userid == b.userid &&
+        a.status == b.status && a.timestart == b.timestart && a.timeend == b.timeend &&
+        a.modifierid == b.modifierid && a.timecreated == b.timecreated && a.timemodified == b.timemodified
+}
+
+priv fn dst_rows_digest(rows: [UserEnrolment]) -> str {
+    let buf = ""
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        buf.push("${r.id},${r.enrolid},${r.userid},${r.status},${r.timestart},${r.timeend},${r.modifierid},${r.timecreated},${r.timemodified};")
+    }
+    dst_blake3_tag(buf)
+}
+
+priv fn build_dst_fixture(mut rng: std.rand.Rng) -> DstFixture {
+    let prefixes = ["mdl_", "ref_", ""]
+    let prefix = prefixes[rng.below(3)].clone()
+    let base = rng.range_i64(1000, 100000)
+    let u_main = base + 1
+    let u_other = base + 2
+    let u_deleted = base + 3
+    let c_main = base + 11
+    let c_control = base + 12
+    let e_primary = base + 21
+    let e_secondary = base + 22
+    let e_enabled = base + 23
+    let e_disabled = base + 24
+    let e_isolated = base + 25
+    let init_rows: Vec<UserEnrolment> = [
+        dst_row(base + 31, e_enabled, u_main, 1, 0, 0, u_other, 80, 90),
+        dst_row(base + 33, e_disabled, u_main, 0, 0, 0, u_other, 81, 91),
+        dst_row(base + 35, e_isolated, u_main, 0, 105, 110, u_other, 82, 92),
+        dst_row(base + 37, e_enabled, u_other, 0, 110, 105, u_main, 83, 93),
+        dst_row(base + 39, e_enabled, u_deleted, 0, 0, DST_W21_TIMEEND_DEFAULT, u_other, 84, 94),
+        dst_row(base + 41, e_isolated, u_other, 0, 100, DST_W21_TIMEEND_DEFAULT, u_other, 85, 95),
+    ]
+    let canonical = "prefix=$prefix|moodle=$DST_W21_MOODLE_VERSION|u=$u_main,$u_other,$u_deleted|c=$c_main,$c_control|e=$e_primary,$e_secondary,$e_enabled,$e_disabled,$e_isolated|rows=${dst_rows_digest(init_rows.view_of())}"
+    let fixture_hash = dst_blake3_tag(canonical)
+    DstFixture {
+        prefix: prefix,
+        user: u_main,
+        other: u_other,
+        deleted: u_deleted,
+        course: c_main,
+        control: c_control,
+        primary: e_primary,
+        secondary: e_secondary,
+        enabled: e_enabled,
+        disabled: e_disabled,
+        isolated: e_isolated,
+        init_rows: move init_rows,
+        fixture_hash: fixture_hash,
+        seq_start: base + 42,
+    }
+}
+
+priv fn dst_known_user(f: DstFixture, userid: i64) -> bool {
+    userid == f.user || userid == f.other || userid == f.deleted
+}
+
+priv fn dst_known_enrol(f: DstFixture, enrolid: i64) -> bool {
+    enrolid == f.primary || enrolid == f.secondary || enrolid == f.enabled ||
+        enrolid == f.disabled || enrolid == f.isolated
+}
+
+priv fn dst_enrol_course(f: DstFixture, enrolid: i64) -> i64 {
+    if enrolid == f.isolated { f.control } else if dst_known_enrol(f, enrolid) { f.course } else { 0 }
+}
+
+priv fn dst_enrol_enabled(f: DstFixture, enrolid: i64) -> bool {
+    enrolid == f.primary || enrolid == f.secondary || enrolid == f.enabled || enrolid == f.isolated
+}
+
+priv fn dst_expected_find(rows: [UserEnrolment], enrolid: i64, userid: i64) -> Option<UserEnrolment> {
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        if r.enrolid == enrolid && r.userid == userid {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+priv fn dst_expected_active(f: DstFixture, rows: [UserEnrolment], courseid: i64, userid: i64, now: i64) -> bool {
+    if userid == f.deleted || !dst_known_user(f, userid) {
+        return false
+    }
+    if courseid != f.course && courseid != f.control {
+        return false
+    }
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        if r.userid == userid && r.status == 0 && dst_enrol_enabled(f, r.enrolid) &&
+            dst_enrol_course(f, r.enrolid) == courseid &&
+            r.timestart <= now && (r.timeend == 0 || now < r.timeend) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dst_init_schema(f: DstFixture) needs { sql.Db, DstDbCtrl } fails { sql.Error } {
+    let p = f.prefix
+    let ddl = "PRAGMA foreign_keys = ON;\n"
+    ddl.push("CREATE TABLE IF NOT EXISTS ${p}config (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, value TEXT NOT NULL);\n")
+    ddl.push("CREATE TABLE IF NOT EXISTS ${p}user (id INTEGER PRIMARY KEY, deleted INTEGER NOT NULL DEFAULT 0);\n")
+    ddl.push("CREATE TABLE IF NOT EXISTS ${p}course (id INTEGER PRIMARY KEY);\n")
+    ddl.push("CREATE TABLE IF NOT EXISTS ${p}enrol (id INTEGER PRIMARY KEY, courseid INTEGER NOT NULL REFERENCES ${p}course(id), status INTEGER NOT NULL DEFAULT 0);\n")
+    ddl.push("CREATE TABLE IF NOT EXISTS ${p}user_enrolments (id INTEGER PRIMARY KEY, status INTEGER NOT NULL DEFAULT 0, enrolid INTEGER NOT NULL REFERENCES ${p}enrol(id), userid INTEGER NOT NULL REFERENCES ${p}user(id), timestart INTEGER NOT NULL DEFAULT 0, timeend INTEGER NOT NULL DEFAULT 2147483647, modifierid INTEGER NOT NULL REFERENCES ${p}user(id), timecreated INTEGER NOT NULL DEFAULT 0, timemodified INTEGER NOT NULL DEFAULT 0, UNIQUE(enrolid, userid));\n")
+    ddl.push("DELETE FROM ${p}user_enrolments;\n")
+    ddl.push("DELETE FROM ${p}enrol;\n")
+    ddl.push("DELETE FROM ${p}course;\n")
+    ddl.push("DELETE FROM ${p}user;\n")
+    ddl.push("DELETE FROM ${p}config;\n")
+    sql.Db.exec_script(ddl)?
+
+    let cfg_params: Vec<sql.Val> = [.Text("version"), .Text(DST_W21_MOODLE_VERSION)]
+    let _ = sql.Db.run(.Auto, .Exec, "INSERT INTO ${p}config (name, value) VALUES (?, ?)", cfg_params.view_of(), 0u64)?
+
+    let users_data: Vec<(i64, i64)> = [(f.user, 0), (f.other, 0), (f.deleted, 1)]
+    for i in 0u64..users_data.len() {
+        let (uid, del) = users_data[i]
+        let up: Vec<sql.Val> = [.Int(uid), .Int(del)]
+        let _ = sql.Db.run(.Auto, .Exec, "INSERT INTO ${p}user (id, deleted) VALUES (?, ?)", up.view_of(), 0u64)?
+    }
+
+    let courses_data: Vec<i64> = [f.course, f.control]
+    for i in 0u64..courses_data.len() {
+        let cp: Vec<sql.Val> = [.Int(courses_data[i])]
+        let _ = sql.Db.run(.Auto, .Exec, "INSERT INTO ${p}course (id) VALUES (?)", cp.view_of(), 0u64)?
+    }
+
+    let enrols_data: Vec<(i64, i64, i64)> = [
+        (f.primary, f.course, 0),
+        (f.secondary, f.course, 0),
+        (f.enabled, f.course, 0),
+        (f.disabled, f.course, 1),
+        (f.isolated, f.control, 0),
+    ]
+    for i in 0u64..enrols_data.len() {
+        let (eid, cid, st) = enrols_data[i]
+        let ep: Vec<sql.Val> = [.Int(eid), .Int(cid), .Int(st)]
+        let _ = sql.Db.run(.Auto, .Exec, "INSERT INTO ${p}enrol (id, courseid, status) VALUES (?, ?, ?)", ep.view_of(), 0u64)?
+    }
+
+    for i in 0u64..f.init_rows.len() {
+        let r = f.init_rows[i]
+        let rp: Vec<sql.Val> = [
+            .Int(r.id), .Int(r.status), .Int(r.enrolid), .Int(r.userid),
+            .Int(r.timestart), .Int(r.timeend), .Int(r.modifierid),
+            .Int(r.timecreated), .Int(r.timemodified),
+        ]
+        let _ = sql.Db.run(
+            .Auto,
+            .Exec,
+            "INSERT INTO ${p}user_enrolments (id, status, enrolid, userid, timestart, timeend, modifierid, timecreated, timemodified) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            rp.view_of(),
+            0u64,
+        )?
+    }
+
+    DstDbCtrl.reset_pg_seq(f.seq_start)
+}
+
+priv fn val_as_i64(v: sql.Val) -> i64 fails { sql.Error } {
+    match v {
+        .Int(n) => n
+        _ => fail sql.Error.Decode
+    }
+}
+
+priv fn val_as_str(v: sql.Val) -> str fails { sql.Error } {
+    match v {
+        .Text(s) => s.clone()
+        _ => fail sql.Error.Decode
+    }
+}
+
+priv fn dst_query_rows(tx: sql.TxScope, query_sql: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(tx, .Query, query_sql, params, 0u64)? {
+        .Rows { rows } => move rows
+        .Exec { .. } => fail sql.Error.Decode
+    }
+}
+
+priv fn dst_all_rows(prefix: str) -> Vec<UserEnrolment> needs { sql.Db } fails { sql.Error } {
+    let empty: Vec<sql.Val> = []
+    let rows = dst_query_rows(
+        .Auto,
+        "SELECT id, enrolid, userid, status, timestart, timeend, modifierid, timecreated, timemodified FROM ${prefix}user_enrolments ORDER BY id ASC",
+        empty.view_of(),
+    )?
+    let out: Vec<UserEnrolment> = Vec.with_capacity<UserEnrolment>(rows.items.len())
+    for i in 0u64..rows.items.len() {
+        let rec = rows.items[i]
+        out.push(dst_row(
+            val_as_i64(rec.vals[0].clone())?,
+            val_as_i64(rec.vals[1].clone())?,
+            val_as_i64(rec.vals[2].clone())?,
+            val_as_i64(rec.vals[3].clone())?,
+            val_as_i64(rec.vals[4].clone())?,
+            val_as_i64(rec.vals[5].clone())?,
+            val_as_i64(rec.vals[6].clone())?,
+            val_as_i64(rec.vals[7].clone())?,
+            val_as_i64(rec.vals[8].clone())?,
+        ))
+    }
+    out
+}
+
+priv fn dst_find_db_row(rows: [UserEnrolment], enrolid: i64, userid: i64) -> Option<UserEnrolment> {
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        if r.enrolid == enrolid && r.userid == userid {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+priv fn dst_record_fault_hit(mut s: DstSimState, name: str) {
+    for i in 0u64..s.faults_hit.len() {
+        if s.faults_hit[i] == name {
+            return
+        }
+    }
+    s.faults_hit.push(name.clone())
+    s.faults_hit.sort()
+}
+
+priv fn dst_check_invariants(
+    s: DstSimState,
+    retry_ok: bool,
+    full_matrix: bool,
+) -> (DstInvariants, DstStateSnapshot, str, str, str) needs { sql.Db, DstDbCtrl, DstRandomCtrl } fails { sql.Error, lms.storage.StorageError } {
+    let f = s.fixture
+    let rows = dst_all_rows(f.prefix)?
+    let active_prof = DstDbCtrl.active_profile()
+    let dial = sql.Db.dialect()
+
+    let no_profile_fallback = active_prof == s.profile && dial == s.profile.expected_dialect()
+    let unique_pair = true
+    let valid_ids = true
+    let referential_integrity = true
+    let max_id: i64 = 0
+
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        if r.id <= 0 {
+            valid_ids = false
+        }
+        if r.id > max_id {
+            max_id = r.id
+        }
+        if !dst_known_enrol(f, r.enrolid) || !dst_known_user(f, r.userid) || !dst_known_user(f, r.modifierid) {
+            referential_integrity = false
+        }
+        for j in 0u64..i {
+            let prev = rows[j]
+            if r.id == prev.id {
+                valid_ids = false
+            }
+            if r.enrolid == prev.enrolid && r.userid == prev.userid {
+                unique_pair = false
+            }
+        }
+    }
+
+    let no_uncommitted_data = rows.len() == s.expected.len()
+    if no_uncommitted_data {
+        for i in 0u64..s.expected.len() {
+            let exp = s.expected[i]
+            if dst_find_db_row(rows.view_of(), exp.enrolid, exp.userid) is .Some(actual) {
+                if exp.id > 0 {
+                    if !dst_same_row(exp, actual) {
+                        no_uncommitted_data = false
+                    }
+                } else {
+                    if !dst_same_row_ignoring_id(exp, actual) || actual.id <= 0 {
+                        no_uncommitted_data = false
+                    }
+                }
+            } else {
+                no_uncommitted_data = false
+            }
+        }
+    }
+
+    let enrol_independence = true
+    let read_oracle = true
+    if full_matrix {
+        let courses = [f.course, f.control]
+        let users = [f.user, f.other, f.deleted]
+        let times = [0i64, 104, 105, 109, 110, s.vtime, DST_W21_TIMEEND_DEFAULT - 1, DST_W21_TIMEEND_DEFAULT]
+        for ci in 0u64..courses.len() {
+            let cid = courses[ci]
+            for ui in 0u64..users.len() {
+                let uid = users[ui]
+                for ti in 0u64..times.len() {
+                    let at = times[ti]
+                    let got = lms.storage.enrolment_active(f.prefix, cid, uid, at)?
+                    let want = dst_expected_active(f, s.expected.view_of(), cid, uid, at)
+                    if got != want {
+                        read_oracle = false
+                        enrol_independence = false
+                    }
+                }
+            }
+        }
+        if lms.storage.enrolment_active(f.prefix, 0, f.user, s.vtime)? || lms.storage.enrolment_active(f.prefix, f.course, 0, s.vtime)? {
+            read_oracle = false
+            enrol_independence = false
+        }
+    } else {
+        let probes: Vec<(i64, i64, i64)> = [
+            (f.course, f.user, s.vtime),
+            (f.course, f.deleted, s.vtime),
+            (f.control, f.user, s.vtime),
+            (f.control, f.other, s.vtime),
+        ]
+        for pi in 0u64..probes.len() {
+            let (cid, uid, at) = probes[pi]
+            let got = lms.storage.enrolment_active(f.prefix, cid, uid, at)?
+            let want = dst_expected_active(f, s.expected.view_of(), cid, uid, at)
+            if got != want {
+                read_oracle = false
+                enrol_independence = false
+            }
+        }
+    }
+
+    let inv = DstInvariants {
+        enrol_independence: enrol_independence,
+        no_profile_fallback: no_profile_fallback,
+        no_uncommitted_data: no_uncommitted_data,
+        read_oracle: read_oracle,
+        referential_integrity: referential_integrity,
+        retry_idempotency: retry_ok,
+        unique_pair: unique_pair,
+        valid_ids: valid_ids,
+    }
+    let snap = DstStateSnapshot {
+        active_profile: active_prof.as_str(),
+        committed_rows: rows.len(),
+        dialect: dialect_str(dial),
+        last_id: s.last_id,
+        max_id: max_id,
+        pg_seq_gaps: DstDbCtrl.pg_seq_gaps(),
+        random_calls: DstRandomCtrl.calls(),
+        rows_digest: dst_rows_digest(rows.view_of()),
+    }
+
+    let first_div = ""
+    let exp_msg = ""
+    let obs_msg = "ok"
+    if !no_profile_fallback {
+        first_div = "invariant:no_profile_fallback"
+        exp_msg = "profile=${s.profile.as_str()} dialect=${dialect_str(s.profile.expected_dialect())}"
+        obs_msg = "profile=${active_prof.as_str()} dialect=${dialect_str(dial)}"
+    } else if !unique_pair {
+        first_div = "invariant:unique_pair"
+        exp_msg = "unique (enrolid,userid)"
+        obs_msg = "duplicate pair in user_enrolments"
+    } else if !valid_ids {
+        first_div = "invariant:valid_ids"
+        exp_msg = "positive unique id"
+        obs_msg = "invalid or duplicate id"
+    } else if !referential_integrity {
+        first_div = "invariant:referential_integrity"
+        exp_msg = "known enrol/user/modifier references"
+        obs_msg = "dangling reference"
+    } else if !no_uncommitted_data {
+        first_div = "invariant:no_uncommitted_data"
+        exp_msg = "rows=${s.expected.len()}"
+        obs_msg = "rows=${rows.len()} digest=${snap.rows_digest}"
+    } else if !retry_ok {
+        first_div = "invariant:retry_idempotency"
+        exp_msg = "Existing with unchanged fields"
+        obs_msg = "retry altered outcome or row"
+    } else if !enrol_independence || !read_oracle {
+        first_div = "invariant:read_oracle"
+        exp_msg = "enrolment_active matches oracle"
+        obs_msg = "enrolment_active mismatch"
+    }
+
+    (inv, snap, first_div, exp_msg, obs_msg)
+}
+
+priv fn write_header_jsonl(s: DstSimState) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("actor_budget", DST_W21_ACTOR_BUDGET)
+    w.field_str("blood_version", DST_W21_BLOOD_VERSION)
+    w.field_str("fixture_hash", s.fixture.fixture_hash)
+    w.field_str("format_version", DST_W21_FORMAT_VERSION)
+    w.field_str("moodle_version", DST_W21_MOODLE_VERSION)
+    w.field_str("prefix", s.fixture.prefix)
+    w.field_str("profile", s.profile.as_str())
+    w.field_str("record", "header")
+    w.field_str("revision", s.revision)
+    w.field_str("scenario", DST_W21_SCENARIO)
+    w.field_i64("seed", s.seed)
+    w.field_u64("step_budget", DST_W21_STEP_BUDGET)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn write_step_jsonl(
+    s: DstSimState,
+    actor: u64,
+    action: str,
+    inp: DstStepInput,
+    fault: DstFault,
+    observed: str,
+    inv: DstInvariants,
+    snap: DstStateSnapshot,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("action", action)
+    w.field_u64("actor", actor)
+    w.field_u64("delivery_order", s.delivery_order)
+    w.field_str("fault", fault.as_str())
+    w.field_object("input") { mut iw =>
+        iw.field_i64("courseid", inp.courseid)
+        iw.field_i64("enrolid", inp.enrolid)
+        iw.field_i64("modifierid", inp.modifierid)
+        iw.field_i64("now", inp.now)
+        iw.field_i64("userid", inp.userid)
+    }
+    w.field_object("invariants") { mut ivw =>
+        ivw.field_bool("enrol_independence", inv.enrol_independence)
+        ivw.field_bool("no_profile_fallback", inv.no_profile_fallback)
+        ivw.field_bool("no_uncommitted_data", inv.no_uncommitted_data)
+        ivw.field_bool("read_oracle", inv.read_oracle)
+        ivw.field_bool("referential_integrity", inv.referential_integrity)
+        ivw.field_bool("retry_idempotency", inv.retry_idempotency)
+        ivw.field_bool("unique_pair", inv.unique_pair)
+        ivw.field_bool("valid_ids", inv.valid_ids)
+    }
+    w.field_str("observed", observed)
+    w.field_str("record", "step")
+    w.field_object("state") { mut sw =>
+        sw.field_str("active_profile", snap.active_profile)
+        sw.field_u64("committed_rows", snap.committed_rows)
+        sw.field_str("dialect", snap.dialect)
+        sw.field_i64("last_id", snap.last_id)
+        sw.field_i64("max_id", snap.max_id)
+        sw.field_u64("pg_seq_gaps", snap.pg_seq_gaps)
+        sw.field_u64("random_calls", snap.random_calls)
+        sw.field_str("rows_digest", snap.rows_digest)
+    }
+    w.field_u64("step", s.step)
+    w.field_i64("vtime", s.vtime)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn write_summary_jsonl(
+    s: DstSimState,
+    snap: DstStateSnapshot,
+    verdict: DstSummaryVerdict,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("active_profile", snap.active_profile)
+    w.field_str("expected", verdict.expected)
+    w.field_array("faults_hit") { mut fw =>
+        for i in 0u64..s.faults_hit.len() {
+            fw.str(s.faults_hit[i])
+        }
+    }
+    w.field_str("first_divergence", verdict.first_divergence)
+    w.field_str("observed", verdict.observed)
+    w.field_u64("pg_seq_gaps", snap.pg_seq_gaps)
+    w.field_str("profile", s.profile.as_str())
+    w.field_u64("random_calls", snap.random_calls)
+    w.field_str("record", "summary")
+    w.field_str("replay_cmd", "DST_MODE=w2.1 DST_PROFILE=${s.profile.as_str()} DST_SEED=${s.seed} ./scripts/dst")
+    w.field_u64("rows", snap.committed_rows)
+    w.field_str("rows_digest", snap.rows_digest)
+    w.field_i64("seed", s.seed)
+    w.field_str("status", verdict.status)
+    w.field_u64("steps", s.step)
+    w.field_i64("vtime", s.vtime)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn write_error_summary_jsonl(profile: DstProfile, seed: i64, error_msg: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("error", error_msg)
+    w.field_str("profile", profile.as_str())
+    w.field_str("record", "summary")
+    w.field_str("replay_cmd", "DST_MODE=w2.1 DST_PROFILE=${profile.as_str()} DST_SEED=$seed ./scripts/dst")
+    w.field_i64("seed", seed)
+    w.field_str("status", "FAIL")
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn run_step(
+    mut s: DstSimState,
+    actor: u64,
+    action: str,
+    inp: DstStepInput,
+    fault: DstFault,
+    dt: i64,
+) -> (bool, DstStateSnapshot, str, str, str) needs { sql.Db, DstDbCtrl, DstRandomCtrl } fails { sql.Error, lms.storage.StorageError } {
+    s.step += 1u64
+    s.vtime += dt
+    s.delivery_order += 1u64
+
+    let effective_input = DstStepInput {
+        courseid: inp.courseid,
+        enrolid: inp.enrolid,
+        modifierid: inp.modifierid,
+        now: s.vtime,
+        userid: inp.userid,
+    }
+
+    if !(fault is .None) {
+        DstDbCtrl.arm_fault(fault)
+    } else {
+        DstDbCtrl.clear_fault()
+    }
+
+    let retry_ok = true
+    let observed = ""
+
+    match action {
+        "verify_profile" => {
+            let passport = lms.storage.Passport.moodle_5_3_2(s.profile.to_engine(), s.fixture.prefix)
+            observed = try {
+                let _ = lms.storage.verify_profile(passport)?
+                "profile_ok"
+            } catch {
+                lms.storage.StorageError.ConnectionFailed { .. } => {
+                    dst_record_fault_hit(mut s, "connect_refused")
+                    "err:connect_refused"
+                }
+                lms.storage.StorageError.Database { cause: sql.Error.Busy, .. } => {
+                    dst_record_fault_hit(mut s, "sqlite_busy")
+                    "err:sqlite_busy"
+                }
+                lms.storage.StorageError.EngineMismatch { .. } => "err:dialect_mismatch"
+                lms.storage.StorageError.VersionMismatch { .. } | lms.storage.StorageError.MissingVersion => "err:version_mismatch"
+                lms.storage.StorageError.MissingTable { .. } |
+                lms.storage.StorageError.MissingColumn { .. } |
+                lms.storage.StorageError.SchemaMismatch { .. } |
+                lms.storage.StorageError.ForeignKeysDisabled |
+                lms.storage.StorageError.InvalidPrefix { .. } |
+                lms.storage.StorageError.InvalidPassport { .. } => "err:schema_mismatch"
+                e => "err:verify:$e"
+            }
+        }
+        "enrolment_active" => {
+            observed = try {
+                let is_act = lms.storage.enrolment_active(
+                    s.fixture.prefix,
+                    effective_input.courseid,
+                    effective_input.userid,
+                    effective_input.now,
+                )?
+                if is_act { "active:true" } else { "active:false" }
+            } catch {
+                lms.storage.StorageError.ConnectionFailed { .. } => {
+                    dst_record_fault_hit(mut s, "connect_refused")
+                    "err:connect_refused"
+                }
+                lms.storage.StorageError.Database { cause: sql.Error.Busy, .. } => {
+                    dst_record_fault_hit(mut s, "sqlite_busy")
+                    "err:sqlite_busy"
+                }
+                e => "err:read:$e"
+            }
+        }
+        "ensure_enrolment" | "retry_enrolment" => {
+            let is_retry = action == "retry_enrolment"
+            let prior = dst_expected_find(s.expected.view_of(), effective_input.enrolid, effective_input.userid)
+            let valid_refs = dst_known_enrol(s.fixture, effective_input.enrolid) &&
+                dst_known_user(s.fixture, effective_input.userid) &&
+                dst_known_user(s.fixture, effective_input.modifierid)
+            observed = try {
+                let outcome = lms.storage.ensure_enrolment(
+                    s.fixture.prefix,
+                    effective_input.enrolid,
+                    effective_input.userid,
+                    effective_input.modifierid,
+                    effective_input.now,
+                )?
+                match outcome {
+                    .Created => {
+                        if is_retry && prior.is_some() {
+                            retry_ok = false
+                        }
+                        let row_id = if lms.storage.find_enrolment(
+                            s.fixture.prefix,
+                            effective_input.enrolid,
+                            effective_input.userid,
+                        )? is .Some(found_row) {
+                            found_row.id
+                        } else {
+                            0i64
+                        }
+                        s.last_id = row_id
+                        s.expected.push(dst_row(
+                            row_id,
+                            effective_input.enrolid,
+                            effective_input.userid,
+                            0,
+                            0,
+                            0,
+                            effective_input.modifierid,
+                            effective_input.now,
+                            effective_input.now,
+                        ))
+                        "created"
+                    }
+                    .Existing => {
+                        if prior.is_none() {
+                            retry_ok = false
+                        }
+                        "existing"
+                    }
+                    .Unknown => "unknown"
+                    .Stale => "stale"
+                }
+            } catch {
+                lms.storage.StorageError.ConnectionFailed { .. } => {
+                    if fault is .PgConnectionDrop {
+                        dst_record_fault_hit(mut s, "pg_connection_drop")
+                        "err:pg_connection_drop"
+                    } else {
+                        dst_record_fault_hit(mut s, "connect_refused")
+                        "err:connect_refused"
+                    }
+                }
+                lms.storage.StorageError.Database { cause: sql.Error.Busy, .. } => {
+                    dst_record_fault_hit(mut s, "sqlite_busy")
+                    "err:sqlite_busy"
+                }
+                lms.storage.StorageError.Database { cause: sql.Error.Transaction, .. } => {
+                    if fault is .PartialBeforeCommit {
+                        dst_record_fault_hit(mut s, "partial_before_commit")
+                        "err:partial_before_commit"
+                    } else {
+                        dst_record_fault_hit(mut s, "tx_rollback")
+                        "err:tx_rollback"
+                    }
+                }
+                lms.storage.StorageError.Database { cause: sql.Error.Timeout, .. } => {
+                    dst_record_fault_hit(mut s, "lost_response_after_commit")
+                    if valid_refs && prior.is_none() {
+                        // Commit succeeded on the storage engine before response loss.
+                        s.expected.push(dst_row(
+                            0,
+                            effective_input.enrolid,
+                            effective_input.userid,
+                            0,
+                            0,
+                            0,
+                            effective_input.modifierid,
+                            effective_input.now,
+                            effective_input.now,
+                        ))
+                    }
+                    "err:lost_response_after_commit"
+                }
+                e => "err:write:$e"
+            }
+        }
+        _ => {
+            observed = "err:unknown_action"
+        }
+    }
+
+    // Ensure no unconsumed fault leaks into invariant checks or subsequent steps.
+    let unconsumed = !(DstDbCtrl.active_fault() is .None)
+    DstDbCtrl.clear_fault()
+
+    // Sync actual committed ID for a LostResponseAfterCommit row so subsequent retries verify exact id preservation.
+    if fault is .LostResponseAfterCommit && observed == "err:lost_response_after_commit" {
+        if lms.storage.find_enrolment(
+            s.fixture.prefix,
+            effective_input.enrolid,
+            effective_input.userid,
+        )? is .Some(committed) {
+            for i in 0u64..s.expected.len() {
+                if s.expected[i].enrolid == effective_input.enrolid && s.expected[i].userid == effective_input.userid && s.expected[i].id == 0 {
+                    s.expected[i].id = committed.id
+                    s.last_id = committed.id
+                }
+            }
+        }
+    }
+
+    let (inv, snap, first_div, exp_msg, obs_msg) = dst_check_invariants(s, retry_ok, false)?
+    s.trace.push(write_step_jsonl(s, actor, action, effective_input, fault, observed, inv, snap))
+
+    if unconsumed {
+        return (false, snap, "fault_not_triggered", fault.as_str(), "none")
+    }
+    if !inv.all_ok() {
+        return (false, snap, first_div, exp_msg, obs_msg)
+    }
+    (true, snap, "", "", "ok")
+}
+
+priv fn simulate_storage_inner(profile: DstProfile, seed: i64, revision: str) -> str needs { sql.Db, DstDbCtrl, DstRandomCtrl } fails { sql.Error, lms.storage.StorageError } {
+    let rng = std.rand.seeded(seed.to_u64())
+    let fixture = build_dst_fixture(mut rng)
+    dst_init_schema(fixture)?
+    // Verify SQLite's `random()` PRNG is live and deterministically seeded from `DstRandom` (via `sql.sqlite.Memory`).
+    let _ = dst_query_rows(.Auto, "SELECT random()", [])?
+
+    let expected = fixture.init_rows.view_of().to_vec()
+    let s = DstSimState {
+        profile: profile,
+        seed: seed,
+        revision: revision.clone(),
+        fixture: fixture,
+        expected: expected,
+        vtime: 100i64,
+        step: 0u64,
+        delivery_order: 0u64,
+        last_id: 0i64,
+        faults_hit: [],
+        trace: "",
+    }
+    s.trace.push(write_header_jsonl(s))
+
+    let f = s.fixture
+    let profile_fault: DstFault = match profile {
+        .Pgsql => .PgConnectionDrop
+        .Sqlite => .SqliteBusy
+    }
+
+    // Phase 1: Mandatory deterministic fault & contract prefix (every seed exercises all fault seams).
+    let prefix_steps: Vec<(u64, str, DstStepInput, DstFault, i64)> = [
+        (0u64, "verify_profile", DstStepInput { courseid: 0, enrolid: 0, modifierid: 0, now: 0, userid: 0 }, .ConnectRefused, 1),
+        (0u64, "verify_profile", DstStepInput { courseid: 0, enrolid: 0, modifierid: 0, now: 0, userid: 0 }, .None, 1),
+        (1u64, "ensure_enrolment", DstStepInput { courseid: f.course, enrolid: f.primary, modifierid: 0, now: 0, userid: f.user }, .None, 1),
+        (0u64, "ensure_enrolment", DstStepInput { courseid: f.course, enrolid: f.primary, modifierid: f.other, now: 0, userid: f.user }, profile_fault, 1),
+        (1u64, "ensure_enrolment", DstStepInput { courseid: f.course, enrolid: f.primary, modifierid: f.other, now: 0, userid: f.user }, .TxRollback, 1),
+        (2u64, "ensure_enrolment", DstStepInput { courseid: f.course, enrolid: f.primary, modifierid: f.other, now: 0, userid: f.user }, .PartialBeforeCommit, 1),
+        (0u64, "ensure_enrolment", DstStepInput { courseid: f.course, enrolid: f.primary, modifierid: f.other, now: 0, userid: f.user }, .LostResponseAfterCommit, 2),
+        (0u64, "retry_enrolment", DstStepInput { courseid: f.course, enrolid: f.primary, modifierid: f.other, now: 0, userid: f.user }, .None, 3),
+        (1u64, "ensure_enrolment", DstStepInput { courseid: f.course, enrolid: f.secondary, modifierid: f.other, now: 0, userid: f.user }, .None, 1),
+        (2u64, "enrolment_active", DstStepInput { courseid: f.course, enrolid: 0, modifierid: 0, now: 0, userid: f.user }, .None, 0),
+        (0u64, "enrolment_active", DstStepInput { courseid: f.control, enrolid: 0, modifierid: 0, now: 0, userid: f.other }, .None, 0),
+        (2u64, "ensure_enrolment", DstStepInput { courseid: f.control, enrolid: f.isolated, modifierid: f.other, now: 0, userid: f.deleted }, .None, 2),
+    ]
+
+    let last_snap = DstStateSnapshot {
+        active_profile: profile.as_str(),
+        committed_rows: 0u64,
+        dialect: dialect_str(profile.expected_dialect()),
+        last_id: 0i64,
+        max_id: 0i64,
+        pg_seq_gaps: 0u64,
+        random_calls: 0u64,
+        rows_digest: "",
+    }
+
+    for i in 0u64..prefix_steps.len() {
+        let (actor, action, inp, fault, dt) = prefix_steps[i]
+        let (ok, snap, div, exp_m, obs_m) = run_step(mut s, actor, action, inp, fault, dt)?
+        last_snap = snap
+        if !ok {
+            let v = DstSummaryVerdict { status: "FAIL", first_divergence: div, expected: exp_m, observed: obs_m }
+            s.trace.push(write_summary_jsonl(s, last_snap, v))
+            return s.trace
+        }
+    }
+
+    // Phase 2: Randomized seeded workload with fault injection and explicit delivery tie-breaking.
+    let enrolids = [f.primary, f.secondary, f.enabled, f.disabled, f.isolated, 0]
+    let userids = [f.user, f.other, f.deleted, 0]
+    let modifiers = [f.other, f.user, 0]
+    let courses = [f.course, f.control, 0]
+
+    for _ in 0u64..16u64 {
+        let actor = rng.below(DST_W21_ACTOR_BUDGET)
+        let dt = rng.range_i64(0, 4)
+        let op_pick = rng.below(6)
+        let eid = enrolids[rng.below(enrolids.len())]
+        let uid = userids[rng.below(userids.len())]
+        let mid = modifiers[rng.below(modifiers.len())]
+        let cid = courses[rng.below(courses.len())]
+
+        let action = "ensure_enrolment"
+        let fault: DstFault = .None
+        let inp = DstStepInput { courseid: cid, enrolid: eid, modifierid: mid, now: 0, userid: uid }
+
+        if op_pick == 0u64 {
+            action = "enrolment_active"
+            if rng.below(5) == 0u64 {
+                fault = .ConnectRefused
+            }
+        } else if op_pick == 1u64 {
+            action = "verify_profile"
+            if rng.below(3) == 0u64 {
+                fault = .ConnectRefused
+            }
+        } else if op_pick == 2u64 {
+            action = "retry_enrolment"
+            inp = DstStepInput { courseid: f.course, enrolid: f.primary, modifierid: f.other, now: 0, userid: f.user }
+        } else {
+            let is_new_valid = dst_known_enrol(f, eid) && dst_known_user(f, uid) && dst_known_user(f, mid) &&
+                dst_expected_find(s.expected.view_of(), eid, uid).is_none()
+            if is_new_valid {
+                let fp = rng.below(6)
+                if fp == 0u64 {
+                    fault = profile_fault
+                } else if fp == 1u64 {
+                    fault = .TxRollback
+                } else if fp == 2u64 {
+                    fault = .PartialBeforeCommit
+                } else if fp == 3u64 {
+                    fault = .LostResponseAfterCommit
+                }
+            } else if rng.below(5) == 0u64 {
+                fault = .ConnectRefused
+            }
+        }
+
+        let (ok, snap, div, exp_m, obs_m) = run_step(mut s, actor, action, inp, fault, dt)?
+        last_snap = snap
+        if !ok {
+            let v = DstSummaryVerdict { status: "FAIL", first_divergence: div, expected: exp_m, observed: obs_m }
+            s.trace.push(write_summary_jsonl(s, last_snap, v))
+            return s.trace
+        }
+    }
+
+    // Final full boundary read-oracle audit across all (course, user, time) boundaries including timeend=2147483647.
+    let (final_inv, final_snap, final_div, final_exp, final_obs) = dst_check_invariants(s, true, true)?
+    last_snap = final_snap
+    if !final_inv.all_ok() {
+        let v = DstSummaryVerdict { status: "FAIL", first_divergence: final_div, expected: final_exp, observed: final_obs }
+        s.trace.push(write_summary_jsonl(s, last_snap, v))
+        return s.trace
+    }
+
+    // Post-run check: for pgsql, confirm sequence gaps actually occurred from rollbacks/drops.
+    if profile is .Pgsql && last_snap.pg_seq_gaps == 0u64 {
+        let v = DstSummaryVerdict { status: "FAIL", first_divergence: "post:pg_seq_gaps", expected: "pg_seq_gaps>0", observed: "pg_seq_gaps=0" }
+        s.trace.push(write_summary_jsonl(s, last_snap, v))
+        return s.trace
+    }
+    if last_snap.random_calls == 0u64 {
+        let v = DstSummaryVerdict { status: "FAIL", first_divergence: "post:deterministic_random", expected: "random_calls>0", observed: "random_calls=0" }
+        s.trace.push(write_summary_jsonl(s, last_snap, v))
+        return s.trace
+    }
+
+    let ok_v = DstSummaryVerdict { status: "PASS", first_divergence: "", expected: "", observed: "ok" }
+    s.trace.push(write_summary_jsonl(s, last_snap, ok_v))
+    s.trace
+}
+
+/// Run the W2.1 storage DST simulation for `profile` (`pgsql` or `sqlite`) and `seed`,
+/// returning a canonical JSONL trace conforming to `docs/DST_PROTOCOL.md` (`w2.1-jsonl-1`).
+/// Provisions a fresh deterministic `std.sys.Clock.Fixed` + `DstRandom(seed)` + `sql.sqlite.Memory`
+/// + `DstSqlDb(profile)` stack per run so `sql.sqlite.Memory` genuinely draws its seed from `DstRandom`.
+pub fn simulate_storage_jsonl(profile: DstProfile, seed: i64) -> str needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random, DstRandomCtrl } {
+    simulate_storage_jsonl_with_rev(profile, seed, DST_W21_REVISION)
+}
+
+/// Run the W2.1 storage DST simulation with an explicit revision tag.
+pub fn simulate_storage_jsonl_with_rev(profile: DstProfile, seed: i64, revision: str) -> str needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random, DstRandomCtrl } {
+    try {
+        provide { std.sys.Clock.Fixed, DstRandom(seed.to_u64()) } {
+            provide { sql.sqlite.Memory() } {
+                provide { DstSqlDb(profile) } {
+                    simulate_storage_inner(profile, seed, revision)?
+                }
+            }
+        }
+    } catch {
+        sql.Error.Connection => write_error_summary_jsonl(profile, seed, "sql.Connection")
+        sql.Error.Busy => write_error_summary_jsonl(profile, seed, "sql.Busy")
+        sql.Error.Timeout => write_error_summary_jsonl(profile, seed, "sql.Timeout")
+        sql.Error.Transaction => write_error_summary_jsonl(profile, seed, "sql.Transaction")
+        sql.Error.UniqueViolation => write_error_summary_jsonl(profile, seed, "sql.UniqueViolation")
+        sql.Error.ForeignKeyViolation => write_error_summary_jsonl(profile, seed, "sql.ForeignKeyViolation")
+        sql.Error.Constraint => write_error_summary_jsonl(profile, seed, "sql.Constraint")
+        sql.Error.Syntax { at } => write_error_summary_jsonl(profile, seed, "sql.Syntax($at)")
+        sql.Error.NotFound => write_error_summary_jsonl(profile, seed, "sql.NotFound")
+        sql.Error.Decode => write_error_summary_jsonl(profile, seed, "sql.Decode")
+        sql.Error.MigrationMismatch { version } => write_error_summary_jsonl(profile, seed, "sql.MigrationMismatch($version)")
+        sql.Error.Usage => write_error_summary_jsonl(profile, seed, "sql.Usage")
+        sql.Error.Internal => write_error_summary_jsonl(profile, seed, "sql.Internal")
+        e => write_error_summary_jsonl(profile, seed, "storage.$e")
+    }
+}
+
+/// Run a multi-seed sweep (`start_seed .. start_seed + count`), executing each seed twice
+/// and verifying byte-identical JSONL determinism and PASS status.
+pub fn sweep_storage_dst(profile: DstProfile, start_seed: i64, count: u64) -> DstSweepSummary needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random, DstRandomCtrl } {
+    let digests: Vec<str> = Vec.with_capacity<str>(count)
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let deterministic = true
+    let first_error = ""
+
+    for offset in 0u64..count {
+        let seed = start_seed + offset.to_i64()
+        let first = simulate_storage_jsonl(profile, seed)
+        let second = simulate_storage_jsonl(profile, seed)
+        if first != second {
+            deterministic = false
+            failed += 1u64
+            if first_error.is_empty() {
+                first_error = "nondeterminism profile=${profile.as_str()} seed=$seed"
+            }
+        } else if !first.contains("\"status\":\"PASS\"") || first.contains("\"status\":\"FAIL\"") {
+            failed += 1u64
+            if first_error.is_empty() {
+                first_error = "failed profile=${profile.as_str()} seed=$seed"
+            }
+        } else {
+            passed += 1u64
+            digests.push(dst_blake3_tag(first))
+        }
+    }
+
+    DstSweepSummary {
+        profile: profile,
+        start_seed: start_seed,
+        count: count,
+        passed: passed,
+        failed: failed,
+        deterministic: deterministic,
+        digests: move digests,
+        first_error: first_error,
+    }
+}
+
+/// Unified entry dispatcher for Coordinator CLI integration (`main.blood`):
+/// `mode == "sweep"` runs `sweep_storage_dst(profile, seed, 100)` and emits TSV digests;
+/// any other mode emits a single-seed canonical JSONL trace via `simulate_storage_jsonl`.
+pub fn dst_run_storage_mode(mode: str, profile: DstProfile, seed: i64) -> str needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random, DstRandomCtrl } {
+    if mode == "sweep" {
+        let sum = sweep_storage_dst(profile, seed, 100u64)
+        let out = "seed\tdigest\n"
+        for i in 0u64..sum.digests.len() {
+            let s = seed + i.to_i64()
+            out.push("$s\t${sum.digests[i]}\n")
+        }
+        if !sum.deterministic || sum.failed > 0u64 {
+            out.push("FAIL ${sum.first_error}\n")
+        } else {
+            out.push("PASS profile=${profile.as_str()} passed=${sum.passed} deterministic=true\n")
+        }
+        return out
+    }
+    simulate_storage_jsonl(profile, seed)
+}

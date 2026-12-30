@@ -1,0 +1,1182 @@
+#!/usr/bin/env python3
+"""Two-level Moodle XMLDB comparator and live DB catalog-diff verifier.
+
+Static level:
+  - Parses single install.xml (file or stdin '-'), a Moodle source directory,
+    or a Moodle .tar.gz/.tgz archive (all **/db/install.xml excluding tests,
+    fixtures, and vendor).
+  - Validates XMLDB types (int, char, text, number, binary, float, datetime),
+    attributes (LENGTH, DECIMALS, UNSIGNED, NOTNULL, DEFAULT, SEQUENCE),
+    KEYS (primary, unique, foreign, foreign-unique), and INDEXES.
+  - Computes canonical per-table SHA-256 fingerprints and overall schema_sha256
+    matching docs/MIGRATION.md and docs/migration/{checkpoints,feature-matrix}.tsv.
+  - Validates pinned projections (e.g. infra/moodle/w1.xml) and optional Blood
+    struct fields.
+
+Live catalog-diff level:
+  - Emits canonical PostgreSQL pg_catalog/information_schema snapshot SQL
+    (--pg-snapshot-sql).
+  - Captures canonical SQLite sqlite_master/PRAGMA snapshots (--snapshot-sqlite).
+  - Compares two catalog JSON snapshots (--catalog-diff before.json after.json),
+    failing closed on any schema drift.
+  - Cross-checks a live catalog snapshot against XMLDB definitions
+    (--verify-live-catalog snapshot.json --xmldb ... [--prefix ...] [--projection ...]).
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import sqlite3
+import sys
+import tarfile
+from typing import Any
+import xml.etree.ElementTree as ET
+
+VALID_FIELD_TYPES = frozenset({"int", "char", "text", "number", "binary", "float", "datetime"})
+VALID_KEY_TYPES = frozenset({"primary", "unique", "foreign", "foreign-unique"})
+VALID_BOOL = frozenset({"true", "false"})
+VALID_TEXT_LENGTHS = frozenset({"small", "medium", "big"})
+
+ALLOWED_FIELD_ATTRS = frozenset({
+    "NAME",
+    "TYPE",
+    "LENGTH",
+    "DECIMALS",
+    "UNSIGNED",
+    "NOTNULL",
+    "DEFAULT",
+    "SEQUENCE",
+    "COMMENT",
+    "PREVIOUS",
+    "NEXT",
+})
+ALLOWED_KEY_ATTRS = frozenset({
+    "NAME",
+    "TYPE",
+    "FIELDS",
+    "REFTABLE",
+    "REFFIELDS",
+    "COMMENT",
+    "PREVIOUS",
+    "NEXT",
+})
+ALLOWED_INDEX_ATTRS = frozenset({
+    "NAME",
+    "UNIQUE",
+    "FIELDS",
+    "HINTS",
+    "COMMENT",
+    "PREVIOUS",
+    "NEXT",
+})
+IGNORED_METADATA_ATTRS = frozenset({"COMMENT", "PREVIOUS", "NEXT"})
+EXCLUDED_PATH_PARTS = frozenset({"tests", "fixtures", "vendor"})
+
+
+def fail(msg: str) -> None:
+    sys.exit(f"FAIL: {msg}")
+
+
+def split_fields(raw: str) -> list[str]:
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+def clean_attrs(attrib: dict[str, str]) -> dict[str, str]:
+    return {k: v for k, v in attrib.items() if k not in IGNORED_METADATA_ATTRS}
+
+
+def validate_field(table_name: str, elem: ET.Element, source: str) -> dict[str, str]:
+    attrs = dict(elem.attrib)
+    unknown = set(attrs) - ALLOWED_FIELD_ATTRS
+    if unknown:
+        fail(f"{source}: table {table_name} FIELD has unknown attributes {sorted(unknown)}")
+    name = attrs.get("NAME", "").strip()
+    if not name:
+        fail(f"{source}: table {table_name} FIELD missing NAME")
+    ftype = attrs.get("TYPE", "").strip()
+    if ftype not in VALID_FIELD_TYPES:
+        fail(f"{source}: table {table_name}.{name} invalid TYPE={ftype!r}")
+
+    for battr in ("NOTNULL", "SEQUENCE", "UNSIGNED"):
+        if battr in attrs and attrs[battr] not in VALID_BOOL:
+            fail(f"{source}: table {table_name}.{name} invalid {battr}={attrs[battr]!r}")
+
+    if attrs.get("SEQUENCE") == "true" and ftype != "int":
+        fail(f"{source}: table {table_name}.{name} SEQUENCE=true only valid on TYPE=int, got {ftype!r}")
+
+    if "LENGTH" in attrs:
+        length = attrs["LENGTH"].strip()
+        if ftype in ("text", "binary"):
+            if length not in VALID_TEXT_LENGTHS and (not length.isdigit() or int(length) <= 0):
+                fail(f"{source}: table {table_name}.{name} invalid LENGTH={length!r} for {ftype}")
+        elif ftype == "datetime":
+            fail(f"{source}: table {table_name}.{name} unexpected LENGTH={length!r} for datetime")
+        else:
+            if not length.isdigit() or int(length) <= 0:
+                fail(f"{source}: table {table_name}.{name} invalid LENGTH={length!r} for {ftype}")
+
+    if "DECIMALS" in attrs:
+        dec = attrs["DECIMALS"].strip()
+        if ftype not in ("number", "float"):
+            fail(f"{source}: table {table_name}.{name} DECIMALS not allowed on TYPE={ftype!r}")
+        if not dec.isdigit():
+            fail(f"{source}: table {table_name}.{name} invalid DECIMALS={dec!r}")
+
+    return clean_attrs(attrs)
+
+
+def validate_key(table_name: str, elem: ET.Element, field_names: set[str], source: str) -> dict[str, str]:
+    attrs = dict(elem.attrib)
+    unknown = set(attrs) - ALLOWED_KEY_ATTRS
+    if unknown:
+        fail(f"{source}: table {table_name} KEY has unknown attributes {sorted(unknown)}")
+    name = attrs.get("NAME", "").strip()
+    if not name:
+        fail(f"{source}: table {table_name} KEY missing NAME")
+    ktype = attrs.get("TYPE", "").strip()
+    if ktype not in VALID_KEY_TYPES:
+        fail(f"{source}: table {table_name} KEY {name} invalid TYPE={ktype!r}")
+    fields = split_fields(attrs.get("FIELDS", ""))
+    if not fields:
+        fail(f"{source}: table {table_name} KEY {name} missing FIELDS")
+    missing = [f for f in fields if f not in field_names]
+    if missing:
+        fail(f"{source}: table {table_name} KEY {name} references unknown fields {missing}")
+
+    if ktype in ("foreign", "foreign-unique"):
+        reftable = attrs.get("REFTABLE", "").strip()
+        reffields = split_fields(attrs.get("REFFIELDS", ""))
+        if not reftable or not reffields:
+            fail(f"{source}: table {table_name} KEY {name} ({ktype}) requires REFTABLE and REFFIELDS")
+        if len(reffields) != len(fields):
+            fail(
+                f"{source}: table {table_name} KEY {name} FIELDS/REFFIELDS arity mismatch: "
+                f"{len(fields)} vs {len(reffields)}"
+            )
+    else:
+        if "REFTABLE" in attrs or "REFFIELDS" in attrs:
+            fail(f"{source}: table {table_name} KEY {name} ({ktype}) must not set REFTABLE/REFFIELDS")
+
+    return clean_attrs(attrs)
+
+
+def validate_index(table_name: str, elem: ET.Element, field_names: set[str], source: str) -> dict[str, str]:
+    attrs = dict(elem.attrib)
+    unknown = set(attrs) - ALLOWED_INDEX_ATTRS
+    if unknown:
+        fail(f"{source}: table {table_name} INDEX has unknown attributes {sorted(unknown)}")
+    name = attrs.get("NAME", "").strip()
+    if not name:
+        fail(f"{source}: table {table_name} INDEX missing NAME")
+    unique = attrs.get("UNIQUE", "").strip()
+    if unique not in VALID_BOOL:
+        fail(f"{source}: table {table_name} INDEX {name} invalid UNIQUE={unique!r}")
+    fields = split_fields(attrs.get("FIELDS", ""))
+    if not fields:
+        fail(f"{source}: table {table_name} INDEX {name} missing FIELDS")
+    missing = [f for f in fields if f not in field_names]
+    if missing:
+        fail(f"{source}: table {table_name} INDEX {name} references unknown fields {missing}")
+    return clean_attrs(attrs)
+
+
+def compute_table_fingerprint(table: dict[str, Any]) -> str:
+    """Exact table SHA-256 fingerprint per docs/MIGRATION.md item 3."""
+    items: dict[str, list[list[str]]] = {}
+    for tag, section in (("FIELD", "fields"), ("KEY", "keys"), ("INDEX", "indexes")):
+        for name, attrs in table[section].items():
+            items[f"{tag}/{name}"] = [[k, v] for k, v in sorted(attrs.items())]
+    payload = json.dumps(items, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def compute_schema_sha256(tables: dict[str, dict[str, Any]]) -> str:
+    lines = "".join(f"{name}={tables[name]['fingerprint']}\n" for name in sorted(tables))
+    return hashlib.sha256(lines.encode("utf-8")).hexdigest()
+
+
+def parse_xmldb_tree(root: ET.Element, source: str, tables: dict[str, dict[str, Any]]) -> int:
+    count = 0
+    for tbl in root.findall(".//TABLE"):
+        tname = tbl.attrib.get("NAME", "").strip()
+        if not tname:
+            fail(f"{source}: TABLE missing NAME")
+        if tname in tables:
+            fail(f"{source}: duplicate TABLE {tname!r} (previously defined in {tables[tname]['source']})")
+
+        fields: dict[str, dict[str, str]] = {}
+        field_order: list[str] = []
+        for f_elem in tbl.findall("./FIELDS/FIELD"):
+            f_attrs = validate_field(tname, f_elem, source)
+            fname = f_attrs["NAME"]
+            if fname in fields:
+                fail(f"{source}: table {tname} duplicate FIELD {fname!r}")
+            fields[fname] = f_attrs
+            field_order.append(fname)
+
+        if not fields:
+            fail(f"{source}: table {tname} has no FIELDS")
+
+        field_names = set(fields)
+        keys: dict[str, dict[str, str]] = {}
+        has_primary = False
+        for k_elem in tbl.findall("./KEYS/KEY"):
+            k_attrs = validate_key(tname, k_elem, field_names, source)
+            kname = k_attrs["NAME"]
+            if kname in keys:
+                fail(f"{source}: table {tname} duplicate KEY {kname!r}")
+            if k_attrs["TYPE"] == "primary":
+                has_primary = True
+            keys[kname] = k_attrs
+
+        if not has_primary:
+            fail(f"{source}: table {tname} missing primary KEY")
+
+        indexes: dict[str, dict[str, str]] = {}
+        for i_elem in tbl.findall("./INDEXES/INDEX"):
+            i_attrs = validate_index(tname, i_elem, field_names, source)
+            iname = i_attrs["NAME"]
+            if iname in indexes:
+                fail(f"{source}: table {tname} duplicate INDEX {iname!r}")
+            indexes[iname] = i_attrs
+
+        entry: dict[str, Any] = {
+            "name": tname,
+            "source": source,
+            "field_order": field_order,
+            "fields": fields,
+            "keys": keys,
+            "indexes": indexes,
+        }
+        entry["fingerprint"] = compute_table_fingerprint(entry)
+        tables[tname] = entry
+        count += 1
+    return count
+
+
+def is_excluded_xml_path(parts: tuple[str, ...]) -> bool:
+    return any(part in EXCLUDED_PATH_PARTS for part in parts)
+
+
+def load_xmldb_sources(spec: str) -> tuple[dict[str, dict[str, Any]], int]:
+    tables: dict[str, dict[str, Any]] = {}
+    file_count = 0
+
+    if spec == "-":
+        try:
+            tree = ET.parse(sys.stdin.buffer)
+        except ET.ParseError as exc:
+            fail(f"stdin XML parse error: {exc}")
+        parse_xmldb_tree(tree.getroot(), "<stdin>", tables)
+        return tables, 1
+
+    path = Path(spec)
+    if not path.exists():
+        fail(f"XMLDB source not found: {spec}")
+
+    if path.is_dir():
+        xml_files = sorted(
+            p for p in path.rglob("db/install.xml")
+            if p.is_file() and not is_excluded_xml_path(p.relative_to(path).parts)
+        )
+        if not xml_files:
+            fail(f"No db/install.xml files found under directory {spec}")
+        for xml_file in xml_files:
+            rel = xml_file.relative_to(path).as_posix()
+            try:
+                tree = ET.parse(xml_file)
+            except ET.ParseError as exc:
+                fail(f"{rel}: XML parse error: {exc}")
+            parse_xmldb_tree(tree.getroot(), rel, tables)
+            file_count += 1
+        return tables, file_count
+
+    if path.name.endswith((".tar.gz", ".tgz", ".tar")):
+        try:
+            with tarfile.open(path, "r:*") as tf:
+                members = sorted(
+                    (m for m in tf.getmembers() if m.isfile() and m.name.endswith("/db/install.xml")),
+                    key=lambda m: m.name,
+                )
+                for member in members:
+                    parts = Path(member.name).parts
+                    # Strip leading archive root directory (e.g. moodle-<rev>/...)
+                    rel_parts = parts[1:] if len(parts) > 1 else parts
+                    if is_excluded_xml_path(rel_parts):
+                        continue
+                    extracted = tf.extractfile(member)
+                    if extracted is None:
+                        continue
+                    rel = Path(*rel_parts).as_posix()
+                    try:
+                        tree = ET.parse(extracted)
+                    except ET.ParseError as exc:
+                        fail(f"{rel}: XML parse error: {exc}")
+                    parse_xmldb_tree(tree.getroot(), rel, tables)
+                    file_count += 1
+        except tarfile.TarError as exc:
+            fail(f"Failed to read archive {spec}: {exc}")
+        if file_count == 0:
+            fail(f"No db/install.xml files found inside archive {spec}")
+        return tables, file_count
+
+    try:
+        tree = ET.parse(path)
+    except ET.ParseError as exc:
+        fail(f"{spec}: XML parse error: {exc}")
+    parse_xmldb_tree(tree.getroot(), path.as_posix(), tables)
+    return tables, 1
+
+
+def verify_projection(
+    tables: dict[str, dict[str, Any]],
+    projection_path: Path,
+    blood_source_path: Path | None,
+) -> list[str]:
+    if not projection_path.exists():
+        fail(f"Projection file not found: {projection_path}")
+    snapshot = ET.parse(projection_path).getroot()
+    blood_text = blood_source_path.read_text(encoding="utf-8") if blood_source_path and blood_source_path.exists() else None
+
+    checked: list[str] = []
+    for table in snapshot.findall("TABLE"):
+        name = table.attrib["NAME"]
+        struct = table.attrib.get("STRUCT")
+        full_table = table.attrib.get("FULL") == "true" or name in ("user_enrolments", "config")
+
+        if name not in tables:
+            fail(f"Missing table {name} in XMLDB input")
+        actual = tables[name]
+
+        if struct:
+            if blood_text is None:
+                fail(f"Blood source required to verify struct {struct}")
+            body = re.search(rf"pub struct {re.escape(struct)} \{{([^}}]*)\}}", blood_text)
+            fields = [f.attrib["NAME"] for f in table.findall("FIELD")]
+            if not body or sorted(re.findall(r"pub (\w+): (\w+)", body[1])) != sorted((f, "i64") for f in fields):
+                fail(f"Unexpected Blood projection for {struct}")
+
+        for tag, section in (("FIELD", "fields"), ("KEY", "keys"), ("INDEX", "indexes")):
+            expected = {e.attrib["NAME"]: clean_attrs(dict(e.attrib)) for e in table.findall(tag)}
+            actual_section = actual[section]
+            found = {
+                k: v
+                for k, v in actual_section.items()
+                if full_table or k in expected
+            }
+            if found != expected:
+                fail(f"XMLDB mismatch in {name} {tag}: expected={expected} found={found}")
+        checked.append(name)
+    return checked
+
+
+def verify_checkpoint(
+    tables: dict[str, dict[str, Any]],
+    release: str,
+    repo_root: Path,
+) -> tuple[int, str]:
+    checkpoints_path = repo_root / "docs/migration/checkpoints.tsv"
+    matrix_path = repo_root / "docs/migration/feature-matrix.tsv"
+    if not checkpoints_path.exists() or not matrix_path.exists():
+        fail("Checkpoint registries docs/migration/{checkpoints,feature-matrix}.tsv not found")
+
+    expected_sha: str | None = None
+    for line in checkpoints_path.read_text(encoding="utf-8").splitlines()[1:]:
+        parts = line.split("\t")
+        if len(parts) >= 6 and parts[0] == release:
+            expected_sha = parts[5]
+            break
+    if expected_sha is None:
+        fail(f"Unknown checkpoint release {release!r} in {checkpoints_path}")
+
+    expected_tables: dict[str, tuple[str, str]] = {}
+    for line in matrix_path.read_text(encoding="utf-8").splitlines()[1:]:
+        parts = line.split("\t")
+        if len(parts) >= 6 and parts[0] == release and parts[1] == "table":
+            expected_tables[parts[2]] = (parts[4], parts[5])
+
+    actual_names = set(tables)
+    expected_names = set(expected_tables)
+    missing = sorted(expected_names - actual_names)
+    extra = sorted(actual_names - expected_names)
+    if missing or extra:
+        fail(
+            f"Checkpoint {release} table set mismatch: "
+            f"missing={missing[:10]} (total {len(missing)}), extra={extra[:10]} (total {len(extra)})"
+        )
+
+    mismatched: list[str] = []
+    for tname in sorted(expected_names):
+        exp_src, exp_fp = expected_tables[tname]
+        act_fp = tables[tname]["fingerprint"]
+        if act_fp != exp_fp:
+            mismatched.append(f"{tname} (expected {exp_fp[:12]}, got {act_fp[:12]}, src {exp_src})")
+    if mismatched:
+        fail(f"Checkpoint {release} table fingerprint mismatch ({len(mismatched)}): {', '.join(mismatched[:10])}")
+
+    actual_sha = compute_schema_sha256(tables)
+    if actual_sha != expected_sha:
+        fail(f"Checkpoint {release} schema_sha256 mismatch: expected {expected_sha}, got {actual_sha}")
+
+    return len(tables), actual_sha
+
+
+def pg_snapshot_sql(schema: str = "public") -> str:
+    if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", schema):
+        fail(f"Invalid PostgreSQL schema identifier: {schema!r}")
+    return f"""
+SELECT jsonb_build_object(
+  'engine', 'pgsql',
+  'schema', '{schema}',
+  'tables', COALESCE((
+    SELECT jsonb_agg(
+      jsonb_build_object(
+        'name', c.relname,
+        'relkind', c.relkind::text,
+        'columns', COALESCE((
+          SELECT jsonb_agg(
+            jsonb_build_object(
+              'name', a.attname,
+              'ordinal', a.attnum,
+              'formatted_type', pg_catalog.format_type(a.atttypid, a.atttypmod),
+              'not_null', a.attnotnull,
+              'default', pg_catalog.pg_get_expr(ad.adbin, ad.adrelid),
+              'identity', a.attidentity::text,
+              'generated', a.attgenerated::text
+            )
+            ORDER BY a.attnum
+          )
+          FROM pg_catalog.pg_attribute a
+          LEFT JOIN pg_catalog.pg_attrdef ad
+            ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+          WHERE a.attrelid = c.oid
+            AND a.attnum > 0
+            AND NOT a.attisdropped
+        ), '[]'::jsonb),
+        'constraints', COALESCE((
+          SELECT jsonb_agg(
+            jsonb_build_object(
+              'name', con.conname,
+              'contype', con.contype::text,
+              'definition', pg_catalog.pg_get_constraintdef(con.oid, true)
+            )
+            ORDER BY con.conname
+          )
+          FROM pg_catalog.pg_constraint con
+          WHERE con.conrelid = c.oid
+        ), '[]'::jsonb),
+        'indexes', COALESCE((
+          SELECT jsonb_agg(
+            jsonb_build_object(
+              'name', ic.relname,
+              'is_primary', i.indisprimary,
+              'is_unique', i.indisunique,
+              'definition', pg_catalog.pg_get_indexdef(i.indexrelid)
+            )
+            ORDER BY ic.relname
+          )
+          FROM pg_catalog.pg_index i
+          JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
+          WHERE i.indrelid = c.oid
+        ), '[]'::jsonb),
+        'triggers', COALESCE((
+          SELECT jsonb_agg(
+            jsonb_build_object(
+              'name', tg.tgname,
+              'definition', pg_catalog.pg_get_triggerdef(tg.oid, true)
+            )
+            ORDER BY tg.tgname
+          )
+          FROM pg_catalog.pg_trigger tg
+          WHERE tg.tgrelid = c.oid AND NOT tg.tgisinternal
+        ), '[]'::jsonb)
+      )
+      ORDER BY c.relname
+    )
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = '{schema}'
+      AND c.relkind IN ('r', 'p')
+  ), '[]'::jsonb),
+  'sequences', COALESCE((
+    SELECT jsonb_agg(
+      jsonb_build_object(
+        'name', c.relname,
+        'data_type', pg_catalog.format_type(s.seqtypid, NULL),
+        'start_value', s.seqstart,
+        'min_value', s.seqmin,
+        'max_value', s.seqmax,
+        'increment_by', s.seqincrement,
+        'cycle', s.seqcycle
+      )
+      ORDER BY c.relname
+    )
+    FROM pg_catalog.pg_sequence s
+    JOIN pg_catalog.pg_class c ON c.oid = s.seqrelid
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = '{schema}'
+  ), '[]'::jsonb),
+  'views', COALESCE((
+    SELECT jsonb_agg(
+      jsonb_build_object(
+        'name', v.viewname,
+        'definition', v.definition
+      )
+      ORDER BY v.viewname
+    )
+    FROM pg_catalog.pg_views v
+    WHERE v.schemaname = '{schema}'
+  ), '[]'::jsonb),
+  'types', COALESCE((
+    SELECT jsonb_agg(
+      jsonb_build_object(
+        'name', t.typname,
+        'typtype', t.typtype::text,
+        'enum_labels', COALESCE((
+          SELECT jsonb_agg(e.enumlabel ORDER BY e.enumsortorder)
+          FROM pg_catalog.pg_enum e
+          WHERE e.enumtypid = t.oid
+        ), '[]'::jsonb)
+      )
+      ORDER BY t.typname
+    )
+    FROM pg_catalog.pg_type t
+    JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+    WHERE n.nspname = '{schema}'
+      AND t.typtype IN ('e', 'd')
+  ), '[]'::jsonb)
+)::text;
+""".strip()
+
+
+def snapshot_sqlite(db_path: Path) -> dict[str, Any]:
+    if not db_path.exists():
+        fail(f"SQLite database not found: {db_path}")
+    uri = f"file:{db_path.resolve()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
+    try:
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+
+        integrity = [r[0] for r in cur.execute("PRAGMA integrity_check").fetchall()]
+        if integrity != ["ok"]:
+            fail(f"SQLite PRAGMA integrity_check failed: {integrity}")
+
+        fk_violations = [dict(r) for r in cur.execute("PRAGMA foreign_key_check").fetchall()]
+        if fk_violations:
+            fail(f"SQLite PRAGMA foreign_key_check reported {len(fk_violations)} violations: {fk_violations[:5]}")
+
+        master_rows = cur.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master "
+            "WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
+        ).fetchall()
+
+        tables_out: list[dict[str, Any]] = []
+        views_out: list[dict[str, Any]] = []
+        triggers_out: list[dict[str, Any]] = []
+
+        for row in master_rows:
+            obj_type, name, tbl_name, sql_text = row["type"], row["name"], row["tbl_name"], row["sql"]
+            if obj_type == "table":
+                qname = '"' + name.replace('"', '""') + '"'
+                cols = [
+                    {
+                        "name": c["name"],
+                        "ordinal": c["cid"] + 1,
+                        "formatted_type": (c["type"] or "").upper(),
+                        "not_null": bool(c["notnull"]),
+                        "default": c["dflt_value"],
+                        "pk": c["pk"],
+                    }
+                    for c in cur.execute(f"PRAGMA table_info({qname})").fetchall()
+                ]
+                fks = [
+                    {
+                        "id": fk["id"],
+                        "seq": fk["seq"],
+                        "table": fk["table"],
+                        "from": fk["from"],
+                        "to": fk["to"],
+                        "on_update": fk["on_update"],
+                        "on_delete": fk["on_delete"],
+                        "match": fk["match"],
+                    }
+                    for fk in cur.execute(f"PRAGMA foreign_key_list({qname})").fetchall()
+                ]
+                idx_list = []
+                for idx in cur.execute(f"PRAGMA index_list({qname})").fetchall():
+                    iname = idx["name"]
+                    qidx = '"' + iname.replace('"', '""') + '"'
+                    icols = [
+                        {"seqno": ic["seqno"], "cid": ic["cid"], "name": ic["name"]}
+                        for ic in cur.execute(f"PRAGMA index_info({qidx})").fetchall()
+                    ]
+                    idx_list.append(
+                        {
+                            "name": iname,
+                            "is_unique": bool(idx["unique"]),
+                            "origin": idx["origin"],
+                            "partial": bool(idx["partial"]),
+                            "columns": icols,
+                        }
+                    )
+                idx_list.sort(key=lambda x: x["name"])
+                tables_out.append(
+                    {
+                        "name": name,
+                        "sql": sql_text,
+                        "columns": cols,
+                        "foreign_keys": fks,
+                        "indexes": idx_list,
+                    }
+                )
+            elif obj_type == "view":
+                views_out.append({"name": name, "sql": sql_text})
+            elif obj_type == "trigger":
+                triggers_out.append({"name": name, "table": tbl_name, "sql": sql_text})
+
+        return {
+            "engine": "sqlite",
+            "tables": tables_out,
+            "views": views_out,
+            "triggers": triggers_out,
+        }
+    finally:
+        conn.close()
+
+
+def load_catalog_json(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        fail(f"Catalog snapshot file not found: {path}")
+    text = path.read_text(encoding="utf-8").strip()
+    if not text:
+        fail(f"Catalog snapshot file is empty: {path}")
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        fail(f"Invalid JSON in catalog snapshot {path}: {exc}")
+    if not isinstance(data, dict) or data.get("engine") not in ("pgsql", "sqlite") or "tables" not in data:
+        fail(f"Malformed catalog snapshot structure in {path}")
+    return data
+
+
+def diff_named_lists(
+    section: str,
+    before_items: list[dict[str, Any]],
+    after_items: list[dict[str, Any]],
+    diffs: list[str],
+) -> None:
+    bmap = {item["name"]: item for item in before_items}
+    amap = {item["name"]: item for item in after_items}
+    for name in sorted(set(bmap) - set(amap)):
+        diffs.append(f"- {section} removed: {name}")
+    for name in sorted(set(amap) - set(bmap)):
+        diffs.append(f"+ {section} added: {name}")
+    for name in sorted(set(bmap) & set(amap)):
+        if bmap[name] != amap[name]:
+            diffs.append(f"~ {section} modified: {name}")
+            # Drill down for tables so diagnostics are precise
+            if section == "table":
+                for sub in ("columns", "constraints", "indexes", "triggers", "foreign_keys"):
+                    if sub in bmap[name] or sub in amap[name]:
+                        bsub = bmap[name].get(sub)
+                        asub = amap[name].get(sub)
+                        if bsub != asub:
+                            diffs.append(f"    {name}.{sub}: before={json.dumps(bsub, sort_keys=True)} after={json.dumps(asub, sort_keys=True)}")
+                for scalar in ("relkind", "sql"):
+                    if bmap[name].get(scalar) != amap[name].get(scalar):
+                        diffs.append(f"    {name}.{scalar}: before={bmap[name].get(scalar)!r} after={amap[name].get(scalar)!r}")
+
+
+def compare_catalogs(before_path: Path, after_path: Path) -> tuple[str, int]:
+    before = load_catalog_json(before_path)
+    after = load_catalog_json(after_path)
+    if before["engine"] != after["engine"]:
+        fail(f"Catalog engine mismatch: {before['engine']} vs {after['engine']}")
+    if before.get("schema") != after.get("schema"):
+        fail(f"Catalog schema mismatch: {before.get('schema')} vs {after.get('schema')}")
+
+    diffs: list[str] = []
+    diff_named_lists("table", before.get("tables", []), after.get("tables", []), diffs)
+    if before["engine"] == "pgsql":
+        diff_named_lists("sequence", before.get("sequences", []), after.get("sequences", []), diffs)
+        diff_named_lists("view", before.get("views", []), after.get("views", []), diffs)
+        diff_named_lists("type", before.get("types", []), after.get("types", []), diffs)
+    else:
+        diff_named_lists("view", before.get("views", []), after.get("views", []), diffs)
+        diff_named_lists("trigger", before.get("triggers", []), after.get("triggers", []), diffs)
+
+    if diffs:
+        detail = "\n".join(diffs[:40])
+        if len(diffs) > 40:
+            detail += f"\n... ({len(diffs) - 40} more differences)"
+        fail(f"Live catalog-diff detected {len(diffs)} schema differences ({before['engine']}):\n{detail}")
+    return before["engine"], len(after.get("tables", []))
+
+
+PG_INT_TYPES = frozenset({
+    "smallint",
+    "integer",
+    "bigint",
+    "int2",
+    "int4",
+    "int8",
+    "serial",
+    "bigserial",
+    "smallserial",
+})
+
+
+def pg_type_compatible(xmldb_type: str, pg_type: str) -> bool:
+    t = " ".join(pg_type.strip().lower().split())
+    if xmldb_type == "int":
+        return t in PG_INT_TYPES
+    if xmldb_type == "char":
+        return "character varying" in t or "varchar" in t or t == "text" or "character(" in t
+    if xmldb_type == "text":
+        return t == "text" or "character varying" in t
+    if xmldb_type == "number":
+        return t.startswith("numeric") or t.startswith("decimal")
+    if xmldb_type == "float":
+        return "double precision" in t or "real" in t or t.startswith("numeric")
+    if xmldb_type == "binary":
+        return t == "bytea"
+    if xmldb_type == "datetime":
+        return "timestamp" in t or "date" in t
+    return False
+
+
+def sqlite_type_compatible(xmldb_type: str, sqlite_type: str) -> bool:
+    t = sqlite_type.strip().upper()
+    if not t:
+        return False
+    if xmldb_type == "int":
+        return "INT" in t
+    if xmldb_type in ("char", "text", "datetime"):
+        return "TEXT" in t or "CHAR" in t or "CLOB" in t
+    if xmldb_type in ("number", "float"):
+        return any(tok in t for tok in ("REAL", "NUM", "DEC", "FLOA", "DOUB"))
+    if xmldb_type == "binary":
+        return "BLOB" in t
+    return False
+
+
+def _find_matching_paren(text: str, open_idx: int) -> int:
+    depth = 0
+    in_single = False
+    in_double = False
+    i = open_idx
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        elif in_double:
+            if ch == '"':
+                if i + 1 < n and text[i + 1] == '"':
+                    i += 2
+                    continue
+                in_double = False
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return i
+        i += 1
+    return -1
+
+
+def _split_top_level_commas(text: str) -> list[str]:
+    parts: list[str] = []
+    start = 0
+    depth = 0
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        elif in_double:
+            if ch == '"':
+                if i + 1 < n and text[i + 1] == '"':
+                    i += 2
+                    continue
+                in_double = False
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                parts.append(text[start:i])
+                start = i + 1
+        i += 1
+    parts.append(text[start:])
+    return parts
+
+
+def _normalize_pg_index_item(item: str) -> str:
+    s = item.strip()
+    if not s:
+        return ""
+    if s.startswith('"'):
+        out: list[str] = []
+        i = 1
+        n = len(s)
+        while i < n:
+            if s[i] == '"':
+                if i + 1 < n and s[i + 1] == '"':
+                    out.append('"')
+                    i += 2
+                    continue
+                return "".join(out)
+            out.append(s[i])
+            i += 1
+        return "".join(out)
+    if s.startswith("("):
+        end = _find_matching_paren(s, 0)
+        if end != -1:
+            return s[: end + 1].strip()
+        return s
+    i = 0
+    n = len(s)
+    while i < n and not s[i].isspace() and s[i] != "(":
+        i += 1
+    if i < n and s[i] == "(":
+        end = _find_matching_paren(s, i)
+        if end != -1:
+            return s[: end + 1].strip()
+    return s[:i].strip()
+
+
+def extract_pg_cols_from_def(definition: str) -> list[str]:
+    in_single = False
+    in_double = False
+    open_idx = -1
+    i = 0
+    n = len(definition)
+    while i < n:
+        ch = definition[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and definition[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        elif in_double:
+            if ch == '"':
+                if i + 1 < n and definition[i + 1] == '"':
+                    i += 2
+                    continue
+                in_double = False
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == "(":
+                open_idx = i
+                break
+        i += 1
+    if open_idx == -1:
+        return []
+    close_idx = _find_matching_paren(definition, open_idx)
+    if close_idx == -1:
+        return []
+    inner = definition[open_idx + 1 : close_idx]
+    cols: list[str] = []
+    for part in _split_top_level_commas(inner):
+        tok = _normalize_pg_index_item(part)
+        if tok:
+            cols.append(tok)
+    return cols
+
+
+def verify_live_catalog(
+    snapshot_path: Path,
+    tables: dict[str, dict[str, Any]],
+    prefix: str,
+    projection_path: Path | None,
+) -> tuple[str, int]:
+    catalog = load_catalog_json(snapshot_path)
+    engine = catalog["engine"]
+    live_tables = {t["name"]: t for t in catalog.get("tables", [])}
+
+    if projection_path is not None:
+        proj_root = ET.parse(projection_path).getroot()
+        target_specs: list[tuple[str, set[str] | None, set[str] | None, set[str] | None]] = []
+        for tbl in proj_root.findall("TABLE"):
+            tname = tbl.attrib["NAME"]
+            full_table = tbl.attrib.get("FULL") == "true" or tname in ("user_enrolments", "config")
+            if full_table:
+                target_specs.append((tname, None, None, None))
+            else:
+                target_specs.append((
+                    tname,
+                    {f.attrib["NAME"] for f in tbl.findall("FIELD")},
+                    {k.attrib["NAME"] for k in tbl.findall("KEY")},
+                    {i.attrib["NAME"] for i in tbl.findall("INDEX")},
+                ))
+    else:
+        target_specs = [(tname, None, None, None) for tname in sorted(tables)]
+
+    errors: list[str] = []
+    for tname, field_subset, key_subset, idx_subset in target_specs:
+        if tname not in tables:
+            errors.append(f"table {tname}: absent from XMLDB input")
+            continue
+        physical = f"{prefix}{tname}"
+        if physical not in live_tables:
+            errors.append(f"missing live table {physical}")
+            continue
+
+        xml_tbl = tables[tname]
+        live_tbl = live_tables[physical]
+        live_cols = {c["name"]: c for c in live_tbl.get("columns", [])}
+
+        check_fields = sorted(xml_tbl["fields"]) if field_subset is None else sorted(field_subset)
+        for fname in check_fields:
+            fdef = xml_tbl["fields"][fname]
+            if fname not in live_cols:
+                errors.append(f"{physical}: missing column {fname}")
+                continue
+            lc = live_cols[fname]
+            expected_nn = fdef.get("NOTNULL") == "true"
+            # In SQLite, INTEGER PRIMARY KEY implies NOT NULL even if table_info reports notnull=0 unless declared NOT NULL.
+            actual_nn = bool(lc.get("not_null")) or (engine == "sqlite" and bool(lc.get("pk")))
+            if expected_nn and not actual_nn:
+                errors.append(f"{physical}.{fname}: expected NOT NULL in live catalog")
+            compat = pg_type_compatible if engine == "pgsql" else sqlite_type_compatible
+            if not compat(fdef["TYPE"], lc.get("formatted_type", "")):
+                errors.append(
+                    f"{physical}.{fname}: incompatible live type {lc.get('formatted_type')!r} "
+                    f"for XMLDB TYPE={fdef['TYPE']!r}"
+                )
+
+        # Verify primary & unique keys and unique indexes logically exist in live catalog
+        live_pk_cols: set[tuple[str, ...]] = set()
+        live_unique_cols: set[tuple[str, ...]] = set()
+        live_all_idx_cols: set[tuple[str, ...]] = set()
+
+        if engine == "pgsql":
+            for con in live_tbl.get("constraints", []):
+                cols = tuple(extract_pg_cols_from_def(con.get("definition", "")))
+                if con.get("contype") == "p":
+                    live_pk_cols.add(cols)
+                    live_unique_cols.add(cols)
+                elif con.get("contype") == "u":
+                    live_unique_cols.add(cols)
+            for idx in live_tbl.get("indexes", []):
+                cols = tuple(extract_pg_cols_from_def(idx.get("definition", "")))
+                live_all_idx_cols.add(cols)
+                if idx.get("is_primary"):
+                    live_pk_cols.add(cols)
+                if idx.get("is_unique"):
+                    live_unique_cols.add(cols)
+        else:
+            pk_items = sorted(
+                ((c["pk"], c["name"]) for c in live_tbl.get("columns", []) if c.get("pk")),
+                key=lambda x: x[0],
+            )
+            if pk_items:
+                pk_tuple = tuple(name for _, name in pk_items)
+                live_pk_cols.add(pk_tuple)
+                live_unique_cols.add(pk_tuple)
+                live_all_idx_cols.add(pk_tuple)
+            for idx in live_tbl.get("indexes", []):
+                cols = tuple(c["name"] for c in sorted(idx.get("columns", []), key=lambda x: x["seqno"]))
+                live_all_idx_cols.add(cols)
+                if idx.get("is_unique"):
+                    live_unique_cols.add(cols)
+
+        check_keys = sorted(xml_tbl["keys"]) if key_subset is None else sorted(key_subset)
+        for kname in check_keys:
+            kdef = xml_tbl["keys"][kname]
+            kcols = tuple(split_fields(kdef["FIELDS"]))
+            if kdef["TYPE"] == "primary" and kcols not in live_pk_cols:
+                errors.append(f"{physical}: missing primary key on {kcols}")
+            elif kdef["TYPE"] in ("unique", "foreign-unique") and kcols not in live_unique_cols:
+                errors.append(f"{physical}: missing unique constraint/index for key {kname} on {kcols}")
+
+        check_idxs = sorted(xml_tbl["indexes"]) if idx_subset is None else sorted(idx_subset)
+        for iname in check_idxs:
+            idef = xml_tbl["indexes"][iname]
+            icols = tuple(split_fields(idef["FIELDS"]))
+            if idef["UNIQUE"] == "true":
+                if icols not in live_unique_cols:
+                    errors.append(f"{physical}: missing unique index {iname} on {icols}")
+            else:
+                if icols not in live_all_idx_cols:
+                    errors.append(f"{physical}: missing index {iname} on {icols}")
+
+    if errors:
+        detail = "\n".join(errors[:40])
+        if len(errors) > 40:
+            detail += f"\n... ({len(errors) - 40} more errors)"
+        fail(f"Live catalog vs XMLDB verification failed ({engine}, {len(errors)} errors):\n{detail}")
+    return engine, len(target_specs)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Two-level Moodle XMLDB comparator and live DB catalog-diff tool."
+    )
+    parser.add_argument(
+        "--xmldb",
+        help="Path to install.xml, Moodle source directory, .tar.gz archive, or '-' for stdin.",
+    )
+    parser.add_argument(
+        "--projection",
+        type=Path,
+        help="Optional projection XML (e.g. infra/moodle/w1.xml) to verify against --xmldb.",
+    )
+    parser.add_argument(
+        "--blood-source",
+        type=Path,
+        help="Blood source file for verifying STRUCT projections (default: src/enrollment/enrollment.blood).",
+    )
+    parser.add_argument(
+        "--checkpoint",
+        help="Verify full parsed XMLDB table fingerprints & schema_sha256 against docs/migration/checkpoints.tsv release (e.g. 5.3.2+).",
+    )
+    parser.add_argument(
+        "--dump-json",
+        type=Path,
+        help="Optional output path to dump parsed static XMLDB metadata and fingerprints as JSON.",
+    )
+    parser.add_argument(
+        "--pg-snapshot-sql",
+        action="store_true",
+        help="Print canonical PostgreSQL catalog snapshot SQL to stdout and exit.",
+    )
+    parser.add_argument(
+        "--pg-schema",
+        default="public",
+        help="PostgreSQL schema name for --pg-snapshot-sql (default: public).",
+    )
+    parser.add_argument(
+        "--snapshot-sqlite",
+        type=Path,
+        help="Capture canonical catalog JSON snapshot from a SQLite database file.",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        help="Output path for --snapshot-sqlite (omit or '-' for stdout).",
+    )
+    parser.add_argument(
+        "--catalog-diff",
+        nargs=2,
+        metavar=("BEFORE_JSON", "AFTER_JSON"),
+        type=Path,
+        help="Fail-closed diff of two live DB catalog snapshots (PG or SQLite).",
+    )
+    parser.add_argument(
+        "--verify-live-catalog",
+        type=Path,
+        metavar="SNAPSHOT_JSON",
+        help="Verify a live DB catalog snapshot matches --xmldb (and optional --projection).",
+    )
+    parser.add_argument(
+        "--prefix",
+        default="",
+        help="Table prefix for --verify-live-catalog (e.g. ref_ or mdl_).",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    repo_root = Path(__file__).resolve().parents[1]
+
+    did_action = False
+
+    if args.pg_snapshot_sql:
+        print(pg_snapshot_sql(args.pg_schema))
+        return 0
+
+    if args.snapshot_sqlite is not None:
+        snap = snapshot_sqlite(args.snapshot_sqlite)
+        encoded = json.dumps(snap, indent=2, sort_keys=True) + "\n"
+        if args.output is None or str(args.output) == "-":
+            sys.stdout.write(encoded)
+        else:
+            args.output.write_text(encoded, encoding="utf-8")
+        did_action = True
+
+    if args.catalog_diff is not None:
+        engine, ntables = compare_catalogs(args.catalog_diff[0], args.catalog_diff[1])
+        print(f"PASS catalog-diff ({engine}): 0 schema differences across {ntables} tables")
+        did_action = True
+
+    tables: dict[str, dict[str, Any]] | None = None
+    if args.xmldb is not None:
+        tables, file_count = load_xmldb_sources(args.xmldb)
+        schema_sha = compute_schema_sha256(tables)
+        parts = [f"PASS XMLDB static: {len(tables)} tables from {file_count} install.xml (sha256={schema_sha[:16]})"]
+
+        if args.checkpoint:
+            cp_tables, cp_sha = verify_checkpoint(tables, args.checkpoint, repo_root)
+            parts.append(f"checkpoint {args.checkpoint} verified ({cp_tables} tables, sha256={cp_sha})")
+
+        if args.projection is not None:
+            blood_src = args.blood_source or (repo_root / "src/enrollment/enrollment.blood")
+            checked = verify_projection(tables, args.projection, blood_src)
+            parts.append(f"projection {args.projection.name} verified ({', '.join(checked)})")
+
+        if args.dump_json is not None:
+            dump = {
+                "files": file_count,
+                "table_count": len(tables),
+                "schema_sha256": schema_sha,
+                "tables": tables,
+            }
+            args.dump_json.write_text(json.dumps(dump, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+        print("; ".join(parts))
+        did_action = True
+
+    if args.verify_live_catalog is not None:
+        if tables is None:
+            fail("--verify-live-catalog requires --xmldb")
+        engine, nchecked = verify_live_catalog(
+            args.verify_live_catalog,
+            tables,
+            args.prefix,
+            args.projection,
+        )
+        print(f"PASS live-catalog vs XMLDB ({engine}, prefix={args.prefix!r}): {nchecked} tables verified")
+        did_action = True
+
+    if not did_action:
+        parser.print_help(sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

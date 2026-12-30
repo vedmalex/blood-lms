@@ -1,0 +1,717 @@
+namespace lms.storage
+
+priv layer FailingPgDb: sql.Db {
+    fn dialect() -> sql.Dialect { .Postgres }
+    fn run(_tx: sql.TxScope, _kind: sql.BatchKind, _s: str, _params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        fail sql.Error.Connection
+    }
+    fn exec_script(_s: str) fails { sql.Error } {
+        fail sql.Error.Connection
+    }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } {
+        fail sql.Error.Connection
+    }
+    fn commit(_tx_id: u64) fails { sql.Error } {
+        fail sql.Error.Connection
+    }
+    fn rollback(_tx_id: u64) fails { sql.Error } {
+        fail sql.Error.Connection
+    }
+}
+
+priv fn pg_col_record(name: str, data_type: str, is_nullable: str) -> sql.Record {
+    sql.Record { vals: [sql.text(name), sql.text(data_type), sql.text(is_nullable)] }
+}
+
+priv fn pg_rows_for_table(tname: str) -> Vec<sql.Record> {
+    match tname {
+        "ref_config" => [
+            pg_col_record("id", "bigint", "NO"),
+            pg_col_record("name", "character varying", "NO"),
+            pg_col_record("value", "text", "NO"),
+        ],
+        "ref_user" => [
+            pg_col_record("id", "bigint", "NO"),
+            pg_col_record("deleted", "smallint", "NO"),
+            pg_col_record("username", "character varying", "NO"),
+        ],
+        "ref_course" => [
+            pg_col_record("id", "bigint", "NO"),
+            pg_col_record("fullname", "character varying", "NO"),
+        ],
+        "ref_enrol" => [
+            pg_col_record("id", "bigint", "NO"),
+            pg_col_record("enrol", "character varying", "NO"),
+            pg_col_record("status", "bigint", "NO"),
+            pg_col_record("courseid", "bigint", "NO"),
+        ],
+        "ref_user_enrolments" => [
+            pg_col_record("id", "bigint", "NO"),
+            pg_col_record("status", "bigint", "NO"),
+            pg_col_record("enrolid", "bigint", "NO"),
+            pg_col_record("userid", "bigint", "NO"),
+            pg_col_record("timestart", "bigint", "NO"),
+            pg_col_record("timeend", "bigint", "NO"),
+            pg_col_record("modifierid", "bigint", "NO"),
+            pg_col_record("timecreated", "bigint", "NO"),
+            pg_col_record("timemodified", "bigint", "NO"),
+        ],
+        _ => [],
+    }
+}
+
+@derive(Copy, Eq)
+priv enum MockPgScenario {
+    Valid,
+    InvalidEnrolmentIndex,
+    IncludeEnrolmentIndex,
+    MissingConfigUnique,
+    InvalidConfigUnique,
+    MissingUserPk,
+    CompositeUserPk,
+}
+
+priv struct MockPgIndex {
+    table: str,
+    relname: str,
+    is_primary: bool,
+    is_unique: bool,
+    is_valid: bool,
+    nkeyatts: i64,
+    is_partial: bool,
+    cols: Vec<str>,
+}
+
+priv fn mock_pg_pk(table: str, relname: str) -> MockPgIndex {
+    MockPgIndex {
+        table: table.clone(),
+        relname: relname.clone(),
+        is_primary: true,
+        is_unique: true,
+        is_valid: true,
+        nkeyatts: 1i64,
+        is_partial: false,
+        cols: ["id"],
+    }
+}
+
+priv fn mock_pg_indexes(scenario: MockPgScenario) -> Vec<MockPgIndex> {
+    let items: Vec<MockPgIndex> = [
+        mock_pg_pk("ref_config", "ref_config_pkey"),
+        mock_pg_pk("ref_course", "ref_course_pkey"),
+        mock_pg_pk("ref_enrol", "ref_enrol_pkey"),
+        mock_pg_pk("ref_user_enrolments", "ref_user_enrolments_pkey"),
+    ]
+    match scenario {
+        .MissingUserPk => {},
+        .CompositeUserPk => {
+            items.push(MockPgIndex {
+                table: "ref_user",
+                relname: "ref_user_pkey",
+                is_primary: true,
+                is_unique: true,
+                is_valid: true,
+                nkeyatts: 2i64,
+                is_partial: false,
+                cols: ["id", "deleted"],
+            })
+        },
+        _ => {
+            items.push(mock_pg_pk("ref_user", "ref_user_pkey"))
+        },
+    }
+    match scenario {
+        .MissingConfigUnique => {},
+        .InvalidConfigUnique => {
+            items.push(MockPgIndex {
+                table: "ref_config",
+                relname: "ref_conf_nam_uix",
+                is_primary: false,
+                is_unique: true,
+                is_valid: false,
+                nkeyatts: 1i64,
+                is_partial: false,
+                cols: ["name"],
+            })
+        },
+        _ => {
+            items.push(MockPgIndex {
+                table: "ref_config",
+                relname: "ref_conf_nam_uix",
+                is_primary: false,
+                is_unique: true,
+                is_valid: true,
+                nkeyatts: 1i64,
+                is_partial: false,
+                cols: ["name"],
+            })
+        },
+    }
+    match scenario {
+        .InvalidEnrolmentIndex => {
+            items.push(MockPgIndex {
+                table: "ref_user_enrolments",
+                relname: "ref_userenro_enruse_uix",
+                is_primary: false,
+                is_unique: true,
+                is_valid: false,
+                nkeyatts: 2i64,
+                is_partial: false,
+                cols: ["enrolid", "userid"],
+            })
+        },
+        .IncludeEnrolmentIndex => {
+            // Simulates UNIQUE (enrolid) INCLUDE (userid): indnkeyatts = 1, indkey contains both columns.
+            items.push(MockPgIndex {
+                table: "ref_user_enrolments",
+                relname: "ref_userenro_enruse_uix",
+                is_primary: false,
+                is_unique: true,
+                is_valid: true,
+                nkeyatts: 1i64,
+                is_partial: false,
+                cols: ["enrolid", "userid"],
+            })
+        },
+        _ => {
+            items.push(MockPgIndex {
+                table: "ref_user_enrolments",
+                relname: "ref_userenro_enruse_uix",
+                is_primary: false,
+                is_unique: true,
+                is_valid: true,
+                nkeyatts: 2i64,
+                is_partial: false,
+                cols: ["enrolid", "userid"],
+            })
+        },
+    }
+    items
+}
+
+priv fn filter_mock_pg_indexes(s: str, tname: str, indexes: [MockPgIndex]) -> Vec<sql.Record> {
+    let req_primary = s.contains("ix.indisprimary = true")
+    let req_unique = s.contains("ix.indisunique = true")
+    let req_valid = s.contains("ix.indisvalid = true")
+    let req_non_partial = s.contains("ix.indpred IS NULL")
+    let req_nkey_1 = s.contains("ix.indnkeyatts = 1")
+    let req_nkey_2 = s.contains("ix.indnkeyatts = 2")
+    let out: Vec<sql.Record> = []
+    for idx in indexes {
+        if idx.table != tname { continue }
+        if req_primary && !idx.is_primary { continue }
+        if req_unique && !idx.is_unique { continue }
+        if req_valid && !idx.is_valid { continue }
+        if req_non_partial && idx.is_partial { continue }
+        if req_nkey_1 && idx.nkeyatts != 1i64 { continue }
+        if req_nkey_2 && idx.nkeyatts != 2i64 { continue }
+        for col in idx.cols {
+            out.push(sql.Record { vals: [sql.text(idx.relname), sql.text(col)] })
+        }
+    }
+    out
+}
+
+priv layer MockMoodlePgDb(scenario: MockPgScenario): sql.Db {
+    fn dialect() -> sql.Dialect { .Postgres }
+    fn run(_tx: sql.TxScope, _kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if s.contains("information_schema.columns") {
+            let .Some(tname) = params[0].as_str() else { fail sql.Error.Decode }
+            return .Rows { rows: sql.Rows { columns: ["column_name", "data_type", "is_nullable"], items: pg_rows_for_table(tname.to_owned()) } }
+        }
+        if s.contains("pg_index") {
+            let .Some(tname) = params[0].as_str() else { fail sql.Error.Decode }
+            let indexes = mock_pg_indexes(scenario)
+            let items = filter_mock_pg_indexes(s, tname.to_owned(), indexes.view_of())
+            return .Rows { rows: sql.Rows { columns: ["relname", "attname"], items } }
+        }
+        if s.contains("FROM \"ref_config\"") {
+            if !s.contains("$1") { fail sql.Error.Syntax { at: 0u64 } }
+            let items: Vec<sql.Record> = [sql.Record { vals: [sql.text(MOODLE_VERSION)] }]
+            return .Rows { rows: sql.Rows { columns: ["value"], items } }
+        }
+        if s.contains("FROM \"ref_user_enrolments\" ue") {
+            if !s.contains("$1") || !s.contains("$4") { fail sql.Error.Syntax { at: 0u64 } }
+            let items: Vec<sql.Record> = [sql.Record { vals: [sql.int(1i64)] }]
+            return .Rows { rows: sql.Rows { columns: ["ok"], items } }
+        }
+        fail sql.Error.Usage
+    }
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Usage }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { 1u64 }
+    fn commit(_tx_id: u64) fails { sql.Error } {}
+    fn rollback(_tx_id: u64) fails { sql.Error } {}
+}
+
+priv fn seed_fixture(prefix: str) needs { sql.Db } fails { StorageError, sql.Error } {
+    let t_user = table_name(prefix, "user")?
+    let t_course = table_name(prefix, "course")?
+    let t_enrol = table_name(prefix, "enrol")?
+    let _ = sql.exec("INSERT INTO \"$t_user\" (id, deleted) VALUES (?, ?)", [sql.int(8), sql.int(0)])?
+    let _ = sql.exec("INSERT INTO \"$t_user\" (id, deleted) VALUES (?, ?)", [sql.int(9), sql.int(1)])?
+    let _ = sql.exec("INSERT INTO \"$t_user\" (id, deleted) VALUES (?, ?)", [sql.int(10), sql.int(0)])?
+    let _ = sql.exec("INSERT INTO \"$t_course\" (id) VALUES (?)", [sql.int(2)])?
+    let _ = sql.exec("INSERT INTO \"$t_course\" (id) VALUES (?)", [sql.int(3)])?
+    let _ = sql.exec("INSERT INTO \"$t_enrol\" (id, status, courseid) VALUES (?, ?, ?)", [sql.int(20), sql.int(0), sql.int(2)])?
+    let _ = sql.exec("INSERT INTO \"$t_enrol\" (id, status, courseid) VALUES (?, ?, ?)", [sql.int(21), sql.int(0), sql.int(2)])?
+    let _ = sql.exec("INSERT INTO \"$t_enrol\" (id, status, courseid) VALUES (?, ?, ?)", [sql.int(22), sql.int(1), sql.int(2)])?
+    let _ = sql.exec("INSERT INTO \"$t_enrol\" (id, status, courseid) VALUES (?, ?, ?)", [sql.int(30), sql.int(0), sql.int(3)])?
+}
+
+priv fn check_sqlite_integrity() needs { sql.Db } fails { sql.Error } {
+    assert sql.scalar<i64>("PRAGMA foreign_keys", [])? == 1i64
+    let .Rows { rows: fkc } = sql.Db.run(.Auto, .Query, "PRAGMA foreign_key_check", [], 0u64)? else {
+        assert false
+        return
+    }
+    assert fkc.is_empty()
+    assert sql.scalar<str>("PRAGMA integrity_check", [])? == "ok"
+}
+
+priv fn run_contract_suite(prefix: str) needs { sql.Db } fails { StorageError, sql.Error } {
+    init_sqlite_schema(prefix)?
+    let passport = Passport.moodle_5_3_2(.Sqlite, prefix)
+    let profile = verify_profile(passport)?
+    assert profile.dialect == .Sqlite
+    assert profile.passport == passport
+
+    seed_fixture(prefix)?
+
+    // Unknown references (enrol, user, modifierid) must return Unknown without inserting rows.
+    assert ensure_enrolment(prefix, 999, 8, 10, 50)? == .Unknown
+    assert ensure_enrolment(prefix, 20, 999, 10, 50)? == .Unknown
+    assert ensure_enrolment(prefix, 20, 8, 999, 50)? == .Unknown
+    assert find_enrolment(prefix, 20, 8)?.is_none()
+
+    // First insert creates row with explicit Moodle fields and timeend = 0.
+    assert ensure_enrolment(prefix, 20, 8, 10, 50)? == .Created
+    let .Some(row1) = find_enrolment(prefix, 20, 8)? else {
+        assert false
+        return
+    }
+    assert row1.id > 0
+    assert row1.enrolid == 20
+    assert row1.userid == 8
+    assert row1.status == 0
+    assert row1.timestart == 0
+    assert row1.timeend == 0
+    assert row1.modifierid == 10
+    assert row1.timecreated == 50
+    assert row1.timemodified == 50
+
+    // Idempotent repeat returns Existing without modifying fields.
+    assert ensure_enrolment(prefix, 20, 8, 10, 999)? == .Existing
+    let .Some(row1_again) = find_enrolment(prefix, 20, 8)? else {
+        assert false
+        return
+    }
+    assert row1_again == row1
+
+    // Unknown modifierid returns Unknown even when pair already exists.
+    assert ensure_enrolment(prefix, 20, 8, 999, 1000)? == .Unknown
+
+    // Two enrol instances in the same course are independent.
+    assert ensure_enrolment(prefix, 21, 8, 10, 60)? == .Created
+    let .Some(row2) = find_enrolment(prefix, 21, 8)? else {
+        assert false
+        return
+    }
+    assert row2.id != row1.id
+    assert row2.enrolid == 21
+    assert row2.userid == 8
+
+    // Perpetual enrolment (timeend = 0) stays active beyond 2147483647.
+    assert enrolment_active(prefix, 2, 8, 0)?
+    assert enrolment_active(prefix, 2, 8, 2147483648)?
+
+    // Deleted user is never active even when enrolled.
+    assert ensure_enrolment(prefix, 20, 9, 10, 70)? == .Created
+    assert !enrolment_active(prefix, 2, 9, 70)?
+
+    // Disabled enrol instance does not activate course enrolment.
+    assert ensure_enrolment(prefix, 22, 10, 10, 70)? == .Created
+    assert !enrolment_active(prefix, 2, 10, 70)?
+
+    // Explicit default timeend = 2147483647 (omitting timeend in INSERT).
+    let t_ue = table_name(prefix, "user_enrolments")?
+    let _ = sql.exec(
+        "INSERT INTO \"$t_ue\" (status, enrolid, userid, timestart, modifierid, timecreated, timemodified) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [sql.int(0), sql.int(30), sql.int(10), sql.int(100), sql.int(10), sql.int(80), sql.int(80)],
+    )?
+    let .Some(default_row) = find_enrolment(prefix, 30, 10)? else {
+        assert false
+        return
+    }
+    assert default_row.timeend == DEFAULT_TIMEEND
+    assert !enrolment_active(prefix, 3, 10, 99)?
+    assert enrolment_active(prefix, 3, 10, 100)?
+    assert enrolment_active(prefix, 3, 10, 2147483646)?
+    assert !enrolment_active(prefix, 3, 10, 2147483647)?
+
+    // Foreign key enforcement rejects orphan enrol/user inserts directly at the engine level.
+    let fk_err = try sql.exec(
+        "INSERT INTO \"$t_ue\" (status, enrolid, userid, timestart, timeend, modifierid, timecreated, timemodified) VALUES (0, 999, 8, 0, 0, 10, 1, 1)",
+        [],
+    )
+    assert fk_err.err() == .Some(sql.Error.ForeignKeyViolation)
+
+    check_sqlite_integrity()?
+}
+
+test "validate_prefix accepts ref_, mdl_, empty, digit-start, and 16-char lowercase prefixes and rejects invalid inputs" {
+    validate_prefix("ref_")?
+    validate_prefix("mdl_")?
+    validate_prefix("")?
+    validate_prefix("0_")?
+    validate_prefix("a0_1234567890abc")?
+
+    for bad in [
+        "Ref_",
+        "MDL_",
+        "ref ",
+        "ref;",
+        "ref'_",
+        "ref\"_",
+        "ref-_",
+        "a0123456789012345",
+        "ref_\n",
+        "рef_",
+    ] {
+        let r = try validate_prefix(bad)
+        assert r.err() is .Some(StorageError.InvalidPrefix { .. })
+    }
+}
+
+test "adapter isolates dialect placeholders (? for SQLite and $1..$N for Postgres)" {
+    let sqlite_insert = render_ensure_insert_sql("ref_", .Sqlite)?
+    let pg_insert = render_ensure_insert_sql("ref_", .Postgres)?
+    assert sqlite_insert.contains("?")
+    assert !sqlite_insert.contains("$1")
+    assert pg_insert.contains("$1")
+    assert pg_insert.contains("$8")
+    assert !pg_insert.contains("?")
+
+    let sqlite_active = render_active_sql("", .Sqlite)?
+    let pg_active = render_active_sql("", .Postgres)?
+    assert sqlite_active.contains("\"user\"")
+    assert pg_active.contains("\"user\"")
+    assert sqlite_active.contains("?")
+    assert pg_active.contains("$1")
+    assert pg_active.contains("$4")
+}
+
+test "verify_profile passes on valid passport and fails closed on version mismatch, missing table, or engine mismatch" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Valid passport passes.
+        provide { sql.sqlite.Memory } {
+            init_sqlite_schema("ref_")?
+            let p = Passport.moodle_5_3_2(.Sqlite, "ref_")
+            let prof = verify_profile(p)?
+            assert prof.dialect == .Sqlite
+            assert prof.passport == p
+        }
+
+        // Wrong Moodle version in DB fails closed without writing.
+        provide { sql.sqlite.Memory } {
+            init_sqlite_schema_with_version("ref_", "2026100500.00")?
+            let p = Passport.moodle_5_3_2(.Sqlite, "ref_")
+            let res = try verify_profile(p)
+            assert res.err() == .Some(StorageError.VersionMismatch {
+                expected: MOODLE_VERSION.clone(),
+                actual: "2026100500.00",
+            })
+            assert sql.scalar<str>("SELECT value FROM \"ref_config\" WHERE name = ?", [sql.text("version")])? == "2026100500.00"
+        }
+
+        // Missing required table fails closed.
+        provide { sql.sqlite.Memory } {
+            init_sqlite_schema("ref_")?
+            let _ = sql.exec("DROP TABLE \"ref_user_enrolments\"", [])?
+            let p = Passport.moodle_5_3_2(.Sqlite, "ref_")
+            let res = try verify_profile(p)
+            assert res.err() == .Some(StorageError.MissingTable { table: "ref_user_enrolments" })
+        }
+
+        // Missing required column fails closed.
+        provide { sql.sqlite.Memory } {
+            init_sqlite_schema("ref_")?
+            let _ = sql.exec("DROP TABLE \"ref_user_enrolments\"", [])?
+            let _ = sql.exec(
+                "CREATE TABLE \"ref_user_enrolments\" (id INTEGER PRIMARY KEY AUTOINCREMENT, status INTEGER NOT NULL, enrolid INTEGER NOT NULL, userid INTEGER NOT NULL)",
+                [],
+            )?
+            let p = Passport.moodle_5_3_2(.Sqlite, "ref_")
+            let res = try verify_profile(p)
+            assert res.err() == .Some(StorageError.MissingColumn { table: "ref_user_enrolments", column: "timestart" })
+        }
+
+        // No automatic fallback: Pgsql passport against Sqlite Db fails closed with EngineMismatch.
+        provide { sql.sqlite.Memory } {
+            init_sqlite_schema("ref_")?
+            let pg_passport = Passport.moodle_5_3_2(.Pgsql, "ref_")
+            let res = try verify_profile(pg_passport)
+            assert res.err() == .Some(StorageError.EngineMismatch { expected: .Pgsql, actual: .Sqlite })
+        }
+    }
+
+    // No automatic fallback: unreachable Pgsql connection fails closed with ConnectionFailed (never switches to SQLite).
+    provide { FailingPgDb } {
+        let pg_passport = Passport.moodle_5_3_2(.Pgsql, "ref_")
+        let res = try verify_profile(pg_passport)
+        assert res.err() is .Some(StorageError.ConnectionFailed { .. })
+    }
+
+    // Additional fail-closed checks: missing version, missing UNIQUE index, wrong column type,
+    // disabled foreign_keys, invalid passport metadata, and valid Postgres catalog with extra Moodle columns.
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { sql.sqlite.Memory } {
+            init_sqlite_schema_with_version("ref_", "")?
+            let res = try verify_profile(Passport.moodle_5_3_2(.Sqlite, "ref_"))
+            assert res.err() == .Some(StorageError.MissingVersion)
+        }
+
+        provide { sql.sqlite.Memory } {
+            init_sqlite_schema("ref_")?
+            let _ = sql.exec("DROP TABLE \"ref_user_enrolments\"", [])?
+            let _ = sql.exec(
+                "CREATE TABLE \"ref_user_enrolments\" (id INTEGER PRIMARY KEY AUTOINCREMENT, status INTEGER NOT NULL, enrolid INTEGER NOT NULL, userid INTEGER NOT NULL, timestart INTEGER NOT NULL, timeend INTEGER NOT NULL, modifierid INTEGER NOT NULL, timecreated INTEGER NOT NULL, timemodified INTEGER NOT NULL)",
+                [],
+            )?
+            let res = try verify_profile(Passport.moodle_5_3_2(.Sqlite, "ref_"))
+            assert res.err() is .Some(StorageError.SchemaMismatch { table: "ref_user_enrolments", .. })
+        }
+
+        provide { sql.sqlite.Memory } {
+            init_sqlite_schema("ref_")?
+            let _ = sql.exec("PRAGMA foreign_keys = OFF", [])?
+            let res = try verify_profile(Passport.moodle_5_3_2(.Sqlite, "ref_"))
+            assert res.err() == .Some(StorageError.ForeignKeysDisabled)
+            assert sql.scalar<i64>("PRAGMA foreign_keys", [])? == 0i64
+        }
+
+        provide { sql.sqlite.Memory } {
+            init_sqlite_schema("ref_")?
+            let bad_blood = Passport {
+                moodle_version: MOODLE_VERSION.clone(),
+                code_revision: MOODLE_COMMIT.clone(),
+                blood_version: "0.0.27",
+                engine: .Sqlite,
+                prefix: "ref_",
+                schema_checksum: MOODLE_SCHEMA_CHECKSUM.clone(),
+            }
+            assert (try verify_profile(bad_blood)).err() is .Some(StorageError.InvalidPassport { .. })
+
+            let bad_checksum = Passport {
+                moodle_version: MOODLE_VERSION.clone(),
+                code_revision: MOODLE_COMMIT.clone(),
+                blood_version: BLOOD_VERSION.clone(),
+                engine: .Sqlite,
+                prefix: "ref_",
+                schema_checksum: "0000",
+            }
+            assert (try verify_profile(bad_checksum)).err() is .Some(StorageError.SchemaMismatch { table: "passport", .. })
+        }
+    }
+
+    // Valid Postgres catalog (with extra standard Moodle columns and $1..$N placeholders) passes verify_profile and enrolment_active.
+    provide { MockMoodlePgDb(.Valid) } {
+        let pg_passport = Passport.moodle_5_3_2(.Pgsql, "ref_")
+        let prof = verify_profile(pg_passport)?
+        assert prof.dialect == .Postgres
+        assert enrolment_active("ref_", 2, 8, 100)?
+        // Sqlite passport against Postgres Db must fail closed with EngineMismatch.
+        let wrong_engine = try verify_profile(Passport.moodle_5_3_2(.Sqlite, "ref_"))
+        assert wrong_engine.err() == .Some(StorageError.EngineMismatch { expected: .Sqlite, actual: .Postgres })
+    }
+}
+
+test "verify_profile rejects missing PRIMARY KEY (id), missing UNIQUE (name) on config, invalid PG index, and indnkeyatts != 2" {
+    // SQLite negative checks: missing UNIQUE (name), partial UNIQUE (name), missing PK on id, composite PK.
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { sql.sqlite.Memory } {
+            init_sqlite_schema("ref_")?
+            let _ = sql.exec("DROP INDEX \"ref_conf_nam_uix\"", [])?
+            let res = try verify_profile(Passport.moodle_5_3_2(.Sqlite, "ref_"))
+            assert res.err() == .Some(StorageError.SchemaMismatch {
+                table: "ref_config",
+                detail: "missing UNIQUE (name) index",
+            })
+        }
+
+        provide { sql.sqlite.Memory } {
+            init_sqlite_schema("ref_")?
+            let _ = sql.exec("DROP INDEX \"ref_conf_nam_uix\"", [])?
+            let _ = sql.exec("CREATE UNIQUE INDEX \"ref_conf_nam_uix\" ON \"ref_config\" (name) WHERE name != ''", [])?
+            let res = try verify_profile(Passport.moodle_5_3_2(.Sqlite, "ref_"))
+            assert res.err() == .Some(StorageError.SchemaMismatch {
+                table: "ref_config",
+                detail: "missing UNIQUE (name) index",
+            })
+        }
+
+        provide { sql.sqlite.Memory } {
+            init_sqlite_schema("ref_")?
+            let _ = sql.exec("DROP TABLE \"ref_config\"", [])?
+            let _ = sql.exec(
+                "CREATE TABLE \"ref_config\" (id INTEGER NOT NULL, name TEXT NOT NULL DEFAULT '', value TEXT NOT NULL)",
+                [],
+            )?
+            let _ = sql.exec("CREATE UNIQUE INDEX \"ref_conf_nam_uix\" ON \"ref_config\" (name)", [])?
+            let _ = sql.exec("INSERT INTO \"ref_config\" (id, name, value) VALUES (1, 'version', ?)", [sql.text(MOODLE_VERSION)])?
+            let res = try verify_profile(Passport.moodle_5_3_2(.Sqlite, "ref_"))
+            assert res.err() == .Some(StorageError.SchemaMismatch {
+                table: "ref_config",
+                detail: "missing PRIMARY KEY (id)",
+            })
+        }
+
+        provide { sql.sqlite.Memory } {
+            init_sqlite_schema("ref_")?
+            let _ = sql.exec("DROP TABLE \"ref_config\"", [])?
+            let _ = sql.exec(
+                "CREATE TABLE \"ref_config\" (id INTEGER NOT NULL, name TEXT NOT NULL DEFAULT '', value TEXT NOT NULL, PRIMARY KEY (id, name))",
+                [],
+            )?
+            let _ = sql.exec("CREATE UNIQUE INDEX \"ref_conf_nam_uix\" ON \"ref_config\" (name)", [])?
+            let _ = sql.exec("INSERT INTO \"ref_config\" (id, name, value) VALUES (1, 'version', ?)", [sql.text(MOODLE_VERSION)])?
+            let res = try verify_profile(Passport.moodle_5_3_2(.Sqlite, "ref_"))
+            assert res.err() == .Some(StorageError.SchemaMismatch {
+                table: "ref_config",
+                detail: "missing PRIMARY KEY (id)",
+            })
+        }
+    }
+
+    // Postgres mock negative checks: invalid concurrent index, INCLUDE index (indnkeyatts != 2),
+    // missing/invalid UNIQUE (name) on config, and missing/composite PRIMARY KEY (id).
+    let pg_passport = Passport.moodle_5_3_2(.Pgsql, "ref_")
+
+    provide { MockMoodlePgDb(.InvalidEnrolmentIndex) } {
+        let res = try verify_profile(pg_passport)
+        assert res.err() == .Some(StorageError.SchemaMismatch {
+            table: "ref_user_enrolments",
+            detail: "missing UNIQUE (enrolid, userid) index",
+        })
+    }
+
+    provide { MockMoodlePgDb(.IncludeEnrolmentIndex) } {
+        let res = try verify_profile(pg_passport)
+        assert res.err() == .Some(StorageError.SchemaMismatch {
+            table: "ref_user_enrolments",
+            detail: "missing UNIQUE (enrolid, userid) index",
+        })
+    }
+
+    provide { MockMoodlePgDb(.MissingConfigUnique) } {
+        let res = try verify_profile(pg_passport)
+        assert res.err() == .Some(StorageError.SchemaMismatch {
+            table: "ref_config",
+            detail: "missing UNIQUE (name) index",
+        })
+    }
+
+    provide { MockMoodlePgDb(.InvalidConfigUnique) } {
+        let res = try verify_profile(pg_passport)
+        assert res.err() == .Some(StorageError.SchemaMismatch {
+            table: "ref_config",
+            detail: "missing UNIQUE (name) index",
+        })
+    }
+
+    provide { MockMoodlePgDb(.MissingUserPk) } {
+        let res = try verify_profile(pg_passport)
+        assert res.err() == .Some(StorageError.SchemaMismatch {
+            table: "ref_user",
+            detail: "missing PRIMARY KEY (id)",
+        })
+    }
+
+    provide { MockMoodlePgDb(.CompositeUserPk) } {
+        let res = try verify_profile(pg_passport)
+        assert res.err() == .Some(StorageError.SchemaMismatch {
+            table: "ref_user",
+            detail: "missing PRIMARY KEY (id)",
+        })
+    }
+}
+
+test "contract suite passes on in-memory SQLite for ref_, mdl_, and empty prefixes" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for prefix in ["ref_", "mdl_", ""] {
+            provide { sql.sqlite.Memory } {
+                run_contract_suite(prefix)?
+            }
+        }
+    }
+}
+
+test "contract suite, reopen persistence, rollback isolation, and two-connection SQLITE_BUSY on file-backed SQLite" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("blood-lms-storage-") { dir =>
+            let db_path = std.path.join(dir, "lms.sqlite")
+
+            // Run full contract suite on file-backed SQLite.
+            provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+                run_contract_suite("mdl_")?
+            }
+
+            // Reopen file and verify persistence, foreign_keys=ON, foreign_key_check, integrity_check.
+            provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+                let prof = verify_profile(Passport.moodle_5_3_2(.Sqlite, "mdl_"))?
+                assert prof.dialect == .Sqlite
+                let .Some(persisted) = find_enrolment("mdl_", 20, 8)? else {
+                    assert false
+                    return
+                }
+                assert persisted.timeend == 0
+                assert persisted.modifierid == 10
+                assert persisted.timecreated == 50
+                assert enrolment_active("mdl_", 2, 8, 2147483648)?
+                assert enrolment_active("mdl_", 3, 10, 2147483646)?
+                assert !enrolment_active("mdl_", 3, 10, 2147483647)?
+                check_sqlite_integrity()?
+            }
+
+            // Live-engine fault test 1: rolled-back transaction must not publish rows.
+            provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+                let tx_res = try sql.tx_write { tx =>
+                    let _ = tx.exec(
+                        sql.frag("INSERT INTO \"mdl_user_enrolments\" (status, enrolid, userid, timestart, timeend, modifierid, timecreated, timemodified) VALUES (0, 30, 8, 0, 0, 10, 123, 123)"),
+                    )?
+                    fail sql.Error.Transaction
+                }
+                assert tx_res.err() == .Some(sql.Error.Transaction)
+                assert find_enrolment("mdl_", 30, 8)?.is_none()
+                assert !enrolment_active("mdl_", 3, 8, 123)?
+                check_sqlite_integrity()?
+            }
+
+            // Live-engine fault test 2: two connections to the same SQLite file trigger SQLITE_BUSY
+            // while connection 1 holds an active write lock; rollback leaves no row published.
+            provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions { busy_ms: 500u64 }) } {
+                let tx1 = sql.Db.begin(.Immediate)?
+                let _ = sql.Db.run(
+                    .In(tx1),
+                    .Exec,
+                    "INSERT INTO \"mdl_user_enrolments\" (status, enrolid, userid, timestart, timeend, modifierid, timecreated, timemodified) VALUES (0, 30, 8, 0, 0, 10, 200, 200)",
+                    [],
+                    0u64,
+                )?
+
+                provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions { busy_ms: 0u64 }) } {
+                    let busy_res = try ensure_enrolment("mdl_", 30, 8, 10, 201)
+                    assert busy_res.err() == .Some(StorageError.Database { op: .EnsureEnrolment, cause: .Busy })
+                }
+
+                sql.Db.rollback(tx1)?
+                assert find_enrolment("mdl_", 30, 8)?.is_none()
+                assert !enrolment_active("mdl_", 3, 8, 201)?
+
+                // Once lock is released and rolled back, clean write succeeds.
+                assert ensure_enrolment("mdl_", 30, 8, 10, 202)? == .Created
+                assert enrolment_active("mdl_", 3, 8, 202)?
+                check_sqlite_integrity()?
+            }
+        }?
+    }
+}

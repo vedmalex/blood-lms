@@ -1,5 +1,45 @@
 namespace smoke
 
+priv fn valid_prefix(prefix: str) -> bool {
+    if prefix.len() > 16u64 {
+        return false
+    }
+    let bytes: [u8] = prefix
+    for b in bytes {
+        let is_lower = b >= 'a' && b <= 'z'
+        let is_digit = b >= '0' && b <= '9'
+        if !is_lower && !is_digit && b != '_' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn quoted_table(prefix: str, base: str) -> str fails { sql.Error } {
+    if !valid_prefix(prefix) {
+        fail sql.Error.Usage
+    }
+    let name: str = "$prefix$base"
+    "\"$name\""
+}
+
+priv fn require_strict_sslmode(config: pg.Config) fails { pg.Error } {
+    match config.sslmode {
+        .Require | .VerifyFull => (),
+        .Disable | .Prefer => fail pg.Error.Config("only sslmode=require or sslmode=verify-full is allowed"),
+    }
+}
+
+priv fn assert_pg_ssl() needs { sql.Db } fails { sql.Error } {
+    let ssl_active = sql.scalar<i64>(
+        "SELECT CASE WHEN ssl THEN 1 ELSE 0 END FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
+        []
+    )?
+    if ssl_active != 1i64 {
+        fail sql.Error.Internal
+    }
+}
+
 priv fn exercise(write: str) needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec("CREATE TABLE smoke_rows (id BIGINT PRIMARY KEY)", [])?
     let inserted = sql.exec(write, [sql.Val.Int(42i64)])?
@@ -16,24 +56,379 @@ priv fn readback() needs { sql.Db } fails { sql.Error } {
     }
 }
 
-pub fn main() fails { sql.Error, pg.Error, std.sys.IoError } {
+priv fn ensure_enrolment_once(
+    prefix: str,
+    courseid: i64,
+    enrolid: i64,
+    userid: i64,
+    modifierid: i64,
+    now: i64
+) -> i64 needs { sql.Db } fails { sql.Error } {
+    let t_course = quoted_table(prefix, "course")?
+    let t_enrol = quoted_table(prefix, "enrol")?
+    let t_user = quoted_table(prefix, "user")?
+    let t_ue = quoted_table(prefix, "user_enrolments")?
+
+    // Match src/storage/adapter.blood: check only existence of enrol, course, userid, modifierid
+    // (do NOT filter e.status=0 or u.deleted=0 on idempotent ensure_enrolment insert).
+    let q_enrol: str = "SELECT COUNT(*) FROM $t_enrol e INNER JOIN $t_course c ON c.id = e.courseid WHERE e.id = "
+    let q_enrol_full: str = ""
+    q_enrol_full.push(q_enrol)
+    q_enrol_full.push(r"$1 AND c.id = $2")
+    let enrol_ok = sql.scalar<i64>(q_enrol_full, [sql.Val.Int(enrolid), sql.Val.Int(courseid)])?
+
+    let q_user: str = ""
+    q_user.push("SELECT COUNT(*) FROM ")
+    q_user.push(t_user)
+    q_user.push(r" WHERE id = $1")
+    let user_ok = sql.scalar<i64>(q_user, [sql.Val.Int(userid)])?
+    let mod_ok = sql.scalar<i64>(q_user, [sql.Val.Int(modifierid)])?
+    if enrol_ok != 1i64 || user_ok != 1i64 || mod_ok != 1i64 {
+        fail sql.Error.Decode
+    }
+
+    let q_ins: str = ""
+    q_ins.push("INSERT INTO ")
+    q_ins.push(t_ue)
+    q_ins.push(r" (status, enrolid, userid, timestart, timeend, modifierid, timecreated, timemodified) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (enrolid, userid) DO NOTHING")
+    sql.exec(
+        q_ins,
+        [
+            sql.Val.Int(0i64),
+            sql.Val.Int(enrolid),
+            sql.Val.Int(userid),
+            sql.Val.Int(0i64),
+            sql.Val.Int(0i64),
+            sql.Val.Int(modifierid),
+            sql.Val.Int(now),
+            sql.Val.Int(now)
+        ]
+    )?
+}
+
+priv fn run_moodle_interop(
+    prefix: str,
+    expected_version: str,
+    courseid: i64,
+    enrolid: i64,
+    userid: i64,
+    modifierid: i64,
+    now: i64
+) needs { sql.Db } fails { sql.Error } {
+    assert_pg_ssl()?
+
+    let t_config = quoted_table(prefix, "config")?
+    let t_course = quoted_table(prefix, "course")?
+    let t_enrol = quoted_table(prefix, "enrol")?
+    let t_user = quoted_table(prefix, "user")?
+    let t_ue = quoted_table(prefix, "user_enrolments")?
+
+    // Fail-closed profile passport check before any write.
+    let q_ver: str = ""
+    q_ver.push("SELECT value FROM ")
+    q_ver.push(t_config)
+    q_ver.push(r" WHERE name = $1")
+    let version = sql.scalar<str>(q_ver, [sql.Val.Text("version")])?
+    if version != expected_version {
+        fail sql.Error.Usage
+    }
+
+    // Verify Moodle-created enrolment rows are visible to Blood (Moodle -> Blood read).
+    let q_cnt: str = ""
+    q_cnt.push("SELECT COUNT(*) FROM ")
+    q_cnt.push(t_ue)
+    let existing_total = sql.scalar<i64>(q_cnt, [])?
+    if existing_total < 1i64 {
+        fail sql.Error.Decode
+    }
+
+    // Blood -> Moodle idempotent enrolment write (explicit timeend = 0).
+    let inserted = ensure_enrolment_once(prefix, courseid, enrolid, userid, modifierid, now)?
+    if inserted != 1i64 {
+        fail sql.Error.Internal
+    }
+
+    // Re-run idempotently: must insert 0 duplicate rows.
+    let second = ensure_enrolment_once(prefix, courseid, enrolid, userid, modifierid, now)?
+    if second != 0i64 {
+        fail sql.Error.Internal
+    }
+
+    // Verify active enrolment query on PostgreSQL.
+    let q_act: str = ""
+    q_act.push("SELECT COUNT(*) FROM ")
+    q_act.push(t_ue)
+    q_act.push(" ue INNER JOIN ")
+    q_act.push(t_enrol)
+    q_act.push(" e ON e.id = ue.enrolid INNER JOIN ")
+    q_act.push(t_course)
+    q_act.push(" c ON c.id = e.courseid INNER JOIN ")
+    q_act.push(t_user)
+    q_act.push(r" u ON u.id = ue.userid WHERE c.id = $1 AND e.status = 0 AND u.id = $2 AND u.deleted = 0 AND ue.status = 0 AND ue.timestart <= $3 AND (ue.timeend = 0 OR ue.timeend > $3)")
+    let active_count = sql.scalar<i64>(
+        q_act,
+        [sql.Val.Int(courseid), sql.Val.Int(userid), sql.Val.Int(now)]
+    )?
+    if active_count < 1i64 {
+        fail sql.Error.Decode
+    }
+}
+
+priv fn run_race_worker(
+    prefix: str,
+    worker_id: i64,
+    courseid: i64,
+    enrolid: i64,
+    base_userid: i64,
+    modifierid: i64,
+    now: i64,
+    rounds: i64
+) -> i64 needs { sql.Db } fails { sql.Error } {
+    assert_pg_ssl()?
+    if rounds < 1i64 {
+        fail sql.Error.Usage
+    }
+    let t_barrier = quoted_table(prefix, "race_barrier")?
+    let q_arrive: str = ""
+    q_arrive.push("INSERT INTO ")
+    q_arrive.push(t_barrier)
+    q_arrive.push(r" (round_id, worker_id) VALUES ($1, $2) ON CONFLICT (round_id, worker_id) DO NOTHING")
+    let q_wait: str = ""
+    q_wait.push("SELECT COUNT(*) FROM ")
+    q_wait.push(t_barrier)
+    q_wait.push(r" WHERE round_id = $1")
+
+    let created: i64 = 0i64
+    let r: i64 = 0i64
+    while r < rounds {
+        let _ = sql.exec(q_arrive, [sql.Val.Int(r), sql.Val.Int(worker_id)])?
+        let ready: bool = false
+        let attempt: i64 = 0i64
+        while attempt < 5000i64 {
+            let arrived = sql.scalar<i64>(q_wait, [sql.Val.Int(r)])?
+            if arrived >= 2i64 {
+                ready = true
+                break
+            }
+            attempt += 1i64
+        }
+        if !ready {
+            fail sql.Error.Timeout
+        }
+        let target_userid: i64 = base_userid + r
+        let affected = ensure_enrolment_once(prefix, courseid, enrolid, target_userid, modifierid, now)?
+        if affected != 0i64 && affected != 1i64 {
+            fail sql.Error.Internal
+        }
+        created += affected
+        r += 1i64
+    }
+    created
+}
+
+priv fn terminate_backend_via_second_conn(
+    config: pg.Config,
+    ca_pem: [u8],
+    pid: i64
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls } fails { pg.Error, tls.Error } {
+    let killer_roots = tls.TrustStore.from_pem(ca_pem)?
+    let killer = pg.connect_with_roots(config, move killer_roots)?
+    defer killer.close()
+    if !killer.is_tls() {
+        fail pg.Error.Protocol("killer connection did not negotiate TLS")
+    }
+    let pid_text: str = "$pid"
+    let res = killer.query(
+        r"SELECT CASE WHEN pg_terminate_backend($1::int4) THEN 1 ELSE 0 END",
+        [pg.Param.text(pid_text)],
+        0u64,
+        .None
+    )?
+    if res.rows.len() != 1u64 || res.rows[0].len() != 1u64 {
+        fail pg.Error.Protocol("unexpected pg_terminate_backend result shape")
+    }
+    let .Some(cell) = res.rows[0].get_cloned(0u64) else {
+        fail pg.Error.Protocol("missing pg_terminate_backend cell")
+    }
+    let .Some(bytes) = cell else {
+        fail pg.Error.Protocol("null pg_terminate_backend result")
+    }
+    let flag: str = try { std.text.from_utf8(bytes)? } catch {
+        std.Malformed { .. } => fail pg.Error.Protocol("non-utf8 pg_terminate_backend result")
+    }
+    if flag != "1" {
+        fail pg.Error.Protocol("pg_terminate_backend returned false")
+    }
+}
+
+priv fn run_pg_disconnect_test(
+    config: pg.Config,
+    ca_pem: [u8]
+) -> (i64, i64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls } fails { sql.Error, pg.Error, tls.Error } {
+    let victim_roots = tls.TrustStore.from_pem(ca_pem)?
+    let pool_cfg = sql.pg.PoolConfig {
+        pg: config.clone(),
+        max_size: 1u64,
+        min_idle: 0u64,
+    }
+    provide { sql.pg.OpenWithRoots(pool_cfg, move victim_roots) } {
+        assert_pg_ssl()?
+
+        let q_pid_b = sql.begin(0u64, 32u64)
+        q_pid_b.lit("SELECT pg_backend_pid()::bigint")
+        let q_pid = q_pid_b.finish()
+
+        let q_probe_b = sql.begin(0u64, 16u64)
+        q_probe_b.lit("SELECT 1::bigint")
+        let q_probe = q_probe_b.finish()
+
+        let old_pid: i64 = 0i64
+        let killed: bool = false
+        let probe_succeeded_after_kill: bool = false
+        let saw_disconnect_err: bool = false
+
+        try {
+            sql.tx_write { tx =>
+                old_pid = tx.scalar<i64>(q_pid)?
+                terminate_backend_via_second_conn(config.clone(), ca_pem, old_pid)?
+                killed = true
+                let _ = tx.scalar<i64>(q_probe)?
+                probe_succeeded_after_kill = true
+            }?
+        } catch {
+            sql.Error.Connection | sql.Error.Transaction | sql.Error.Timeout | sql.Error.Internal => {
+                saw_disconnect_err = true
+            },
+            _ => ?,
+        }
+
+        if old_pid <= 0i64 || !killed || probe_succeeded_after_kill || !saw_disconnect_err {
+            fail sql.Error.Internal
+        }
+
+        // Subsequent query on the same pool must reconnect cleanly over TLS to a new PG backend.
+        assert_pg_ssl()?
+        let new_pid = sql.scalar<i64>("SELECT pg_backend_pid()::bigint", [])?
+        if new_pid <= 0i64 || new_pid == old_pid {
+            fail sql.Error.Internal
+        }
+        let alive = sql.scalar<i64>("SELECT 1::bigint", [])?
+        if alive != 1i64 {
+            fail sql.Error.Decode
+        }
+        (old_pid, new_pid)
+    }
+}
+
+priv fn parse_i64_arg(raw: str) -> i64 fails { pg.Error } {
+    try {
+        std.num.parse_i64(raw)?
+    } catch {
+        std.Malformed { .. } => fail pg.Error.Config("invalid integer argument"),
+        std.Overflow { .. } => fail pg.Error.Config("integer argument overflow")
+    }
+}
+
+pub fn main() fails { sql.Error, pg.Error, tls.Error, std.sys.IoError } {
     provide { std.sys.Host } {
         let args = std.os.args()
+        if args.len() < 2u64 {
+            fail pg.Error.Config("expected mode and target argument")
+        }
         if args[0] == "sqlite" {
             provide { sql.sqlite.Open(args[1], sql.sqlite.OpenOptions {}) } {
+                let _ = sql.exec("PRAGMA foreign_keys = ON", [])?
                 exercise("INSERT INTO smoke_rows (id) VALUES (?)")?
             }
             provide { sql.sqlite.Open(args[1], sql.sqlite.OpenOptions {}) } {
+                let _ = sql.exec("PRAGMA foreign_keys = ON", [])?
                 readback()?
             }
             std.sys.Stdio.write_out("PASS SQLite create, insert, read, and reopen\n")?
-        } else {
+        } else if args[0] == "pg" {
             let config = pg.Config.from_url(args[1])?
+            require_strict_sslmode(config)?
             let pool = sql.pg.PoolConfig.from_pg(config)
-            provide { crypto.Unaudited, tls.Disabled, sql.pg.Open(pool) } {
-                exercise(r"INSERT INTO smoke_rows (id) VALUES ($1)")?
+            provide { crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+                if args.len() >= 3u64 {
+                    let ca_pem = std.sys.Fs.read(args[2])?
+                    let roots = tls.TrustStore.from_pem(ca_pem.view_of())?
+                    provide { sql.pg.OpenWithRoots(pool, move roots) } {
+                        assert_pg_ssl()?
+                        exercise(r"INSERT INTO smoke_rows (id) VALUES ($1)")?
+                    }
+                } else {
+                    provide { sql.pg.Open(pool) } {
+                        assert_pg_ssl()?
+                        exercise(r"INSERT INTO smoke_rows (id) VALUES ($1)")?
+                    }
+                }
             }
-            std.sys.Stdio.write_out("PASS PostgreSQL create, insert, and read\n")?
+            std.sys.Stdio.write_out("PASS PostgreSQL TLS create, insert, and read\n")?
+        } else if args[0] == "moodle-interop" {
+            if args.len() < 10u64 {
+                fail pg.Error.Config("expected moodle-interop <url> <ca_pem> <prefix> <version> <courseid> <enrolid> <userid> <modifierid> <now>")
+            }
+            let prefix = args[3]
+            if !valid_prefix(prefix) {
+                fail pg.Error.Config("invalid table prefix")
+            }
+            let config = pg.Config.from_url(args[1])?
+            require_strict_sslmode(config)?
+            let pool = sql.pg.PoolConfig.from_pg(config)
+            let courseid = parse_i64_arg(args[5])?
+            let enrolid = parse_i64_arg(args[6])?
+            let userid = parse_i64_arg(args[7])?
+            let modifierid = parse_i64_arg(args[8])?
+            let now = parse_i64_arg(args[9])?
+            let ca_pem = std.sys.Fs.read(args[2])?
+            let roots = tls.TrustStore.from_pem(ca_pem.view_of())?
+            provide { crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+                provide { sql.pg.OpenWithRoots(pool, move roots) } {
+                    run_moodle_interop(prefix, args[4], courseid, enrolid, userid, modifierid, now)?
+                }
+            }
+            std.sys.Stdio.write_out("PASS Blood Moodle TLS interop: passport, read, idempotent write\n")?
+        } else if args[0] == "pg-race-worker" {
+            if args.len() < 11u64 {
+                fail pg.Error.Config("expected pg-race-worker <url> <ca_pem> <prefix> <worker_id> <courseid> <enrolid> <base_userid> <modifierid> <now> <rounds>")
+            }
+            let prefix = args[3]
+            if !valid_prefix(prefix) {
+                fail pg.Error.Config("invalid table prefix")
+            }
+            let config = pg.Config.from_url(args[1])?
+            require_strict_sslmode(config)?
+            let pool = sql.pg.PoolConfig.from_pg(config)
+            let worker_id = parse_i64_arg(args[4])?
+            let courseid = parse_i64_arg(args[5])?
+            let enrolid = parse_i64_arg(args[6])?
+            let base_userid = parse_i64_arg(args[7])?
+            let modifierid = parse_i64_arg(args[8])?
+            let now = parse_i64_arg(args[9])?
+            let rounds = parse_i64_arg(args[10])?
+            let ca_pem = std.sys.Fs.read(args[2])?
+            let roots = tls.TrustStore.from_pem(ca_pem.view_of())?
+            let created: i64 = 0i64
+            provide { crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+                provide { sql.pg.OpenWithRoots(pool, move roots) } {
+                    created = run_race_worker(prefix, worker_id, courseid, enrolid, base_userid, modifierid, now, rounds)?
+                }
+            }
+            std.sys.Stdio.write_out("CREATED=$created\n")?
+        } else if args[0] == "pg-disconnect" {
+            if args.len() < 3u64 {
+                fail pg.Error.Config("expected pg-disconnect <url> <ca_pem>")
+            }
+            let config = pg.Config.from_url(args[1])?
+            require_strict_sslmode(config)?
+            let ca_pem = std.sys.Fs.read(args[2])?
+            let (old_pid, new_pid) = provide { crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+                run_pg_disconnect_test(config, ca_pem.view_of())?
+            }
+            std.sys.Stdio.write_out("PASS PostgreSQL pg_terminate_backend fail-closed and reconnect (old_pid=$old_pid, new_pid=$new_pid)\n")?
+        } else {
+            fail pg.Error.Config("unknown smoke mode")
         }
     }
 }

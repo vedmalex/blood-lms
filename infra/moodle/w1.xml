@@ -15,7 +15,7 @@
     <KEY NAME="primary" TYPE="primary" FIELDS="id" />
     <KEY NAME="courseid" TYPE="foreign" FIELDS="courseid" REFTABLE="course" REFFIELDS="id" />
   </TABLE>
-  <TABLE NAME="user_enrolments" STRUCT="UserEnrolment">
+  <TABLE NAME="user_enrolments" STRUCT="UserEnrolment" FULL="true">
     <FIELD NAME="id" TYPE="int" LENGTH="10" NOTNULL="true" SEQUENCE="true" />
     <FIELD NAME="status" TYPE="int" LENGTH="10" NOTNULL="true" DEFAULT="0" SEQUENCE="false" />
     <FIELD NAME="enrolid" TYPE="int" LENGTH="10" NOTNULL="true" SEQUENCE="false" />
@@ -30,5 +30,12 @@
     <KEY NAME="userid" TYPE="foreign" FIELDS="userid" REFTABLE="user" REFFIELDS="id" />
     <KEY NAME="modifierid" TYPE="foreign" FIELDS="modifierid" REFTABLE="user" REFFIELDS="id" />
     <INDEX NAME="enrolid-userid" UNIQUE="true" FIELDS="enrolid, userid" />
+  </TABLE>
+  <TABLE NAME="config" FULL="true">
+    <FIELD NAME="id" TYPE="int" LENGTH="10" NOTNULL="true" SEQUENCE="true" />
+    <FIELD NAME="name" TYPE="char" LENGTH="255" NOTNULL="true" SEQUENCE="false" />
+    <FIELD NAME="value" TYPE="text" NOTNULL="true" SEQUENCE="false" />
+    <KEY NAME="primary" TYPE="primary" FIELDS="id" />
+    <KEY NAME="name" TYPE="unique" FIELDS="name" />
   </TABLE>
 </PROJECTION>

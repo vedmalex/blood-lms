@@ -1,0 +1,197 @@
+namespace lms.storage
+
+priv const STATUS_ACTIVE: i64 = 0i64
+priv const INSTANCE_ENABLED: i64 = 0i64
+
+@derive(sql.Row)
+priv struct EnrolmentRow {
+    id: i64,
+    enrolid: i64,
+    userid: i64,
+    status: i64,
+    timestart: i64,
+    timeend: i64,
+    modifierid: i64,
+    timecreated: i64,
+    timemodified: i64,
+}
+
+priv fn build_enrol_course_check(prefix: str, enrolid: i64) -> sql.Query fails { StorageError } {
+    let t_enrol = quoted_table(prefix, "enrol")?
+    let t_course = quoted_table(prefix, "course")?
+    let b = sql.begin(1u64, 96u64)
+    b.lit("SELECT 1 FROM $t_enrol e INNER JOIN $t_course c ON c.id = e.courseid WHERE e.id = ")
+    b.val(enrolid)
+    b.finish()
+}
+
+priv fn build_user_check(prefix: str, userid: i64) -> sql.Query fails { StorageError } {
+    let t_user = quoted_table(prefix, "user")?
+    let b = sql.begin(1u64, 64u64)
+    b.lit("SELECT 1 FROM $t_user WHERE id = ")
+    b.val(userid)
+    b.finish()
+}
+
+priv fn build_existing_check(prefix: str, enrolid: i64, userid: i64) -> sql.Query fails { StorageError } {
+    let t_ue = quoted_table(prefix, "user_enrolments")?
+    let b = sql.begin(2u64, 96u64)
+    b.lit("SELECT 1 FROM $t_ue WHERE enrolid = ")
+    b.val(enrolid)
+    b.lit(" AND userid = ")
+    b.val(userid)
+    b.finish()
+}
+
+priv fn build_ensure_insert(
+    prefix: str,
+    enrolid: i64,
+    userid: i64,
+    modifierid: i64,
+    now: i64,
+) -> sql.Query fails { StorageError } {
+    let t_ue = quoted_table(prefix, "user_enrolments")?
+    let b = sql.begin(8u64, 192u64)
+    b.lit("INSERT INTO $t_ue (status, enrolid, userid, timestart, timeend, modifierid, timecreated, timemodified) VALUES (")
+    b.val(STATUS_ACTIVE)
+    b.lit(", ")
+    b.val(enrolid)
+    b.lit(", ")
+    b.val(userid)
+    b.lit(", ")
+    b.val(0i64)
+    b.lit(", ")
+    b.val(0i64)
+    b.lit(", ")
+    b.val(modifierid)
+    b.lit(", ")
+    b.val(now)
+    b.lit(", ")
+    b.val(now)
+    b.lit(") ON CONFLICT (enrolid, userid) DO NOTHING")
+    b.finish()
+}
+
+priv fn build_active_query(prefix: str, courseid: i64, userid: i64, now: i64) -> sql.Query fails { StorageError } {
+    let t_ue = quoted_table(prefix, "user_enrolments")?
+    let t_enrol = quoted_table(prefix, "enrol")?
+    let t_course = quoted_table(prefix, "course")?
+    let t_user = quoted_table(prefix, "user")?
+    let b = sql.begin(4u64, 320u64)
+    b.lit("SELECT 1 FROM $t_ue ue ")
+    b.lit("INNER JOIN $t_enrol e ON e.id = ue.enrolid ")
+    b.lit("INNER JOIN $t_course c ON c.id = e.courseid ")
+    b.lit("INNER JOIN $t_user u ON u.id = ue.userid ")
+    b.lit("WHERE c.id = ")
+    b.val(courseid)
+    b.lit(" AND u.id = ")
+    b.val(userid)
+    b.lit(" AND u.deleted = 0 AND e.status = $INSTANCE_ENABLED AND ue.status = $STATUS_ACTIVE ")
+    b.lit("AND ue.timestart <= ")
+    b.val(now)
+    b.lit(" AND (ue.timeend = 0 OR ue.timeend > ")
+    b.val(now)
+    b.lit(") LIMIT 1")
+    b.finish()
+}
+
+priv fn build_find_query(prefix: str, enrolid: i64, userid: i64) -> sql.Query fails { StorageError } {
+    let t_ue = quoted_table(prefix, "user_enrolments")?
+    let b = sql.begin(2u64, 160u64)
+    b.lit("SELECT id, enrolid, userid, status, timestart, timeend, modifierid, timecreated, timemodified FROM $t_ue WHERE enrolid = ")
+    b.val(enrolid)
+    b.lit(" AND userid = ")
+    b.val(userid)
+    b.finish()
+}
+
+priv fn render_ensure_insert_sql(prefix: str, dialect: sql.Dialect) -> str fails { StorageError } {
+    let q = build_ensure_insert(prefix, 0i64, 0i64, 0i64, 0i64)?
+    let (rendered, _) = q.build(dialect) catch {
+        err => fail map_sql_error(.EnsureEnrolment, err)
+    }
+    rendered
+}
+
+priv fn render_active_sql(prefix: str, dialect: sql.Dialect) -> str fails { StorageError } {
+    let q = build_active_query(prefix, 0i64, 0i64, 0i64)?
+    let (rendered, _) = q.build(dialect) catch {
+        err => fail map_sql_error(.EnrolmentActive, err)
+    }
+    rendered
+}
+
+pub fn ensure_enrolment(
+    prefix: str,
+    enrolid: i64,
+    userid: i64,
+    modifierid: i64,
+    now: i64,
+) -> lms.Outcome needs { sql.Db } fails { StorageError } {
+    let q_enrol = build_enrol_course_check(prefix, enrolid)?
+    let q_user = build_user_check(prefix, userid)?
+    let q_modifier = build_user_check(prefix, modifierid)?
+    let q_existing = build_existing_check(prefix, enrolid, userid)?
+    let q_insert = build_ensure_insert(prefix, enrolid, userid, modifierid, now)?
+
+    sql.tx_write { tx =>
+        let has_enrol = tx.scalar_opt<i64>(q_enrol)?
+        if has_enrol.is_none() {
+            return .Unknown
+        }
+        let has_user = tx.scalar_opt<i64>(q_user)?
+        if has_user.is_none() {
+            return .Unknown
+        }
+        let has_modifier = tx.scalar_opt<i64>(q_modifier)?
+        if has_modifier.is_none() {
+            return .Unknown
+        }
+        let existing = tx.scalar_opt<i64>(q_existing)?
+        if existing.is_some() {
+            return .Existing
+        }
+        let affected = tx.exec(q_insert)?
+        if affected == 1i64 { .Created } else { .Existing }
+    } catch {
+        err => fail map_sql_error(.EnsureEnrolment, err)
+    }
+}
+
+pub fn enrolment_active(
+    prefix: str,
+    courseid: i64,
+    userid: i64,
+    now: i64,
+) -> bool needs { sql.Db } fails { StorageError } {
+    let q = build_active_query(prefix, courseid, userid, now)?
+    let found = q.scalar_opt<i64>() catch {
+        err => fail map_sql_error(.EnrolmentActive, err)
+    }
+    found.is_some()
+}
+
+pub fn find_enrolment(
+    prefix: str,
+    enrolid: i64,
+    userid: i64,
+) -> Option<lms.UserEnrolment> needs { sql.Db } fails { StorageError } {
+    let q = build_find_query(prefix, enrolid, userid)?
+    let found = q.query_opt<EnrolmentRow>() catch {
+        err => fail map_sql_error(.FindEnrolment, err)
+    }
+    match found {
+        .None => .None,
+        .Some(r) => .Some(lms.UserEnrolment {
+            id: r.id,
+            enrolid: r.enrolid,
+            userid: r.userid,
+            status: r.status,
+            timestart: r.timestart,
+            timeend: r.timeend,
+            modifierid: r.modifierid,
+            timecreated: r.timecreated,
+            timemodified: r.timemodified,
+        }),
+    }
+}

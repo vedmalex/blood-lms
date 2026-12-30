@@ -1,0 +1,104 @@
+namespace lms.storage
+
+pub const MOODLE_VERSION: str = "2026100502.02"
+pub const MOODLE_COMMIT: str = "e1db652ad257c0343e3fbb2c16c70629f91a551c"
+pub const BLOOD_VERSION: str = "0.0.28"
+pub const MOODLE_SCHEMA_CHECKSUM: str = "2b5888f4d1f26631cca9a730402c1751df5998c998ad3710b536b5074c89d1c8"
+pub const MAX_PREFIX_LEN: u64 = 16u64
+pub const DEFAULT_TIMEEND: i64 = 2147483647i64
+
+@derive(Copy, Eq, Show)
+pub enum Engine {
+    Pgsql,
+    Sqlite,
+}
+
+@derive(Eq, Show)
+pub struct Passport {
+    pub moodle_version: str,
+    pub code_revision: str,
+    pub blood_version: str,
+    pub engine: Engine,
+    pub prefix: str,
+    pub schema_checksum: str,
+}
+
+@derive(Eq, Show)
+pub struct Profile {
+    pub passport: Passport,
+    pub dialect: sql.Dialect,
+}
+
+@derive(Copy, Eq, Show)
+pub enum StorageOp {
+    VerifyProfile,
+    InitSchema,
+    EnsureEnrolment,
+    EnrolmentActive,
+    FindEnrolment,
+}
+
+@derive(Eq, Show)
+pub enum StorageError {
+    InvalidPrefix { prefix: str },
+    InvalidPassport { reason: str },
+    EngineMismatch { expected: Engine, actual: sql.Dialect },
+    VersionMismatch { expected: str, actual: str },
+    MissingVersion,
+    MissingTable { table: str },
+    MissingColumn { table: str, column: str },
+    SchemaMismatch { table: str, detail: str },
+    ForeignKeysDisabled,
+    ConnectionFailed { detail: str },
+    Database { op: StorageOp, cause: sql.Error },
+}
+
+pub fn Passport.moodle_5_3_2(engine: Engine, prefix: str) -> Passport {
+    Passport {
+        moodle_version: MOODLE_VERSION.clone(),
+        code_revision: MOODLE_COMMIT.clone(),
+        blood_version: BLOOD_VERSION.clone(),
+        engine,
+        prefix: prefix.clone(),
+        schema_checksum: MOODLE_SCHEMA_CHECKSUM.clone(),
+    }
+}
+
+priv fn is_prefix_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+}
+
+pub fn validate_prefix(prefix: str) fails { StorageError } {
+    if prefix.len() > MAX_PREFIX_LEN {
+        fail StorageError.InvalidPrefix { prefix: prefix.clone() }
+    }
+    for i in 0u64..prefix.len() {
+        if !is_prefix_byte(prefix.byte(i)) {
+            fail StorageError.InvalidPrefix { prefix: prefix.clone() }
+        }
+    }
+}
+
+pub fn table_name(prefix: str, base: str) -> str fails { StorageError } {
+    validate_prefix(prefix)?
+    "$prefix$base"
+}
+
+pub fn quoted_table(prefix: str, base: str) -> str fails { StorageError } {
+    let name = table_name(prefix, base)?
+    "\"$name\""
+}
+
+pub fn map_sql_error(op: StorageOp, err: sql.Error) -> StorageError {
+    match err {
+        .Connection => StorageError.ConnectionFailed { detail: "database connection failed" },
+        .Timeout => {
+            if op is .VerifyProfile {
+                StorageError.ConnectionFailed { detail: "database connection timed out" }
+            } else {
+                StorageError.Database { op, cause: err }
+            }
+        },
+        _ => StorageError.Database { op, cause: err },
+    }
+}

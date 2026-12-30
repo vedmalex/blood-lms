@@ -1,29 +1,28 @@
 #!/usr/bin/env python3
-"""Compare the W1 projection and pinned XMLDB metadata with install.xml on stdin."""
+"""Backward-compatible wrapper delegating W1 projection checks to scripts/check-xmldb."""
 from pathlib import Path
-import re
+import subprocess
 import sys
-import xml.etree.ElementTree as ET
 
-root = Path(__file__).resolve().parents[1]
-source = (root / "src/enrollment/enrollment.blood").read_text()
-upstream = ET.parse(sys.stdin.buffer)
-snapshot = ET.parse(root / "infra/moodle/w1.xml")
-for table in snapshot.findall("TABLE"):
-    name = table.attrib["NAME"]
-    struct = table.attrib["STRUCT"]
-    actual = upstream.find(f".//TABLE[@NAME='{name}']")
-    if actual is None:
-        sys.exit(f"Missing table {name}")
-    body = re.search(rf"pub struct {struct} \{{([^}}]*)\}}", source)
-    fields = [f.attrib["NAME"] for f in table.findall("FIELD")]
-    if not body or sorted(re.findall(r"pub (\w+): (\w+)", body[1])) != sorted((f, "i64") for f in fields):
-        sys.exit(f"Unexpected Blood projection for {struct}")
-    for tag in ("FIELD", "KEY", "INDEX"):
-        expected = {e.attrib["NAME"]: e.attrib for e in table.findall(tag)}
-        found = {e.attrib["NAME"]: {k:v for k,v in e.attrib.items() if k != "COMMENT"}
-                 for e in actual.findall(f"./*/{tag}")
-                 if name == "user_enrolments" or e.attrib["NAME"] in expected}
-        if found != expected:
-            sys.exit(f"XMLDB mismatch in {name} {tag}: {found}")
-print("PASS W1 Blood fields and Moodle XMLDB metadata")
+
+def main() -> int:
+    root = Path(__file__).resolve().parents[1]
+    xmldb_tool = root / "scripts/check-xmldb"
+    if len(sys.argv) > 1:
+        cmd = [sys.executable, str(xmldb_tool), *sys.argv[1:]]
+    else:
+        cmd = [
+            sys.executable,
+            str(xmldb_tool),
+            "--xmldb",
+            "-",
+            "--projection",
+            str(root / "infra/moodle/w1.xml"),
+            "--blood-source",
+            str(root / "src/enrollment/enrollment.blood"),
+        ]
+    return subprocess.call(cmd)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

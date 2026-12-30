@@ -63,5 +63,15 @@ DA/LV Luna первоначально отметил неполный охват
   - W2 остаётся без UI (UI приложения и UI DST стартуют в W3) и разбивается на подволны **W2.1** (БД `pgsql`/`sqlite`, XMLDB-компаратор, паспорт, TLS `awslc`, `.Random` seam, чистый повтор W1 handoff) и **W2.2** (службы ядра, загрузчик `local_*`).
   - Целевые UI-платформы: Native `pkg/ui` (Desktop + Web/Wasm + iOS/Android) + HTTP/REST API совместимость с Moodle (без legacy HTML-шаблонов).
 
+## 2026-12-30 · Интеграция и архивация W2.1
+
+- База `b8f3dd3`. `PLAN_GATE` W2.1 (`docs/WAVE2_PLAN.md`) пройден с вердиктом `PASS` (`Gemini Helium High`, `revise_count: 1`).
+- Реализованы и интегрированы 3 трека:
+  - **W2.1-A** (`src/storage/{types,schema,adapter}.blood`, `tests/storage/storage_tests.blood`): валидатор префиксов `[a-z0-9_]*` (`0..16`), внешний паспорт `verify_profile` (fail-closed, `indisvalid`, `indnkeyatts`, `PRIMARY KEY(id)`, `UNIQUE(name)` на `config`, без fallback `pgsql` ↛ `sqlite`), адаптеры `pgsql`/`sqlite` за `sql.Db` (`PRAGMA foreign_keys = ON`, `ensure_enrolment` с проверкой `modifierid`, `enrolment_active`), 6/6 тестов RED → GREEN.
+  - **W2.1-B** (`src/dst/storage_sim.blood`, `tests/dst/storage_sim_tests.blood`): нативный DST поверх реального `lms.storage.*` через `DstSqlDb` и `DstRandom` (без якорного вызова, реальный `SELECT random()`), отказы движков (`ConnectRefused`, `SqliteBusy`, `PgConnectionDrop`, `TxRollback` с `pg_seq_gaps`, `PartialBeforeCommit`, `LostResponseAfterCommit`), JSONL `w2.1-jsonl-1` (`std.json.Writer`), RED → GREEN с `blood test --replay`, 100 seeds × 2 прогона × 2 профиля (`docs/evidence/w2.1-replay.tsv`).
+  - **W2.1-C** (`scripts/check-xmldb`, `scripts/check-schema`, `scripts/moodle-reference`, `infra/db/**`, `infra/moodle/{w1.xml,interop.php}`): двухуровневый XMLDB/catalog-diff компаратор (499 таблиц / 83 `install.xml`), переход на `crypto.awslc`/`tls.awslc` + TLS 1.3 `hostssl` (`sslmode=verify-full`, отказ на `disable/prefer/allow/default`), живые PG17 тесты гонки `UNIQUE`, `pg_terminate_backend` и непрерывный `scripts/moodle-reference` (0 отличий схемы, двустороннее чтение Moodle ↔ Blood).
+- Независимый `DA_GATE` (`Gemini Helium High`) после устранения замечаний `REVISE` выдал **`PASS`** (0 CRITICAL/HIGH/MEDIUM). Follow-up на W2.2: проверка `DEFAULT` и `PRAGMA foreign_key_list` в `verify_profile`, `LENGTH/DECIMALS/DEFAULT/SEQUENCE` в `check-xmldb` live-проверке, прямой прогон `src/storage/` против живого PG17.
+- Полная регрессия: `./scripts/check` (`19/19` тестов passed, `failed=0 skipped=0 refused=0`), `cmp docs/evidence/w1-replay.tsv build/replay.tsv` OK, `git diff --check` OK. W2.1 переведён в `ARCHIVED`, продолжаем к **W2.2**.
+
 ## 2026-12-30 — Workflow Update (`v1.3.0`)
 - Обновлён workflow до `v1.3.0` (`WORKFLOW_TEMPLATE.md`, `workflows/`, 16 upstream `skills/` включая `actor-workflow-da`, `ui-workflow-qa` и `GENERAL_SPEED_CHECKLIST.md`, `AGENTS.md`).

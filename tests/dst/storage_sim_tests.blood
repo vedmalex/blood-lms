@@ -1,0 +1,254 @@
+namespace lms
+
+priv fn assert_valid_jsonl_trace(trace: str, expected_profile: str, seed: i64) fails { std.json.Bad } {
+    let lines = trace.trim().split("\n")
+    assert lines.len() >= 3u64
+
+    // Validate header line parses cleanly and satisfies DST_PROTOCOL.md fields.
+    let header = lines[0]
+    let hc = std.json.Cursor.new(std.bytes.of_str(header).view_of())
+    let h_rec = hc.field("record")?.as_str()?
+    assert h_rec == "header"
+    assert header.contains("\"format_version\":\"w2.1-jsonl-1\"")
+    assert header.contains("\"blood_version\":\"0.0.28\"")
+    assert header.contains("\"moodle_version\":\"2026100502.02\"")
+    assert header.contains("\"profile\":\"$expected_profile\"")
+    assert header.contains("\"scenario\":\"w2.1-storage-enrollment\"")
+    assert header.contains("\"fixture_hash\":\"blake3:")
+    assert header.contains("\"seed\":$seed")
+    assert header.contains("\"actor_budget\":3")
+    assert header.contains("\"step_budget\":64")
+    assert header.contains("\"revision\":\"")
+
+    // Verify every line is valid JSON with no memory addresses (0x...) or wall-clock ISO timestamps.
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        assert !line.is_empty()
+        assert !line.contains("0x")
+        assert !line.contains("T00:")
+        assert !line.contains("Z\"")
+        let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+        let rec = cur.field("record")?.as_str()?
+        assert rec == "header" || rec == "step" || rec == "summary"
+    }
+
+    // Verify summary line passes and carries replay_cmd.
+    let summary = lines[lines.len() - 1u64]
+    assert summary.contains("\"record\":\"summary\"")
+    assert summary.contains("\"status\":\"PASS\"")
+    assert summary.contains("\"active_profile\":\"$expected_profile\"")
+    assert summary.contains("\"replay_cmd\":\"DST_MODE=w2.1 DST_PROFILE=$expected_profile DST_SEED=$seed ./scripts/dst\"")
+    assert !summary.contains("\"random_calls\":0")
+}
+
+priv fn assert_keys_sorted_in_header(header: str) fails { std.NotFound } {
+    let keys = [
+        "\"actor_budget\":",
+        "\"blood_version\":",
+        "\"fixture_hash\":",
+        "\"format_version\":",
+        "\"moodle_version\":",
+        "\"prefix\":",
+        "\"profile\":",
+        "\"record\":",
+        "\"revision\":",
+        "\"scenario\":",
+        "\"seed\":",
+        "\"step_budget\":",
+    ]
+    let prev: u64 = 0u64
+    for i in 0u64..keys.len() {
+        let pos = header.find(keys[i])?
+        if i > 0u64 {
+            assert pos > prev
+        }
+        prev = pos
+    }
+}
+
+priv fn assert_keys_sorted_in_step(step_line: str) fails { std.NotFound } {
+    let keys = [
+        "\"action\":",
+        "\"actor\":",
+        "\"delivery_order\":",
+        "\"fault\":",
+        "\"input\":",
+        "\"invariants\":",
+        "\"observed\":",
+        "\"record\":",
+        "\"state\":",
+        "\"step\":",
+        "\"vtime\":",
+    ]
+    let prev: u64 = 0u64
+    for i in 0u64..keys.len() {
+        let pos = step_line.find(keys[i])?
+        if i > 0u64 {
+            assert pos > prev
+        }
+        prev = pos
+    }
+}
+
+test "w2.1 storage dst pgsql determinism, faults, sequence gaps and jsonl protocol" {
+    provide { std.sys.Clock.Fixed, DstRandom(42u64), sql.sqlite.Memory } {
+        let first = simulate_storage_jsonl(.Pgsql, 42)
+        let second = simulate_storage_jsonl(.Pgsql, 42)
+        assert first == second
+        assert first != simulate_storage_jsonl(.Pgsql, 43)
+
+        assert_valid_jsonl_trace(first, "pgsql", 42)?
+        let lines = first.trim().split("\n")
+        assert_keys_sorted_in_header(lines[0])?
+        assert_keys_sorted_in_step(lines[1])?
+
+        // All required PG fault seams, real verify_profile, and sequence gaps must be hit.
+        assert first.contains("\"observed\":\"profile_ok\"")
+        assert !first.contains("\"observed\":\"err:schema_mismatch\"")
+        assert first.contains("\"fault\":\"connect_refused\"")
+        assert first.contains("\"observed\":\"err:connect_refused\"")
+        assert first.contains("\"fault\":\"pg_connection_drop\"")
+        assert first.contains("\"observed\":\"err:pg_connection_drop\"")
+        assert first.contains("\"fault\":\"tx_rollback\"")
+        assert first.contains("\"observed\":\"err:tx_rollback\"")
+        assert first.contains("\"fault\":\"partial_before_commit\"")
+        assert first.contains("\"observed\":\"err:partial_before_commit\"")
+        assert first.contains("\"fault\":\"lost_response_after_commit\"")
+        assert first.contains("\"observed\":\"err:lost_response_after_commit\"")
+        assert first.contains("\"action\":\"retry_enrolment\"")
+        assert first.contains("\"observed\":\"existing\"")
+        // PG sequence gaps must be non-zero after rollbacks/drops.
+        assert !first.contains("\"pg_seq_gaps\":0,\"profile\":\"pgsql\"")
+    }
+}
+
+test "w2.1 storage dst sqlite determinism, faults and jsonl protocol" {
+    provide { std.sys.Clock.Fixed, DstRandom(42u64), sql.sqlite.Memory } {
+        let first = simulate_storage_jsonl(.Sqlite, 42)
+        let second = simulate_storage_jsonl(.Sqlite, 42)
+        assert first == second
+        assert first != simulate_storage_jsonl(.Sqlite, 43)
+
+        assert_valid_jsonl_trace(first, "sqlite", 42)?
+        let lines = first.trim().split("\n")
+        assert_keys_sorted_in_header(lines[0])?
+        assert_keys_sorted_in_step(lines[1])?
+
+        // All required SQLite fault seams and real verify_profile must be hit.
+        assert first.contains("\"observed\":\"profile_ok\"")
+        assert !first.contains("\"observed\":\"err:schema_mismatch\"")
+        assert first.contains("\"fault\":\"connect_refused\"")
+        assert first.contains("\"observed\":\"err:connect_refused\"")
+        assert first.contains("\"fault\":\"sqlite_busy\"")
+        assert first.contains("\"observed\":\"err:sqlite_busy\"")
+        assert first.contains("\"fault\":\"tx_rollback\"")
+        assert first.contains("\"observed\":\"err:tx_rollback\"")
+        assert first.contains("\"fault\":\"partial_before_commit\"")
+        assert first.contains("\"observed\":\"err:partial_before_commit\"")
+        assert first.contains("\"fault\":\"lost_response_after_commit\"")
+        assert first.contains("\"observed\":\"err:lost_response_after_commit\"")
+        assert first.contains("\"action\":\"retry_enrolment\"")
+        assert first.contains("\"observed\":\"existing\"")
+    }
+}
+
+test "w2.1 storage dst verify_profile fails closed on version and dialect mismatch" {
+    provide { std.sys.Clock.Fixed, DstRandom(7u64) } {
+        provide { sql.sqlite.Memory() } {
+            lms.storage.init_sqlite_schema("ref_")?
+            // Version and dialect mismatch fail closed on real lms.storage.verify_profile via DstSqlDb(.Sqlite).
+            provide { DstSqlDb(.Sqlite) } {
+                let ok_p = lms.storage.Passport.moodle_5_3_2(lms.storage.Engine.Sqlite, "ref_")
+                let _ = lms.storage.verify_profile(ok_p)?
+
+                let bad_ver = lms.storage.Passport {
+                    moodle_version: "2025010100.00",
+                    code_revision: ok_p.code_revision.clone(),
+                    blood_version: ok_p.blood_version.clone(),
+                    engine: lms.storage.Engine.Sqlite,
+                    prefix: "ref_",
+                    schema_checksum: ok_p.schema_checksum.clone(),
+                }
+                assert (try lms.storage.verify_profile(bad_ver)) is .Err(lms.storage.StorageError.VersionMismatch { .. })
+
+                let bad_eng = lms.storage.Passport.moodle_5_3_2(lms.storage.Engine.Pgsql, "ref_")
+                assert (try lms.storage.verify_profile(bad_eng)) is .Err(lms.storage.StorageError.EngineMismatch { .. })
+
+                // Profile remains sqlite even after mismatch checks.
+                assert DstDbCtrl.active_profile() == .Sqlite
+                assert sql.Db.dialect() == .Sqlite
+            }
+
+            // Real lms.storage.verify_profile also passes and fails closed through DstSqlDb(.Pgsql) catalog seam.
+            provide { DstSqlDb(.Pgsql) } {
+                let pg_ok = lms.storage.Passport.moodle_5_3_2(lms.storage.Engine.Pgsql, "ref_")
+                let _ = lms.storage.verify_profile(pg_ok)?
+                let pg_bad_eng = lms.storage.Passport.moodle_5_3_2(lms.storage.Engine.Sqlite, "ref_")
+                assert (try lms.storage.verify_profile(pg_bad_eng)) is .Err(lms.storage.StorageError.EngineMismatch { .. })
+                let pg_missing = lms.storage.Passport.moodle_5_3_2(lms.storage.Engine.Pgsql, "absent_")
+                assert (try lms.storage.verify_profile(pg_missing)) is .Err(lms.storage.StorageError.MissingTable { .. })
+                assert DstDbCtrl.active_profile() == .Pgsql
+                assert sql.Db.dialect() == .Postgres
+            }
+        }
+    }
+}
+
+test "w2.1 storage dst deterministic random seam drives sql.sqlite.Memory and SQL random()" {
+    let r1 = provide { std.sys.Clock.Fixed, DstRandom(42u64) } {
+        assert DstRandomCtrl.calls() == 0u64
+        provide { sql.sqlite.Memory() } {
+            assert DstRandomCtrl.calls() > 0u64
+            sql.scalar<i64>("SELECT random()", [])?
+        }
+    }
+    let r2 = provide { std.sys.Clock.Fixed, DstRandom(42u64) } {
+        provide { sql.sqlite.Memory() } {
+            assert DstRandomCtrl.calls() > 0u64
+            sql.scalar<i64>("SELECT random()", [])?
+        }
+    }
+    let r3 = provide { std.sys.Clock.Fixed, DstRandom(43u64) } {
+        provide { sql.sqlite.Memory() } {
+            assert DstRandomCtrl.calls() > 0u64
+            sql.scalar<i64>("SELECT random()", [])?
+        }
+    }
+    assert r1 == r2
+    assert r1 != r3
+}
+
+test "w2.1 storage dst seeded property passes across profiles" (seed: u64) {
+    provide { std.sys.Clock.Fixed, DstRandom(seed), sql.sqlite.Memory } {
+        let sim_seed = (seed % 100u64).to_i64() + 1i64
+        let pg = simulate_storage_jsonl(.Pgsql, sim_seed)
+        assert pg.contains("\"status\":\"PASS\"")
+        assert pg == simulate_storage_jsonl(.Pgsql, sim_seed)
+
+        let sq = simulate_storage_jsonl(.Sqlite, sim_seed)
+        assert sq.contains("\"status\":\"PASS\"")
+        assert sq == simulate_storage_jsonl(.Sqlite, sim_seed)
+    }
+}
+
+test "w2.1 storage dst sweep representative range 1..16 deterministic and green on pgsql" {
+    provide { std.sys.Clock.Fixed, DstRandom(0u64), sql.sqlite.Memory } {
+        let pg = sweep_storage_dst(.Pgsql, 1, 16u64)
+        assert pg.deterministic
+        assert pg.failed == 0u64
+        assert pg.passed == 16u64
+        assert pg.digests.len() == 16u64
+        assert pg.digests[0] != pg.digests[1]
+    }
+}
+
+test "w2.1 storage dst sweep representative range 1..16 deterministic and green on sqlite" {
+    provide { std.sys.Clock.Fixed, DstRandom(0u64), sql.sqlite.Memory } {
+        let sq = sweep_storage_dst(.Sqlite, 1, 16u64)
+        assert sq.deterministic
+        assert sq.failed == 0u64
+        assert sq.passed == 16u64
+        assert sq.digests.len() == 16u64
+        assert sq.digests[0] != sq.digests[1]
+    }
+}

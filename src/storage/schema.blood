@@ -1,0 +1,577 @@
+namespace lms.storage
+
+@derive(Copy, Eq)
+priv enum ColKind {
+    Int,
+    Text,
+}
+
+priv struct ExpectedCol {
+    name: str,
+    kind: ColKind,
+}
+
+priv struct ActualCol {
+    name: str,
+    col_type: str,
+    not_null: bool,
+}
+
+priv fn col(name: str, kind: ColKind) -> ExpectedCol {
+    ExpectedCol { name: name.clone(), kind }
+}
+
+priv fn expected_columns_for(base: str) -> Vec<ExpectedCol> {
+    match base {
+        "config" => [
+            col("id", .Int),
+            col("name", .Text),
+            col("value", .Text),
+        ],
+        "user" => [
+            col("id", .Int),
+            col("deleted", .Int),
+        ],
+        "course" => [
+            col("id", .Int),
+        ],
+        "enrol" => [
+            col("id", .Int),
+            col("status", .Int),
+            col("courseid", .Int),
+        ],
+        "user_enrolments" => [
+            col("id", .Int),
+            col("status", .Int),
+            col("enrolid", .Int),
+            col("userid", .Int),
+            col("timestart", .Int),
+            col("timeend", .Int),
+            col("modifierid", .Int),
+            col("timecreated", .Int),
+            col("timemodified", .Int),
+        ],
+        _ => [],
+    }
+}
+
+priv fn is_type_compatible(dialect: sql.Dialect, kind: ColKind, raw_type: str) -> bool {
+    let t = std.text.ascii_lower_str(raw_type.trim())
+    match (dialect, kind) {
+        (.Sqlite, .Int) => t.contains("int"),
+        (.Sqlite, .Text) => t.contains("text") || t.contains("char") || t.contains("clob"),
+        (.Postgres, .Int) => t == "bigint" || t == "integer" || t == "smallint" || t == "int8" || t == "int4" || t == "int2",
+        (.Postgres, .Text) => t == "text" || t == "character varying" || t == "character" || t == "varchar" || t == "bpchar",
+        _ => false,
+    }
+}
+
+priv fn is_safe_catalog_ident(name: str) -> bool {
+    if name.is_empty() || name.len() > 128u64 {
+        return false
+    }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) ||
+            (b >= 48u8 && b <= 57u8) || b == 95u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_actual_col(cols: [ActualCol], name: str) -> Option<ActualCol> {
+    for c in cols {
+        if c.name == name {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+priv fn check_expected_columns(
+    dialect: sql.Dialect,
+    table: str,
+    expected: [ExpectedCol],
+    actual: [ActualCol],
+) fails { StorageError } {
+    for exp in expected {
+        let .Some(got) = find_actual_col(actual, exp.name) else {
+            fail StorageError.MissingColumn { table: table.clone(), column: exp.name.clone() }
+        }
+        if !is_type_compatible(dialect, exp.kind, got.col_type) {
+            fail StorageError.SchemaMismatch {
+                table: table.clone(),
+                detail: "column ${exp.name} has incompatible type ${got.col_type}",
+            }
+        }
+        if !got.not_null {
+            fail StorageError.SchemaMismatch {
+                table: table.clone(),
+                detail: "column ${exp.name} must be NOT NULL",
+            }
+        }
+    }
+}
+
+priv fn query_rows(op: StorageOp, q: sql.Query) -> sql.Rows needs { sql.Db } fails { StorageError } {
+    let dialect = sql.Db.dialect()
+    let (rendered, params) = q.build(dialect) catch { err => fail map_sql_error(op, err) }
+    let out = sql.Db.run(.Auto, .Query, rendered, params.view_of(), 0u64) catch {
+        err => fail map_sql_error(op, err)
+    }
+    match out {
+        .Rows { rows } => rows,
+        _ => fail StorageError.Database { op, cause: .Decode },
+    }
+}
+
+priv fn raw_query_rows(op: StorageOp, stmt: str) -> sql.Rows needs { sql.Db } fails { StorageError } {
+    let out = sql.Db.run(.Auto, .Query, stmt, [], 0u64) catch {
+        err => fail map_sql_error(op, err)
+    }
+    match out {
+        .Rows { rows } => rows,
+        _ => fail StorageError.Database { op, cause: .Decode },
+    }
+}
+
+priv fn val_to_str(op: StorageOp, v: sql.Val) -> str fails { StorageError } {
+    let .Some(s) = v.as_str() else {
+        fail StorageError.Database { op, cause: .Decode }
+    }
+    s.to_owned()
+}
+
+priv fn val_to_i64(op: StorageOp, v: sql.Val) -> i64 fails { StorageError } {
+    let .Some(n) = v.as_i64() else {
+        fail StorageError.Database { op, cause: .Decode }
+    }
+    n
+}
+
+pub fn enable_sqlite_foreign_keys() needs { sql.Db } fails { StorageError } {
+    let dialect = sql.Db.dialect()
+    if !(dialect is .Sqlite) {
+        fail StorageError.EngineMismatch { expected: .Sqlite, actual: dialect }
+    }
+    let _ = sql.exec("PRAGMA foreign_keys = ON", []) catch {
+        err => fail map_sql_error(.InitSchema, err)
+    }
+    let fk = sql.scalar<i64>("PRAGMA foreign_keys", []) catch {
+        err => fail map_sql_error(.InitSchema, err)
+    }
+    if fk != 1i64 {
+        fail StorageError.ForeignKeysDisabled
+    }
+}
+
+pub fn init_sqlite_schema(prefix: str) needs { sql.Db } fails { StorageError } {
+    init_sqlite_schema_with_version(prefix, MOODLE_VERSION)?
+}
+
+pub fn init_sqlite_schema_with_version(prefix: str, moodle_version: str) needs { sql.Db } fails { StorageError } {
+    validate_prefix(prefix)?
+    enable_sqlite_foreign_keys()?
+
+    let t_config = quoted_table(prefix, "config")?
+    let t_user = quoted_table(prefix, "user")?
+    let t_course = quoted_table(prefix, "course")?
+    let t_enrol = quoted_table(prefix, "enrol")?
+    let t_ue = quoted_table(prefix, "user_enrolments")?
+    let idx_conf = quoted_table(prefix, "conf_nam_uix")?
+
+    let ddl = "PRAGMA foreign_keys = ON;\n"
+    ddl.push("CREATE TABLE IF NOT EXISTS $t_config (\n")
+    ddl.push("    id INTEGER PRIMARY KEY AUTOINCREMENT,\n")
+    ddl.push("    name TEXT NOT NULL DEFAULT '',\n")
+    ddl.push("    value TEXT NOT NULL\n")
+    ddl.push(");\n")
+    ddl.push("CREATE UNIQUE INDEX IF NOT EXISTS $idx_conf ON $t_config (name);\n")
+    ddl.push("CREATE TABLE IF NOT EXISTS $t_user (\n")
+    ddl.push("    id INTEGER PRIMARY KEY AUTOINCREMENT,\n")
+    ddl.push("    deleted INTEGER NOT NULL DEFAULT 0\n")
+    ddl.push(");\n")
+    ddl.push("CREATE TABLE IF NOT EXISTS $t_course (\n")
+    ddl.push("    id INTEGER PRIMARY KEY AUTOINCREMENT\n")
+    ddl.push(");\n")
+    ddl.push("CREATE TABLE IF NOT EXISTS $t_enrol (\n")
+    ddl.push("    id INTEGER PRIMARY KEY AUTOINCREMENT,\n")
+    ddl.push("    status INTEGER NOT NULL DEFAULT 0,\n")
+    ddl.push("    courseid INTEGER NOT NULL,\n")
+    ddl.push("    FOREIGN KEY (courseid) REFERENCES $t_course (id)\n")
+    ddl.push(");\n")
+    ddl.push("CREATE TABLE IF NOT EXISTS $t_ue (\n")
+    ddl.push("    id INTEGER PRIMARY KEY AUTOINCREMENT,\n")
+    ddl.push("    status INTEGER NOT NULL DEFAULT 0,\n")
+    ddl.push("    enrolid INTEGER NOT NULL,\n")
+    ddl.push("    userid INTEGER NOT NULL,\n")
+    ddl.push("    timestart INTEGER NOT NULL DEFAULT 0,\n")
+    ddl.push("    timeend INTEGER NOT NULL DEFAULT 2147483647,\n")
+    ddl.push("    modifierid INTEGER NOT NULL DEFAULT 0,\n")
+    ddl.push("    timecreated INTEGER NOT NULL DEFAULT 0,\n")
+    ddl.push("    timemodified INTEGER NOT NULL DEFAULT 0,\n")
+    ddl.push("    FOREIGN KEY (enrolid) REFERENCES $t_enrol (id),\n")
+    ddl.push("    FOREIGN KEY (userid) REFERENCES $t_user (id),\n")
+    ddl.push("    FOREIGN KEY (modifierid) REFERENCES $t_user (id),\n")
+    ddl.push("    UNIQUE (enrolid, userid)\n")
+    ddl.push(");\n")
+
+    sql.exec_script(ddl) catch {
+        err => fail map_sql_error(.InitSchema, err)
+    }
+
+    if !moodle_version.is_empty() {
+        let check_q = sql.begin(1u64, 64u64)
+        check_q.lit("SELECT value FROM $t_config WHERE name = ")
+        check_q.val("version")
+        let existing = check_q.finish().scalar_opt<str>() catch {
+            err => fail map_sql_error(.InitSchema, err)
+        }
+        if existing.is_none() {
+            let ins_q = sql.begin(2u64, 64u64)
+            ins_q.lit("INSERT INTO $t_config (name, value) VALUES (")
+            ins_q.val("version")
+            ins_q.lit(", ")
+            ins_q.val(moodle_version)
+            ins_q.lit(")")
+            let _ = ins_q.finish().exec() catch {
+                err => fail map_sql_error(.InitSchema, err)
+            }
+        }
+    }
+}
+
+priv fn verify_sqlite_table(prefix: str, base: str) needs { sql.Db } fails { StorageError } {
+    let tname = table_name(prefix, base)?
+    let exists_q = sql.begin(1u64, 64u64)
+    exists_q.lit("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ")
+    exists_q.val(tname)
+    let found = exists_q.finish().scalar_opt<str>() catch {
+        err => fail map_sql_error(.VerifyProfile, err)
+    }
+    if found.is_none() {
+        fail StorageError.MissingTable { table: tname }
+    }
+
+    let info_rows = raw_query_rows(.VerifyProfile, "PRAGMA table_info(\"$tname\")")?
+    let actual: Vec<ActualCol> = []
+    let pk_count = 0u64
+    let id_is_pk = false
+    for rec in info_rows.items {
+        if rec.vals.len() < 6u64 {
+            fail StorageError.Database { op: .VerifyProfile, cause: .Decode }
+        }
+        let col_name = val_to_str(.VerifyProfile, rec.vals[1])?
+        let col_type = val_to_str(.VerifyProfile, rec.vals[2])?
+        let notnull = val_to_i64(.VerifyProfile, rec.vals[3])?
+        let pk = val_to_i64(.VerifyProfile, rec.vals[5])?
+        if pk > 0i64 {
+            pk_count += 1u64
+            if col_name == "id" && pk == 1i64 {
+                id_is_pk = true
+            }
+        }
+        actual.push(ActualCol {
+            name: col_name,
+            col_type,
+            not_null: notnull == 1i64 || pk > 0i64,
+        })
+    }
+    let expected = expected_columns_for(base)
+    check_expected_columns(.Sqlite, tname, expected.view_of(), actual.view_of())?
+    if pk_count != 1u64 || !id_is_pk {
+        fail StorageError.SchemaMismatch {
+            table: tname,
+            detail: "missing PRIMARY KEY (id)",
+        }
+    }
+}
+
+priv fn verify_sqlite_unique_config_index(prefix: str) needs { sql.Db } fails { StorageError } {
+    let tname = table_name(prefix, "config")?
+    let idx_rows = raw_query_rows(.VerifyProfile, "PRAGMA index_list(\"$tname\")")?
+    for rec in idx_rows.items {
+        if rec.vals.len() < 5u64 {
+            fail StorageError.Database { op: .VerifyProfile, cause: .Decode }
+        }
+        let idx_name = val_to_str(.VerifyProfile, rec.vals[1])?
+        let is_unique = val_to_i64(.VerifyProfile, rec.vals[2])?
+        let is_partial = val_to_i64(.VerifyProfile, rec.vals[4])?
+        if is_unique != 1i64 || is_partial != 0i64 || !is_safe_catalog_ident(idx_name) {
+            continue
+        }
+        let cols_rows = raw_query_rows(.VerifyProfile, "PRAGMA index_info(\"$idx_name\")")?
+        if cols_rows.items.len() != 1u64 {
+            continue
+        }
+        let crec = cols_rows.items[0]
+        if crec.vals.len() < 3u64 {
+            fail StorageError.Database { op: .VerifyProfile, cause: .Decode }
+        }
+        let .Some(cname) = crec.vals[2].as_str() else {
+            continue
+        }
+        if cname == "name" {
+            return
+        }
+    }
+    fail StorageError.SchemaMismatch {
+        table: tname,
+        detail: "missing UNIQUE (name) index",
+    }
+}
+
+priv fn verify_sqlite_unique_enrolment_index(prefix: str) needs { sql.Db } fails { StorageError } {
+    let tname = table_name(prefix, "user_enrolments")?
+    let idx_rows = raw_query_rows(.VerifyProfile, "PRAGMA index_list(\"$tname\")")?
+    for rec in idx_rows.items {
+        if rec.vals.len() < 5u64 {
+            fail StorageError.Database { op: .VerifyProfile, cause: .Decode }
+        }
+        let idx_name = val_to_str(.VerifyProfile, rec.vals[1])?
+        let is_unique = val_to_i64(.VerifyProfile, rec.vals[2])?
+        let is_partial = val_to_i64(.VerifyProfile, rec.vals[4])?
+        if is_unique != 1i64 || is_partial != 0i64 || !is_safe_catalog_ident(idx_name) {
+            continue
+        }
+        let cols_rows = raw_query_rows(.VerifyProfile, "PRAGMA index_info(\"$idx_name\")")?
+        if cols_rows.items.len() != 2u64 {
+            continue
+        }
+        let has_enrolid = false
+        let has_userid = false
+        for crec in cols_rows.items {
+            if crec.vals.len() < 3u64 {
+                fail StorageError.Database { op: .VerifyProfile, cause: .Decode }
+            }
+            let .Some(cname) = crec.vals[2].as_str() else {
+                continue
+            }
+            if cname == "enrolid" { has_enrolid = true }
+            if cname == "userid" { has_userid = true }
+        }
+        if has_enrolid && has_userid {
+            return
+        }
+    }
+    fail StorageError.SchemaMismatch {
+        table: tname,
+        detail: "missing UNIQUE (enrolid, userid) index",
+    }
+}
+
+priv fn query_postgres_indexes(
+    tname: str,
+    primary_only: bool,
+    nkeyatts: u64,
+) -> sql.Rows needs { sql.Db } fails { StorageError } {
+    let q = sql.begin(1u64, 380u64)
+    q.lit("SELECT c.relname, a.attname FROM pg_class t ")
+    q.lit("INNER JOIN pg_namespace n ON n.oid = t.relnamespace ")
+    q.lit("INNER JOIN pg_index ix ON ix.indrelid = t.oid ")
+    q.lit("INNER JOIN pg_class c ON c.oid = ix.indexrelid ")
+    q.lit("INNER JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey) ")
+    q.lit("WHERE n.nspname = current_schema() AND t.relname = ")
+    q.val(tname)
+    if primary_only {
+        q.lit(" AND ix.indisprimary = true")
+    } else {
+        q.lit(" AND ix.indisunique = true")
+    }
+    q.lit(" AND ix.indisvalid = true AND ix.indnkeyatts = ")
+    if nkeyatts == 1u64 {
+        q.lit("1")
+    } else {
+        q.lit("2")
+    }
+    q.lit(" AND ix.indpred IS NULL ORDER BY c.relname, a.attnum")
+    query_rows(.VerifyProfile, q.finish())?
+}
+
+priv fn has_single_col_index(rows: sql.Rows, expected_col: str) -> bool fails { StorageError } {
+    let current_idx = ""
+    let count = 0u64
+    let matched = false
+    for rec in rows.items {
+        if rec.vals.len() < 2u64 {
+            fail StorageError.Database { op: .VerifyProfile, cause: .Decode }
+        }
+        let idx_name = val_to_str(.VerifyProfile, rec.vals[0])?
+        let col_name = val_to_str(.VerifyProfile, rec.vals[1])?
+        if idx_name != current_idx {
+            if !current_idx.is_empty() && count == 1u64 && matched {
+                return true
+            }
+            current_idx = idx_name
+            count = 0u64
+            matched = false
+        }
+        count += 1u64
+        if col_name == expected_col {
+            matched = true
+        }
+    }
+    !current_idx.is_empty() && count == 1u64 && matched
+}
+
+priv fn verify_postgres_primary_key_id(tname: str) needs { sql.Db } fails { StorageError } {
+    let rows = query_postgres_indexes(tname, true, 1u64)?
+    if has_single_col_index(rows, "id")? {
+        return
+    }
+    fail StorageError.SchemaMismatch {
+        table: tname.clone(),
+        detail: "missing PRIMARY KEY (id)",
+    }
+}
+
+priv fn verify_postgres_table(prefix: str, base: str) needs { sql.Db } fails { StorageError } {
+    let tname = table_name(prefix, base)?
+    let q = sql.begin(1u64, 140u64)
+    q.lit("SELECT column_name, data_type, is_nullable FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ")
+    q.val(tname)
+    let rows = query_rows(.VerifyProfile, q.finish())?
+    if rows.is_empty() {
+        fail StorageError.MissingTable { table: tname }
+    }
+    let actual: Vec<ActualCol> = []
+    for rec in rows.items {
+        if rec.vals.len() < 3u64 {
+            fail StorageError.Database { op: .VerifyProfile, cause: .Decode }
+        }
+        let col_name = val_to_str(.VerifyProfile, rec.vals[0])?
+        let data_type = val_to_str(.VerifyProfile, rec.vals[1])?
+        let is_nullable = val_to_str(.VerifyProfile, rec.vals[2])?
+        actual.push(ActualCol {
+            name: col_name,
+            col_type: data_type,
+            not_null: is_nullable == "NO",
+        })
+    }
+    let expected = expected_columns_for(base)
+    check_expected_columns(.Postgres, tname, expected.view_of(), actual.view_of())?
+    verify_postgres_primary_key_id(tname)?
+}
+
+priv fn verify_postgres_unique_config_index(prefix: str) needs { sql.Db } fails { StorageError } {
+    let tname = table_name(prefix, "config")?
+    let rows = query_postgres_indexes(tname, false, 1u64)?
+    if has_single_col_index(rows, "name")? {
+        return
+    }
+    fail StorageError.SchemaMismatch {
+        table: tname,
+        detail: "missing UNIQUE (name) index",
+    }
+}
+
+priv fn verify_postgres_unique_enrolment_index(prefix: str) needs { sql.Db } fails { StorageError } {
+    let tname = table_name(prefix, "user_enrolments")?
+    let rows = query_postgres_indexes(tname, false, 2u64)?
+
+    let current_idx = ""
+    let count = 0u64
+    let has_enrolid = false
+    let has_userid = false
+    for rec in rows.items {
+        if rec.vals.len() < 2u64 {
+            fail StorageError.Database { op: .VerifyProfile, cause: .Decode }
+        }
+        let idx_name = val_to_str(.VerifyProfile, rec.vals[0])?
+        let col_name = val_to_str(.VerifyProfile, rec.vals[1])?
+        if idx_name != current_idx {
+            if !current_idx.is_empty() && count == 2u64 && has_enrolid && has_userid {
+                return
+            }
+            current_idx = idx_name
+            count = 0u64
+            has_enrolid = false
+            has_userid = false
+        }
+        count += 1u64
+        if col_name == "enrolid" { has_enrolid = true }
+        if col_name == "userid" { has_userid = true }
+    }
+    if !current_idx.is_empty() && count == 2u64 && has_enrolid && has_userid {
+        return
+    }
+    fail StorageError.SchemaMismatch {
+        table: tname,
+        detail: "missing UNIQUE (enrolid, userid) index",
+    }
+}
+
+priv fn validate_passport_metadata(passport: Passport) fails { StorageError } {
+    validate_prefix(passport.prefix)?
+    if passport.moodle_version != MOODLE_VERSION {
+        fail StorageError.VersionMismatch {
+            expected: MOODLE_VERSION.clone(),
+            actual: passport.moodle_version.clone(),
+        }
+    }
+    if passport.blood_version != BLOOD_VERSION {
+        fail StorageError.InvalidPassport { reason: "unsupported blood_version: ${passport.blood_version}" }
+    }
+    if passport.code_revision.is_empty() {
+        fail StorageError.InvalidPassport { reason: "empty code_revision" }
+    }
+    if passport.schema_checksum != MOODLE_SCHEMA_CHECKSUM {
+        fail StorageError.SchemaMismatch {
+            table: "passport",
+            detail: "unexpected schema_checksum: ${passport.schema_checksum}",
+        }
+    }
+}
+
+pub fn verify_profile(passport: Passport) -> Profile needs { sql.Db } fails { StorageError } {
+    validate_passport_metadata(passport)?
+
+    let dialect = sql.Db.dialect()
+    match (passport.engine, dialect) {
+        (.Pgsql, .Postgres) => {},
+        (.Sqlite, .Sqlite) => {},
+        _ => fail StorageError.EngineMismatch { expected: passport.engine, actual: dialect },
+    }
+
+    let required_tables = ["config", "user", "course", "enrol", "user_enrolments"]
+    if dialect is .Sqlite {
+        let fk = sql.scalar<i64>("PRAGMA foreign_keys", []) catch {
+            err => fail map_sql_error(.VerifyProfile, err)
+        }
+        if fk != 1i64 {
+            fail StorageError.ForeignKeysDisabled
+        }
+        for base in required_tables {
+            verify_sqlite_table(passport.prefix, base)?
+        }
+        verify_sqlite_unique_config_index(passport.prefix)?
+        verify_sqlite_unique_enrolment_index(passport.prefix)?
+    } else {
+        for base in required_tables {
+            verify_postgres_table(passport.prefix, base)?
+        }
+        verify_postgres_unique_config_index(passport.prefix)?
+        verify_postgres_unique_enrolment_index(passport.prefix)?
+    }
+
+    let t_config = quoted_table(passport.prefix, "config")?
+    let ver_q = sql.begin(1u64, 64u64)
+    ver_q.lit("SELECT value FROM $t_config WHERE name = ")
+    ver_q.val("version")
+    let actual_ver = ver_q.finish().scalar_opt<str>() catch {
+        err => fail map_sql_error(.VerifyProfile, err)
+    }
+    let .Some(ver) = actual_ver else {
+        fail StorageError.MissingVersion
+    }
+    if ver != passport.moodle_version {
+        fail StorageError.VersionMismatch {
+            expected: passport.moodle_version.clone(),
+            actual: ver,
+        }
+    }
+
+    Profile { passport: passport.clone(), dialect }
+}

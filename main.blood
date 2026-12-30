@@ -1,10 +1,51 @@
 namespace lms
 
-pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, std.NotFound } {
+priv fn run_storage_smoke() -> u8 needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, sql.Error, lms.storage.StorageError } {
+    provide { sql.sqlite.Memory() } {
+        let passport = lms.storage.Passport.moodle_5_3_2(lms.storage.Engine.Sqlite, "ref_")
+        lms.storage.init_sqlite_schema("ref_")?
+        let _ = lms.storage.verify_profile(passport)?
+        let _ = sql.exec("INSERT INTO \"ref_user\" (id, deleted) VALUES (1, 0), (2, 0)", [])?
+        let _ = sql.exec("INSERT INTO \"ref_course\" (id) VALUES (10)", [])?
+        let _ = sql.exec("INSERT INTO \"ref_enrol\" (id, courseid, status) VALUES (100, 10, 0)", [])?
+        let out = lms.storage.ensure_enrolment("ref_", 100i64, 2i64, 1i64, 1700000000i64)?
+        let active = lms.storage.enrolment_active("ref_", 10i64, 2i64, 1700000000i64)?
+        let found = lms.storage.find_enrolment("ref_", 100i64, 2i64)?
+        if out == Outcome.Created && active && found.is_some() {
+            std.sys.Stdio.write_out("PASS storage-smoke sqlite\n")?
+            return 0u8
+        }
+        std.sys.Stdio.write_out("FAIL storage-smoke sqlite\n")?
+        return 1u8
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, std.NotFound, sql.Error, lms.storage.StorageError } {
     provide { std.sys.Host } {
+        let mode = try { std.os.env("DST_MODE")? } catch { std.NotFound => "w1" }
+        if mode == "storage-smoke" {
+            return run_storage_smoke()?
+        }
         let seed = std.num.parse_i64(std.os.env("DST_SEED")?)?
-        let trace = simulate(seed)
-        std.sys.Stdio.write_out(trace)?
-        if trace.contains("FAIL ") { 1 } else { 0 }
+        if mode == "w2.1" || mode == "sweep" {
+            let profile_str = try { std.os.env("DST_PROFILE")? } catch { std.NotFound => "pgsql" }
+            let profile = if profile_str == "sqlite" {
+                DstProfile.Sqlite
+            } else if profile_str == "pgsql" {
+                DstProfile.Pgsql
+            } else {
+                std.sys.Stdio.write_out("FAIL unknown DST_PROFILE '$profile_str' (expected 'pgsql' or 'sqlite')\n")?
+                return 2u8
+            }
+            let out = provide { DstRandom(seed.to_u64()), sql.sqlite.Memory() } {
+                dst_run_storage_mode(mode, profile, seed)
+            }
+            std.sys.Stdio.write_out(out)?
+            if out.contains("FAIL ") || out.contains("\"status\":\"FAIL\"") { 1u8 } else { 0u8 }
+        } else {
+            let trace = simulate(seed)
+            std.sys.Stdio.write_out(trace)?
+            if trace.contains("FAIL ") { 1u8 } else { 0u8 }
+        }
     }
 }

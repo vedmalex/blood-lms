@@ -55,6 +55,21 @@
 
 Обе таблицы показывают объём статической инвентаризации. Для оценки готовности используйте долю подтверждённых объектов внутри одной категории, версии и адаптера. Не суммировать категории в процент готовности продукта. Доля операций считается отдельно по проверенным сценариям из [плана ядра](CORE_PLAN.md). Пока их полный перечень не установлен, показатель неизвестен. Переключение заблокировано.
 
+### Фактический прогресс паритета после W1–W2 (Blood `0.0.28`, `5.3.2+`)
+
+В [coverage.tsv](migration/coverage.tsv) все строки остаются `0 / 0 (blocked)`, поскольку полный статус `verified` по правилам выше требует сквозной проверки на чистой и обновлённой БД (`5.2.0 → 5.3.0 → 5.3.2+`) и всех предметных операций (W3–W18). Фактический срез паритета по итогам завершённых волн W1 и W2 (`W2.1` `9909e88`, `W2.2` `9ae1f0f`, `W2.3` `f0bec2b`):
+
+- **Подтверждено в срезе W1–W2 (`partial`, `DA_GATE PASS`):**
+  - **Схема XMLDB (`5.3.2+`):** статическая сверка всех **499 таблиц** (83 `db/install.xml`, `schema_sha256` совпал с `checkpoints.tsv`); live-проверка 5 таблиц проекции (`config`, `user`, `course`, `enrol`, `user_enrolments`) в `pgsql` (PG17 TLS 1.3 + `scripts/moodle-reference` + `check_database_schema.php` + 0 отличий `catalog-diff`) и `sqlite` (`PRAGMA foreign_keys = ON`, 9 `DEFAULT`, 4 FK, `integrity_check`/`foreign_key_check`).
+  - **Операции хранения (`pgsql` и `sqlite`):** fail-closed паспорт `verify_profile` (включая 9 `DEFAULT` и 4 логических FK-индекса `pg_index` без физических FK, как в штатном Moodle `sql_generator.php:89`), префиксы `ref_`/`mdl_`/`""`, идемпотентная вставка `ensure_enrolment` (с `modifierid`), `enrolment_active`, двустороннее чтение Moodle ↔ Blood на PG17 TLS 1.3 (`awslc`), живые тесты гонки `UNIQUE` и `pg_terminate_backend`.
+  - **Службы ядра (`src/core/`):** 9 компонентов (`Cache`, `LockManager`, `EventBus (kind, name, source)`, `HookDispatcher`, `TaskQueue`, `SessionContract`, `LogstoreContract`, `PluginRegistry` + фикстура пустого типа `local_blood_probe`, долговечный `BatchJournal` с `PublishedRollbackForbidden`) + репетиция восстановления SQLite и журнала (`scripts/rehearsal-restore`).
+  - **Аудит исходников `5.3.2+` (`scripts/audit-moodle-w2`):** подтверждены `3253 + 126 == 3379` записей реестра, граф вторичных действий (`29` `events`, `23` `hooks`, `16` `messages`, `24` `caches`) и все `130` `db/upgrade.php` (`49` со savepoints + `81` без статических savepoints, `active=0`).
+  - **Нативный DST:** W1 (`w1-replay.tsv`), W2.1 (`w2.1-replay.tsv`, `pgsql` + `sqlite`) и W2.2/W2.3 (`w2.2-replay.tsv`, `core`) — 100 seeds × 2 прогона, побайтовый контроль в `./scripts/check`.
+- **Ещё не сделано (блокирует `verified` в `coverage.tsv` и продакшен-переключение):**
+  - Снимки `5.2.0` и `5.3.0` и обновлённая копия БД `5.2.0 → 5.3.0 → 5.3.2+` (`R8`, `R14`).
+  - Прямой прогон `src/storage/` (а не только `infra/db/smoke`) против живого PG17 и сверка реестра с установленным Moodle включая отключённые плагины (`R10`).
+  - UI приложения и UI DST (**W3**), предметные волны **W4–W17** (оставшиеся 494 таблицы, 411 плагинов, 760 external functions, 773 capabilities, 125 tasks, 636 event-classes, 31 CLI) и финальная приёмка **W18**.
+
 ### Как добавлять следующую версию
 
 1. Зафиксировать точный SHA moodle/moodle и строку версии из public/version.php в checkpoints.tsv. Старые снимки неизменяемы. compare_from обозначает источник сравнения, допустимость обновления устанавливается отдельно. 5.3.2+ обозначает конкретную сборку ветки, не плавающую ссылку.

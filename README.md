@@ -26,3 +26,9 @@ W1 планирует `src/enrollment/`, `tests/enrollment/`, `tests/dst/`, `scr
 - [Функциональное исследование](docs/MOODLE_RESEARCH.md) и [план W1–W18](docs/CORE_PLAN.md)
 - [Распределение подсистем](docs/core-waves.tsv), [реестр объектов](docs/moodle-inventory.tsv) и [карта тестов Moodle](docs/moodle-tests.tsv)
 - [Правила воспроизведения сбоев приложения и UI](docs/DST_PROTOCOL.md)
+
+## Миграция между версиями
+
+[Контрольные точки и порядок переноса](docs/MIGRATION.md) · [Матрица функций и схем](docs/migration/feature-matrix.tsv) · [Изменения версий](docs/migration/changes.tsv) · [Покрытие по адаптерам](docs/migration/coverage.tsv)
+
+Снимки 5.2.0, 5.3.0 и 5.3.2+ описывают исходники Moodle. Миграция рабочих данных ещё не проверена.

@@ -1,0 +1,416 @@
+namespace lms.files
+
+priv fn extract_extension_lower(filename: str) -> str {
+    let n = filename.len()
+    let last_dot: Option<u64> = .None
+    for i in 0u64..n {
+        if filename.byte(i) == 46u8 {
+            last_dot = .Some(i)
+        }
+    }
+    let .Some(dot) = last_dot else {
+        return ""
+    }
+    if dot + 1u64 >= n {
+        return ""
+    }
+    let ext = filename[dot + 1u64..n].clone()
+    std.text.ascii_lower_str(ext)
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn bytes_start_with(bytes: [u8], prefix: [u8]) -> bool {
+    if bytes.len < prefix.len {
+        return false
+    }
+    for i in 0u64..prefix.len {
+        if bytes[i] != prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_contains_ascii_ci(bytes: [u8], needle_lower: [u8], max_scan: u64) -> bool {
+    let limit = if bytes.len < max_scan { bytes.len } else { max_scan }
+    if needle_lower.len == 0u64 || limit < needle_lower.len {
+        return false
+    }
+    let end = limit - needle_lower.len + 1u64
+    for i in 0u64..end {
+        let matched = for j in 0u64..needle_lower.len {
+            if ascii_lower_byte(bytes[i + j]) != needle_lower[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_dangerous_signature(bytes: [u8]) -> bool {
+    // MZ (PE / DOS executable)
+    let mz: Vec<u8> = [77u8, 90u8]
+    if bytes_start_with(bytes, mz.view_of()) {
+        return true
+    }
+    // \x7fELF (ELF binary)
+    let elf: Vec<u8> = [127u8, 69u8, 76u8, 70u8]
+    if bytes_start_with(bytes, elf.view_of()) {
+        return true
+    }
+    // #!/ or #! (shebang script)
+    let shebang: Vec<u8> = [35u8, 33u8]
+    if bytes_start_with(bytes, shebang.view_of()) {
+        return true
+    }
+    // <?php (case-insensitive in first 1024 bytes)
+    let php = std.bytes.of_str("<?php")
+    if bytes_contains_ascii_ci(bytes, php.view_of(), 1024u64) {
+        return true
+    }
+    // <script (case-insensitive in first 1024 bytes)
+    let script = std.bytes.of_str("<script")
+    if bytes_contains_ascii_ci(bytes, script.view_of(), 1024u64) {
+        return true
+    }
+    false
+}
+
+priv fn is_safe_document_extension(ext: str) -> bool {
+    match ext {
+        "pdf" | "png" | "txt" | "jpg" | "jpeg" | "gif" | "webp" | "docx" | "csv" | "md" | "json" => true,
+        _ => false,
+    }
+}
+
+pub fn detect_mime(filename: str, bytes: [u8]) -> str fails { FileError } {
+    let norm_name = validate_filename(filename)?
+    let ext = extract_extension_lower(norm_name)
+
+    if is_safe_document_extension(ext) && has_dangerous_signature(bytes) {
+        fail FileError.MimeMismatch
+    }
+
+    // Magic-byte identification for standard binary formats when extension matches or is absent.
+    let pdf_magic = std.bytes.of_str("%PDF-")
+    let png_magic: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    let jpg_magic: Vec<u8> = [255u8, 216u8, 255u8]
+    let gif87_magic = std.bytes.of_str("GIF87a")
+    let gif89_magic = std.bytes.of_str("GIF89a")
+
+    if ext.is_empty() {
+        if bytes_start_with(bytes, pdf_magic.view_of()) {
+            return "application/pdf"
+        }
+        if bytes_start_with(bytes, png_magic.view_of()) {
+            return "image/png"
+        }
+        if bytes_start_with(bytes, jpg_magic.view_of()) {
+            return "image/jpeg"
+        }
+        if bytes_start_with(bytes, gif87_magic.view_of()) ||
+            bytes_start_with(bytes, gif89_magic.view_of()) {
+            return "image/gif"
+        }
+        return "application/octet-stream"
+    }
+
+    match ext {
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "txt" => "text/plain",
+        "md" => "text/markdown",
+        "csv" => "text/csv",
+        "json" => "application/json",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "zip" => "application/zip",
+        "html" | "htm" => "text/html",
+        "xml" => "application/xml",
+        _ => std.mime.from_path(norm_name) ?? "application/octet-stream",
+    }
+}
+
+pub fn validate_license(code: str) -> str fails { FileError } {
+    match code {
+        "allrightsreserved" | "cc" | "cc-by" | "cc-by-sa" | "cc-nc" | "public" | "unknown" => code.clone(),
+        _ => fail FileError.InvalidLicense,
+    }
+}
+
+pub fn can_download_file(
+    file: StoredFile,
+    rbac: lms.auth.RbacStore,
+    users: lms.auth.UserStore,
+    actor_id: i64,
+    is_admin: bool,
+) -> bool {
+    if is_admin {
+        return true
+    }
+    if actor_id <= 0i64 {
+        return false
+    }
+    if file.userid == actor_id {
+        return true
+    }
+    lms.auth.RbacStore.has_capability(rbac, users, actor_id, CAP_FILES_DOWNLOAD, file.contextid)
+}
+
+priv fn sort_recent_desc(mut files: Vec<StoredFile>) {
+    files.sort_by { a, b =>
+        if a.timemodified > b.timemodified {
+            Ordering.Less
+        } else if a.timemodified < b.timemodified {
+            Ordering.Greater
+        } else if a.id > b.id {
+            Ordering.Less
+        } else if a.id < b.id {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+}
+
+priv fn filepicker_list_internal(
+    store: FileStore,
+    repo: RepositoryKind,
+    context_id: i64,
+    userid: i64,
+    is_admin: bool,
+    has_ctx_cap: bool,
+) -> Vec<StoredFile> {
+    if !is_admin && userid <= 0i64 {
+        return []
+    }
+    let all = store.list_files()
+    let out: Vec<StoredFile> = []
+
+    for f in all {
+        let is_owner = f.userid == userid
+        let is_clean = f.status == ScanStatus.Clean
+        let is_quarantined = f.status is ScanStatus.Quarantined(_)
+        let is_draft = f.is_draft()
+        let is_private = f.component == PRIVATE_COMPONENT && f.filearea == PRIVATE_FILEAREA
+
+        let include = match repo {
+            RepositoryKind.Upload => {
+                is_draft &&
+                    f.contextid == context_id &&
+                    (is_admin || (is_owner && !is_quarantined))
+            }
+            RepositoryKind.Recent => {
+                is_clean && (is_admin || is_owner)
+            }
+            RepositoryKind.ServerFiles => {
+                is_clean &&
+                    !is_draft &&
+                    !is_private &&
+                    f.contextid == context_id &&
+                    (is_admin || is_owner || has_ctx_cap)
+            }
+            RepositoryKind.Url => {
+                is_clean &&
+                    f.contextid == context_id &&
+                    (f.component == "repository_url" || f.filearea == "url") &&
+                    (is_admin || is_owner || has_ctx_cap)
+            }
+            RepositoryKind.PrivateFiles => {
+                is_clean && is_private && (is_admin || is_owner)
+            }
+        }
+        if include {
+            out.push(f.clone())
+        }
+    }
+
+    if repo == RepositoryKind.Recent {
+        sort_recent_desc(mut out)
+    }
+    out
+}
+
+pub fn FileStore.filepicker_list(
+    store: FileStore,
+    repo: RepositoryKind,
+    context_id: i64,
+    userid: i64,
+    is_admin: bool,
+) -> Vec<StoredFile> {
+    filepicker_list_internal(store, repo, context_id, userid, is_admin, false)
+}
+
+priv fn filepicker_list_with_rbac(
+    store: FileStore,
+    repo: RepositoryKind,
+    context_id: i64,
+    rbac: lms.auth.RbacStore,
+    users: lms.auth.UserStore,
+    userid: i64,
+    is_admin: bool,
+) -> Vec<StoredFile> {
+    let has_cap = if is_admin {
+        true
+    } else if userid <= 0i64 {
+        false
+    } else {
+        lms.auth.RbacStore.has_capability(rbac, users, userid, CAP_FILES_DOWNLOAD, context_id)
+    }
+    filepicker_list_internal(store, repo, context_id, userid, is_admin, has_cap)
+}
+
+pub fn FileStore.download_file(
+    store: FileStore,
+    file_id: i64,
+    rbac: lms.auth.RbacStore,
+    users: lms.auth.UserStore,
+    actor_id: i64,
+    is_admin: bool,
+) -> Vec<u8> fails { FileError } {
+    let .Some(file) = store.files.lookup(file_id) else {
+        fail FileError.NotFound
+    }
+    if !can_download_file(file, rbac, users, actor_id, is_admin) {
+        fail FileError.AccessDenied
+    }
+    require_clean_status(file.status)?
+    let .Some(blob) = store.blobs.lookup(file.contenthash) else {
+        fail FileError.NotFound
+    }
+    blob
+}
+
+priv fn conversion_supported(file: StoredFile, kind: ConvertKind) -> bool {
+    let ext = extract_extension_lower(file.filename)
+    match kind {
+        ConvertKind.DocxToPdf => {
+            ext == "docx" ||
+                file.mimetype == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        }
+        ConvertKind.TxtToPdf => {
+            ext == "txt" || file.mimetype == "text/plain"
+        }
+    }
+}
+
+priv fn render_converted_pdf(kind: ConvertKind, src_bytes: [u8]) -> Vec<u8> {
+    let tag = match kind {
+        ConvertKind.DocxToPdf => "docx_to_pdf",
+        ConvertKind.TxtToPdf => "txt_to_pdf",
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.4\n%lms-converter:")
+    out.push_str(tag)
+    out.push_str("\n")
+    out.push_bytes(src_bytes)
+    out.push_str("\n%%EOF\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn FileStore.convert_document(
+    mut store: FileStore,
+    file_id: i64,
+    kind: ConvertKind,
+    rbac: lms.auth.RbacStore,
+    users: lms.auth.UserStore,
+    actor_id: i64,
+    is_admin: bool,
+) -> ConvertedDocument fails { FileError } {
+    let .Some(file) = store.files.lookup(file_id) else {
+        fail FileError.NotFound
+    }
+    // Enforce authorization and Clean scan status BEFORE touching the conversion cache.
+    if !can_download_file(file, rbac, users, actor_id, is_admin) {
+        fail FileError.AccessDenied
+    }
+    require_clean_status(file.status)?
+    if !conversion_supported(file, kind) {
+        fail FileError.UnsupportedConversion
+    }
+    if store.blob_refcount(file.contenthash) == 0u64 {
+        fail FileError.NotFound
+    }
+    let .Some(src_bytes) = store.blobs.lookup(file.contenthash) else {
+        fail FileError.NotFound
+    }
+
+    let key = ConvertCacheKey {
+        contenthash: file.contenthash.clone(),
+        kind,
+    }
+    if store.convert_cache.lookup(key) is .Some(cached) {
+        return ConvertedDocument {
+            contenthash: file.contenthash,
+            kind,
+            mimetype: "application/pdf",
+            bytes: cached,
+            from_cache: true,
+        }
+    }
+
+    let rendered = render_converted_pdf(kind, src_bytes.view_of())
+    store.convert_cache.insert(move key, rendered.clone())
+    ConvertedDocument {
+        contenthash: file.contenthash,
+        kind,
+        mimetype: "application/pdf",
+        bytes: rendered,
+        from_cache: false,
+    }
+}
+
+pub fn FileStore.export_portfolio(
+    store: FileStore,
+    file_id: i64,
+    rbac: lms.auth.RbacStore,
+    users: lms.auth.UserStore,
+    actor_id: i64,
+    is_admin: bool,
+    now: i64,
+) -> str fails { FileError } {
+    let .Some(file) = store.files.lookup(file_id) else {
+        fail FileError.NotFound
+    }
+    if !can_download_file(file, rbac, users, actor_id, is_admin) {
+        fail FileError.AccessDenied
+    }
+    require_clean_status(file.status)?
+    if !store.blobs.contains(file.contenthash) {
+        fail FileError.NotFound
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("component", file.component)
+    w.field_str("contenthash", file.contenthash)
+    w.field_i64("contextid", file.contextid)
+    w.field_i64("exported_at", now)
+    w.field_i64("exported_by", actor_id)
+    w.field_i64("file_id", file.id)
+    w.field_str("filearea", file.filearea)
+    w.field_str("filename", file.filename)
+    w.field_str("filepath", file.filepath)
+    w.field_u64("filesize", file.filesize)
+    w.field_i64("itemid", file.itemid)
+    w.field_str("license", file.license)
+    w.field_str("mimetype", file.mimetype)
+    w.field_str("pathnamehash", file.pathnamehash)
+    w.field_i64("userid", file.userid)
+    w.end_object()
+    w.finish()
+}

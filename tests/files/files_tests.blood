@@ -1,0 +1,730 @@
+namespace lms.files
+
+priv fn mk_auth_fixture() -> (lms.auth.UserStore, lms.auth.RbacStore, i64, i64, i64, i64) fails { lms.auth.AuthError } {
+    let users = lms.auth.UserStore.new()
+    let owner = users.create_user(
+        lms.auth.NewUser {
+            username: "owner",
+            email: "owner@example.org",
+            firstname: "Own",
+            lastname: "Er",
+            password_hash: "h1",
+            auth_plugin: "manual",
+        },
+        10i64,
+    )?
+    let reader = users.create_user(
+        lms.auth.NewUser {
+            username: "reader",
+            email: "reader@example.org",
+            firstname: "Read",
+            lastname: "Er",
+            password_hash: "h2",
+            auth_plugin: "manual",
+        },
+        10i64,
+    )?
+    let outsider = users.create_user(
+        lms.auth.NewUser {
+            username: "outsider",
+            email: "outsider@example.org",
+            firstname: "Out",
+            lastname: "Sider",
+            password_hash: "h3",
+            auth_plugin: "manual",
+        },
+        10i64,
+    )?
+
+    let rbac = lms.auth.RbacStore.new()
+    rbac.register_capability(CAP_FILES_DOWNLOAD)?
+    let _ = rbac.add_context(100i64, lms.auth.ContextLevel.Course, 10i64, .Some(lms.auth.SYSTEM_CONTEXT_ID))?
+    let _ = rbac.create_role(10i64, "student", "Student")?
+    rbac.set_role_permission(10i64, CAP_FILES_DOWNLOAD, lms.auth.Permission.Allow)?
+    rbac.assign_role(reader.id, 10i64, 100i64)?
+
+    (users, rbac, owner.id, reader.id, outsider.id, 100i64)
+}
+
+test "path validation and blake3 hashing deterministic" {
+    assert validate_path("")? == "/"
+    assert validate_path("/")? == "/"
+    assert validate_path("docs/sub")? == "/docs/sub/"
+    assert validate_path("/docs/sub/")? == "/docs/sub/"
+    assert validate_filename("report.pdf")? == "report.pdf"
+
+    // Path traversal rejections.
+    let bad_paths: Vec<str> = [
+        "../secret",
+        "/a/../b/",
+        "..",
+        "/a\\b/",
+        "/./",
+        ".",
+    ]
+    for p in bad_paths {
+        let err: Option<FileError> = try {
+            let _ = validate_path(p)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert err == .Some(FileError.PathTraversal)
+    }
+
+    // Null byte in path and filename must be rejected as PathTraversal.
+    let null_path = std.text.from_utf8([47u8, 97u8, 0u8, 98u8])?
+    let null_path_err: Option<FileError> = try {
+        let _ = validate_path(null_path)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert null_path_err == .Some(FileError.PathTraversal)
+
+    let null_name = std.text.from_utf8([97u8, 0u8, 46u8, 116u8, 120u8, 116u8])?
+    let null_name_err: Option<FileError> = try {
+        let _ = validate_filename(null_name)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert null_name_err == .Some(FileError.PathTraversal)
+
+    // Traversal in filename.
+    let bad_traversal_names: Vec<str> = [
+        "../etc/passwd",
+        "sub/file.txt",
+        "sub\\file.txt",
+        "a..b.txt",
+    ]
+    for n in bad_traversal_names {
+        let err: Option<FileError> = try {
+            let _ = validate_filename(n)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert err == .Some(FileError.PathTraversal)
+    }
+
+    // Empty / invalid filenames.
+    let bad_empty_names: Vec<str> = ["", "   ", "."]
+    for n in bad_empty_names {
+        let err: Option<FileError> = try {
+            let _ = validate_filename(n)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert err == .Some(FileError.InvalidFilename)
+    }
+
+    // Deterministic BLAKE3 contenthash & pathnamehash.
+    let data = std.bytes.of_str("hello world")
+    let h1 = compute_contenthash(data.view_of())
+    let h2 = compute_contenthash(data.view_of())
+    assert h1.len() == 64u64
+    assert h1 == h2
+
+    let area = FileArea { context_id: 10i64, component: "mod_assign", filearea: "submission", itemid: 5i64 }
+    let p1 = compute_pathnamehash(area, "docs/sub", "note.txt")?
+    let p2 = compute_pathnamehash(area, "/docs/sub/", "note.txt")?
+    assert p1.len() == 64u64
+    assert p1 == p2
+}
+
+test "content addressed deduplication refcount and delete acl" {
+    let store = FileStore.new()
+    let payload = std.bytes.of_str("shared lecture notes")
+    let hash = compute_contenthash(payload.view_of())
+
+    let f1 = store.upload_draft("up-1", 10i64, "/", "notes.txt", payload.view_of(), "cc-by", false, 100i64)?
+    let f2 = store.upload_draft("up-2", 20i64, "/", "copy.txt", payload.view_of(), "cc-by", false, 105i64)?
+
+    assert f1.contenthash == hash
+    assert f2.contenthash == hash
+    assert store.blob_count() == 1u64
+    assert store.file_count() == 2u64
+    assert store.blob_refcount(hash) == 2u64
+    assert store.refcount_sum() == 2u64
+    assert store.verify_refcount_invariant()
+
+    // Non-owner cannot delete f1.
+    let deny: Option<FileError> = try {
+        store.delete_file(f1.id, 99i64, false)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert deny == .Some(FileError.AccessDenied)
+    assert store.blob_refcount(hash) == 2u64
+
+    // Owner 10 deletes f1: blob MUST survive for owner 20!
+    store.delete_file(f1.id, 10i64, false)?
+    assert store.get_file(f1.id) is .None
+    assert store.get_file(f2.id) is .Some(_)
+    assert store.has_blob(hash)
+    assert store.blob_refcount(hash) == 1u64
+    assert store.verify_refcount_invariant()
+
+    // Owner 20's file can still be scanned and downloaded intact.
+    let _ = store.scan_file(f2.id, ScanStatus.Clean, 110i64)?
+    let rbac = lms.auth.RbacStore.new()
+    let users = lms.auth.UserStore.new()
+    let dl = store.download_file(f2.id, rbac, users, 20i64, false)?
+    assert dl == payload
+
+    // Admin deletes f2: refcount reaches 0 and blob is removed.
+    store.delete_file(f2.id, 1i64, true)?
+    assert !store.has_blob(hash)
+    assert store.blob_count() == 0u64
+    assert store.file_count() == 0u64
+    assert store.refcount_sum() == 0u64
+    assert store.verify_refcount_invariant()
+}
+
+test "upload draft interrupted retry idempotency conflict and publish move" {
+    let store = FileStore.new()
+    let payload = std.bytes.of_str("assignment submission body")
+    let hash = compute_contenthash(payload.view_of())
+
+    // Interrupted upload creates nothing and contributes 0 to refcount.
+    let intr: Option<FileError> = try {
+        let _ = store.upload_draft("up-100", 5i64, "/", "hw.txt", payload.view_of(), "cc", true, 200i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert intr == .Some(FileError.UploadInterrupted)
+    assert store.file_count() == 0u64
+    assert store.blob_count() == 0u64
+    assert store.blob_refcount(hash) == 0u64
+    assert store.verify_refcount_invariant()
+
+    // Retry with same upload_id after interruption succeeds cleanly!
+    let draft = store.upload_draft("up-100", 5i64, "/", "hw.txt", payload.view_of(), "cc", false, 210i64)?
+    assert draft.is_draft()
+    assert draft.status == ScanStatus.Unscanned
+    assert store.file_count() == 1u64
+    assert store.blob_refcount(hash) == 1u64
+
+    // Idempotent retry with identical (userid, contenthash, filename) returns same file, refcount stays 1.
+    let retry_ok = store.upload_draft("up-100", 5i64, "/", "hw.txt", payload.view_of(), "cc", false, 215i64)?
+    assert retry_ok.id == draft.id
+    assert store.file_count() == 1u64
+    assert store.blob_refcount(hash) == 1u64
+
+    // Same upload_id with different content -> UploadConflict.
+    let other_bytes = std.bytes.of_str("tampered content")
+    let conflict_data: Option<FileError> = try {
+        let _ = store.upload_draft("up-100", 5i64, "/", "hw.txt", other_bytes.view_of(), "cc", false, 220i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert conflict_data == .Some(FileError.UploadConflict)
+
+    // Same upload_id with different owner -> UploadConflict.
+    let conflict_owner: Option<FileError> = try {
+        let _ = store.upload_draft("up-100", 6i64, "/", "hw.txt", payload.view_of(), "cc", false, 221i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert conflict_owner == .Some(FileError.UploadConflict)
+
+    // Same upload_id with different filename -> UploadConflict.
+    let conflict_name: Option<FileError> = try {
+        let _ = store.upload_draft("up-100", 5i64, "/", "other.txt", payload.view_of(), "cc", false, 222i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert conflict_name == .Some(FileError.UploadConflict)
+
+    let target = FileArea { context_id: 100i64, component: "mod_assign", filearea: "submission", itemid: 42i64 }
+
+    // Publishing Unscanned draft is blocked.
+    let pub_unscanned: Option<FileError> = try {
+        let _ = store.publish_draft(draft.id, target, 5i64, false, 230i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert pub_unscanned == .Some(FileError.UnscannedFileBlocked)
+
+    // Scan Clean, then non-owner cannot publish.
+    let _ = store.scan_file(draft.id, ScanStatus.Clean, 240i64)?
+    let pub_nonowner: Option<FileError> = try {
+        let _ = store.publish_draft(draft.id, target, 99i64, false, 245i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert pub_nonowner == .Some(FileError.AccessDenied)
+
+    // Owner publishes draft: draft is removed, published file is in target area, refcount unchanged (still 1).
+    let published = store.publish_draft(draft.id, target, 5i64, false, 250i64)?
+    assert !published.is_draft()
+    assert published.contextid == 100i64
+    assert published.component == "mod_assign"
+    assert published.filearea == "submission"
+    assert published.itemid == 42i64
+    assert published.contenthash == hash
+    assert store.get_file(draft.id) is .None
+    assert store.get_file(published.id) is .Some(_)
+    assert store.file_count() == 1u64
+    assert store.blob_refcount(hash) == 1u64
+    assert store.verify_refcount_invariant()
+
+    // Publishing a non-draft fails with NotADraft.
+    let pub_again: Option<FileError> = try {
+        let _ = store.publish_draft(published.id, target, 5i64, false, 260i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert pub_again == .Some(FileError.NotADraft)
+}
+
+test "antivirus scan quarantine release to unscanned audit scan error and purge" {
+    let store = FileStore.new()
+    let payload = std.bytes.of_str("suspicious sample")
+    let hash = compute_contenthash(payload.view_of())
+    let f = store.upload_draft("up-av-1", 10i64, "/", "sample.txt", payload.view_of(), "unknown", false, 300i64)?
+
+    // ScanError blocks download, then allows rescanning!
+    let _ = store.scan_file(f.id, ScanStatus.ScanError("clamav timeout"), 310i64)?
+    let rbac = lms.auth.RbacStore.new()
+    let users = lms.auth.UserStore.new()
+    let dl_err: Option<FileError> = try {
+        let _ = store.download_file(f.id, rbac, users, 10i64, false)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert dl_err == .Some(FileError.ScanFailed)
+
+    // Rescan from ScanError -> Quarantined.
+    let q = store.scan_file(f.id, ScanStatus.Quarantined("EICAR-Test-Signature"), 320i64)?
+    assert q.status == ScanStatus.Quarantined("EICAR-Test-Signature")
+    assert store.quarantined_count() == 1u64
+
+    // Download & publish blocked on Quarantined.
+    let dl_q: Option<FileError> = try {
+        let _ = store.download_file(f.id, rbac, users, 10i64, false)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert dl_q == .Some(FileError.Quarantined)
+
+    // Non-admin owner cannot delete a Quarantined file!
+    let del_q_owner: Option<FileError> = try {
+        store.delete_file(f.id, 10i64, false)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert del_q_owner == .Some(FileError.Quarantined)
+
+    // Non-admin cannot release or purge quarantined file.
+    let rel_deny: Option<FileError> = try {
+        let _ = store.release_from_quarantine(f.id, 10i64, false, "false positive", 330i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert rel_deny == .Some(FileError.AccessDenied)
+
+    let purge_deny: Option<FileError> = try {
+        store.purge_quarantined(f.id, 10i64, false)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert purge_deny == .Some(FileError.AccessDenied)
+
+    // Admin releases from quarantine -> MUST go to Unscanned (NOT Clean) and record audit.
+    let released = store.release_from_quarantine(f.id, 1i64, true, "verified false positive", 340i64)?
+    assert released.status == ScanStatus.Unscanned
+    assert store.quarantined_count() == 0u64
+
+    let audits = store.list_quarantine_audits()
+    assert audits.len() == 1u64
+    assert audits[0].file_id == f.id
+    assert audits[0].actor_id == 1i64
+    assert audits[0].now == 340i64
+    assert audits[0].reason == "verified false positive"
+    assert audits[0].prev_verdict == "EICAR-Test-Signature"
+
+    // Released file is STILL blocked from download until re-scanned Clean!
+    let dl_after_rel: Option<FileError> = try {
+        let _ = store.download_file(f.id, rbac, users, 10i64, false)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert dl_after_rel == .Some(FileError.UnscannedFileBlocked)
+
+    // Re-quarantine and purge as admin -> deletes file and decrements refcount to 0.
+    let _ = store.scan_file(f.id, ScanStatus.Quarantined("confirmed malware"), 350i64)?
+    store.purge_quarantined(f.id, 1i64, true)?
+    assert store.get_file(f.id) is .None
+    assert !store.has_blob(hash)
+    assert store.blob_refcount(hash) == 0u64
+    assert store.quarantined_count() == 0u64
+    assert store.verify_refcount_invariant()
+}
+
+test "mime mismatch detection and canonical moodle license validation" {
+    // Safe files pass.
+    let pdf_bytes = std.bytes.of_str("%PDF-1.7\nsample")
+    assert detect_mime("syllabus.pdf", pdf_bytes.view_of())? == "application/pdf"
+
+    let png_bytes: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    assert detect_mime("diagram.png", png_bytes.view_of())? == "image/png"
+
+    let txt_bytes = std.bytes.of_str("plain syllabus notes")
+    assert detect_mime("readme.txt", txt_bytes.view_of())? == "text/plain"
+
+    // Dangerous signatures disguised as pdf/png/txt must fail closed with MimeMismatch.
+    let mz_bytes: Vec<u8> = [77u8, 90u8, 144u8, 0u8]
+    let elf_bytes: Vec<u8> = [127u8, 69u8, 76u8, 70u8, 2u8, 1u8]
+    let shebang_bytes = std.bytes.of_str("#!/bin/sh\necho pwn")
+    let php_bytes = std.bytes.of_str("  <?php echo 1; ?>")
+    let script_bytes = std.bytes.of_str("<html><SCRIPT>alert(1)</SCRIPT></html>")
+
+    let e_mz: Option<FileError> = try {
+        let _ = detect_mime("invoice.pdf", mz_bytes.view_of())?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert e_mz == .Some(FileError.MimeMismatch)
+
+    let e_elf: Option<FileError> = try {
+        let _ = detect_mime("avatar.png", elf_bytes.view_of())?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert e_elf == .Some(FileError.MimeMismatch)
+
+    let e_sh: Option<FileError> = try {
+        let _ = detect_mime("notes.txt", shebang_bytes.view_of())?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert e_sh == .Some(FileError.MimeMismatch)
+
+    let e_php: Option<FileError> = try {
+        let _ = detect_mime("notes.txt", php_bytes.view_of())?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert e_php == .Some(FileError.MimeMismatch)
+
+    let e_script: Option<FileError> = try {
+        let _ = detect_mime("paper.pdf", script_bytes.view_of())?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert e_script == .Some(FileError.MimeMismatch)
+
+    // Canonical Moodle licenses accepted.
+    let valid_licenses: Vec<str> = [
+        "allrightsreserved",
+        "cc",
+        "cc-by",
+        "cc-by-sa",
+        "cc-nc",
+        "public",
+        "unknown",
+    ]
+    for lic in valid_licenses {
+        assert validate_license(lic)? == lic
+    }
+
+    // Non-canonical licenses rejected.
+    let invalid_licenses: Vec<str> = ["", "mit", "gpl", "CC-BY", "cc-by "]
+    for lic in invalid_licenses {
+        let err: Option<FileError> = try {
+            let _ = validate_license(lic)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert err == .Some(FileError.InvalidLicense)
+    }
+}
+
+test "rbac download convert cache acl invalidation portfolio and filepicker" {
+    let (users, rbac, owner_id, reader_id, outsider_id, course_ctx) = mk_auth_fixture()?
+
+    let store = FileStore.new()
+    let txt_bytes = std.bytes.of_str("lecture chapter 1")
+    let hash = compute_contenthash(txt_bytes.view_of())
+
+    let draft = store.upload_draft(
+        "up-svc-1",
+        owner_id,
+        "/",
+        "chapter1.txt",
+        txt_bytes.view_of(),
+        "cc-by-sa",
+        false,
+        500i64,
+        course_ctx,
+    )?
+    let _ = store.scan_file(draft.id, ScanStatus.Clean, 510i64)?
+    let course_area = FileArea {
+        context_id: course_ctx,
+        component: "mod_resource",
+        filearea: "content",
+        itemid: 1i64,
+    }
+    let pub_file = store.publish_draft(draft.id, course_area, owner_id, false, 520i64)?
+
+    // Owner, RBAC-capable reader, and admin can download; outsider is denied.
+    assert store.download_file(pub_file.id, rbac, users, owner_id, false)? == txt_bytes
+    assert store.download_file(pub_file.id, rbac, users, reader_id, false)? == txt_bytes
+    assert store.download_file(pub_file.id, rbac, users, 999i64, true)? == txt_bytes
+
+    let out_dl: Option<FileError> = try {
+        let _ = store.download_file(pub_file.id, rbac, users, outsider_id, false)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert out_dl == .Some(FileError.AccessDenied)
+
+    // Convert document: first call populates cache, second call hits cache.
+    let conv1 = store.convert_document(pub_file.id, ConvertKind.TxtToPdf, rbac, users, owner_id, false)?
+    assert !conv1.from_cache
+    assert conv1.mimetype == "application/pdf"
+    assert has_cached_conversion(store, hash, ConvertKind.TxtToPdf)
+
+    let conv2 = store.convert_document(pub_file.id, ConvertKind.TxtToPdf, rbac, users, reader_id, false)?
+    assert conv2.from_cache
+    assert conv2.bytes == conv1.bytes
+
+    // Outsider MUST be denied BEFORE reading cache!
+    let out_conv: Option<FileError> = try {
+        let _ = store.convert_document(pub_file.id, ConvertKind.TxtToPdf, rbac, users, outsider_id, false)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert out_conv == .Some(FileError.AccessDenied)
+
+    // Wrong conversion kind fails with UnsupportedConversion.
+    let bad_conv: Option<FileError> = try {
+        let _ = store.convert_document(pub_file.id, ConvertKind.DocxToPdf, rbac, users, owner_id, false)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert bad_conv == .Some(FileError.UnsupportedConversion)
+
+    // Another user uploading identical content as Unscanned MUST NOT access the cached conversion!
+    let dup_unscanned = store.upload_draft(
+        "up-svc-2",
+        outsider_id,
+        "/",
+        "dup.txt",
+        txt_bytes.view_of(),
+        "cc",
+        false,
+        530i64,
+        course_ctx,
+    )?
+    let unscanned_conv: Option<FileError> = try {
+        let _ = store.convert_document(dup_unscanned.id, ConvertKind.TxtToPdf, rbac, users, outsider_id, false)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert unscanned_conv == .Some(FileError.UnscannedFileBlocked)
+
+    // Portfolio export checks Clean + download permission and returns structured JSON.
+    let json = store.export_portfolio(pub_file.id, rbac, users, reader_id, false, 540i64)?
+    assert json.contains("\"filename\":\"chapter1.txt\"")
+    assert json.contains("\"license\":\"cc-by-sa\"")
+    assert json.contains("\"exported_at\":540")
+    assert json.contains("\"contenthash\":\"$hash\"")
+
+    let out_port: Option<FileError> = try {
+        let _ = store.export_portfolio(pub_file.id, rbac, users, outsider_id, false, 541i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert out_port == .Some(FileError.AccessDenied)
+
+    // Filepicker listing across repositories.
+    let priv_draft = store.upload_draft("up-priv-1", owner_id, "/", "secret.txt", std.bytes.of_str("priv").view_of(), "allrightsreserved", false, 550i64, course_ctx)?
+    let _ = store.scan_file(priv_draft.id, ScanStatus.Clean, 551i64)?
+    let priv_area = FileArea { context_id: course_ctx, component: PRIVATE_COMPONENT, filearea: PRIVATE_FILEAREA, itemid: 0i64 }
+    let priv_file = store.publish_draft(priv_draft.id, priv_area, owner_id, false, 552i64)?
+
+    let server_list = store.filepicker_list(RepositoryKind.ServerFiles, course_ctx, owner_id, false)
+    assert server_list.len() == 1u64
+    assert server_list[0].id == pub_file.id
+
+    let server_rbac = filepicker_list_with_rbac(store, RepositoryKind.ServerFiles, course_ctx, rbac, users, reader_id, false)
+    assert server_rbac.len() == 1u64
+    assert server_rbac[0].id == pub_file.id
+
+    let priv_owner = store.filepicker_list(RepositoryKind.PrivateFiles, course_ctx, owner_id, false)
+    assert priv_owner.len() == 1u64
+    assert priv_owner[0].id == priv_file.id
+
+    let priv_outsider = store.filepicker_list(RepositoryKind.PrivateFiles, course_ctx, outsider_id, false)
+    assert priv_outsider.is_empty()
+
+    let recent_owner = store.filepicker_list(RepositoryKind.Recent, course_ctx, owner_id, false)
+    assert recent_owner.len() == 2u64
+    assert recent_owner[0].id == priv_file.id
+
+    // Deleting both files sharing `hash` drops refcount to 0 and invalidates converter cache!
+    store.delete_file(dup_unscanned.id, outsider_id, false)?
+    assert store.blob_refcount(hash) == 1u64
+    assert has_cached_conversion(store, hash, ConvertKind.TxtToPdf)
+
+    store.delete_file(pub_file.id, owner_id, false)?
+    assert store.blob_refcount(hash) == 0u64
+    assert !store.has_blob(hash)
+    assert !has_cached_conversion(store, hash, ConvertKind.TxtToPdf)
+    assert conversion_cache_count(store) == 0u64
+    assert store.verify_refcount_invariant()
+}
+
+test "upload mime mismatch leaves zero refcount and docx conversion re-miss after delete" {
+    let store = FileStore.new()
+    let rbac = lms.auth.RbacStore.new()
+    let users = lms.auth.UserStore.new()
+
+    // Uploading spoofed PDF with PE header fails closed with zero store mutations.
+    let fake_pdf: Vec<u8> = [77u8, 90u8, 144u8, 0u8, 3u8, 0u8]
+    let spoof_hash = compute_contenthash(fake_pdf.view_of())
+    let err: Option<FileError> = try {
+        let _ = store.upload_draft("up-spoof", 7i64, "/", "report.pdf", fake_pdf.view_of(), "cc", false, 600i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert err == .Some(FileError.MimeMismatch)
+    assert store.file_count() == 0u64
+    assert store.blob_count() == 0u64
+    assert store.blob_refcount(spoof_hash) == 0u64
+    assert store.verify_refcount_invariant()
+
+    // DocxToPdf conversion caches by contenthash, then invalidates completely when blob refcount drops to 0.
+    let docx_bytes: Vec<u8> = [80u8, 75u8, 3u8, 4u8, 20u8, 0u8, 0u8, 0u8]
+    let docx_hash = compute_contenthash(docx_bytes.view_of())
+    let d1 = store.upload_draft("up-docx-1", 7i64, "/", "essay.docx", docx_bytes.view_of(), "cc-by", false, 610i64)?
+    let _ = store.scan_file(d1.id, ScanStatus.Clean, 611i64)?
+    let c1 = store.convert_document(d1.id, ConvertKind.DocxToPdf, rbac, users, 7i64, false)?
+    assert !c1.from_cache
+    assert has_cached_conversion(store, docx_hash, ConvertKind.DocxToPdf)
+
+    // Delete original file -> refcount == 0 -> blob and conversion cache both removed.
+    store.delete_file(d1.id, 7i64, false)?
+    assert !store.has_blob(docx_hash)
+    assert !has_cached_conversion(store, docx_hash, ConvertKind.DocxToPdf)
+
+    // Re-uploading the same bytes later must recompute (from_cache == false), never serve stale cache.
+    let d2 = store.upload_draft("up-docx-2", 8i64, "/", "essay2.docx", docx_bytes.view_of(), "cc-by", false, 620i64)?
+    let _ = store.scan_file(d2.id, ScanStatus.Clean, 621i64)?
+    let c2 = store.convert_document(d2.id, ConvertKind.DocxToPdf, rbac, users, 8i64, false)?
+    assert !c2.from_cache
+    assert store.verify_refcount_invariant()
+}
+
+test "antivirus edge transitions scan_error purge and invalid scan rejections" {
+    let store = FileStore.new()
+    let payload = std.bytes.of_str("edge sample")
+    let f = store.upload_draft("up-edge-1", 10i64, "/", "edge.txt", payload.view_of(), "public", false, 700i64)?
+
+    // Scanning with Unscanned verdict fails closed.
+    let bad_v: Option<FileError> = try {
+        let _ = store.scan_file(f.id, ScanStatus.Unscanned, 701i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert bad_v == .Some(FileError.InvalidInput)
+
+    // Purge on Unscanned fails with InvalidInput.
+    let purge_unscanned: Option<FileError> = try {
+        store.purge_quarantined(f.id, 1i64, true)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert purge_unscanned == .Some(FileError.InvalidInput)
+
+    // Direct scan of Quarantined without release fails with Quarantined.
+    let _ = store.scan_file(f.id, ScanStatus.Quarantined("trojan"), 702i64)?
+    let rescan_q: Option<FileError> = try {
+        let _ = store.scan_file(f.id, ScanStatus.Clean, 703i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert rescan_q == .Some(FileError.Quarantined)
+
+    // Release -> Unscanned -> ScanError -> Admin purge succeeds.
+    let _ = store.release_from_quarantine(f.id, 1i64, true, "recheck", 704i64)?
+    let _ = store.scan_file(f.id, ScanStatus.ScanError("scanner crashed"), 705i64)?
+    store.purge_quarantined(f.id, 1i64, true)?
+    assert store.file_count() == 0u64
+    assert store.blob_count() == 0u64
+    assert store.verify_refcount_invariant()
+}
+
+test "filepicker upload url guest isolation and publish collision" {
+    let store = FileStore.new()
+    let b1 = std.bytes.of_str("alpha")
+    let b2 = std.bytes.of_str("beta")
+
+    let d1 = store.upload_draft("up-fp-1", 10i64, "/", "a.txt", b1.view_of(), "cc", false, 800i64, 50i64)?
+    let d2 = store.upload_draft("up-fp-2", 10i64, "/", "a.txt", b2.view_of(), "cc", false, 801i64, 50i64)?
+
+    // Upload repo lists drafts for owner, hides from guest (userid <= 0) and non-owner.
+    assert store.filepicker_list(RepositoryKind.Upload, 50i64, 10i64, false).len() == 2u64
+    assert store.filepicker_list(RepositoryKind.Upload, 50i64, 20i64, false).is_empty()
+    assert store.filepicker_list(RepositoryKind.Upload, 50i64, 0i64, false).is_empty()
+
+    // Publish d1 into url repository area.
+    let _ = store.scan_file(d1.id, ScanStatus.Clean, 802i64)?
+    let url_area = FileArea { context_id: 50i64, component: "repository_url", filearea: "url", itemid: 1i64 }
+    let pub1 = store.publish_draft(d1.id, url_area, 10i64, false, 803i64)?
+    assert find_by_pathnamehash(store, pub1.pathnamehash) == .Some(pub1.clone())
+    assert find_by_pathnamehash(store, d1.pathnamehash) is .None
+
+    let url_list = store.filepicker_list(RepositoryKind.Url, 50i64, 10i64, false)
+    assert url_list.len() == 1u64
+    assert url_list[0].id == pub1.id
+
+    // Idempotent retry of up-fp-1 after publish resolves to the moved published file!
+    let retry_after_pub = store.upload_draft("up-fp-1", 10i64, "/", "a.txt", b1.view_of(), "cc", false, 804i64, 50i64)?
+    assert retry_after_pub.id == pub1.id
+    assert store.file_count() == 2u64
+
+    // Publishing d2 into the exact same pathname collides with UploadConflict without losing blobs.
+    let _ = store.scan_file(d2.id, ScanStatus.Clean, 805i64)?
+    let col: Option<FileError> = try {
+        let _ = store.publish_draft(d2.id, url_area, 10i64, false, 806i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert col == .Some(FileError.UploadConflict)
+    assert store.verify_refcount_invariant()
+}

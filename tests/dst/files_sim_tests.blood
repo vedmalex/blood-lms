@@ -1,0 +1,280 @@
+namespace lms
+
+priv fn files_test_assert_keys_in_order(json_line: str, keys: [str]) fails { std.NotFound } {
+    let prev: u64 = 0u64
+    for i in 0u64..keys.len() {
+        let pos = json_line.find(keys[i])?
+        if i > 0u64 {
+            assert pos > prev
+        }
+        prev = pos
+    }
+}
+
+priv fn files_test_assert_valid_jsonl(trace: str, seed: i64) fails { std.json.Bad, std.NotFound } {
+    let lines = trace.trim().split("\n")
+    assert lines.len() >= 16u64
+
+    // Validate header fields and strict alphabetical key ordering.
+    let header = lines[0]
+    let hc = std.json.Cursor.new(std.bytes.of_str(header).view_of())
+    assert hc.field("record")?.as_str()? == "header"
+    assert hc.field("format_version")?.as_str()? == "w5-jsonl-1"
+    assert hc.field("blood_version")?.as_str()? == "0.0.28"
+    assert hc.field("moodle_version")?.as_str()? == "2026100502.02"
+    assert hc.field("profile")?.as_str()? == "files-ui"
+    assert hc.field("scenario")?.as_str()? == "w5-files-ui-dst"
+    assert hc.field("seed")?.as_i64()? == seed
+    assert hc.field("actor_budget")?.as_u64()? == DST_W5_ACTOR_BUDGET
+    assert hc.field("step_budget")?.as_u64()? == DST_W5_STEP_BUDGET
+    assert hc.field("fonts")?.as_str()? == DST_W5_FONTS
+    let sc_val = hc.field("scale")?.as_f64()?
+    assert sc_val == 1.0 || sc_val == 2.0
+    assert hc.field("viewport_w")?.as_u64()? >= 800u64
+    assert hc.field("viewport_h")?.as_u64()? >= 600u64
+    assert header.contains("\"fixture_hash\":\"blake3:")
+
+    let header_keys = [
+        "\"actor_budget\":",
+        "\"blood_version\":",
+        "\"fixture_hash\":",
+        "\"fonts\":",
+        "\"format_version\":",
+        "\"locale\":",
+        "\"moodle_version\":",
+        "\"motion\":",
+        "\"profile\":",
+        "\"record\":",
+        "\"revision\":",
+        "\"scale\":",
+        "\"scenario\":",
+        "\"seed\":",
+        "\"step_budget\":",
+        "\"theme\":",
+        "\"viewport_h\":",
+        "\"viewport_w\":",
+    ]
+    files_test_assert_keys_in_order(header, header_keys)?
+
+    // Validate every JSONL line parses cleanly and contains no memory addresses or wall-clock timestamps.
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        assert !line.is_empty()
+        assert !line.contains("0x")
+        assert !line.contains("T00:")
+        assert !line.contains("Z\"")
+        let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+        let rec = cur.field("record")?.as_str()?
+        assert rec == "header" || rec == "step" || rec == "summary"
+    }
+
+    // Validate step key ordering (top-level + nested input/invariants/state) and all 7 invariants on every step.
+    let step_keys = [
+        "\"a11y_name\":",
+        "\"a11y_role\":",
+        "\"action\":",
+        "\"action_enabled\":",
+        "\"action_visible\":",
+        "\"actor\":",
+        "\"delivery_order\":",
+        "\"fault\":",
+        "\"focus_after\":",
+        "\"focus_before\":",
+        "\"input\":",
+        "\"input_kind\":",
+        "\"invariants\":",
+        "\"key_path\":",
+        "\"observed\":",
+        "\"record\":",
+        "\"state\":",
+        "\"step\":",
+        "\"vtime\":",
+    ]
+    let input_keys = ["\"key\":", "\"msg\":", "\"role\":"]
+    let inv_keys = [
+        "\"download_permission_enforced\":",
+        "\"interrupted_upload_uncommitted\":",
+        "\"no_quarantined_access\":",
+        "\"no_unscanned_access\":",
+        "\"path_traversal_blocked\":",
+        "\"shared_blob_refcount_exact\":",
+        "\"upload_retry_no_duplicate\":",
+    ]
+    let state_keys = [
+        "\"blobs\":",
+        "\"files\":",
+        "\"quarantined\":",
+        "\"refcount_sum\":",
+        "\"screen\":",
+    ]
+    for si in 1u64..(lines.len() - 1u64) {
+        let sline = lines[si]
+        files_test_assert_keys_in_order(sline, step_keys)?
+        files_test_assert_keys_in_order(sline, input_keys)?
+        files_test_assert_keys_in_order(sline, inv_keys)?
+        files_test_assert_keys_in_order(sline, state_keys)?
+        assert sline.contains("\"download_permission_enforced\":true")
+        assert sline.contains("\"interrupted_upload_uncommitted\":true")
+        assert sline.contains("\"no_quarantined_access\":true")
+        assert sline.contains("\"no_unscanned_access\":true")
+        assert sline.contains("\"path_traversal_blocked\":true")
+        assert sline.contains("\"shared_blob_refcount_exact\":true")
+        assert sline.contains("\"upload_retry_no_duplicate\":true")
+    }
+
+    // Validate summary fields, sorted keys, replay_cmd, and all 7 mandatory fault markers.
+    let summary = lines[lines.len() - 1u64]
+    let sc = std.json.Cursor.new(std.bytes.of_str(summary).view_of())
+    assert sc.field("record")?.as_str()? == "summary"
+    assert sc.field("status")?.as_str()? == "PASS"
+    assert sc.field("seed")?.as_i64()? == seed
+    assert sc.field("replay_cmd")?.as_str()? == "DST_MODE=w5 DST_SEED=$seed ./scripts/dst"
+    assert summary.contains("\"state_digest\":\"blake3:")
+
+    let summary_keys = [
+        "\"expected\":",
+        "\"faults_hit\":",
+        "\"first_divergence\":",
+        "\"observed\":",
+        "\"record\":",
+        "\"replay_cmd\":",
+        "\"seed\":",
+        "\"state_digest\":",
+        "\"status\":",
+        "\"steps\":",
+        "\"vtime\":",
+    ]
+    files_test_assert_keys_in_order(summary, summary_keys)?
+
+    let required_faults = [
+        "upload_interrupted",
+        "upload_retry_idempotent",
+        "unscanned_download_blocked",
+        "quarantined_file_blocked",
+        "shared_blob_delete_preserves_other_owner",
+        "path_traversal_rejected",
+        "unauthorized_download_denied",
+    ]
+    for i in 0u64..required_faults.len() {
+        let marker = required_faults[i]
+        assert summary.contains("\"$marker\"")
+        assert trace.contains("\"fault\":\"$marker\"")
+    }
+}
+
+test "w5 files dst determinism, all 7 fault markers, all 7 invariants, sorted jsonl and protocol" {
+    let first = simulate_files_jsonl(42i64)
+    let second = simulate_files_jsonl(42i64)
+    assert first == second
+    assert first != simulate_files_jsonl(43i64)
+
+    files_test_assert_valid_jsonl(first, 42i64)?
+
+    // Verify core W5 file/UI DST actions are present.
+    assert first.contains("\"action\":\"upload_interrupted_zero_refcount\"")
+    assert first.contains("\"action\":\"path_traversal_rejected\"")
+    assert first.contains("\"action\":\"upload_draft_retry_idempotent\"")
+    assert first.contains("\"action\":\"unscanned_blocked_then_scan_publish\"")
+    assert first.contains("\"action\":\"unauthorized_download_denied\"")
+    assert first.contains("\"action\":\"quarantine_blocked_release_and_purge\"")
+    assert first.contains("\"action\":\"shared_blob_delete_preserves_other_owner\"")
+    assert first.contains("\"action\":\"scan_error_recover_and_cache_invalidation\"")
+
+    // Public dispatcher w5 mode matches simulate_files_jsonl byte-for-byte; unknown mode fails closed.
+    assert dst_run_files_mode("w5", 42i64) == first
+    assert dst_run_files_mode("unknown-mode", 42i64).starts_with("FAIL ")
+}
+
+test "w5 files dst seeded property holds deterministically across seeds" (seed: u64) {
+    let sim_seed = (seed % 1000u64).to_i64() + 1i64
+    let first = simulate_files_jsonl(sim_seed)
+    let second = simulate_files_jsonl(sim_seed)
+    assert first == second
+    files_test_assert_valid_jsonl(first, sim_seed)?
+}
+
+test "w5 files dst 100-seed sweep is deterministic with at least 90 unique digests" {
+    let sum = sweep_files_dst(1i64, 100u64)
+    assert sum.deterministic
+    assert sum.failed == 0u64
+    assert sum.passed == 100u64
+    assert sum.digests.len() == 100u64
+    assert sum.unique_digests >= 90u64
+    assert sum.unique_digests == 100u64
+    assert sum.digests[0] != sum.digests[1]
+
+    // Verify public w5-sweep dispatcher TSV output format and PASS trailer.
+    let tsv = dst_run_files_mode("w5-sweep", 1i64)
+    let tsv_lines = tsv.trim().split("\n")
+    assert tsv_lines.len() == 102u64
+    assert tsv_lines[0] == "seed\tdigest"
+    assert tsv.contains("1\tblake3:")
+    assert tsv.contains("100\tblake3:")
+    assert tsv_lines[101] == "PASS profile=files-ui passed=100 unique=100 deterministic=true"
+    assert !tsv.contains("FAIL ")
+}
+
+test "w5 files dst invariant checker detects corrupted state on interrupted blob, refcount, quarantine, and duplicate count" {
+    let init_res = files_dst_init_state(42i64, DST_W5_REVISION)
+    let (s, _) = init_res?
+
+    // Baseline passes all 7 invariants.
+    let (inv_ok, _, div_ok, _, _) = files_dst_check_invariants(
+        s, lms.ui.files.KEY_ROOT, true, true, true, true, true, true, true,
+    )
+    assert inv_ok.download_permission_enforced &&
+        inv_ok.interrupted_upload_uncommitted &&
+        inv_ok.no_quarantined_access &&
+        inv_ok.no_unscanned_access &&
+        inv_ok.path_traversal_blocked &&
+        inv_ok.shared_blob_refcount_exact &&
+        inv_ok.upload_retry_no_duplicate
+    assert div_ok == ""
+
+    // 1. Upload a real file and register its hash as interrupted-only -> interrupted_upload_uncommitted must fail.
+    let f = s.ui.store.upload_draft(
+        "corrupt_chk_1",
+        s.oracle.owner_id,
+        "/chk/",
+        "chk.txt",
+        s.fixture.primary_bytes.view_of(),
+        s.fixture.license,
+        false,
+        s.vtime,
+        W5_CTX_COURSE,
+    )?
+    s.oracle.expected_live_files = 1u64
+    files_dst_push_unique_str(mut s.oracle.interrupted_only_hashes, f.contenthash)
+    let (inv_int, _, div_int, _, _) = files_dst_check_invariants(
+        s, lms.ui.files.KEY_ROOT, true, true, true, true, true, true, true,
+    )
+    assert !inv_int.interrupted_upload_uncommitted
+    assert div_int == "invariant:interrupted_upload_uncommitted"
+    s.oracle.interrupted_only_hashes = []
+
+    // 2. Corrupt expected_live_files mismatch -> upload_retry_no_duplicate must fail.
+    s.oracle.expected_live_files = 5u64
+    let (inv_dup, _, div_dup, _, _) = files_dst_check_invariants(
+        s, lms.ui.files.KEY_ROOT, true, true, true, true, true, true, true,
+    )
+    assert !inv_dup.upload_retry_no_duplicate
+    assert div_dup == "invariant:upload_retry_no_duplicate"
+    s.oracle.expected_live_files = 1u64
+
+    // 3. Register a non-quarantined file in quarantined_file_ids -> no_quarantined_access must fail.
+    files_dst_push_unique_i64(mut s.oracle.quarantined_file_ids, f.id)
+    let (inv_q, _, div_q, _, _) = files_dst_check_invariants(
+        s, lms.ui.files.KEY_ROOT, true, true, true, true, true, true, true,
+    )
+    assert !inv_q.no_quarantined_access
+    assert div_q == "invariant:no_quarantined_access"
+    s.oracle.quarantined_file_ids = []
+
+    // 4. Register a nonexistent file id in shared_surviving_file_ids -> shared_blob_refcount_exact must fail.
+    files_dst_push_unique_i64(mut s.oracle.shared_surviving_file_ids, 999_999i64)
+    let (inv_rc, _, div_rc, _, _) = files_dst_check_invariants(
+        s, lms.ui.files.KEY_ROOT, true, true, true, true, true, true, true,
+    )
+    assert !inv_rc.shared_blob_refcount_exact
+    assert div_rc == "invariant:shared_blob_refcount_exact"
+}

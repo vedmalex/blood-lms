@@ -1,0 +1,2173 @@
+namespace lms
+
+pub const DST_W5_FORMAT_VERSION: str = "w5-jsonl-1"
+pub const DST_W5_BLOOD_VERSION: str = "0.0.28"
+pub const DST_W5_MOODLE_VERSION: str = "2026100502.02"
+pub const DST_W5_PROFILE: str = "files-ui"
+pub const DST_W5_REVISION: str = "7c58ba5"
+pub const DST_W5_SCENARIO: str = "w5-files-ui-dst"
+pub const DST_W5_FONTS: str = "outline-deterministic-v1"
+pub const DST_W5_ACTOR_BUDGET: u64 = 4u64
+pub const DST_W5_STEP_BUDGET: u64 = 64u64
+pub const DST_W5_SWEEP_COUNT: u64 = 100u64
+pub const DST_W5_MIN_UNIQUE_DIGESTS: u64 = 90u64
+
+priv const W5_ROLE_ADMIN: i64 = 1i64
+priv const W5_ROLE_TEACHER: i64 = 2i64
+priv const W5_ROLE_STUDENT: i64 = 3i64
+priv const W5_ROLE_GUEST: i64 = 4i64
+
+priv const W5_CTX_COURSE: i64 = 20i64
+
+pub struct FilesSweepSummary {
+    pub start_seed: i64,
+    pub count: u64,
+    pub passed: u64,
+    pub failed: u64,
+    pub unique_digests: u64,
+    pub deterministic: bool,
+    pub digests: Vec<str>,
+    pub first_error: str,
+}
+
+priv struct FilesDstFixture {
+    base_id: i64,
+    init_now: i64,
+    viewport_w: u64,
+    viewport_h: u64,
+    viewport_wf: f32,
+    viewport_hf: f32,
+    scale: f64,
+    scale_f32: f32,
+    theme: str,
+    locale: str,
+    motion: str,
+    license: str,
+    interrupted_filename: str,
+    interrupted_bytes: Vec<u8>,
+    interrupted_hash: str,
+    primary_filename: str,
+    primary_bytes: Vec<u8>,
+    primary_hash: str,
+    conflict_bytes: Vec<u8>,
+    shared_filename: str,
+    shared_bytes: Vec<u8>,
+    shared_hash: str,
+    quarantine_filename: str,
+    quarantine_bytes: Vec<u8>,
+    quarantine_keep_filename: str,
+    quarantine_keep_bytes: Vec<u8>,
+    docx_filename: str,
+    docx_bytes: Vec<u8>,
+    docx_hash: str,
+    fixture_hash: str,
+}
+
+priv struct FilesDstStepInput {
+    key: str,
+    msg: str,
+    role: str,
+}
+
+@derive(Copy)
+priv struct FilesDstInvariants {
+    download_permission_enforced: bool,
+    interrupted_upload_uncommitted: bool,
+    no_quarantined_access: bool,
+    no_unscanned_access: bool,
+    path_traversal_blocked: bool,
+    shared_blob_refcount_exact: bool,
+    upload_retry_no_duplicate: bool,
+}
+
+priv fn FilesDstInvariants.all_ok(inv: FilesDstInvariants) -> bool {
+    inv.download_permission_enforced &&
+        inv.interrupted_upload_uncommitted &&
+        inv.no_quarantined_access &&
+        inv.no_unscanned_access &&
+        inv.path_traversal_blocked &&
+        inv.shared_blob_refcount_exact &&
+        inv.upload_retry_no_duplicate
+}
+
+priv struct FilesDstSnapshot {
+    blobs: u64,
+    files: u64,
+    quarantined: u64,
+    refcount_sum: u64,
+    screen: str,
+    state_digest: str,
+}
+
+priv struct FilesDstVerdict {
+    status: str,
+    first_divergence: str,
+    expected: str,
+    observed: str,
+}
+
+priv struct FilesDstOracle {
+    admin_id: i64,
+    owner_id: i64,
+    co_owner_id: i64,
+    non_owner_id: i64,
+    expected_live_files: u64,
+    interrupted_only_hashes: Vec<str>,
+    shared_surviving_file_ids: Vec<i64>,
+    quarantined_file_ids: Vec<i64>,
+    expected_audit_count: u64,
+}
+
+priv struct FilesDstState {
+    seed: i64,
+    revision: str,
+    fixture: FilesDstFixture,
+    ui: lms.ui.files.FilesUiState,
+    scene: ui.Scene<lms.ui.files.FilesUiMsg>,
+    shell: ui.FakeShell,
+    oracle: FilesDstOracle,
+    vtime: i64,
+    step: u64,
+    delivery_order: u64,
+    faults_hit: Vec<str>,
+    trace: str,
+}
+
+priv struct FilesDstStepMeta {
+    actor: u64,
+    action: str,
+    control_key: str,
+    input_kind: str,
+    fault: str,
+    focus_before: str,
+    focus_after: str,
+    observed: str,
+}
+
+priv fn files_dst_blake3_tag(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let digest = std.hash.blake3(bytes.view_of())
+    "blake3:${std.enc.hex_32(digest)}"
+}
+
+priv fn files_dst_push_unique_str(mut list: Vec<str>, val: str) {
+    if !val.is_empty() && !list.contains(val) {
+        list.push(val.clone())
+    }
+}
+
+priv fn files_dst_push_unique_i64(mut list: Vec<i64>, val: i64) {
+    if !list.contains(val) {
+        list.push(val)
+    }
+}
+
+priv fn files_dst_build_fixture(seed: i64, mut rng: std.rand.Rng) -> FilesDstFixture {
+    let base_id = rng.range_i64(1000i64, 99999i64)
+    let init_now = 20_000i64 + rng.range_i64(0i64, 50_000i64)
+
+    let vp_idx = rng.below(3u64)
+    let (viewport_w, viewport_h, viewport_wf, viewport_hf): (u64, u64, f32, f32) = if vp_idx == 0u64 {
+        (800u64, 600u64, 800.0, 600.0)
+    } else if vp_idx == 1u64 {
+        (960u64, 640u64, 960.0, 640.0)
+    } else {
+        (1024u64, 768u64, 1024.0, 768.0)
+    }
+    let scale_idx = rng.below(2u64)
+    let (scale, scale_f32): (f64, f32) = if scale_idx == 0u64 {
+        (1.0, 1.0)
+    } else {
+        (2.0, 2.0)
+    }
+
+    let themes = ["light", "dark", "high_contrast"]
+    let locales = ["en", "ru", "ar"]
+    let motions = ["full", "reduced", "instant"]
+    let licenses = ["allrightsreserved", "cc", "cc-by", "cc-by-sa", "cc-nc", "public"]
+    let theme = themes[rng.below(themes.len())].clone()
+    let locale = locales[rng.below(locales.len())].clone()
+    let motion = motions[rng.below(motions.len())].clone()
+    let license = licenses[rng.below(licenses.len())].clone()
+
+    let interrupted_filename = "interrupted_${base_id}.txt"
+    let interrupted_bytes = std.bytes.of_str("LMS W5 Interrupted Payload base=$base_id seed=$seed")
+    let interrupted_hash = lms.files.compute_contenthash(interrupted_bytes.view_of())
+
+    let primary_filename = "lecture_${base_id}.txt"
+    let primary_bytes = std.bytes.of_str("LMS W5 Lecture Notes base=$base_id seed=$seed")
+    let primary_hash = lms.files.compute_contenthash(primary_bytes.view_of())
+
+    let conflict_bytes = std.bytes.of_str("LMS W5 Conflict Payload base=$base_id seed=$seed")
+
+    let shared_filename = "shared_${base_id}.txt"
+    let shared_bytes = std.bytes.of_str("LMS W5 Shared Deduplicated Blob base=$base_id seed=$seed")
+    let shared_hash = lms.files.compute_contenthash(shared_bytes.view_of())
+
+    let quarantine_filename = "suspect_${base_id}.txt"
+    let quarantine_bytes = std.bytes.of_str("LMS W5 Suspect Antivirus Payload base=$base_id seed=$seed")
+
+    let quarantine_keep_filename = "locked_${base_id}.txt"
+    let quarantine_keep_bytes = std.bytes.of_str("LMS W5 Retained Quarantine Payload base=$base_id seed=$seed")
+
+    let docx_filename = "syllabus_${base_id}.docx"
+    let docx_bytes = std.bytes.of_str("LMS-W5-DOCX-CONTENT base=$base_id seed=$seed")
+    let docx_hash = lms.files.compute_contenthash(docx_bytes.view_of())
+
+    let canonical = "moodle=$DST_W5_MOODLE_VERSION|profile=$DST_W5_PROFILE|base=$base_id|now=$init_now|vp=${viewport_w}x${viewport_h}|sc=$scale|th=$theme|loc=$locale|mot=$motion|lic=$license|ph=$primary_hash|sh=$shared_hash"
+    let fixture_hash = files_dst_blake3_tag(canonical)
+
+    FilesDstFixture {
+        base_id,
+        init_now,
+        viewport_w,
+        viewport_h,
+        viewport_wf,
+        viewport_hf,
+        scale,
+        scale_f32,
+        theme,
+        locale,
+        motion,
+        license,
+        interrupted_filename,
+        interrupted_bytes,
+        interrupted_hash,
+        primary_filename,
+        primary_bytes,
+        primary_hash,
+        conflict_bytes,
+        shared_filename,
+        shared_bytes,
+        shared_hash,
+        quarantine_filename,
+        quarantine_bytes,
+        quarantine_keep_filename,
+        quarantine_keep_bytes,
+        docx_filename,
+        docx_bytes,
+        docx_hash,
+        fixture_hash,
+    }
+}
+
+priv fn files_dst_step_scene(mut s: FilesDstState) {
+    let _ = s.scene.step_with(s.ui, mut s.shell, ui.OutlineText {}, lms.ui.files.draw)
+}
+
+priv fn files_dst_sync_and_step(mut s: FilesDstState) {
+    s.ui.sync_from_store()
+    s.scene.invalidate()
+    files_dst_step_scene(mut s)
+}
+
+priv fn files_dst_current_focus_key(s: FilesDstState) -> str {
+    let k = lms.ui.files.control_key_from_id(s.scene.focused())
+    if k.is_empty() {
+        s.ui.focus_key.clone()
+    } else {
+        k
+    }
+}
+
+priv fn files_dst_click_control(mut s: FilesDstState, action_key: str) -> bool {
+    let id = lms.ui.files.control_id(action_key)
+    let .Some(rect) = s.scene.rect_of(id) else {
+        return false
+    }
+    let cx = rect.x + rect.w * 0.5
+    let cy = rect.y + rect.h * 0.5
+    s.scene.input_with(mut s.ui, .Move { x: cx, y: cy }, lms.ui.files.draw, lms.ui.files.on)
+    s.scene.input_with(mut s.ui, .Down { x: cx, y: cy }, lms.ui.files.draw, lms.ui.files.on)
+    s.scene.input_with(mut s.ui, .Up { x: cx, y: cy }, lms.ui.files.draw, lms.ui.files.on)
+    files_dst_step_scene(mut s)
+    true
+}
+
+priv fn files_dst_activate_control(mut s: FilesDstState, action_key: str) {
+    s.scene.input_with(
+        mut s.ui,
+        .Activate { id: lms.ui.files.control_id(action_key) },
+        lms.ui.files.draw,
+        lms.ui.files.on,
+    )
+    files_dst_step_scene(mut s)
+}
+
+priv fn files_dst_press_key(mut s: FilesDstState, key: ui.KeyIn, mods: ui.Mods) {
+    s.scene.input_with(mut s.ui, .Key { key, mods }, lms.ui.files.draw, lms.ui.files.on)
+    files_dst_step_scene(mut s)
+}
+
+priv fn files_dst_dispatch_on(mut s: FilesDstState, move msg: lms.ui.files.FilesUiMsg) {
+    let _ = lms.ui.files.on(mut s.ui, move msg, ui.Cmds.new<lms.ui.files.FilesUiMsg>())
+    s.scene.invalidate()
+    files_dst_step_scene(mut s)
+}
+
+priv fn files_dst_record_fault(mut s: FilesDstState, marker: str) {
+    if !s.faults_hit.contains(marker) {
+        s.faults_hit.push(marker.clone())
+        s.faults_hit.sort()
+    }
+}
+
+priv fn files_dst_advance(mut s: FilesDstState, dt: i64) {
+    s.step += 1u64
+    s.vtime += dt
+    s.ui.now = s.vtime
+    s.delivery_order += 1u64
+}
+
+priv fn files_dst_step_input(key: str, msg: str, role: str) -> FilesDstStepInput {
+    FilesDstStepInput {
+        key: key.clone(),
+        msg: msg.clone(),
+        role: role.clone(),
+    }
+}
+
+priv fn files_dst_compute_state_digest(s: FilesDstState) -> str {
+    let files_list = s.ui.store.list_files()
+    let ids_acc = ""
+    for i in 0u64..files_list.len() {
+        let f = files_list[i]
+        ids_acc.push("${f.id}:${f.contenthash[0u64..8u64]},")
+    }
+    let audits = s.ui.store.list_quarantine_audits().len()
+    let buf = "base=${s.fixture.base_id}|vtime=${s.vtime}|step=${s.step}|deliv=${s.delivery_order}|scr=${lms.ui.files.screen_state_name(s.ui.screen)}|role=${lms.ui.files.role_name(s.ui.role)}|fc=${s.ui.store.file_count()}|bc=${s.ui.store.blob_count()}|qc=${s.ui.store.quarantined_count()}|rc=${s.ui.store.refcount_sum()}|up=${s.ui.upload_count}|sc=${s.ui.scan_count}|pub=${s.ui.publish_count}|dl=${s.ui.download_count}|del=${s.ui.delete_count}|prg=${s.ui.purge_count}|exp=${s.ui.export_count}|cvt=${s.ui.convert_count}|blk=${s.ui.blocked_count}|rden=${s.ui.role_denied_count}|aud=$audits|foc=${files_dst_current_focus_key(s)}|a11y=${s.scene.a11y_count()}|ids=$ids_acc"
+    files_dst_blake3_tag(buf)
+}
+
+priv fn files_dst_check_invariants(
+    s: FilesDstState,
+    control_key: str,
+    step_unscanned_ok: bool,
+    step_quarantined_ok: bool,
+    step_refcount_ok: bool,
+    step_interrupted_ok: bool,
+    step_traversal_ok: bool,
+    step_permission_ok: bool,
+    step_retry_ok: bool,
+) -> (FilesDstInvariants, FilesDstSnapshot, str, str, str) {
+    let no_unscanned_ok = step_unscanned_ok
+    let no_quarantined_ok = step_quarantined_ok
+    let refcount_ok = step_refcount_ok
+    let interrupted_ok = step_interrupted_ok
+    let traversal_ok = step_traversal_ok
+    let permission_ok = step_permission_ok
+    let retry_ok = step_retry_ok
+
+    let all_files = s.ui.store.list_files()
+    let seen_pathnames: Set<str> = Set.new()
+    let hash_counts: Map<str, u64> = Map.new()
+
+    // Inspect every live file in FileStore across all 7 invariants.
+    for i in 0u64..all_files.len() {
+        let f = all_files[i]
+        let prev_cnt = hash_counts.lookup(f.contenthash) ?? 0u64
+        hash_counts.insert(f.contenthash.clone(), prev_cnt + 1u64)
+
+        if !seen_pathnames.insert(f.pathnamehash.clone()) {
+            retry_ok = false
+        }
+
+        // 5. path_traversal_blocked: stored paths and filenames must always be canonical & traversal-free.
+        if f.filepath.contains("..") ||
+            f.filepath.contains("\\") ||
+            !f.filepath.starts_with("/") ||
+            !f.filepath.ends_with("/") ||
+            f.filename.is_empty() ||
+            f.filename.contains("..") ||
+            f.filename.contains("/") ||
+            f.filename.contains("\\") {
+            traversal_ok = false
+        }
+
+        match f.status {
+            lms.files.ScanStatus.Unscanned => {
+                // 1. no_unscanned_access: even Admin cannot download or export Unscanned files.
+                let dl_u: Result<Vec<u8>, lms.files.FileError> = try {
+                    s.ui.store.download_file(f.id, s.ui.rbac, s.ui.users, s.oracle.admin_id, true)?
+                }
+                let exp_u: Result<str, lms.files.FileError> = try {
+                    s.ui.store.export_portfolio(f.id, s.ui.rbac, s.ui.users, s.oracle.admin_id, true, s.vtime)?
+                }
+                if dl_u != .Err(lms.files.FileError.UnscannedFileBlocked) ||
+                    exp_u != .Err(lms.files.FileError.UnscannedFileBlocked) {
+                    no_unscanned_ok = false
+                }
+            }
+            lms.files.ScanStatus.Quarantined(_) => {
+                // 2. no_quarantined_access: even Admin cannot download or export Quarantined files.
+                let dl_q: Result<Vec<u8>, lms.files.FileError> = try {
+                    s.ui.store.download_file(f.id, s.ui.rbac, s.ui.users, s.oracle.admin_id, true)?
+                }
+                let exp_q: Result<str, lms.files.FileError> = try {
+                    s.ui.store.export_portfolio(f.id, s.ui.rbac, s.ui.users, s.oracle.admin_id, true, s.vtime)?
+                }
+                if dl_q != .Err(lms.files.FileError.Quarantined) ||
+                    exp_q != .Err(lms.files.FileError.Quarantined) {
+                    no_quarantined_ok = false
+                }
+            }
+            lms.files.ScanStatus.Clean => {
+                // 6. download_permission_enforced: NonOwner and Guest (0) are always denied download.
+                if f.userid != s.oracle.non_owner_id {
+                    if lms.files.can_download_file(f, s.ui.rbac, s.ui.users, s.oracle.non_owner_id, false) {
+                        permission_ok = false
+                    }
+                    let dl_no: Result<Vec<u8>, lms.files.FileError> = try {
+                        s.ui.store.download_file(f.id, s.ui.rbac, s.ui.users, s.oracle.non_owner_id, false)?
+                    }
+                    if dl_no != .Err(lms.files.FileError.AccessDenied) {
+                        permission_ok = false
+                    }
+                }
+                let dl_g: Result<Vec<u8>, lms.files.FileError> = try {
+                    s.ui.store.download_file(f.id, s.ui.rbac, s.ui.users, 0i64, false)?
+                }
+                if dl_g != .Err(lms.files.FileError.AccessDenied) {
+                    permission_ok = false
+                }
+            }
+            lms.files.ScanStatus.ScanError(_) => {
+                let dl_e: Result<Vec<u8>, lms.files.FileError> = try {
+                    s.ui.store.download_file(f.id, s.ui.rbac, s.ui.users, s.oracle.admin_id, true)?
+                }
+                if dl_e != .Err(lms.files.FileError.ScanFailed) {
+                    no_unscanned_ok = false
+                }
+            }
+        }
+    }
+
+    // 1 & 2 UI screen isolation checks + UI_ACTIONS gate parity across all 8 keys.
+    if s.ui.screen == .DraftUploading || s.ui.screen == .Scanning {
+        if lms.ui.files.control_visible(s.scene, lms.ui.files.KEY_DOWNLOAD_FILE) ||
+            lms.ui.files.control_visible(s.scene, lms.ui.files.KEY_PUBLISH_DRAFT) ||
+            lms.ui.files.control_visible(s.scene, lms.ui.files.KEY_CONVERT_PDF) ||
+            lms.ui.files.control_visible(s.scene, lms.ui.files.KEY_PORTFOLIO_EXPORT) {
+            no_unscanned_ok = false
+        }
+    }
+    if s.ui.screen == .Quarantined {
+        if lms.ui.files.control_visible(s.scene, lms.ui.files.KEY_DOWNLOAD_FILE) ||
+            lms.ui.files.control_visible(s.scene, lms.ui.files.KEY_PUBLISH_DRAFT) ||
+            lms.ui.files.control_visible(s.scene, lms.ui.files.KEY_SCAN_FILE) {
+            no_quarantined_ok = false
+        }
+        if s.ui.role != .Admin && lms.ui.files.control_visible(s.scene, lms.ui.files.KEY_QUARANTINE_PURGE) {
+            no_quarantined_ok = false
+        }
+    }
+    for i in 0u64..s.oracle.quarantined_file_ids.len() {
+        let qid = s.oracle.quarantined_file_ids[i]
+        match s.ui.store.get_file(qid) {
+            .Some(qf) => {
+                if !(qf.status is lms.files.ScanStatus.Quarantined(_)) {
+                    no_quarantined_ok = false
+                }
+            }
+            .None => {
+                no_quarantined_ok = false
+            }
+        }
+    }
+    if s.ui.store.list_quarantine_audits().len() != s.oracle.expected_audit_count {
+        no_quarantined_ok = false
+    }
+
+    // 3. shared_blob_refcount_exact: FileStore refcount invariant + exact per-hash counts + UI_ACTIONS gate.
+    if !s.ui.store.verify_refcount_invariant() ||
+        s.ui.store.refcount_sum() != s.ui.store.file_count() ||
+        s.ui.store.blob_count() != hash_counts.len() {
+        refcount_ok = false
+    }
+    let hkeys = hash_counts.keys_view()
+    for i in 0u64..hkeys.len {
+        let h = hkeys[i]
+        let exp_c = hash_counts.lookup(h) ?? 0u64
+        if !s.ui.store.has_blob(h) || s.ui.store.blob_refcount(h) != exp_c {
+            refcount_ok = false
+        }
+    }
+    for i in 0u64..s.oracle.shared_surviving_file_ids.len() {
+        let sid = s.oracle.shared_surviving_file_ids[i]
+        match s.ui.store.get_file(sid) {
+            .Some(sf) => {
+                if !s.ui.store.has_blob(sf.contenthash) || s.ui.store.blob_refcount(sf.contenthash) == 0u64 {
+                    refcount_ok = false
+                }
+            }
+            .None => {
+                refcount_ok = false
+            }
+        }
+    }
+    let req = lms.ui.files.required_actions(s.ui.screen, s.ui.role, s.ui.is_draft)
+    for i in 0u64..req.len() {
+        let k = req[i]
+        if !lms.ui.files.control_visible(s.scene, k) || !lms.ui.files.control_enabled(s.scene, k) {
+            refcount_ok = false
+        }
+        if lms.ui.files.a11y_role_for(k).is_empty() || lms.ui.files.a11y_name_for(k).is_empty() {
+            refcount_ok = false
+        }
+    }
+    let forb = lms.ui.files.forbidden_actions(s.ui.screen, s.ui.role, s.ui.is_draft)
+    for i in 0u64..forb.len() {
+        let k = forb[i]
+        if lms.ui.files.control_visible(s.scene, k) || lms.ui.files.control_enabled(s.scene, k) {
+            refcount_ok = false
+        }
+    }
+    if s.scene.a11y_count() == 0u64 ||
+        lms.ui.files.control_key_path(control_key).is_empty() ||
+        lms.ui.files.a11y_role_for(control_key).is_empty() ||
+        lms.ui.files.a11y_name_for(control_key).is_empty() {
+        refcount_ok = false
+    }
+
+    // 4. interrupted_upload_uncommitted: interrupted-only hashes must NEVER exist in blobs or refcounts.
+    for i in 0u64..s.oracle.interrupted_only_hashes.len() {
+        let ih = s.oracle.interrupted_only_hashes[i]
+        if s.ui.store.has_blob(ih) || s.ui.store.blob_refcount(ih) != 0u64 {
+            interrupted_ok = false
+        }
+    }
+
+    // 5. path_traversal_blocked: live probe on validate_path and validate_filename.
+    let tp1: Result<str, lms.files.FileError> = try { lms.files.validate_path("/../etc/")? }
+    let tp2: Result<str, lms.files.FileError> = try { lms.files.validate_filename("../evil.txt")? }
+    if tp1 != .Err(lms.files.FileError.PathTraversal) || tp2 != .Err(lms.files.FileError.PathTraversal) {
+        traversal_ok = false
+    }
+
+    // 7. upload_retry_no_duplicate: exact live file count matches oracle.
+    if s.ui.store.file_count() != s.oracle.expected_live_files {
+        retry_ok = false
+    }
+
+    let inv = FilesDstInvariants {
+        download_permission_enforced: permission_ok,
+        interrupted_upload_uncommitted: interrupted_ok,
+        no_quarantined_access: no_quarantined_ok,
+        no_unscanned_access: no_unscanned_ok,
+        path_traversal_blocked: traversal_ok,
+        shared_blob_refcount_exact: refcount_ok,
+        upload_retry_no_duplicate: retry_ok,
+    }
+
+    let snap = FilesDstSnapshot {
+        blobs: s.ui.store.blob_count(),
+        files: s.ui.store.file_count(),
+        quarantined: s.ui.store.quarantined_count(),
+        refcount_sum: s.ui.store.refcount_sum(),
+        screen: lms.ui.files.screen_state_name(s.ui.screen),
+        state_digest: files_dst_compute_state_digest(s),
+    }
+
+    let first_div = ""
+    let exp_msg = ""
+    let obs_msg = "ok"
+    if !no_unscanned_ok {
+        first_div = "invariant:no_unscanned_access"
+        exp_msg = "unscanned files cannot be downloaded, published, converted, or exported"
+        obs_msg = "unscanned file access allowed or UI control exposed"
+    } else if !no_quarantined_ok {
+        first_div = "invariant:no_quarantined_access"
+        exp_msg = "quarantined files are blocked from download/publish/convert/export and audited on release"
+        obs_msg = "quarantined file access allowed or audit mismatch"
+    } else if !refcount_ok {
+        first_div = "invariant:shared_blob_refcount_exact"
+        exp_msg = "blob refcounts match live file count exactly and UI_ACTIONS gate matches scene"
+        obs_msg = "files=${snap.files} blobs=${snap.blobs} refcount_sum=${snap.refcount_sum}"
+    } else if !interrupted_ok {
+        first_div = "invariant:interrupted_upload_uncommitted"
+        exp_msg = "interrupted upload leaves zero committed files and zero blob refcount"
+        obs_msg = "interrupted payload leaked into blob store"
+    } else if !traversal_ok {
+        first_div = "invariant:path_traversal_blocked"
+        exp_msg = "all path traversal inputs are rejected fail-closed"
+        obs_msg = "path traversal input accepted or malformed path stored"
+    } else if !permission_ok {
+        first_div = "invariant:download_permission_enforced"
+        exp_msg = "non-owner without CAP_FILES_DOWNLOAD and guest are denied access"
+        obs_msg = "unauthorized actor gained access"
+    } else if !retry_ok {
+        first_div = "invariant:upload_retry_no_duplicate"
+        exp_msg = "idempotent upload retry creates no duplicate files and matches oracle count"
+        obs_msg = "files=${snap.files} expected=${s.oracle.expected_live_files}"
+    }
+
+    (inv, snap, first_div, exp_msg, obs_msg)
+}
+
+priv fn files_dst_write_header(s: FilesDstState) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("actor_budget", DST_W5_ACTOR_BUDGET)
+    w.field_str("blood_version", DST_W5_BLOOD_VERSION)
+    w.field_str("fixture_hash", s.fixture.fixture_hash)
+    w.field_str("fonts", DST_W5_FONTS)
+    w.field_str("format_version", DST_W5_FORMAT_VERSION)
+    w.field_str("locale", s.fixture.locale)
+    w.field_str("moodle_version", DST_W5_MOODLE_VERSION)
+    w.field_str("motion", s.fixture.motion)
+    w.field_str("profile", DST_W5_PROFILE)
+    w.field_str("record", "header")
+    w.field_str("revision", s.revision)
+    w.field_f64("scale", s.fixture.scale)
+    w.field_str("scenario", DST_W5_SCENARIO)
+    w.field_i64("seed", s.seed)
+    w.field_u64("step_budget", DST_W5_STEP_BUDGET)
+    w.field_str("theme", s.fixture.theme)
+    w.field_u64("viewport_h", s.fixture.viewport_h)
+    w.field_u64("viewport_w", s.fixture.viewport_w)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn files_dst_write_step(
+    s: FilesDstState,
+    meta: FilesDstStepMeta,
+    inp: FilesDstStepInput,
+    inv: FilesDstInvariants,
+    snap: FilesDstSnapshot,
+) -> str {
+    let a11y_name = lms.ui.files.a11y_name_for(meta.control_key)
+    let a11y_role = lms.ui.files.a11y_role_for(meta.control_key)
+    let action_enabled = lms.ui.files.control_enabled(s.scene, meta.control_key)
+    let action_visible = lms.ui.files.control_visible(s.scene, meta.control_key)
+    let key_path = lms.ui.files.control_key_path(meta.control_key)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("a11y_name", a11y_name)
+    w.field_str("a11y_role", a11y_role)
+    w.field_str("action", meta.action)
+    w.field_bool("action_enabled", action_enabled)
+    w.field_bool("action_visible", action_visible)
+    w.field_u64("actor", meta.actor)
+    w.field_u64("delivery_order", s.delivery_order)
+    w.field_str("fault", meta.fault)
+    w.field_str("focus_after", meta.focus_after)
+    w.field_str("focus_before", meta.focus_before)
+    w.field_object("input") { mut iw =>
+        iw.field_str("key", inp.key)
+        iw.field_str("msg", inp.msg)
+        iw.field_str("role", inp.role)
+    }
+    w.field_str("input_kind", meta.input_kind)
+    w.field_object("invariants") { mut ivw =>
+        ivw.field_bool("download_permission_enforced", inv.download_permission_enforced)
+        ivw.field_bool("interrupted_upload_uncommitted", inv.interrupted_upload_uncommitted)
+        ivw.field_bool("no_quarantined_access", inv.no_quarantined_access)
+        ivw.field_bool("no_unscanned_access", inv.no_unscanned_access)
+        ivw.field_bool("path_traversal_blocked", inv.path_traversal_blocked)
+        ivw.field_bool("shared_blob_refcount_exact", inv.shared_blob_refcount_exact)
+        ivw.field_bool("upload_retry_no_duplicate", inv.upload_retry_no_duplicate)
+    }
+    w.field_str("key_path", key_path)
+    w.field_str("observed", meta.observed)
+    w.field_str("record", "step")
+    w.field_object("state") { mut sw =>
+        sw.field_u64("blobs", snap.blobs)
+        sw.field_u64("files", snap.files)
+        sw.field_u64("quarantined", snap.quarantined)
+        sw.field_u64("refcount_sum", snap.refcount_sum)
+        sw.field_str("screen", snap.screen)
+    }
+    w.field_u64("step", s.step)
+    w.field_i64("vtime", s.vtime)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn files_dst_write_summary(
+    s: FilesDstState,
+    state_digest: str,
+    verdict: FilesDstVerdict,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("expected", verdict.expected)
+    w.field_array("faults_hit") { mut fw =>
+        for i in 0u64..s.faults_hit.len() {
+            fw.str(s.faults_hit[i])
+        }
+    }
+    w.field_str("first_divergence", verdict.first_divergence)
+    w.field_str("observed", verdict.observed)
+    w.field_str("record", "summary")
+    w.field_str("replay_cmd", "DST_MODE=w5 DST_SEED=${s.seed} ./scripts/dst")
+    w.field_i64("seed", s.seed)
+    w.field_str("state_digest", state_digest)
+    w.field_str("status", verdict.status)
+    w.field_u64("steps", s.step)
+    w.field_i64("vtime", s.vtime)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn files_dst_finish_step(
+    mut s: FilesDstState,
+    actor: u64,
+    action: str,
+    control_key: str,
+    input_kind: str,
+    inp: FilesDstStepInput,
+    fault: str,
+    focus_before: str,
+    observed: str,
+    unscanned_ok: bool,
+    quarantined_ok: bool,
+    refcount_ok: bool,
+    interrupted_ok: bool,
+    traversal_ok: bool,
+    permission_ok: bool,
+    retry_ok: bool,
+) -> (bool, FilesDstSnapshot, str, str, str) {
+    let focus_after = files_dst_current_focus_key(s)
+    let (inv, snap, div, exp_m, obs_m) = files_dst_check_invariants(
+        s,
+        control_key,
+        unscanned_ok,
+        quarantined_ok,
+        refcount_ok,
+        interrupted_ok,
+        traversal_ok,
+        permission_ok,
+        retry_ok,
+    )
+    let meta = FilesDstStepMeta {
+        actor,
+        action: action.clone(),
+        control_key: control_key.clone(),
+        input_kind: input_kind.clone(),
+        fault: fault.clone(),
+        focus_before: focus_before.clone(),
+        focus_after,
+        observed: observed.clone(),
+    }
+    s.trace.push(files_dst_write_step(s, meta, inp, inv, snap))
+    if !inv.all_ok() {
+        return (false, snap, div, exp_m, obs_m)
+    }
+    (true, snap, "", "", "ok")
+}
+
+priv fn files_dst_fail_trace(
+    mut s: FilesDstState,
+    snap: FilesDstSnapshot,
+    div: str,
+    exp_m: str,
+    obs_m: str,
+) -> str {
+    let v = FilesDstVerdict {
+        status: "FAIL",
+        first_divergence: div.clone(),
+        expected: exp_m.clone(),
+        observed: obs_m.clone(),
+    }
+    s.trace.push(files_dst_write_summary(s, snap.state_digest, v))
+    s.trace.clone()
+}
+
+priv fn files_dst_has_all_mandatory_faults(hits: [str]) -> (bool, str) {
+    let required = [
+        "path_traversal_rejected",
+        "quarantined_file_blocked",
+        "shared_blob_delete_preserves_other_owner",
+        "unauthorized_download_denied",
+        "unscanned_download_blocked",
+        "upload_interrupted",
+        "upload_retry_idempotent",
+    ]
+    for i in 0u64..required.len() {
+        let req = required[i]
+        let present = false
+        for j in 0u64..hits.len() {
+            if hits[j] == req {
+                present = true
+            }
+        }
+        if !present {
+            return (false, req.clone())
+        }
+    }
+    (true, "")
+}
+
+priv fn files_dst_init_state(seed: i64, revision: str) -> Result<(FilesDstState, std.rand.Rng), lms.auth.AuthError> {
+    try {
+        let rng = std.rand.seeded(seed.to_u64())
+        let fixture = files_dst_build_fixture(seed, mut rng)
+
+        let store = lms.files.FileStore.new(1i64)
+        let rbac = lms.auth.RbacStore.new()
+        let users = lms.auth.UserStore.new(1i64)
+
+        let _ = rbac.add_context(W5_CTX_COURSE, .Course, fixture.base_id, .Some(lms.auth.SYSTEM_CONTEXT_ID))?
+        rbac.register_capability(lms.files.CAP_FILES_DOWNLOAD)?
+
+        let _ = rbac.create_role(W5_ROLE_ADMIN, "admin", "Administrator")?
+        let _ = rbac.create_role(W5_ROLE_TEACHER, "teacher", "Teacher")?
+        let _ = rbac.create_role(W5_ROLE_STUDENT, "student", "Student")?
+        let _ = rbac.create_role(W5_ROLE_GUEST, "guest", "Guest")?
+
+        rbac.set_role_permission(W5_ROLE_ADMIN, lms.files.CAP_FILES_DOWNLOAD, .Allow)?
+        rbac.set_role_permission(W5_ROLE_TEACHER, lms.files.CAP_FILES_DOWNLOAD, .Allow)?
+
+        let admin_rec = users.create_user(
+            lms.auth.NewUser {
+                username: "admin_${fixture.base_id}",
+                email: "admin_${fixture.base_id}@lms.example",
+                firstname: "Admin",
+                lastname: "Files",
+                password_hash: "placeholder_admin",
+                auth_plugin: "manual",
+            },
+            fixture.init_now,
+        )?
+        let owner_rec = users.create_user(
+            lms.auth.NewUser {
+                username: "owner_${fixture.base_id}",
+                email: "owner_${fixture.base_id}@lms.example",
+                firstname: "Teacher",
+                lastname: "Owner",
+                password_hash: "placeholder_owner",
+                auth_plugin: "manual",
+            },
+            fixture.init_now,
+        )?
+        let co_owner_rec = users.create_user(
+            lms.auth.NewUser {
+                username: "coowner_${fixture.base_id}",
+                email: "coowner_${fixture.base_id}@lms.example",
+                firstname: "Student",
+                lastname: "CoOwner",
+                password_hash: "placeholder_coowner",
+                auth_plugin: "manual",
+            },
+            fixture.init_now,
+        )?
+        let non_owner_rec = users.create_user(
+            lms.auth.NewUser {
+                username: "nonowner_${fixture.base_id}",
+                email: "nonowner_${fixture.base_id}@lms.example",
+                firstname: "Guest",
+                lastname: "NonOwner",
+                password_hash: "placeholder_nonowner",
+                auth_plugin: "manual",
+            },
+            fixture.init_now,
+        )?
+
+        rbac.assign_role(admin_rec.id, W5_ROLE_ADMIN, lms.auth.SYSTEM_CONTEXT_ID)?
+        rbac.assign_role(owner_rec.id, W5_ROLE_TEACHER, W5_CTX_COURSE)?
+        rbac.assign_role(co_owner_rec.id, W5_ROLE_STUDENT, W5_CTX_COURSE)?
+        rbac.assign_role(non_owner_rec.id, W5_ROLE_GUEST, W5_CTX_COURSE)?
+
+        let ui_state = lms.ui.files.FilesUiState.with_stores(
+            .Teacher,
+            owner_rec.id,
+            move store,
+            move rbac,
+            move users,
+            fixture.init_now,
+        )
+        ui_state.context_id = W5_CTX_COURSE
+        ui_state.target_area = lms.files.FileArea {
+            context_id: W5_CTX_COURSE,
+            component: "mod_resource",
+            filearea: "content",
+            itemid: fixture.base_id,
+        }
+
+        let scene = ui.Scene.open<lms.ui.files.FilesUiMsg>(256u64, fixture.viewport_wf, fixture.viewport_hf)
+        scene.set_pixel_scale(fixture.scale_f32)
+        let shell = ui.FakeShell {}
+
+        let oracle = FilesDstOracle {
+            admin_id: admin_rec.id,
+            owner_id: owner_rec.id,
+            co_owner_id: co_owner_rec.id,
+            non_owner_id: non_owner_rec.id,
+            expected_live_files: 0u64,
+            interrupted_only_hashes: [],
+            shared_surviving_file_ids: [],
+            quarantined_file_ids: [],
+            expected_audit_count: 0u64,
+        }
+
+        let vtime = fixture.init_now
+        let s = FilesDstState {
+            seed,
+            revision: revision.clone(),
+            fixture,
+            ui: move ui_state,
+            scene: move scene,
+            shell: move shell,
+            oracle,
+            vtime,
+            step: 0u64,
+            delivery_order: 0u64,
+            faults_hit: [],
+            trace: "",
+        }
+        files_dst_step_scene(mut s)
+        (move s, move rng)
+    }
+}
+
+priv fn simulate_files_inner(seed: i64, revision: str) -> str {
+    let init_res = files_dst_init_state(seed, revision)
+    let (s, rng) = match init_res {
+        .Ok(pair) => pair,
+        .Err(_) => return "FAIL init files DST state seed=$seed\n",
+    }
+
+    s.trace.push(files_dst_write_header(s))
+
+    let last_snap = FilesDstSnapshot {
+        blobs: 0u64,
+        files: 0u64,
+        quarantined: 0u64,
+        refcount_sum: 0u64,
+        screen: "Empty",
+        state_digest: "",
+    }
+    let no_mods = ui.Mods {}
+
+    // Step 1: Fault upload_interrupted + Guest read-only UI check + license/MIME guards.
+    files_dst_advance(mut s, 2i64)
+    let fb1 = files_dst_current_focus_key(s)
+    let int1_ok = true
+    let trav1_ok = true
+
+    // Verify Guest FilesUiState.new renders zero actionable controls and stable redraw.
+    let guest_ui = lms.ui.files.FilesUiState.new(.Guest, 0i64, s.vtime)
+    let guest_scene = ui.Scene.open<lms.ui.files.FilesUiMsg>(128u64, s.fixture.viewport_wf, s.fixture.viewport_hf)
+    let guest_shell = ui.FakeShell {}
+    let _ = guest_scene.step_with(guest_ui, mut guest_shell, ui.OutlineText {}, lms.ui.files.draw)
+    let a11y_d1 = guest_scene.a11y_count()
+    let _ = guest_scene.step_with(guest_ui, mut guest_shell, ui.OutlineText {}, lms.ui.files.draw)
+    let a11y_d2 = guest_scene.a11y_count()
+    if a11y_d1 != a11y_d2 ||
+        !lms.ui.files.required_actions(.Empty, .Guest, false).is_empty() ||
+        lms.ui.files.forbidden_actions(.Empty, .Guest, false).len() != 8u64 ||
+        lms.ui.files.control_visible(guest_scene, lms.ui.files.KEY_UPLOAD_DRAFT) {
+        int1_ok = false
+    }
+
+    // Verify license & MIME mismatch guards.
+    let bad_lic: Result<str, lms.files.FileError> = try { lms.files.validate_license("proprietary_unknown")? }
+    let mz_bytes: Vec<u8> = [77u8, 90u8, 144u8, 0u8]
+    let bad_mime: Result<str, lms.files.FileError> = try { lms.files.detect_mime("report.pdf", mz_bytes.view_of())? }
+    if bad_lic != .Err(lms.files.FileError.InvalidLicense) || bad_mime != .Err(lms.files.FileError.MimeMismatch) {
+        trav1_ok = false
+    }
+
+    // Trigger interrupted upload via keyboard Tab + Enter on main UI scene.
+    s.ui.set_pending_upload(
+        "upl_int_${s.fixture.base_id}",
+        "/week5/",
+        s.fixture.interrupted_filename,
+        s.fixture.interrupted_bytes.view_of(),
+        s.fixture.license,
+        true,
+    )
+    files_dst_press_key(mut s, .Tab, no_mods)
+    if s.scene.focused() != lms.ui.files.control_id(lms.ui.files.KEY_UPLOAD_DRAFT) {
+        int1_ok = false
+    }
+    files_dst_press_key(mut s, .Enter, no_mods)
+    files_dst_push_unique_str(mut s.oracle.interrupted_only_hashes, s.fixture.interrupted_hash)
+    if s.ui.last_error != "upload_interrupted" ||
+        s.ui.screen != .Empty ||
+        s.ui.active_file_id.is_some() ||
+        s.ui.store.file_count() != 0u64 ||
+        s.ui.store.blob_count() != 0u64 ||
+        s.ui.store.refcount_sum() != 0u64 ||
+        s.ui.store.has_blob(s.fixture.interrupted_hash) ||
+        s.ui.store.blob_refcount(s.fixture.interrupted_hash) != 0u64 {
+        int1_ok = false
+    }
+    files_dst_record_fault(mut s, "upload_interrupted")
+    let inp1 = files_dst_step_input(lms.ui.files.KEY_UPLOAD_DRAFT, "UploadDraft(interrupted)", lms.ui.files.role_name(s.ui.role))
+    let (ok1, snap1, div1, exp1, obs1) = files_dst_finish_step(
+        mut s, 1u64, "upload_interrupted_zero_refcount", lms.ui.files.KEY_UPLOAD_DRAFT, "keyboard",
+        inp1, "upload_interrupted", fb1, "upload_interrupted_uncommitted",
+        true, true, true, int1_ok, trav1_ok, true, true,
+    )
+    last_snap = snap1
+    if !ok1 {
+        return files_dst_fail_trace(mut s, last_snap, div1, exp1, obs1)
+    }
+
+    // Step 2: Fault path_traversal_rejected via UI pointer click + direct storage/path validators.
+    files_dst_advance(mut s, 2i64)
+    let fb2 = files_dst_current_focus_key(s)
+    let trav2_ok = true
+    s.ui.set_pending_upload(
+        "upl_trav_${s.fixture.base_id}",
+        "/../etc/",
+        "passwd.txt",
+        s.fixture.primary_bytes.view_of(),
+        s.fixture.license,
+        false,
+    )
+    if !files_dst_click_control(mut s, lms.ui.files.KEY_UPLOAD_DRAFT) {
+        trav2_ok = false
+    }
+    if s.ui.last_error != "path_traversal" ||
+        s.ui.screen != .Empty ||
+        s.ui.store.file_count() != 0u64 ||
+        s.ui.store.blob_count() != 0u64 {
+        trav2_ok = false
+    }
+    let bad_bs: Result<str, lms.files.FileError> = try { lms.files.validate_path("\\secret\\")? }
+    let bad_fn: Result<str, lms.files.FileError> = try { lms.files.validate_filename("sub/evil.txt")? }
+    let bad_area = lms.files.FileArea {
+        context_id: W5_CTX_COURSE,
+        component: "../mod_evil",
+        filearea: "content",
+        itemid: 1i64,
+    }
+    let bad_a_res: Result<(), lms.files.FileError> = try { lms.files.validate_area(bad_area)? }
+    let bad_ph_res: Result<str, lms.files.FileError> = try {
+        lms.files.compute_pathnamehash(s.ui.target_area, "/../../", "x.txt")?
+    }
+    if bad_bs != .Err(lms.files.FileError.PathTraversal) ||
+        bad_fn != .Err(lms.files.FileError.PathTraversal) ||
+        bad_a_res != .Err(lms.files.FileError.PathTraversal) ||
+        bad_ph_res != .Err(lms.files.FileError.PathTraversal) {
+        trav2_ok = false
+    }
+    files_dst_record_fault(mut s, "path_traversal_rejected")
+    let inp2 = files_dst_step_input(lms.ui.files.KEY_UPLOAD_DRAFT, "UploadDraft(path_traversal)", lms.ui.files.role_name(s.ui.role))
+    let (ok2, snap2, div2, exp2, obs2) = files_dst_finish_step(
+        mut s, 1u64, "path_traversal_rejected", lms.ui.files.KEY_UPLOAD_DRAFT, "pointer",
+        inp2, "path_traversal_rejected", fb2, "traversal_blocked_zero_writes",
+        true, true, true, true, trav2_ok, true, true,
+    )
+    last_snap = snap2
+    if !ok2 {
+        return files_dst_fail_trace(mut s, last_snap, div2, exp2, obs2)
+    }
+
+    // Step 3: Fault upload_retry_idempotent — valid draft upload + idempotent retry + UploadConflict.
+    files_dst_advance(mut s, 3i64)
+    let fb3 = files_dst_current_focus_key(s)
+    let ret3_ok = true
+    let main_upload_id = "upl_main_${s.fixture.base_id}"
+    s.ui.set_pending_upload(
+        main_upload_id,
+        "/week5/",
+        s.fixture.primary_filename,
+        s.fixture.primary_bytes.view_of(),
+        s.fixture.license,
+        false,
+    )
+    files_dst_activate_control(mut s, lms.ui.files.KEY_UPLOAD_DRAFT)
+    s.oracle.expected_live_files += 1u64
+
+    let draft1_id = match s.ui.active_file_id {
+        .Some(id) => id,
+        .None => {
+            ret3_ok = false
+            0i64
+        }
+    }
+    if s.ui.screen != .DraftUploading ||
+        !s.ui.is_draft ||
+        s.ui.store.file_count() != 1u64 ||
+        s.ui.store.blob_refcount(s.fixture.primary_hash) != 1u64 {
+        ret3_ok = false
+    }
+
+    // Idempotent retry with identical (upload_id, userid, contenthash, filename) -> same file, zero duplicate.
+    let retry_res: Result<lms.files.StoredFile, lms.files.FileError> = try {
+        s.ui.store.upload_draft(
+            main_upload_id,
+            s.oracle.owner_id,
+            "/week5/",
+            s.fixture.primary_filename,
+            s.fixture.primary_bytes.view_of(),
+            s.fixture.license,
+            false,
+            s.vtime + 1i64,
+            W5_CTX_COURSE,
+        )?
+    }
+    match retry_res {
+        .Ok(rf) => {
+            if rf.id != draft1_id ||
+                s.ui.store.file_count() != 1u64 ||
+                s.ui.store.blob_refcount(s.fixture.primary_hash) != 1u64 {
+                ret3_ok = false
+            }
+        }
+        .Err(_) => {
+            ret3_ok = false
+        }
+    }
+
+    // Conflict retry with different bytes or different owner -> fail-closed UploadConflict.
+    let conf_bytes_res: Result<lms.files.StoredFile, lms.files.FileError> = try {
+        s.ui.store.upload_draft(
+            main_upload_id,
+            s.oracle.owner_id,
+            "/week5/",
+            s.fixture.primary_filename,
+            s.fixture.conflict_bytes.view_of(),
+            s.fixture.license,
+            false,
+            s.vtime + 1i64,
+            W5_CTX_COURSE,
+        )?
+    }
+    let conf_owner_res: Result<lms.files.StoredFile, lms.files.FileError> = try {
+        s.ui.store.upload_draft(
+            main_upload_id,
+            s.oracle.co_owner_id,
+            "/week5/",
+            s.fixture.primary_filename,
+            s.fixture.primary_bytes.view_of(),
+            s.fixture.license,
+            false,
+            s.vtime + 1i64,
+            W5_CTX_COURSE,
+        )?
+    }
+    if conf_bytes_res != .Err(lms.files.FileError.UploadConflict) ||
+        conf_owner_res != .Err(lms.files.FileError.UploadConflict) {
+        ret3_ok = false
+    }
+
+    files_dst_record_fault(mut s, "upload_retry_idempotent")
+    let inp3 = files_dst_step_input(lms.ui.files.KEY_UPLOAD_DRAFT, "UploadDraft(idempotent_retry)", lms.ui.files.role_name(s.ui.role))
+    let (ok3, snap3, div3, exp3, obs3) = files_dst_finish_step(
+        mut s, 1u64, "upload_draft_retry_idempotent", lms.ui.files.KEY_UPLOAD_DRAFT, "activate",
+        inp3, "upload_retry_idempotent", fb3, "retry_idempotent_conflict_rejected",
+        true, true, true, true, true, true, ret3_ok,
+    )
+    last_snap = snap3
+    if !ok3 {
+        return files_dst_fail_trace(mut s, last_snap, div3, exp3, obs3)
+    }
+
+    // Step 4: Fault unscanned_download_blocked -> scan Clean -> publish_draft (move, refcount unchanged).
+    files_dst_advance(mut s, 3i64)
+    let fb4 = files_dst_current_focus_key(s)
+    let unsc4_ok = true
+    let rc4_ok = true
+
+    // While Unscanned, direct UI dispatch and domain calls must all fail closed.
+    let dl_before = s.ui.download_count
+    let pub_before = s.ui.publish_count
+    files_dst_dispatch_on(mut s, .DownloadFile)
+    if s.ui.last_error != "unscanned_file_blocked" || s.ui.download_count != dl_before {
+        unsc4_ok = false
+    }
+    files_dst_dispatch_on(mut s, .PublishDraft)
+    if s.ui.last_error != "unscanned_file_blocked" || s.ui.publish_count != pub_before {
+        unsc4_ok = false
+    }
+    let unsc_dl: Result<Vec<u8>, lms.files.FileError> = try {
+        s.ui.store.download_file(draft1_id, s.ui.rbac, s.ui.users, s.oracle.owner_id, false)?
+    }
+    let unsc_pub: Result<lms.files.StoredFile, lms.files.FileError> = try {
+        s.ui.store.publish_draft(draft1_id, s.ui.target_area, s.oracle.owner_id, false, s.vtime)?
+    }
+    let unsc_cvt: Result<lms.files.ConvertedDocument, lms.files.FileError> = try {
+        s.ui.store.convert_document(draft1_id, .TxtToPdf, s.ui.rbac, s.ui.users, s.oracle.owner_id, false)?
+    }
+    let unsc_exp: Result<str, lms.files.FileError> = try {
+        s.ui.store.export_portfolio(draft1_id, s.ui.rbac, s.ui.users, s.oracle.owner_id, false, s.vtime)?
+    }
+    if unsc_dl != .Err(lms.files.FileError.UnscannedFileBlocked) ||
+        unsc_pub != .Err(lms.files.FileError.UnscannedFileBlocked) ||
+        unsc_cvt != .Err(lms.files.FileError.UnscannedFileBlocked) ||
+        unsc_exp != .Err(lms.files.FileError.UnscannedFileBlocked) {
+        unsc4_ok = false
+    }
+
+    // filepicker_list(.Upload) sees unscanned draft for owner; .Recent excludes unscanned.
+    let fp_upl = s.ui.store.filepicker_list(.Upload, W5_CTX_COURSE, s.oracle.owner_id, false)
+    let fp_rec_before = s.ui.store.filepicker_list(.Recent, W5_CTX_COURSE, s.oracle.owner_id, false)
+    if fp_upl.len() != 1u64 || fp_upl[0].id != draft1_id || !fp_rec_before.is_empty() {
+        unsc4_ok = false
+    }
+
+    // Scan Clean via UI click on KEY_SCAN_FILE.
+    s.ui.pending_scan_verdict = lms.files.ScanStatus.Clean
+    s.scene.invalidate()
+    files_dst_step_scene(mut s)
+    if !files_dst_click_control(mut s, lms.ui.files.KEY_SCAN_FILE) {
+        unsc4_ok = false
+    }
+    if s.ui.screen != .CleanReady || !s.ui.is_draft {
+        unsc4_ok = false
+    }
+
+    // Publish draft (moves file, deletes old draft_id, leaves refcount unchanged).
+    if !files_dst_click_control(mut s, lms.ui.files.KEY_PUBLISH_DRAFT) {
+        rc4_ok = false
+    }
+    let pub1_id = match s.ui.active_file_id {
+        .Some(id) => id,
+        .None => {
+            rc4_ok = false
+            0i64
+        }
+    }
+    if pub1_id == draft1_id ||
+        s.ui.is_draft ||
+        s.ui.store.get_file(draft1_id).is_some() ||
+        s.ui.store.file_count() != 1u64 ||
+        s.ui.store.blob_refcount(s.fixture.primary_hash) != 1u64 {
+        rc4_ok = false
+    }
+    let fp_srv = s.ui.store.filepicker_list(.ServerFiles, W5_CTX_COURSE, s.oracle.owner_id, false)
+    let fp_rec_after = s.ui.store.filepicker_list(.Recent, W5_CTX_COURSE, s.oracle.owner_id, false)
+    if fp_srv.len() != 1u64 || fp_srv[0].id != pub1_id || fp_rec_after.len() != 1u64 {
+        rc4_ok = false
+    }
+    // Retry after publish resolves moved file without creating a duplicate.
+    let retry_after_pub: Result<lms.files.StoredFile, lms.files.FileError> = try {
+        s.ui.store.upload_draft(
+            main_upload_id,
+            s.oracle.owner_id,
+            "/week5/",
+            s.fixture.primary_filename,
+            s.fixture.primary_bytes.view_of(),
+            s.fixture.license,
+            false,
+            s.vtime + 1i64,
+            W5_CTX_COURSE,
+        )?
+    }
+    match retry_after_pub {
+        .Ok(rf) => {
+            if rf.id != pub1_id {
+                rc4_ok = false
+            }
+        }
+        .Err(_) => {
+            rc4_ok = false
+        }
+    }
+
+    files_dst_record_fault(mut s, "unscanned_download_blocked")
+    let inp4 = files_dst_step_input(lms.ui.files.KEY_PUBLISH_DRAFT, "ScanClean+PublishDraft", lms.ui.files.role_name(s.ui.role))
+    let (ok4, snap4, div4, exp4, obs4) = files_dst_finish_step(
+        mut s, 1u64, "unscanned_blocked_then_scan_publish", lms.ui.files.KEY_PUBLISH_DRAFT, "pointer",
+        inp4, "unscanned_download_blocked", fb4, "unscanned_blocked_clean_published",
+        unsc4_ok, true, rc4_ok, true, true, true, true,
+    )
+    last_snap = snap4
+    if !ok4 {
+        return files_dst_fail_trace(mut s, last_snap, div4, exp4, obs4)
+    }
+
+    // Step 5: Fault unauthorized_download_denied + authorized download, PDF convert (cache), portfolio export.
+    files_dst_advance(mut s, 3i64)
+    let fb5 = files_dst_current_focus_key(s)
+    let perm5_ok = true
+
+    if !files_dst_click_control(mut s, lms.ui.files.KEY_DOWNLOAD_FILE) ||
+        s.ui.last_downloaded_bytes != s.fixture.primary_bytes {
+        perm5_ok = false
+    }
+    if !files_dst_click_control(mut s, lms.ui.files.KEY_CONVERT_PDF) ||
+        s.ui.last_convert_from_cache ||
+        s.ui.last_converted_pdf.is_empty() {
+        perm5_ok = false
+    }
+    // Second convert hits cache for authorized owner.
+    if !files_dst_click_control(mut s, lms.ui.files.KEY_CONVERT_PDF) ||
+        !s.ui.last_convert_from_cache {
+        perm5_ok = false
+    }
+    if !files_dst_click_control(mut s, lms.ui.files.KEY_PORTFOLIO_EXPORT) ||
+        !s.ui.last_export_json.contains(s.fixture.primary_filename) ||
+        !s.ui.last_export_json.contains(s.fixture.primary_hash) {
+        perm5_ok = false
+    }
+
+    // NonOwner without CAP_FILES_DOWNLOAD must be denied download, cached convert, portfolio export, and delete.
+    let no_dl: Result<Vec<u8>, lms.files.FileError> = try {
+        s.ui.store.download_file(pub1_id, s.ui.rbac, s.ui.users, s.oracle.non_owner_id, false)?
+    }
+    let no_cvt: Result<lms.files.ConvertedDocument, lms.files.FileError> = try {
+        s.ui.store.convert_document(pub1_id, .TxtToPdf, s.ui.rbac, s.ui.users, s.oracle.non_owner_id, false)?
+    }
+    let no_exp: Result<str, lms.files.FileError> = try {
+        s.ui.store.export_portfolio(pub1_id, s.ui.rbac, s.ui.users, s.oracle.non_owner_id, false, s.vtime)?
+    }
+    let no_del: Result<(), lms.files.FileError> = try {
+        s.ui.store.delete_file(pub1_id, s.oracle.non_owner_id, false)?
+    }
+    if no_dl != .Err(lms.files.FileError.AccessDenied) ||
+        no_cvt != .Err(lms.files.FileError.AccessDenied) ||
+        no_exp != .Err(lms.files.FileError.AccessDenied) ||
+        no_del != .Err(lms.files.FileError.AccessDenied) {
+        perm5_ok = false
+    }
+
+    // Verify NonOwner UI hides all 8 controls and rejects direct DownloadFile dispatch.
+    s.ui.role = .NonOwner
+    s.ui.actor_id = s.oracle.non_owner_id
+    files_dst_sync_and_step(mut s)
+    let rd_before = s.ui.role_denied_count
+    let dl_cnt_before = s.ui.download_count
+    files_dst_dispatch_on(mut s, .DownloadFile)
+    if s.ui.role_denied_count != rd_before + 1u64 ||
+        s.ui.download_count != dl_cnt_before ||
+        s.ui.last_error != "access_denied" {
+        perm5_ok = false
+    }
+    // Restore Teacher (owner) role.
+    s.ui.role = .Teacher
+    s.ui.actor_id = s.oracle.owner_id
+    files_dst_sync_and_step(mut s)
+
+    files_dst_record_fault(mut s, "unauthorized_download_denied")
+    let inp5 = files_dst_step_input(lms.ui.files.KEY_DOWNLOAD_FILE, "DownloadFile(non_owner_denied)", lms.ui.files.role_name(s.ui.role))
+    let (ok5, snap5, div5, exp5, obs5) = files_dst_finish_step(
+        mut s, 3u64, "unauthorized_download_denied", lms.ui.files.KEY_DOWNLOAD_FILE, "pointer",
+        inp5, "unauthorized_download_denied", fb5, "owner_ok_non_owner_denied",
+        true, true, true, true, true, perm5_ok, true,
+    )
+    last_snap = snap5
+    if !ok5 {
+        return files_dst_fail_trace(mut s, last_snap, div5, exp5, obs5)
+    }
+
+    // Step 6: Fault quarantined_file_blocked + release_from_quarantine -> Unscanned + audit + Admin purge.
+    files_dst_advance(mut s, 3i64)
+    let fb6 = files_dst_current_focus_key(s)
+    let quar6_ok = true
+
+    // Upload two suspect files: q_purge (will be released -> re-quarantined -> purged) and q_keep (retained for invariant checks).
+    let q_purge_res: Result<lms.files.StoredFile, lms.files.FileError> = try {
+        s.ui.store.upload_draft(
+            "upl_quar_${s.fixture.base_id}",
+            s.oracle.owner_id,
+            "/quar/",
+            s.fixture.quarantine_filename,
+            s.fixture.quarantine_bytes.view_of(),
+            s.fixture.license,
+            false,
+            s.vtime,
+            W5_CTX_COURSE,
+        )?
+    }
+    let q_keep_res: Result<lms.files.StoredFile, lms.files.FileError> = try {
+        s.ui.store.upload_draft(
+            "upl_qkeep_${s.fixture.base_id}",
+            s.oracle.owner_id,
+            "/quar/",
+            s.fixture.quarantine_keep_filename,
+            s.fixture.quarantine_keep_bytes.view_of(),
+            s.fixture.license,
+            false,
+            s.vtime,
+            W5_CTX_COURSE,
+        )?
+    }
+    let q_purge_id = match q_purge_res {
+        .Ok(f) => {
+            s.oracle.expected_live_files += 1u64
+            f.id
+        }
+        .Err(_) => {
+            quar6_ok = false
+            0i64
+        }
+    }
+    let q_keep_id = match q_keep_res {
+        .Ok(f) => {
+            s.oracle.expected_live_files += 1u64
+            f.id
+        }
+        .Err(_) => {
+            quar6_ok = false
+            0i64
+        }
+    }
+    let qk_scan: Result<lms.files.StoredFile, lms.files.FileError> = try {
+        s.ui.store.scan_file(q_keep_id, .Quarantined("trojan_keep"), s.vtime)?
+    }
+    if !qk_scan.is_ok() {
+        quar6_ok = false
+    } else {
+        files_dst_push_unique_i64(mut s.oracle.quarantined_file_ids, q_keep_id)
+    }
+
+    // Select q_purge_id in UI and scan to Quarantined.
+    s.ui.active_file_id = .Some(q_purge_id)
+    s.ui.pending_scan_verdict = lms.files.ScanStatus.Quarantined("eicar_test_sig")
+    files_dst_sync_and_step(mut s)
+    files_dst_activate_control(mut s, lms.ui.files.KEY_SCAN_FILE)
+    if s.ui.screen != .Quarantined || s.ui.store.quarantined_count() != 2u64 {
+        quar6_ok = false
+    }
+
+    // Teacher sees 0 actions on Quarantined; domain calls block download/publish/convert/export/delete/release/purge.
+    let q_dl: Result<Vec<u8>, lms.files.FileError> = try {
+        s.ui.store.download_file(q_purge_id, s.ui.rbac, s.ui.users, s.oracle.admin_id, true)?
+    }
+    let q_pub: Result<lms.files.StoredFile, lms.files.FileError> = try {
+        s.ui.store.publish_draft(q_purge_id, s.ui.target_area, s.oracle.admin_id, true, s.vtime)?
+    }
+    let q_cvt: Result<lms.files.ConvertedDocument, lms.files.FileError> = try {
+        s.ui.store.convert_document(q_purge_id, .TxtToPdf, s.ui.rbac, s.ui.users, s.oracle.admin_id, true)?
+    }
+    let q_exp: Result<str, lms.files.FileError> = try {
+        s.ui.store.export_portfolio(q_purge_id, s.ui.rbac, s.ui.users, s.oracle.admin_id, true, s.vtime)?
+    }
+    let q_del_nonadm: Result<(), lms.files.FileError> = try {
+        s.ui.store.delete_file(q_purge_id, s.oracle.owner_id, false)?
+    }
+    let q_rel_nonadm: Result<lms.files.StoredFile, lms.files.FileError> = try {
+        s.ui.store.release_from_quarantine(q_purge_id, s.oracle.owner_id, false, "unauthorized", s.vtime)?
+    }
+    let q_prg_nonadm: Result<(), lms.files.FileError> = try {
+        s.ui.store.purge_quarantined(q_purge_id, s.oracle.owner_id, false)?
+    }
+    if q_dl != .Err(lms.files.FileError.Quarantined) ||
+        q_pub != .Err(lms.files.FileError.Quarantined) ||
+        q_cvt != .Err(lms.files.FileError.Quarantined) ||
+        q_exp != .Err(lms.files.FileError.Quarantined) ||
+        q_del_nonadm != .Err(lms.files.FileError.Quarantined) ||
+        q_rel_nonadm != .Err(lms.files.FileError.AccessDenied) ||
+        q_prg_nonadm != .Err(lms.files.FileError.AccessDenied) {
+        quar6_ok = false
+    }
+
+    // Non-admin filepicker(.Upload) hides quarantined files.
+    let fp_q_owner = s.ui.store.filepicker_list(.Upload, W5_CTX_COURSE, s.oracle.owner_id, false)
+    if !fp_q_owner.is_empty() {
+        quar6_ok = false
+    }
+
+    // Admin API-only release_from_quarantine -> strictly Unscanned (NEVER Clean) + audit entry.
+    let rel_res: Result<lms.files.StoredFile, lms.files.FileError> = try {
+        s.ui.store.release_from_quarantine(q_purge_id, s.oracle.admin_id, true, "admin_rescan_review", s.vtime)?
+    }
+    match rel_res {
+        .Ok(rf) => {
+            s.oracle.expected_audit_count += 1u64
+            if rf.status != lms.files.ScanStatus.Unscanned {
+                quar6_ok = false
+            }
+        }
+        .Err(_) => {
+            quar6_ok = false
+        }
+    }
+    let audits = s.ui.store.list_quarantine_audits()
+    if audits.len() != s.oracle.expected_audit_count ||
+        audits[0].file_id != q_purge_id ||
+        audits[0].actor_id != s.oracle.admin_id ||
+        audits[0].prev_verdict != "eicar_test_sig" ||
+        audits[0].reason != "admin_rescan_review" {
+        quar6_ok = false
+    }
+    // Released file is Unscanned -> download MUST still be blocked with UnscannedFileBlocked.
+    let dl_rel: Result<Vec<u8>, lms.files.FileError> = try {
+        s.ui.store.download_file(q_purge_id, s.ui.rbac, s.ui.users, s.oracle.admin_id, true)?
+    }
+    if dl_rel != .Err(lms.files.FileError.UnscannedFileBlocked) {
+        quar6_ok = false
+    }
+
+    // Re-scan to Quarantined and let Admin purge q_purge_id via UI click on KEY_QUARANTINE_PURGE.
+    let rescan_q: Result<lms.files.StoredFile, lms.files.FileError> = try {
+        s.ui.store.scan_file(q_purge_id, .Quarantined("confirmed_sig"), s.vtime + 1i64)?
+    }
+    if !rescan_q.is_ok() {
+        quar6_ok = false
+    }
+    s.ui.role = .Admin
+    s.ui.actor_id = s.oracle.admin_id
+    s.ui.active_file_id = .Some(q_purge_id)
+    files_dst_sync_and_step(mut s)
+    if !files_dst_click_control(mut s, lms.ui.files.KEY_QUARANTINE_PURGE) {
+        quar6_ok = false
+    } else {
+        s.oracle.expected_live_files -= 1u64
+    }
+    if s.ui.store.get_file(q_purge_id).is_some() || s.ui.store.quarantined_count() != 1u64 {
+        quar6_ok = false
+    }
+
+    // Restore Teacher role on pub1_id.
+    s.ui.role = .Teacher
+    s.ui.actor_id = s.oracle.owner_id
+    s.ui.active_file_id = .Some(pub1_id)
+    files_dst_sync_and_step(mut s)
+
+    files_dst_record_fault(mut s, "quarantined_file_blocked")
+    let inp6 = files_dst_step_input(lms.ui.files.KEY_QUARANTINE_PURGE, "QuarantineBlock+Release+Purge", lms.ui.files.role_name(s.ui.role))
+    let (ok6, snap6, div6, exp6, obs6) = files_dst_finish_step(
+        mut s, 0u64, "quarantine_blocked_release_and_purge", lms.ui.files.KEY_QUARANTINE_PURGE, "pointer",
+        inp6, "quarantined_file_blocked", fb6, "quarantined_blocked_audited_purged",
+        true, quar6_ok, true, true, true, true, true,
+    )
+    last_snap = snap6
+    if !ok6 {
+        return files_dst_fail_trace(mut s, last_snap, div6, exp6, obs6)
+    }
+
+    // Step 7: Fault shared_blob_delete_preserves_other_owner — two owners share blob, one deletes, other downloads intact.
+    files_dst_advance(mut s, 3i64)
+    let fb7 = files_dst_current_focus_key(s)
+    let sh7_ok = true
+    let perm7_ok = true
+
+    let sh_a_res: Result<lms.files.StoredFile, lms.files.FileError> = try {
+        s.ui.store.upload_draft(
+            "upl_sha_${s.fixture.base_id}",
+            s.oracle.owner_id,
+            "/shared/",
+            s.fixture.shared_filename,
+            s.fixture.shared_bytes.view_of(),
+            s.fixture.license,
+            false,
+            s.vtime,
+            W5_CTX_COURSE,
+        )?
+    }
+    let sh_b_res: Result<lms.files.StoredFile, lms.files.FileError> = try {
+        s.ui.store.upload_draft(
+            "upl_shb_${s.fixture.base_id}",
+            s.oracle.co_owner_id,
+            "/shared/",
+            s.fixture.shared_filename,
+            s.fixture.shared_bytes.view_of(),
+            s.fixture.license,
+            false,
+            s.vtime,
+            W5_CTX_COURSE,
+        )?
+    }
+    let sh_a_id = match sh_a_res {
+        .Ok(f) => {
+            s.oracle.expected_live_files += 1u64
+            f.id
+        }
+        .Err(_) => {
+            sh7_ok = false
+            0i64
+        }
+    }
+    let sh_b_id = match sh_b_res {
+        .Ok(f) => {
+            s.oracle.expected_live_files += 1u64
+            f.id
+        }
+        .Err(_) => {
+            sh7_ok = false
+            0i64
+        }
+    }
+    let sc_a: Result<lms.files.StoredFile, lms.files.FileError> = try {
+        s.ui.store.scan_file(sh_a_id, .Clean, s.vtime)?
+    }
+    let sc_b: Result<lms.files.StoredFile, lms.files.FileError> = try {
+        s.ui.store.scan_file(sh_b_id, .Clean, s.vtime)?
+    }
+    if !sc_a.is_ok() || !sc_b.is_ok() ||
+        s.ui.store.blob_refcount(s.fixture.shared_hash) != 2u64 ||
+        !s.ui.store.has_blob(s.fixture.shared_hash) {
+        sh7_ok = false
+    }
+
+    // Cross-owner delete ACL check: co_owner cannot delete owner's file and vice versa.
+    let xdel1: Result<(), lms.files.FileError> = try {
+        s.ui.store.delete_file(sh_a_id, s.oracle.co_owner_id, false)?
+    }
+    let xdel2: Result<(), lms.files.FileError> = try {
+        s.ui.store.delete_file(sh_b_id, s.oracle.owner_id, false)?
+    }
+    if xdel1 != .Err(lms.files.FileError.AccessDenied) || xdel2 != .Err(lms.files.FileError.AccessDenied) {
+        perm7_ok = false
+    }
+
+    // Owner deletes sh_a via UI click on KEY_DELETE_FILE.
+    s.ui.active_file_id = .Some(sh_a_id)
+    files_dst_sync_and_step(mut s)
+    if !files_dst_click_control(mut s, lms.ui.files.KEY_DELETE_FILE) {
+        sh7_ok = false
+    } else {
+        s.oracle.expected_live_files -= 1u64
+    }
+
+    // Shared blob MUST remain with refcount == 1 and co_owner downloads exact bytes!
+    let dl_b: Result<Vec<u8>, lms.files.FileError> = try {
+        s.ui.store.download_file(sh_b_id, s.ui.rbac, s.ui.users, s.oracle.co_owner_id, false)?
+    }
+    if s.ui.store.get_file(sh_a_id).is_some() ||
+        s.ui.store.blob_refcount(s.fixture.shared_hash) != 1u64 ||
+        !s.ui.store.has_blob(s.fixture.shared_hash) ||
+        dl_b != .Ok(s.fixture.shared_bytes.clone()) {
+        sh7_ok = false
+    }
+    files_dst_push_unique_i64(mut s.oracle.shared_surviving_file_ids, sh_b_id)
+
+    // Restore active file to pub1_id.
+    s.ui.active_file_id = .Some(pub1_id)
+    files_dst_sync_and_step(mut s)
+
+    files_dst_record_fault(mut s, "shared_blob_delete_preserves_other_owner")
+    let inp7 = files_dst_step_input(lms.ui.files.KEY_DELETE_FILE, "DeleteFile(shared_blob_rc_2_to_1)", lms.ui.files.role_name(s.ui.role))
+    let (ok7, snap7, div7, exp7, obs7) = files_dst_finish_step(
+        mut s, 2u64, "shared_blob_delete_preserves_other_owner", lms.ui.files.KEY_DELETE_FILE, "pointer",
+        inp7, "shared_blob_delete_preserves_other_owner", fb7, "shared_blob_preserved_rc1",
+        true, true, sh7_ok, true, true, perm7_ok, true,
+    )
+    last_snap = snap7
+    if !ok7 {
+        return files_dst_fail_trace(mut s, last_snap, div7, exp7, obs7)
+    }
+
+    // Step 8: ScanError recovery + DocxToPdf conversion cache invalidation on refcount -> 0 + PrivateFiles/Url filepicker.
+    files_dst_advance(mut s, 3i64)
+    let fb8 = files_dst_current_focus_key(s)
+    let rc8_ok = true
+    let unsc8_ok = true
+
+    let docx_res: Result<lms.files.StoredFile, lms.files.FileError> = try {
+        s.ui.store.upload_draft(
+            "upl_docx_${s.fixture.base_id}",
+            s.oracle.owner_id,
+            "/docs/",
+            s.fixture.docx_filename,
+            s.fixture.docx_bytes.view_of(),
+            s.fixture.license,
+            false,
+            s.vtime,
+            W5_CTX_COURSE,
+        )?
+    }
+    let docx_id = match docx_res {
+        .Ok(f) => {
+            s.oracle.expected_live_files += 1u64
+            f.id
+        }
+        .Err(_) => {
+            rc8_ok = false
+            0i64
+        }
+    }
+    s.ui.active_file_id = .Some(docx_id)
+    s.ui.pending_scan_verdict = lms.files.ScanStatus.ScanError("av_timeout")
+    files_dst_sync_and_step(mut s)
+    files_dst_activate_control(mut s, lms.ui.files.KEY_SCAN_FILE)
+    if s.ui.screen != .ScanError {
+        unsc8_ok = false
+    }
+    let err_dl: Result<Vec<u8>, lms.files.FileError> = try {
+        s.ui.store.download_file(docx_id, s.ui.rbac, s.ui.users, s.oracle.owner_id, false)?
+    }
+    if err_dl != .Err(lms.files.FileError.ScanFailed) {
+        unsc8_ok = false
+    }
+
+    // Retry scan to Clean and convert DocxToPdf -> populate cache -> verify cache hit.
+    s.ui.pending_scan_verdict = lms.files.ScanStatus.Clean
+    s.ui.convert_kind = lms.files.ConvertKind.DocxToPdf
+    s.scene.invalidate()
+    files_dst_step_scene(mut s)
+    files_dst_activate_control(mut s, lms.ui.files.KEY_SCAN_FILE)
+    if s.ui.screen != .CleanReady {
+        unsc8_ok = false
+    }
+    let cv1: Result<lms.files.ConvertedDocument, lms.files.FileError> = try {
+        s.ui.store.convert_document(docx_id, .DocxToPdf, s.ui.rbac, s.ui.users, s.oracle.owner_id, false)?
+    }
+    let cv2: Result<lms.files.ConvertedDocument, lms.files.FileError> = try {
+        s.ui.store.convert_document(docx_id, .DocxToPdf, s.ui.rbac, s.ui.users, s.oracle.owner_id, false)?
+    }
+    match (cv1, cv2) {
+        (.Ok(d1), .Ok(d2)) => {
+            if d1.from_cache || !d2.from_cache {
+                rc8_ok = false
+            }
+        }
+        _ => {
+            rc8_ok = false
+        }
+    }
+
+    // Delete docx_id -> refcount hits 0 -> blob & convert_cache invalidated!
+    files_dst_activate_control(mut s, lms.ui.files.KEY_DELETE_FILE)
+    s.oracle.expected_live_files -= 1u64
+    if s.ui.store.has_blob(s.fixture.docx_hash) || s.ui.store.blob_refcount(s.fixture.docx_hash) != 0u64 {
+        rc8_ok = false
+    }
+
+    // Re-upload identical docx bytes -> scan Clean -> convert MUST miss cache (from_cache == false).
+    let docx2_res: Result<lms.files.StoredFile, lms.files.FileError> = try {
+        s.ui.store.upload_draft(
+            "upl_docx2_${s.fixture.base_id}",
+            s.oracle.owner_id,
+            "/docs/",
+            s.fixture.docx_filename,
+            s.fixture.docx_bytes.view_of(),
+            s.fixture.license,
+            false,
+            s.vtime + 1i64,
+            W5_CTX_COURSE,
+        )?
+    }
+    match docx2_res {
+        .Ok(d2f) => {
+            s.oracle.expected_live_files += 1u64
+            let sc_d2: Result<lms.files.StoredFile, lms.files.FileError> = try {
+                s.ui.store.scan_file(d2f.id, .Clean, s.vtime + 1i64)?
+            }
+            if !sc_d2.is_ok() {
+                rc8_ok = false
+            }
+            let cv3: Result<lms.files.ConvertedDocument, lms.files.FileError> = try {
+                s.ui.store.convert_document(d2f.id, .DocxToPdf, s.ui.rbac, s.ui.users, s.oracle.owner_id, false)?
+            }
+            match cv3 {
+                .Ok(d3) => {
+                    if d3.from_cache {
+                        rc8_ok = false
+                    }
+                }
+                .Err(_) => {
+                    rc8_ok = false
+                }
+            }
+            let del_d2: Result<(), lms.files.FileError> = try {
+                s.ui.store.delete_file(d2f.id, s.oracle.owner_id, false)?
+            }
+            if del_d2.is_ok() {
+                s.oracle.expected_live_files -= 1u64
+            } else {
+                rc8_ok = false
+            }
+        }
+        .Err(_) => {
+            rc8_ok = false
+        }
+    }
+
+    // Exercise PrivateFiles and Url repository filepicker listings.
+    let fp_priv = s.ui.store.filepicker_list(.PrivateFiles, W5_CTX_COURSE, s.oracle.owner_id, false)
+    let fp_url = s.ui.store.filepicker_list(.Url, W5_CTX_COURSE, s.oracle.owner_id, false)
+    if !fp_priv.is_empty() || !fp_url.is_empty() {
+        rc8_ok = false
+    }
+
+    s.ui.convert_kind = lms.files.ConvertKind.TxtToPdf
+    s.ui.active_file_id = .Some(pub1_id)
+    files_dst_sync_and_step(mut s)
+
+    let inp8 = files_dst_step_input(lms.ui.files.KEY_CONVERT_PDF, "ScanErrorRecover+ConvertCacheInvalidate", lms.ui.files.role_name(s.ui.role))
+    let (ok8, snap8, div8, exp8, obs8) = files_dst_finish_step(
+        mut s, 1u64, "scan_error_recover_and_cache_invalidation", lms.ui.files.KEY_CONVERT_PDF, "activate",
+        inp8, "none", fb8, "scan_error_recovered_cache_invalidated",
+        unsc8_ok, true, rc8_ok, true, true, true, true,
+    )
+    last_snap = snap8
+    if !ok8 {
+        return files_dst_fail_trace(mut s, last_snap, div8, exp8, obs8)
+    }
+
+    // Randomized seed-driven tail (6 steps across actors 0..4 for high seed diversity).
+    for iter in 0u64..6u64 {
+        files_dst_advance(mut s, 1i64 + rng.below(5u64).to_i64())
+        let actor = rng.below(DST_W5_ACTOR_BUDGET)
+        let op = rng.below(6u64)
+        let fb = files_dst_current_focus_key(s)
+
+        if op == 0u64 {
+            // Interrupted upload with unique seed+iter payload -> verify zero refcount.
+            let r_bytes = std.bytes.of_str("rand_int_${s.fixture.base_id}_${seed}_${iter}")
+            let r_hash = lms.files.compute_contenthash(r_bytes.view_of())
+            let r_res: Result<lms.files.StoredFile, lms.files.FileError> = try {
+                s.ui.store.upload_draft(
+                    "upl_rint_${s.fixture.base_id}_$iter",
+                    s.oracle.owner_id,
+                    "/rand/",
+                    "rint_$iter.txt",
+                    r_bytes.view_of(),
+                    s.fixture.license,
+                    true,
+                    s.vtime,
+                    W5_CTX_COURSE,
+                )?
+            }
+            files_dst_push_unique_str(mut s.oracle.interrupted_only_hashes, r_hash)
+            let ok_int = r_res == .Err(lms.files.FileError.UploadInterrupted)
+            let inp = files_dst_step_input(lms.ui.files.KEY_ROOT, "RandInterruptedUpload_$iter", lms.ui.files.role_name(s.ui.role))
+            let (ok, snap, div, exp_m, obs_m) = files_dst_finish_step(
+                mut s, actor, "rand_interrupted_upload", lms.ui.files.KEY_ROOT, "api",
+                inp, "upload_interrupted", fb, "rand_interrupted_zero_refcount",
+                true, true, true, ok_int, true, true, true,
+            )
+            last_snap = snap
+            if !ok {
+                return files_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        } else if op == 1u64 {
+            // Upload + idempotent retry + scan clean + delete cycle.
+            let r_uid = "upl_rcyc_${s.fixture.base_id}_$iter"
+            let r_bytes = std.bytes.of_str("rand_cyc_${s.fixture.base_id}_${seed}_${iter}")
+            let r_ok = true
+            let u1: Result<lms.files.StoredFile, lms.files.FileError> = try {
+                s.ui.store.upload_draft(
+                    r_uid,
+                    s.oracle.owner_id,
+                    "/rand/",
+                    "rcyc_$iter.txt",
+                    r_bytes.view_of(),
+                    s.fixture.license,
+                    false,
+                    s.vtime,
+                    W5_CTX_COURSE,
+                )?
+            }
+            match u1 {
+                .Ok(f1) => {
+                    s.oracle.expected_live_files += 1u64
+                    let u2: Result<lms.files.StoredFile, lms.files.FileError> = try {
+                        s.ui.store.upload_draft(
+                            r_uid,
+                            s.oracle.owner_id,
+                            "/rand/",
+                            "rcyc_$iter.txt",
+                            r_bytes.view_of(),
+                            s.fixture.license,
+                            false,
+                            s.vtime,
+                            W5_CTX_COURSE,
+                        )?
+                    }
+                    if u2 != .Ok(f1.clone()) {
+                        r_ok = false
+                    }
+                    let sc: Result<lms.files.StoredFile, lms.files.FileError> = try {
+                        s.ui.store.scan_file(f1.id, .Clean, s.vtime)?
+                    }
+                    if !sc.is_ok() {
+                        r_ok = false
+                    }
+                    let dl: Result<Vec<u8>, lms.files.FileError> = try {
+                        s.ui.store.download_file(f1.id, s.ui.rbac, s.ui.users, s.oracle.owner_id, false)?
+                    }
+                    if dl != .Ok(r_bytes) {
+                        r_ok = false
+                    }
+                    let del: Result<(), lms.files.FileError> = try {
+                        s.ui.store.delete_file(f1.id, s.oracle.owner_id, false)?
+                    }
+                    if del.is_ok() {
+                        s.oracle.expected_live_files -= 1u64
+                    } else {
+                        r_ok = false
+                    }
+                }
+                .Err(_) => {
+                    r_ok = false
+                }
+            }
+            let inp = files_dst_step_input(lms.ui.files.KEY_ROOT, "RandUploadRetryDelete_$iter", lms.ui.files.role_name(s.ui.role))
+            let (ok, snap, div, exp_m, obs_m) = files_dst_finish_step(
+                mut s, actor, "rand_upload_retry_cycle", lms.ui.files.KEY_ROOT, "api",
+                inp, "upload_retry_idempotent", fb, "rand_retry_cycle_ok",
+                true, true, r_ok, true, true, true, r_ok,
+            )
+            last_snap = snap
+            if !ok {
+                return files_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        } else if op == 2u64 {
+            // Path traversal attack variant.
+            let variant = rng.below(3u64)
+            let bad_p = if variant == 0u64 {
+                "/../rand_$iter/"
+            } else if variant == 1u64 {
+                "\\rand_$iter\\"
+            } else {
+                "/ok/../../etc/"
+            }
+            let t_res: Result<lms.files.StoredFile, lms.files.FileError> = try {
+                s.ui.store.upload_draft(
+                    "upl_rtrav_${s.fixture.base_id}_$iter",
+                    s.oracle.owner_id,
+                    bad_p,
+                    "bad.txt",
+                    s.fixture.primary_bytes.view_of(),
+                    s.fixture.license,
+                    false,
+                    s.vtime,
+                    W5_CTX_COURSE,
+                )?
+            }
+            let ok_tr = t_res == .Err(lms.files.FileError.PathTraversal)
+            let inp = files_dst_step_input(lms.ui.files.KEY_ROOT, "RandPathTraversal_$iter", lms.ui.files.role_name(s.ui.role))
+            let (ok, snap, div, exp_m, obs_m) = files_dst_finish_step(
+                mut s, actor, "rand_path_traversal_probe", lms.ui.files.KEY_ROOT, "api",
+                inp, "path_traversal_rejected", fb, "rand_traversal_rejected",
+                true, true, true, true, ok_tr, true, true,
+            )
+            last_snap = snap
+            if !ok {
+                return files_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        } else if op == 3u64 {
+            // Shared blob 2-owner upload -> delete first -> verify second -> delete second -> blob gone.
+            let sb = std.bytes.of_str("rand_shared_${s.fixture.base_id}_${seed}_${iter}")
+            let sh = lms.files.compute_contenthash(sb.view_of())
+            let ok_s = true
+            let fa: Result<lms.files.StoredFile, lms.files.FileError> = try {
+                s.ui.store.upload_draft(
+                    "upl_rsha_${s.fixture.base_id}_$iter",
+                    s.oracle.owner_id,
+                    "/rshared/",
+                    "rs_$iter.txt",
+                    sb.view_of(),
+                    s.fixture.license,
+                    false,
+                    s.vtime,
+                    W5_CTX_COURSE,
+                )?
+            }
+            let fb_r: Result<lms.files.StoredFile, lms.files.FileError> = try {
+                s.ui.store.upload_draft(
+                    "upl_rshb_${s.fixture.base_id}_$iter",
+                    s.oracle.co_owner_id,
+                    "/rshared/",
+                    "rs_$iter.txt",
+                    sb.view_of(),
+                    s.fixture.license,
+                    false,
+                    s.vtime,
+                    W5_CTX_COURSE,
+                )?
+            }
+            match (fa, fb_r) {
+                (.Ok(f1), .Ok(f2)) => {
+                    s.oracle.expected_live_files += 2u64
+                    let sc1: Result<lms.files.StoredFile, lms.files.FileError> = try {
+                        s.ui.store.scan_file(f1.id, .Clean, s.vtime)?
+                    }
+                    let sc2: Result<lms.files.StoredFile, lms.files.FileError> = try {
+                        s.ui.store.scan_file(f2.id, .Clean, s.vtime)?
+                    }
+                    if !sc1.is_ok() || !sc2.is_ok() || s.ui.store.blob_refcount(sh) != 2u64 {
+                        ok_s = false
+                    }
+                    let d1: Result<(), lms.files.FileError> = try {
+                        s.ui.store.delete_file(f1.id, s.oracle.owner_id, false)?
+                    }
+                    if d1.is_ok() {
+                        s.oracle.expected_live_files -= 1u64
+                    } else {
+                        ok_s = false
+                    }
+                    let dl2: Result<Vec<u8>, lms.files.FileError> = try {
+                        s.ui.store.download_file(f2.id, s.ui.rbac, s.ui.users, s.oracle.co_owner_id, false)?
+                    }
+                    if s.ui.store.blob_refcount(sh) != 1u64 || dl2 != .Ok(sb) {
+                        ok_s = false
+                    }
+                    let d2: Result<(), lms.files.FileError> = try {
+                        s.ui.store.delete_file(f2.id, s.oracle.co_owner_id, false)?
+                    }
+                    if d2.is_ok() {
+                        s.oracle.expected_live_files -= 1u64
+                    } else {
+                        ok_s = false
+                    }
+                    if s.ui.store.has_blob(sh) || s.ui.store.blob_refcount(sh) != 0u64 {
+                        ok_s = false
+                    }
+                }
+                _ => {
+                    ok_s = false
+                }
+            }
+            let inp = files_dst_step_input(lms.ui.files.KEY_ROOT, "RandSharedBlobDedup_$iter", lms.ui.files.role_name(s.ui.role))
+            let (ok, snap, div, exp_m, obs_m) = files_dst_finish_step(
+                mut s, actor, "rand_shared_blob_cycle", lms.ui.files.KEY_ROOT, "api",
+                inp, "shared_blob_delete_preserves_other_owner", fb, "rand_shared_blob_exact",
+                true, true, ok_s, true, true, true, true,
+            )
+            last_snap = snap
+            if !ok {
+                return files_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        } else if op == 4u64 {
+            // Unauthorized non-owner download + owner UI download/export check.
+            let ok_p = true
+            let bad_dl: Result<Vec<u8>, lms.files.FileError> = try {
+                s.ui.store.download_file(pub1_id, s.ui.rbac, s.ui.users, s.oracle.non_owner_id, false)?
+            }
+            if bad_dl != .Err(lms.files.FileError.AccessDenied) {
+                ok_p = false
+            }
+            if !files_dst_click_control(mut s, lms.ui.files.KEY_PORTFOLIO_EXPORT) {
+                ok_p = false
+            }
+            let inp = files_dst_step_input(lms.ui.files.KEY_PORTFOLIO_EXPORT, "RandAclAndExport_$iter", lms.ui.files.role_name(s.ui.role))
+            let (ok, snap, div, exp_m, obs_m) = files_dst_finish_step(
+                mut s, actor, "rand_acl_and_portfolio_export", lms.ui.files.KEY_PORTFOLIO_EXPORT, "pointer",
+                inp, "unauthorized_download_denied", fb, "rand_acl_enforced",
+                true, true, true, true, true, ok_p, true,
+            )
+            last_snap = snap
+            if !ok {
+                return files_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        } else {
+            // Keyboard Tab/Shift+Tab focus traversal + redraw stability on CleanReady.
+            let shift_mods = ui.Mods { shift: true }
+            s.scene.input_with(
+                mut s.ui,
+                .Focus { id: lms.ui.files.control_id(lms.ui.files.KEY_DOWNLOAD_FILE) },
+                lms.ui.files.draw,
+                lms.ui.files.on,
+            )
+            files_dst_step_scene(mut s)
+            files_dst_press_key(mut s, .Tab, no_mods)
+            let ok_k = s.scene.focused() == lms.ui.files.control_id(lms.ui.files.KEY_DELETE_FILE)
+            files_dst_press_key(mut s, .Tab, shift_mods)
+            if s.scene.focused() != lms.ui.files.control_id(lms.ui.files.KEY_DOWNLOAD_FILE) {
+                ok_k = false
+            }
+            let a1 = s.scene.a11y_count()
+            files_dst_step_scene(mut s)
+            let a2 = s.scene.a11y_count()
+            if a1 != a2 {
+                ok_k = false
+            }
+            let inp = files_dst_step_input(lms.ui.files.KEY_DOWNLOAD_FILE, "RandKeyboardFocus_$iter", lms.ui.files.role_name(s.ui.role))
+            let (ok, snap, div, exp_m, obs_m) = files_dst_finish_step(
+                mut s, actor, "rand_keyboard_focus_and_redraw", lms.ui.files.KEY_DOWNLOAD_FILE, "keyboard",
+                inp, "none", fb, "focus_traversal_redraw_stable",
+                true, true, ok_k, true, true, true, true,
+            )
+            last_snap = snap
+            if !ok {
+                return files_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m)
+            }
+        }
+    }
+
+    // Post-run checks: all 7 mandatory fault markers hit and step budget respected.
+    let (all_faults, missing_fault) = files_dst_has_all_mandatory_faults(s.faults_hit.view_of())
+    if !all_faults {
+        return files_dst_fail_trace(mut s, last_snap, "post:mandatory_fault_missing", missing_fault, "missing")
+    }
+    if s.step == 0u64 || s.step > DST_W5_STEP_BUDGET {
+        return files_dst_fail_trace(mut s, last_snap, "post:step_budget", "1..=$DST_W5_STEP_BUDGET", "${s.step}")
+    }
+
+    let ok_v = FilesDstVerdict {
+        status: "PASS",
+        first_divergence: "",
+        expected: "",
+        observed: "ok",
+    }
+    s.trace.push(files_dst_write_summary(s, last_snap.state_digest, ok_v))
+    s.trace
+}
+
+/// Run the W5 File/UI DST simulation for `seed`, returning a canonical JSONL trace
+/// conforming to `docs/DST_PROTOCOL.md` and `docs/WAVE5_PLAN.md` (`w5-jsonl-1`).
+pub fn simulate_files_jsonl(seed: i64) -> str {
+    simulate_files_jsonl_with_rev(seed, DST_W5_REVISION)
+}
+
+/// Run the W5 File/UI DST simulation with an explicit revision tag.
+pub fn simulate_files_jsonl_with_rev(seed: i64, revision: str) -> str {
+    simulate_files_inner(seed, revision)
+}
+
+/// Run a multi-seed sweep (`start_seed .. start_seed + count`), executing each seed twice
+/// and verifying byte-identical JSONL determinism, PASS status, and unique digest count.
+pub fn sweep_files_dst(start_seed: i64, count: u64) -> FilesSweepSummary {
+    let digests: Vec<str> = Vec.with_capacity<str>(count)
+    let seen_digests: Set<str> = Set.new()
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+    let deterministic = true
+    let first_error = ""
+
+    for offset in 0u64..count {
+        let seed = start_seed + offset.to_i64()
+        let first = simulate_files_jsonl(seed)
+        let second = simulate_files_jsonl(seed)
+        if first != second {
+            deterministic = false
+            failed += 1u64
+            if first_error.is_empty() {
+                first_error = "nondeterminism profile=files-ui seed=$seed"
+            }
+        } else if !first.contains("\"status\":\"PASS\"") || first.contains("\"status\":\"FAIL\"") {
+            failed += 1u64
+            if first_error.is_empty() {
+                first_error = "failed profile=files-ui seed=$seed"
+            }
+        } else {
+            passed += 1u64
+            let tag = files_dst_blake3_tag(first)
+            let _ = seen_digests.insert(tag.clone())
+            digests.push(move tag)
+        }
+    }
+
+    FilesSweepSummary {
+        start_seed,
+        count,
+        passed,
+        failed,
+        unique_digests: seen_digests.len(),
+        deterministic,
+        digests: move digests,
+        first_error,
+    }
+}
+
+/// Public dispatcher for `main.blood` CLI integration:
+/// - `mode == "w5-sweep"`: runs 100 seeds (`seed .. seed + 100`) x 2 runs, checks byte-identical
+///   determinism and >= 90 unique digests, and emits TSV `seed\tdigest` + `PASS ...` (or `FAIL ...`).
+/// - `mode == "w5"`: emits canonical `w5-jsonl-1` JSONL trace for `seed`.
+/// - any other mode: fail-closed `FAIL unknown files DST mode '...'`.
+pub fn dst_run_files_mode(mode: str, seed: i64) -> str {
+    if mode == "w5-sweep" {
+        let sum = sweep_files_dst(seed, DST_W5_SWEEP_COUNT)
+        let out = "seed\tdigest\n"
+        for i in 0u64..sum.digests.len() {
+            let s = seed + i.to_i64()
+            out.push("$s\t${sum.digests[i]}\n")
+        }
+        if !sum.deterministic || sum.failed > 0u64 {
+            out.push("FAIL ${sum.first_error}\n")
+        } else if sum.unique_digests < DST_W5_MIN_UNIQUE_DIGESTS {
+            out.push("FAIL unique_digests=${sum.unique_digests} < $DST_W5_MIN_UNIQUE_DIGESTS\n")
+        } else {
+            out.push("PASS profile=files-ui passed=${sum.passed} unique=${sum.unique_digests} deterministic=true\n")
+        }
+        return out
+    }
+    if mode == "w5" {
+        return simulate_files_jsonl(seed)
+    }
+    "FAIL unknown files DST mode '$mode'\n"
+}

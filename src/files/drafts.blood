@@ -1,0 +1,173 @@
+namespace lms.files
+
+pub fn FileStore.upload_draft(
+    mut store: FileStore,
+    upload_id: str,
+    userid: i64,
+    filepath: str,
+    filename: str,
+    bytes: [u8],
+    license: str,
+    interrupted: bool,
+    now: i64,
+    context_id: i64 = lms.auth.SYSTEM_CONTEXT_ID,
+) -> StoredFile fails { FileError } {
+    let uid_trim = upload_id.trim()
+    if uid_trim.is_empty() ||
+        has_null_byte(upload_id) ||
+        has_control_char(upload_id) ||
+        uid_trim != upload_id {
+        fail FileError.InvalidInput
+    }
+    if userid <= 0i64 || context_id <= 0i64 {
+        fail FileError.InvalidInput
+    }
+
+    let norm_path = validate_path(filepath)?
+    let norm_name = validate_filename(filename)?
+    let norm_license = validate_license(license)?
+
+    if interrupted {
+        fail FileError.UploadInterrupted
+    }
+
+    let contenthash = compute_contenthash(bytes)
+
+    if store.uploads.lookup(upload_id) is .Some(receipt) {
+        if receipt.userid == userid &&
+            receipt.contenthash == contenthash &&
+            receipt.filename == norm_name {
+            let .Some(existing) = store.files.lookup(receipt.file_id) else {
+                fail FileError.NotFound
+            }
+            return existing
+        }
+        fail FileError.UploadConflict
+    }
+
+    let mimetype = detect_mime(norm_name, bytes)?
+
+    let id = store.next_id
+    store.next_id = saturating_add_i64(store.next_id, 1i64)
+
+    let area = FileArea {
+        context_id,
+        component: DRAFT_COMPONENT,
+        filearea: DRAFT_FILEAREA,
+        itemid: id,
+    }
+    let pathnamehash = compute_pathnamehash(area, norm_path, norm_name)?
+
+    add_blob_ref(mut store, contenthash, bytes)
+
+    let file = StoredFile {
+        id,
+        contenthash: contenthash.clone(),
+        pathnamehash: pathnamehash.clone(),
+        contextid: context_id,
+        component: DRAFT_COMPONENT,
+        filearea: DRAFT_FILEAREA,
+        itemid: id,
+        filepath: norm_path,
+        filename: norm_name.clone(),
+        userid,
+        filesize: bytes.len,
+        mimetype,
+        status: ScanStatus.Unscanned,
+        license: norm_license,
+        timecreated: now,
+        timemodified: now,
+    }
+
+    store.files.insert(id, file.clone())
+    store.pathname_index.insert(move pathnamehash, id)
+    store.uploads.insert(
+        upload_id.clone(),
+        UploadReceipt {
+            file_id: id,
+            userid,
+            contenthash,
+            filename: norm_name,
+        },
+    )
+
+    file
+}
+
+pub fn FileStore.publish_draft(
+    mut store: FileStore,
+    draft_id: i64,
+    target_area: FileArea,
+    actor_id: i64,
+    is_admin: bool,
+    now: i64,
+) -> StoredFile fails { FileError } {
+    let .Some(draft) = store.files.lookup(draft_id) else {
+        fail FileError.NotFound
+    }
+    if !draft.is_draft() {
+        fail FileError.NotADraft
+    }
+    if !is_admin && draft.userid != actor_id {
+        fail FileError.AccessDenied
+    }
+    require_clean_status(draft.status)?
+
+    validate_area(target_area)?
+    if target_area.component == DRAFT_COMPONENT && target_area.filearea == DRAFT_FILEAREA {
+        fail FileError.InvalidInput
+    }
+
+    let new_pathnamehash = compute_pathnamehash(target_area, draft.filepath, draft.filename)?
+    if store.pathname_index.contains(new_pathnamehash) {
+        fail FileError.UploadConflict
+    }
+
+    let new_id = store.next_id
+    store.next_id = saturating_add_i64(store.next_id, 1i64)
+
+    let published = StoredFile {
+        id: new_id,
+        contenthash: draft.contenthash.clone(),
+        pathnamehash: new_pathnamehash.clone(),
+        contextid: target_area.context_id,
+        component: target_area.component.clone(),
+        filearea: target_area.filearea.clone(),
+        itemid: target_area.itemid,
+        filepath: draft.filepath.clone(),
+        filename: draft.filename.clone(),
+        userid: draft.userid,
+        filesize: draft.filesize,
+        mimetype: draft.mimetype.clone(),
+        status: draft.status.clone(),
+        license: draft.license.clone(),
+        timecreated: draft.timecreated,
+        timemodified: now,
+    }
+
+    // Move draft to target area without touching blob refcount: delete draft, insert published.
+    let _ = store.files.remove(draft_id)
+    let _ = store.pathname_index.remove(draft.pathnamehash)
+    store.files.insert(new_id, published.clone())
+    store.pathname_index.insert(move new_pathnamehash, new_id)
+
+    // Keep upload receipt pointing to the moved file so idempotent retries still resolve cleanly.
+    let upload_keys = store.uploads.keys_view().to_vec()
+    for ukey in upload_keys {
+        if store.uploads.lookup(ukey) is .Some(rec) {
+            if rec.file_id == draft_id {
+                store.uploads.insert(
+                    ukey.clone(),
+                    UploadReceipt {
+                        file_id: new_id,
+                        userid: rec.userid,
+                        contenthash: rec.contenthash,
+                        filename: rec.filename,
+                    },
+                )
+            }
+        }
+    }
+
+    published
+}

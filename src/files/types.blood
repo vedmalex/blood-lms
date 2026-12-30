@@ -1,0 +1,129 @@
+namespace lms.files
+
+pub const CAP_FILES_DOWNLOAD: str = "moodle/files:download"
+pub const DRAFT_COMPONENT: str = "user"
+pub const DRAFT_FILEAREA: str = "draft"
+pub const PRIVATE_COMPONENT: str = "user"
+pub const PRIVATE_FILEAREA: str = "private"
+
+@derive(Copy, Eq, Show)
+pub enum FileError {
+    NotFound,
+    AccessDenied,
+    PathTraversal,
+    InvalidFilename,
+    InvalidLicense,
+    MimeMismatch,
+    UploadInterrupted,
+    UploadConflict,
+    UnscannedFileBlocked,
+    Quarantined,
+    ScanFailed,
+    NotADraft,
+    UnsupportedConversion,
+    InvalidInput,
+}
+
+@derive(Eq, Show)
+pub enum ScanStatus {
+    Unscanned,
+    Clean,
+    Quarantined(str),
+    ScanError(str),
+}
+
+@derive(Eq, Hash, Show)
+pub struct FileArea {
+    pub context_id: i64,
+    pub component: str,
+    pub filearea: str,
+    pub itemid: i64,
+}
+
+@derive(Eq, Show)
+pub struct StoredFile {
+    pub id: i64,
+    pub contenthash: str,
+    pub pathnamehash: str,
+    pub contextid: i64,
+    pub component: str,
+    pub filearea: str,
+    pub itemid: i64,
+    pub filepath: str,
+    pub filename: str,
+    pub userid: i64,
+    pub filesize: u64,
+    pub mimetype: str,
+    pub status: ScanStatus,
+    pub license: str,
+    pub timecreated: i64,
+    pub timemodified: i64,
+}
+
+pub fn StoredFile.is_draft(f: StoredFile) -> bool {
+    f.component == DRAFT_COMPONENT && f.filearea == DRAFT_FILEAREA
+}
+
+@derive(Eq, Show)
+pub struct QuarantineAudit {
+    pub file_id: i64,
+    pub actor_id: i64,
+    pub now: i64,
+    pub reason: str,
+    pub prev_verdict: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum RepositoryKind {
+    Upload,
+    Recent,
+    ServerFiles,
+    Url,
+    PrivateFiles,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ConvertKind {
+    DocxToPdf,
+    TxtToPdf,
+}
+
+@derive(Eq, Show)
+pub struct ConvertedDocument {
+    pub contenthash: str,
+    pub kind: ConvertKind,
+    pub mimetype: str,
+    pub bytes: Vec<u8>,
+    pub from_cache: bool,
+}
+
+priv fn saturating_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a > std.i64.MAX - b {
+        std.i64.MAX
+    } else if b < 0i64 && a < std.i64.MIN - b {
+        std.i64.MIN
+    } else {
+        a + b
+    }
+}
+
+priv fn has_control_char(s: str) -> bool {
+    let n = s.len()
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_null_byte(s: str) -> bool {
+    let n = s.len()
+    for i in 0u64..n {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+    }
+    false
+}

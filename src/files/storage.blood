@@ -1,0 +1,310 @@
+namespace lms.files
+
+@derive(Eq, Hash, Show)
+priv struct ConvertCacheKey {
+    contenthash: str,
+    kind: ConvertKind,
+}
+
+@derive(Eq, Show)
+priv struct UploadReceipt {
+    file_id: i64,
+    userid: i64,
+    contenthash: str,
+    filename: str,
+}
+
+pub struct FileStore {
+    priv files: Map<i64, StoredFile>,
+    priv pathname_index: Map<str, i64>,
+    priv blobs: Map<str, Vec<u8>>,
+    priv refcounts: Map<str, u64>,
+    priv uploads: Map<str, UploadReceipt>,
+    priv convert_cache: Map<ConvertCacheKey, Vec<u8>>,
+    priv quarantine_audits: Vec<QuarantineAudit>,
+    priv next_id: i64,
+}
+
+pub fn validate_path(filepath: str) -> str fails { FileError } {
+    if has_null_byte(filepath) ||
+        filepath.contains("\\") ||
+        filepath.contains("..") ||
+        has_control_char(filepath) {
+        fail FileError.PathTraversal
+    }
+    if filepath.is_empty() || filepath == "/" {
+        return "/"
+    }
+    let parts = filepath.split("/")
+    let segs: Vec<str> = []
+    for part in parts {
+        if part.is_empty() {
+            continue
+        }
+        let trimmed = part.trim()
+        if trimmed.is_empty() {
+            fail FileError.InvalidInput
+        }
+        if trimmed == "." || trimmed == ".." {
+            fail FileError.PathTraversal
+        }
+        segs.push(part.clone())
+    }
+    if segs.is_empty() {
+        return "/"
+    }
+    let joined = std.text.join(segs, "/")
+    "/$joined/"
+}
+
+pub fn validate_filename(filename: str) -> str fails { FileError } {
+    if has_null_byte(filename) ||
+        filename.contains("..") ||
+        filename.contains("/") ||
+        filename.contains("\\") {
+        fail FileError.PathTraversal
+    }
+    if has_control_char(filename) {
+        fail FileError.InvalidFilename
+    }
+    let trimmed = filename.trim()
+    if trimmed.is_empty() || trimmed == "." {
+        fail FileError.InvalidFilename
+    }
+    trimmed
+}
+
+pub fn validate_area(area: FileArea) fails { FileError } {
+    if area.context_id <= 0i64 || area.itemid < 0i64 {
+        fail FileError.InvalidInput
+    }
+    let comp = area.component
+    if has_null_byte(comp) || comp.contains("..") || comp.contains("/") || comp.contains("\\") {
+        fail FileError.PathTraversal
+    }
+    let comp_trim = comp.trim()
+    if comp_trim.is_empty() || has_control_char(comp) || comp_trim != comp {
+        fail FileError.InvalidInput
+    }
+
+    let fa = area.filearea
+    if has_null_byte(fa) || fa.contains("..") || fa.contains("/") || fa.contains("\\") {
+        fail FileError.PathTraversal
+    }
+    let fa_trim = fa.trim()
+    if fa_trim.is_empty() || has_control_char(fa) || fa_trim != fa {
+        fail FileError.InvalidInput
+    }
+}
+
+pub fn compute_contenthash(bytes: [u8]) -> str {
+    let digest = std.hash.blake3(bytes)
+    std.enc.hex_32(digest)
+}
+
+pub fn compute_pathnamehash(
+    area: FileArea,
+    filepath: str,
+    filename: str,
+) -> str fails { FileError } {
+    validate_area(area)?
+    let norm_path = validate_path(filepath)?
+    let norm_name = validate_filename(filename)?
+    let full = "/${area.context_id}/${area.component}/${area.filearea}/${area.itemid}${norm_path}${norm_name}"
+    let raw = std.bytes.of_str(full)
+    let digest = std.hash.blake3(raw.view_of())
+    std.enc.hex_32(digest)
+}
+
+priv fn invalidate_convert_cache_for(mut store: FileStore, contenthash: str) {
+    let _ = store.convert_cache.remove(ConvertCacheKey {
+        contenthash: contenthash.clone(),
+        kind: ConvertKind.DocxToPdf,
+    })
+    let _ = store.convert_cache.remove(ConvertCacheKey {
+        contenthash: contenthash.clone(),
+        kind: ConvertKind.TxtToPdf,
+    })
+}
+
+priv fn add_blob_ref(mut store: FileStore, contenthash: str, bytes: [u8]) {
+    if !store.blobs.contains(contenthash) {
+        store.blobs.insert(contenthash.clone(), bytes.to_vec())
+    }
+    let cur = store.refcounts.lookup(contenthash) ?? 0u64
+    store.refcounts.insert(contenthash.clone(), cur + 1u64)
+}
+
+priv fn remove_file_and_release_blob(mut store: FileStore, file: StoredFile) {
+    let _ = store.files.remove(file.id)
+    let _ = store.pathname_index.remove(file.pathnamehash)
+    let cur = store.refcounts.lookup(file.contenthash) ?? 0u64
+    if cur <= 1u64 {
+        let _ = store.refcounts.remove(file.contenthash)
+        let _ = store.blobs.remove(file.contenthash)
+        invalidate_convert_cache_for(mut store, file.contenthash)
+    } else {
+        store.refcounts.insert(file.contenthash.clone(), cur - 1u64)
+    }
+}
+
+pub fn FileStore.new(start_id: i64 = 1i64) -> FileStore {
+    let init_id = if start_id > 0i64 { start_id } else { 1i64 }
+    FileStore {
+        files: Map.new(),
+        pathname_index: Map.new(),
+        blobs: Map.new(),
+        refcounts: Map.new(),
+        uploads: Map.new(),
+        convert_cache: Map.new(),
+        quarantine_audits: [],
+        next_id: init_id,
+    }
+}
+
+pub fn FileStore.get_file(store: FileStore, file_id: i64) -> Option<StoredFile> {
+    store.files.lookup(file_id)
+}
+
+priv fn find_by_pathnamehash(store: FileStore, pathnamehash: str) -> Option<StoredFile> {
+    let .Some(fid) = store.pathname_index.lookup(pathnamehash) else {
+        return .None
+    }
+    store.files.lookup(fid)
+}
+
+pub fn FileStore.has_blob(store: FileStore, contenthash: str) -> bool {
+    store.blobs.contains(contenthash)
+}
+
+pub fn FileStore.blob_refcount(store: FileStore, contenthash: str) -> u64 {
+    store.refcounts.lookup(contenthash) ?? 0u64
+}
+
+pub fn FileStore.blob_count(store: FileStore) -> u64 {
+    store.blobs.len()
+}
+
+pub fn FileStore.file_count(store: FileStore) -> u64 {
+    store.files.len()
+}
+
+pub fn FileStore.quarantined_count(store: FileStore) -> u64 {
+    let count: u64 = 0u64
+    let keys = store.files.keys_view()
+    for i in 0u64..keys.len {
+        let fid = keys[i]
+        if store.files.lookup(fid) is .Some(f) {
+            if f.status is ScanStatus.Quarantined(_) {
+                count += 1u64
+            }
+        }
+    }
+    count
+}
+
+pub fn FileStore.refcount_sum(store: FileStore) -> u64 {
+    let total: u64 = 0u64
+    let keys = store.refcounts.keys_view()
+    for i in 0u64..keys.len {
+        let h = keys[i]
+        total += store.refcounts.lookup(h) ?? 0u64
+    }
+    total
+}
+
+pub fn FileStore.list_files(store: FileStore) -> Vec<StoredFile> {
+    let keys = store.files.keys_view().to_vec()
+    keys.sort()
+    let out: Vec<StoredFile> = []
+    for fid in keys {
+        if store.files.lookup(fid) is .Some(f) {
+            out.push(move f)
+        }
+    }
+    out
+}
+
+pub fn FileStore.list_quarantine_audits(store: FileStore) -> Vec<QuarantineAudit> {
+    store.quarantine_audits.clone()
+}
+
+priv fn has_cached_conversion(
+    store: FileStore,
+    contenthash: str,
+    kind: ConvertKind,
+) -> bool {
+    store.convert_cache.contains(ConvertCacheKey {
+        contenthash: contenthash.clone(),
+        kind,
+    })
+}
+
+priv fn conversion_cache_count(store: FileStore) -> u64 {
+    store.convert_cache.len()
+}
+
+pub fn FileStore.verify_refcount_invariant(store: FileStore) -> bool {
+    if store.pathname_index.len() != store.files.len() {
+        return false
+    }
+    let expected: Map<str, u64> = Map.new()
+    let fkeys = store.files.keys_view()
+    for i in 0u64..fkeys.len {
+        let fid = fkeys[i]
+        let .Some(f) = store.files.lookup(fid) else {
+            return false
+        }
+        if store.pathname_index.lookup(f.pathnamehash) != .Some(f.id) {
+            return false
+        }
+        if !store.blobs.contains(f.contenthash) {
+            return false
+        }
+        let cur = expected.lookup(f.contenthash) ?? 0u64
+        expected.insert(f.contenthash.clone(), cur + 1u64)
+    }
+
+    if store.blobs.len() != expected.len() || store.refcounts.len() != expected.len() {
+        return false
+    }
+    let ekeys = expected.keys_view()
+    for i in 0u64..ekeys.len {
+        let h = ekeys[i]
+        let exp_rc = expected.lookup(h) ?? 0u64
+        if exp_rc == 0u64 || !store.blobs.contains(h) {
+            return false
+        }
+        if store.refcounts.lookup(h) != .Some(exp_rc) {
+            return false
+        }
+    }
+
+    let ckeys = store.convert_cache.keys_view()
+    for i in 0u64..ckeys.len {
+        let ck = ckeys[i]
+        if !store.blobs.contains(ck.contenthash) {
+            return false
+        }
+    }
+
+    true
+}
+
+pub fn FileStore.delete_file(
+    mut store: FileStore,
+    file_id: i64,
+    actor_id: i64,
+    is_admin: bool,
+) fails { FileError } {
+    let .Some(file) = store.files.lookup(file_id) else {
+        fail FileError.NotFound
+    }
+    if !is_admin && file.userid != actor_id {
+        fail FileError.AccessDenied
+    }
+    if !is_admin && (file.status is ScanStatus.Quarantined(_)) {
+        fail FileError.Quarantined
+    }
+    remove_file_and_release_blob(mut store, file)
+}

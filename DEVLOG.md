@@ -118,5 +118,16 @@ DA/LV Luna первоначально отметил неполный охват
 - Независимый `DA_GATE` (`Gemini Helium High`) выдал **`PASS`** (0 CRITICAL, 0 HIGH). При интеграции закрыты `M1` (очистка `pending_*` в `clear_to_logged_out`) и `L4` (`TOKEN_REVOKE`/`PRIVACY_EXPORT` в `02-auth-roles-privacy.md`); `R16` (`bcrypt`) и advisory `L1–L3, L5–L6` зафиксированы как follow-up.
 - Финальная регрессия: `./scripts/check` (`85/85` тестов passed, 0 lint warnings, W1 + W2.1 + W2.2 + W3 + W4 100-seed baseline match), `git diff --check` OK. Волна **W4** переведена в `ARCHIVED`.
 
+## 2026-12-30 · Интеграция и архивация W5 (файловые области, черновики, антивирус/карантин, MIME/лицензии, портфолио и Files/UI DST)
+
+- База `7c58ba5`. `PLAN_GATE` W5 (`docs/WAVE5_PLAN.md`) пройден с вердиктом `PASS` (`Gemini Helium High`, `revise_count: 1`).
+- Создана декларативная спецификация `docs/domain/workflows/03-files-and-quarantine.md` (`Empty → DraftUploading → Scanning → CleanReady | Quarantined | ScanError`, `form_spec`, `element_dependencies`).
+- Реализованы и интегрированы 3 трека (`W5-A → W5-B → W5-C`):
+  - **W5-A** (`src/files/{types,storage,drafts,antivirus,services}.blood`, `tests/files/files_tests.blood`): content-addressed `FileStore` с `refcount` (BLAKE3 до `SHA-1 CHAR(40)`), path traversal защита, черновики (`interrupted_upload` → 0 вклада в `refcount`, идемпотентный повтор + `UploadConflict`, `publish_draft` move), антивирус/карантин/`ScanError` (`release_from_quarantine -> Unscanned` + аудит, `purge_quarantined`), MIME mismatch (`MZ`/`ELF`/`#!`/`<?php`/`<script`), лицензии, `filepicker`, конвертер с ACL + инвалидацией кэша при `refcount == 0`, портфолио через `RbacStore.has_capability`, 9/9 тестов RED → GREEN.
+  - **W5-B** (`src/ui/files_view.blood`, `tests/ui/files_ui_tests.blood`, `namespace lms.ui.files`): чистый нативный `pkg/ui` MVU-экран со стабильными ключами `wf_w5_*`, полная 11-строчная матрица `UI_ACTIONS` (6 состояний × 5 ролей), клавиатура/фокус/`a11y`, `d2 == d1` на redraw, 5/5 headless Level 1 тестов RED → GREEN.
+  - **W5-C** (`src/dst/files_sim.blood`, `tests/dst/files_sim_tests.blood`): нативный File/UI DST поверх реальных `lms.files.*` + `lms.ui.files.*` и `ui.Scene.open`, 7 fault-маркеров, 7 шаговых инвариантов, канонический JSONL `w5-jsonl-1` (`std.json.Writer`), RED → GREEN с `blood test --replay 'bt1_69_...'`, 100 seeds × 2 прогона (`100` уникальных дайджестов, `docs/evidence/w5-replay.tsv`).
+- Независимый `DA_GATE` (`Gemini Helium High`) выдал **`PASS`** (0 CRITICAL, 0 HIGH, 0 MEDIUM; 6 advisory `LOW` зафиксированы как follow-up на W17–W18: граница 1024 Б в `has_dangerous_signature`, retention `UploadReceipt`, экспорт `filepicker_list_with_rbac`, детализация атрибуции ошибок в `files_dst_check_invariants`, дозаполнение переходов в `03-files-and-quarantine.md`).
+- Финальная регрессия: `./scripts/check` (`103/103` тестов passed, 0 lint warnings, W1 + W2.1 + W2.2 + W3 + W4 + W5 100-seed baseline match), `git diff --check` OK. Волна **W5** переведена в `ARCHIVED`.
+
 ## 2026-12-30 — Workflow Update (`v1.3.0`)
 - Обновлён workflow до `v1.3.0` (`WORKFLOW_TEMPLATE.md`, `workflows/`, 16 upstream `skills/` включая `actor-workflow-da`, `ui-workflow-qa` и `GENERAL_SPEED_CHECKLIST.md`, `AGENTS.md`).

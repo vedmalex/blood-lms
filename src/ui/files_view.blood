@@ -1,0 +1,983 @@
+namespace lms.ui.files
+
+pub const KEY_ROOT: str = "wf_w5_root"
+pub const KEY_UPLOAD_DRAFT: str = "wf_w5_upload_draft"
+pub const KEY_SCAN_FILE: str = "wf_w5_scan_file"
+pub const KEY_PUBLISH_DRAFT: str = "wf_w5_publish_draft"
+pub const KEY_DOWNLOAD_FILE: str = "wf_w5_download_file"
+pub const KEY_DELETE_FILE: str = "wf_w5_delete_file"
+pub const KEY_QUARANTINE_PURGE: str = "wf_w5_quarantine_purge"
+pub const KEY_PORTFOLIO_EXPORT: str = "wf_w5_portfolio_export"
+pub const KEY_CONVERT_PDF: str = "wf_w5_convert_pdf"
+
+@derive(Copy, Eq, Show)
+pub enum FileScreenState {
+    Empty,
+    DraftUploading,
+    Scanning,
+    CleanReady,
+    Quarantined,
+    ScanError,
+}
+
+@derive(Copy, Eq, Show)
+pub enum FileActorRole {
+    Admin,
+    Teacher,
+    Student,
+    NonOwner,
+    Guest,
+}
+
+@derive(Eq, Show)
+pub enum FilesUiMsg {
+    UploadDraft,
+    ScanFile(lms.files.ScanStatus),
+    PublishDraft,
+    DownloadFile,
+    DeleteFile,
+    QuarantinePurge,
+    PortfolioExport,
+    ConvertPdf,
+}
+
+pub struct FilesUiState {
+    pub screen: FileScreenState,
+    pub role: FileActorRole,
+    pub actor_id: i64,
+    pub context_id: i64,
+    pub active_file_id: Option<i64>,
+    pub is_draft: bool,
+    pub now: i64,
+    pub upload_seq: u64,
+    pub pending_upload_id: str,
+    pub pending_filepath: str,
+    pub pending_filename: str,
+    pub pending_bytes: Vec<u8>,
+    pub pending_license: str,
+    pub pending_interrupted: bool,
+    pub pending_scan_verdict: lms.files.ScanStatus,
+    pub target_area: lms.files.FileArea,
+    pub convert_kind: lms.files.ConvertKind,
+    pub focus_key: str,
+    pub last_error: str,
+    pub last_downloaded_bytes: Vec<u8>,
+    pub last_converted_pdf: Vec<u8>,
+    pub last_convert_from_cache: bool,
+    pub last_export_json: str,
+    pub upload_count: u64,
+    pub scan_count: u64,
+    pub publish_count: u64,
+    pub download_count: u64,
+    pub delete_count: u64,
+    pub purge_count: u64,
+    pub export_count: u64,
+    pub convert_count: u64,
+    pub blocked_count: u64,
+    pub role_denied_count: u64,
+    pub store: lms.files.FileStore,
+    pub rbac: lms.auth.RbacStore,
+    pub users: lms.auth.UserStore,
+}
+
+pub fn screen_state_name(screen: FileScreenState) -> str {
+    match screen {
+        .Empty => "Empty",
+        .DraftUploading => "DraftUploading",
+        .Scanning => "Scanning",
+        .CleanReady => "CleanReady",
+        .Quarantined => "Quarantined",
+        .ScanError => "ScanError",
+    }
+}
+
+pub fn role_name(role: FileActorRole) -> str {
+    match role {
+        .Admin => "admin",
+        .Teacher => "teacher",
+        .Student => "student",
+        .NonOwner => "non_owner",
+        .Guest => "guest",
+    }
+}
+
+pub fn all_action_keys() -> Vec<str> {
+    [
+        KEY_UPLOAD_DRAFT,
+        KEY_SCAN_FILE,
+        KEY_PUBLISH_DRAFT,
+        KEY_DOWNLOAD_FILE,
+        KEY_DELETE_FILE,
+        KEY_QUARANTINE_PURGE,
+        KEY_PORTFOLIO_EXPORT,
+        KEY_CONVERT_PDF,
+    ]
+}
+
+priv fn is_admin_role(role: FileActorRole) -> bool {
+    role == .Admin
+}
+
+priv fn is_owner_role(role: FileActorRole) -> bool {
+    match role {
+        .Admin | .Teacher | .Student => true,
+        .NonOwner | .Guest => false,
+    }
+}
+
+priv fn screen_for_status(status: lms.files.ScanStatus) -> FileScreenState {
+    match status {
+        .Unscanned => .DraftUploading,
+        .Clean => .CleanReady,
+        .Quarantined(_) => .Quarantined,
+        .ScanError(_) => .ScanError,
+    }
+}
+
+priv fn default_focus_key(
+    screen: FileScreenState,
+    role: FileActorRole,
+    is_draft: bool,
+) -> str {
+    match screen {
+        .Empty => {
+            if action_allowed(screen, role, is_draft, KEY_UPLOAD_DRAFT) {
+                KEY_UPLOAD_DRAFT
+            } else {
+                KEY_ROOT
+            }
+        }
+        .DraftUploading | .Scanning => {
+            if action_allowed(screen, role, is_draft, KEY_SCAN_FILE) {
+                KEY_SCAN_FILE
+            } else {
+                KEY_ROOT
+            }
+        }
+        .CleanReady => {
+            if action_allowed(screen, role, is_draft, KEY_PUBLISH_DRAFT) {
+                KEY_PUBLISH_DRAFT
+            } else if action_allowed(screen, role, is_draft, KEY_DOWNLOAD_FILE) {
+                KEY_DOWNLOAD_FILE
+            } else {
+                KEY_ROOT
+            }
+        }
+        .Quarantined => {
+            if action_allowed(screen, role, is_draft, KEY_QUARANTINE_PURGE) {
+                KEY_QUARANTINE_PURGE
+            } else {
+                KEY_ROOT
+            }
+        }
+        .ScanError => {
+            if action_allowed(screen, role, is_draft, KEY_SCAN_FILE) {
+                KEY_SCAN_FILE
+            } else {
+                KEY_ROOT
+            }
+        }
+    }
+}
+
+pub fn FilesUiState.with_stores(
+    role: FileActorRole,
+    actor_id: i64,
+    move store: lms.files.FileStore,
+    move rbac: lms.auth.RbacStore,
+    move users: lms.auth.UserStore,
+    now: i64,
+) -> FilesUiState {
+    FilesUiState {
+        screen: .Empty,
+        role,
+        actor_id,
+        context_id: lms.auth.SYSTEM_CONTEXT_ID,
+        active_file_id: .None,
+        is_draft: false,
+        now,
+        upload_seq: 0u64,
+        pending_upload_id: "",
+        pending_filepath: "/",
+        pending_filename: "notes.txt",
+        pending_bytes: std.bytes.of_str("hello lms"),
+        pending_license: "allrightsreserved",
+        pending_interrupted: false,
+        pending_scan_verdict: lms.files.ScanStatus.Clean,
+        target_area: lms.files.FileArea {
+            context_id: lms.auth.SYSTEM_CONTEXT_ID,
+            component: "mod_resource",
+            filearea: "content",
+            itemid: 1i64,
+        },
+        convert_kind: lms.files.ConvertKind.TxtToPdf,
+        focus_key: default_focus_key(.Empty, role, false),
+        last_error: "",
+        last_downloaded_bytes: [],
+        last_converted_pdf: [],
+        last_convert_from_cache: false,
+        last_export_json: "",
+        upload_count: 0u64,
+        scan_count: 0u64,
+        publish_count: 0u64,
+        download_count: 0u64,
+        delete_count: 0u64,
+        purge_count: 0u64,
+        export_count: 0u64,
+        convert_count: 0u64,
+        blocked_count: 0u64,
+        role_denied_count: 0u64,
+        store,
+        rbac,
+        users,
+    }
+}
+
+pub fn FilesUiState.new(role: FileActorRole, actor_id: i64, now: i64) -> FilesUiState {
+    FilesUiState.with_stores(
+        role,
+        actor_id,
+        lms.files.FileStore.new(1i64),
+        lms.auth.RbacStore.new(),
+        lms.auth.UserStore.new(),
+        now,
+    )
+}
+
+pub fn FilesUiState.set_pending_upload(
+    mut s: FilesUiState,
+    upload_id: str,
+    filepath: str,
+    filename: str,
+    bytes: [u8],
+    license: str,
+    interrupted: bool,
+) {
+    s.pending_upload_id = upload_id.clone()
+    s.pending_filepath = filepath.clone()
+    s.pending_filename = filename.clone()
+    s.pending_bytes = bytes.to_vec()
+    s.pending_license = license.clone()
+    s.pending_interrupted = interrupted
+}
+
+pub fn FilesUiState.sync_from_store(mut s: FilesUiState) {
+    match s.active_file_id {
+        .Some(fid) => {
+            match s.store.get_file(fid) {
+                .Some(file) => {
+                    s.is_draft = file.is_draft()
+                    s.screen = screen_for_status(file.status)
+                }
+                .None => {
+                    s.active_file_id = .None
+                    s.is_draft = false
+                    s.screen = .Empty
+                }
+            }
+        }
+        .None => {
+            s.is_draft = false
+            s.screen = .Empty
+        }
+    }
+    s.focus_key = default_focus_key(s.screen, s.role, s.is_draft)
+}
+
+pub fn action_allowed(
+    screen: FileScreenState,
+    role: FileActorRole,
+    is_draft: bool,
+    action_key: str,
+) -> bool {
+    if !is_owner_role(role) {
+        return false
+    }
+    match screen {
+        .Empty => action_key == KEY_UPLOAD_DRAFT,
+        .DraftUploading | .Scanning => {
+            action_key == KEY_SCAN_FILE || action_key == KEY_DELETE_FILE
+        }
+        .CleanReady => {
+            match action_key {
+                "wf_w5_publish_draft" => is_draft,
+                "wf_w5_download_file"
+                | "wf_w5_delete_file"
+                | "wf_w5_portfolio_export"
+                | "wf_w5_convert_pdf" => true,
+                _ => false,
+            }
+        }
+        .Quarantined => {
+            role == .Admin && action_key == KEY_QUARANTINE_PURGE
+        }
+        .ScanError => {
+            if role == .Admin {
+                action_key == KEY_SCAN_FILE || action_key == KEY_QUARANTINE_PURGE
+            } else {
+                action_key == KEY_SCAN_FILE || action_key == KEY_DELETE_FILE
+            }
+        }
+    }
+}
+
+pub fn required_actions(
+    screen: FileScreenState,
+    role: FileActorRole,
+    is_draft: bool,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in all_action_keys() {
+        if action_allowed(screen, role, is_draft, k) {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+pub fn forbidden_actions(
+    screen: FileScreenState,
+    role: FileActorRole,
+    is_draft: bool,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in all_action_keys() {
+        if !action_allowed(screen, role, is_draft, k) {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+pub fn control_id(action_key: str) -> ui.Id {
+    let root = ui.key(KEY_ROOT)
+    let scroll = root.child("files_scroll")
+    match action_key {
+        "wf_w5_root" => root,
+        "wf_w5_upload_draft" => scroll.child("upload_section").child(KEY_UPLOAD_DRAFT),
+        "wf_w5_scan_file" => scroll.child("scan_section").child(KEY_SCAN_FILE),
+        "wf_w5_quarantine_purge" => scroll.child("scan_section").child(KEY_QUARANTINE_PURGE),
+        "wf_w5_publish_draft" => scroll.child("file_actions_section").child(KEY_PUBLISH_DRAFT),
+        "wf_w5_download_file" => scroll.child("file_actions_section").child(KEY_DOWNLOAD_FILE),
+        "wf_w5_delete_file" => scroll.child("file_actions_section").child(KEY_DELETE_FILE),
+        "wf_w5_convert_pdf" => scroll.child("export_section").child(KEY_CONVERT_PDF),
+        "wf_w5_portfolio_export" => scroll.child("export_section").child(KEY_PORTFOLIO_EXPORT),
+        _ => ui.Id.none(),
+    }
+}
+
+pub fn control_key_path(action_key: str) -> str {
+    match action_key {
+        "wf_w5_root" => "wf_w5_root",
+        "wf_w5_upload_draft" => "wf_w5_root/files_scroll/upload_section/wf_w5_upload_draft",
+        "wf_w5_scan_file" => "wf_w5_root/files_scroll/scan_section/wf_w5_scan_file",
+        "wf_w5_quarantine_purge" => "wf_w5_root/files_scroll/scan_section/wf_w5_quarantine_purge",
+        "wf_w5_publish_draft" => "wf_w5_root/files_scroll/file_actions_section/wf_w5_publish_draft",
+        "wf_w5_download_file" => "wf_w5_root/files_scroll/file_actions_section/wf_w5_download_file",
+        "wf_w5_delete_file" => "wf_w5_root/files_scroll/file_actions_section/wf_w5_delete_file",
+        "wf_w5_convert_pdf" => "wf_w5_root/files_scroll/export_section/wf_w5_convert_pdf",
+        "wf_w5_portfolio_export" => "wf_w5_root/files_scroll/export_section/wf_w5_portfolio_export",
+        _ => "",
+    }
+}
+
+pub fn control_key_from_id(id: ui.Id) -> str {
+    if id == ui.Id.none() {
+        return ""
+    }
+    if control_id(KEY_ROOT) == id {
+        return KEY_ROOT
+    }
+    for k in all_action_keys() {
+        if control_id(k) == id {
+            return k.clone()
+        }
+    }
+    ""
+}
+
+pub fn a11y_role_for(action_key: str) -> str {
+    match action_key {
+        "wf_w5_root" => "region",
+        "wf_w5_upload_draft"
+        | "wf_w5_scan_file"
+        | "wf_w5_publish_draft"
+        | "wf_w5_download_file"
+        | "wf_w5_delete_file"
+        | "wf_w5_quarantine_purge"
+        | "wf_w5_portfolio_export"
+        | "wf_w5_convert_pdf" => "button",
+        _ => "",
+    }
+}
+
+pub fn a11y_name_for(action_key: str) -> str {
+    match action_key {
+        "wf_w5_root" => "Files, drafts, antivirus and quarantine",
+        "wf_w5_upload_draft" => "Upload draft",
+        "wf_w5_scan_file" => "Scan file",
+        "wf_w5_publish_draft" => "Publish draft",
+        "wf_w5_download_file" => "Download file",
+        "wf_w5_delete_file" => "Delete file",
+        "wf_w5_quarantine_purge" => "Purge quarantined file",
+        "wf_w5_portfolio_export" => "Export portfolio",
+        "wf_w5_convert_pdf" => "Convert to PDF",
+        _ => "",
+    }
+}
+
+pub fn control_visible(w: ui.Scene<FilesUiMsg>, action_key: str) -> bool {
+    let id = control_id(action_key)
+    if id == ui.Id.none() {
+        return false
+    }
+    w.rect_of(id).is_some()
+}
+
+pub fn control_enabled(w: ui.Scene<FilesUiMsg>, action_key: str) -> bool {
+    let id = control_id(action_key)
+    if id == ui.Id.none() {
+        return false
+    }
+    w.control(id).is_some()
+}
+
+priv fn file_error_code(err: lms.files.FileError) -> str {
+    match err {
+        .NotFound => "not_found",
+        .AccessDenied => "access_denied",
+        .PathTraversal => "path_traversal",
+        .InvalidFilename => "invalid_filename",
+        .InvalidLicense => "invalid_license",
+        .MimeMismatch => "mime_mismatch",
+        .UploadInterrupted => "upload_interrupted",
+        .UploadConflict => "upload_conflict",
+        .UnscannedFileBlocked => "unscanned_file_blocked",
+        .Quarantined => "quarantined",
+        .ScanFailed => "scan_failed",
+        .NotADraft => "not_a_draft",
+        .UnsupportedConversion => "unsupported_conversion",
+        .InvalidInput => "invalid_input",
+    }
+}
+
+priv fn guard_action(mut s: FilesUiState, action_key: str) -> bool {
+    if action_allowed(s.screen, s.role, s.is_draft, action_key) {
+        return true
+    }
+    s.blocked_count += 1u64
+    let denied_by_role = !is_owner_role(s.role) ||
+        (action_key == KEY_QUARANTINE_PURGE && s.role != .Admin)
+    if denied_by_role {
+        s.role_denied_count += 1u64
+        s.last_error = "access_denied"
+    } else if s.screen == .Quarantined {
+        s.last_error = "quarantined"
+    } else if s.screen == .ScanError {
+        s.last_error = "scan_failed"
+    } else if s.screen == .DraftUploading || s.screen == .Scanning {
+        s.last_error = "unscanned_file_blocked"
+    } else {
+        s.last_error = "action_not_allowed"
+    }
+    false
+}
+
+pub fn draw(s: FilesUiState, mut v: ui.View<FilesUiMsg>) {
+    let bg = ui.Color.srgb(248u8, 250u8, 252u8, 1.0)
+    let panel_bg = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let fg = ui.Color.srgb(15u8, 23u8, 42u8, 1.0)
+    let muted = ui.Color.srgb(71u8, 85u8, 105u8, 1.0)
+    let err_color = ui.Color.srgb(185u8, 28u8, 28u8, 1.0)
+    let border = ui.Color.srgb(203u8, 213u8, 225u8, 1.0)
+    let btn_bg = ui.Color.srgb(226u8, 232u8, 240u8, 1.0)
+    let btn_hover = ui.Color.srgb(203u8, 213u8, 225u8, 1.0)
+    let btn_pressed = ui.Color.srgb(148u8, 163u8, 184u8, 1.0)
+    let primary_bg = ui.Color.srgb(37u8, 99u8, 235u8, 1.0)
+    let primary_hover = ui.Color.srgb(29u8, 78u8, 216u8, 1.0)
+    let primary_pressed = ui.Color.srgb(30u8, 64u8, 175u8, 1.0)
+    let primary_fg = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let danger_bg = ui.Color.srgb(220u8, 38u8, 38u8, 1.0)
+    let danger_hover = ui.Color.srgb(185u8, 28u8, 28u8, 1.0)
+    let danger_pressed = ui.Color.srgb(153u8, 27u8, 27u8, 1.0)
+
+    let root_style = v.style(ui.Style {
+        pad: ui.Insets { left: 12.0, top: 12.0, right: 12.0, bottom: 12.0, specified: true },
+        bg: .Some(bg),
+        color: .Some(fg),
+    })
+    let section_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0, specified: true },
+        radius: 6.0,
+        border_w: 1.0,
+        bg: .Some(panel_bg),
+        border: .Some(border),
+        color: .Some(fg),
+    })
+    let text_style = v.style(ui.Style { color: .Some(fg) })
+    let muted_style = v.style(ui.Style { color: .Some(muted) })
+    let error_style = v.style(ui.Style { color: .Some(err_color) })
+    let btn_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true },
+        radius: 4.0,
+        border_w: 1.0,
+        bg: .Some(btn_bg),
+        hover_bg: .Some(btn_hover),
+        pressed_bg: .Some(btn_pressed),
+        border: .Some(border),
+        color: .Some(fg),
+    })
+    let primary_btn_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true },
+        radius: 4.0,
+        border_w: 1.0,
+        bg: .Some(primary_bg),
+        hover_bg: .Some(primary_hover),
+        pressed_bg: .Some(primary_pressed),
+        border: .Some(border),
+        color: .Some(primary_fg),
+    })
+    let danger_btn_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true },
+        radius: 4.0,
+        border_w: 1.0,
+        bg: .Some(danger_bg),
+        hover_bg: .Some(danger_hover),
+        pressed_bg: .Some(danger_pressed),
+        border: .Some(border),
+        color: .Some(primary_fg),
+    })
+
+    let can_upload = action_allowed(s.screen, s.role, s.is_draft, KEY_UPLOAD_DRAFT)
+    let can_scan = action_allowed(s.screen, s.role, s.is_draft, KEY_SCAN_FILE)
+    let can_purge = action_allowed(s.screen, s.role, s.is_draft, KEY_QUARANTINE_PURGE)
+    let can_publish = action_allowed(s.screen, s.role, s.is_draft, KEY_PUBLISH_DRAFT)
+    let can_download = action_allowed(s.screen, s.role, s.is_draft, KEY_DOWNLOAD_FILE)
+    let can_delete = action_allowed(s.screen, s.role, s.is_draft, KEY_DELETE_FILE)
+    let can_convert = action_allowed(s.screen, s.role, s.is_draft, KEY_CONVERT_PDF)
+    let can_export = action_allowed(s.screen, s.role, s.is_draft, KEY_PORTFOLIO_EXPORT)
+    let any_action = can_upload ||
+        can_scan ||
+        can_purge ||
+        can_publish ||
+        can_download ||
+        can_delete ||
+        can_convert ||
+        can_export
+
+    v.col(KEY_ROOT, ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: root_style }) { mut v =>
+        v.describe_label(a11y_name_for(KEY_ROOT))
+
+        v.scroll("files_scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+            v.col("status_section", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: section_style }) { mut v =>
+                v.text("files_heading", "Files State: ${screen_state_name(s.screen)}", text_style)
+                v.describe_heading()
+                v.describe_live_polite()
+
+                let fid_str = match s.active_file_id {
+                    .Some(id) => "$id",
+                    .None => "none",
+                }
+                let draft_str = if s.is_draft { "yes" } else { "no" }
+                v.text(
+                    "files_meta",
+                    "Role: ${role_name(s.role)} | File: $fid_str | Draft: $draft_str | Files: ${s.store.file_count()} | Blobs: ${s.store.blob_count()} | Refcount: ${s.store.refcount_sum()} | Blocked: ${s.blocked_count}",
+                    muted_style,
+                )
+                if !s.last_error.is_empty() {
+                    v.text("files_error", "Error: ${s.last_error}", error_style)
+                    v.describe_live_polite()
+                }
+            }
+
+            if can_upload {
+                v.row("upload_section", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: section_style }) { mut v =>
+                    v.button_styled(
+                        KEY_UPLOAD_DRAFT,
+                        a11y_name_for(KEY_UPLOAD_DRAFT),
+                        primary_btn_style,
+                        .UploadDraft,
+                    )
+                }
+            }
+
+            if can_scan || can_purge {
+                v.row("scan_section", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: section_style }) { mut v =>
+                    if can_scan {
+                        v.button_styled(
+                            KEY_SCAN_FILE,
+                            a11y_name_for(KEY_SCAN_FILE),
+                            primary_btn_style,
+                            .ScanFile(s.pending_scan_verdict.clone()),
+                        )
+                    }
+                    if can_purge {
+                        v.button_styled(
+                            KEY_QUARANTINE_PURGE,
+                            a11y_name_for(KEY_QUARANTINE_PURGE),
+                            danger_btn_style,
+                            .QuarantinePurge,
+                        )
+                    }
+                }
+            }
+
+            if can_publish || can_download || can_delete {
+                v.row("file_actions_section", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: section_style }) { mut v =>
+                    if can_publish {
+                        v.button_styled(
+                            KEY_PUBLISH_DRAFT,
+                            a11y_name_for(KEY_PUBLISH_DRAFT),
+                            primary_btn_style,
+                            .PublishDraft,
+                        )
+                    }
+                    if can_download {
+                        v.button_styled(
+                            KEY_DOWNLOAD_FILE,
+                            a11y_name_for(KEY_DOWNLOAD_FILE),
+                            btn_style,
+                            .DownloadFile,
+                        )
+                    }
+                    if can_delete {
+                        v.button_styled(
+                            KEY_DELETE_FILE,
+                            a11y_name_for(KEY_DELETE_FILE),
+                            danger_btn_style,
+                            .DeleteFile,
+                        )
+                    }
+                }
+            }
+
+            if can_convert || can_export {
+                v.row("export_section", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: section_style }) { mut v =>
+                    if can_convert {
+                        v.button_styled(
+                            KEY_CONVERT_PDF,
+                            a11y_name_for(KEY_CONVERT_PDF),
+                            btn_style,
+                            .ConvertPdf,
+                        )
+                    }
+                    if can_export {
+                        v.button_styled(
+                            KEY_PORTFOLIO_EXPORT,
+                            a11y_name_for(KEY_PORTFOLIO_EXPORT),
+                            btn_style,
+                            .PortfolioExport,
+                        )
+                    }
+                }
+            }
+
+            if !any_action {
+                v.col("readonly_section", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: section_style }) { mut v =>
+                    v.text(
+                        "readonly_notice",
+                        "No file actions available for current role and state.",
+                        muted_style,
+                    )
+                }
+            }
+        }
+    }
+}
+
+pub fn on(
+    mut s: FilesUiState,
+    move msg: FilesUiMsg,
+    move cmds: ui.Cmds<FilesUiMsg>,
+) -> ui.Cmds<FilesUiMsg> {
+    let prev_screen = s.screen
+    let prev_is_draft = s.is_draft
+
+    match msg {
+        .UploadDraft => {
+            if guard_action(mut s, KEY_UPLOAD_DRAFT) {
+                let auto_id = s.pending_upload_id.is_empty()
+                let upload_id = if auto_id {
+                    "upload_${s.upload_seq + 1u64}"
+                } else {
+                    s.pending_upload_id.clone()
+                }
+                let fp = s.pending_filepath.clone()
+                let fn_name = s.pending_filename.clone()
+                let lic = s.pending_license.clone()
+                let bytes = s.pending_bytes.clone()
+                let res: Result<lms.files.StoredFile, lms.files.FileError> = try {
+                    s.store.upload_draft(
+                        upload_id,
+                        s.actor_id,
+                        fp,
+                        fn_name,
+                        bytes.view_of(),
+                        lic,
+                        s.pending_interrupted,
+                        s.now,
+                        s.context_id,
+                    )?
+                }
+                match res {
+                    .Ok(file) => {
+                        if auto_id {
+                            s.upload_seq += 1u64
+                        }
+                        s.active_file_id = .Some(file.id)
+                        s.is_draft = file.is_draft()
+                        s.screen = screen_for_status(file.status)
+                        s.upload_count += 1u64
+                        s.last_error = ""
+                        s.focus_key = default_focus_key(s.screen, s.role, s.is_draft)
+                    }
+                    .Err(err) => {
+                        s.blocked_count += 1u64
+                        s.last_error = file_error_code(err)
+                    }
+                }
+            }
+        }
+        .ScanFile(verdict) => {
+            if guard_action(mut s, KEY_SCAN_FILE) {
+                let .Some(fid) = s.active_file_id else {
+                    s.blocked_count += 1u64
+                    s.last_error = "not_found"
+                    return cmds
+                }
+                let .Some(existing) = s.store.get_file(fid) else {
+                    s.blocked_count += 1u64
+                    s.last_error = "not_found"
+                    return cmds
+                }
+                if !is_admin_role(s.role) && existing.userid != s.actor_id {
+                    s.blocked_count += 1u64
+                    s.role_denied_count += 1u64
+                    s.last_error = "access_denied"
+                    return cmds
+                }
+                let res: Result<lms.files.StoredFile, lms.files.FileError> = try {
+                    s.store.scan_file(fid, verdict, s.now)?
+                }
+                match res {
+                    .Ok(updated) => {
+                        s.scan_count += 1u64
+                        s.is_draft = updated.is_draft()
+                        s.screen = screen_for_status(updated.status)
+                        s.last_error = match updated.status {
+                            .Quarantined(r) => "quarantined:$r",
+                            .ScanError(r) => "scan_error:$r",
+                            _ => "",
+                        }
+                        s.focus_key = default_focus_key(s.screen, s.role, s.is_draft)
+                    }
+                    .Err(err) => {
+                        s.blocked_count += 1u64
+                        s.last_error = file_error_code(err)
+                    }
+                }
+            }
+        }
+        .PublishDraft => {
+            if guard_action(mut s, KEY_PUBLISH_DRAFT) {
+                let .Some(fid) = s.active_file_id else {
+                    s.blocked_count += 1u64
+                    s.last_error = "not_found"
+                    return cmds
+                }
+                let target = s.target_area.clone()
+                let res: Result<lms.files.StoredFile, lms.files.FileError> = try {
+                    s.store.publish_draft(
+                        fid,
+                        target,
+                        s.actor_id,
+                        is_admin_role(s.role),
+                        s.now,
+                    )?
+                }
+                match res {
+                    .Ok(published) => {
+                        s.active_file_id = .Some(published.id)
+                        s.is_draft = published.is_draft()
+                        s.screen = screen_for_status(published.status)
+                        s.publish_count += 1u64
+                        s.last_error = ""
+                        s.focus_key = default_focus_key(s.screen, s.role, s.is_draft)
+                    }
+                    .Err(err) => {
+                        s.blocked_count += 1u64
+                        if err == .AccessDenied {
+                            s.role_denied_count += 1u64
+                        }
+                        s.last_error = file_error_code(err)
+                    }
+                }
+            }
+        }
+        .DownloadFile => {
+            if guard_action(mut s, KEY_DOWNLOAD_FILE) {
+                let .Some(fid) = s.active_file_id else {
+                    s.blocked_count += 1u64
+                    s.last_error = "not_found"
+                    return cmds
+                }
+                let res: Result<Vec<u8>, lms.files.FileError> = try {
+                    s.store.download_file(
+                        fid,
+                        s.rbac,
+                        s.users,
+                        s.actor_id,
+                        is_admin_role(s.role),
+                    )?
+                }
+                match res {
+                    .Ok(bytes) => {
+                        s.last_downloaded_bytes = bytes
+                        s.download_count += 1u64
+                        s.last_error = ""
+                    }
+                    .Err(err) => {
+                        s.blocked_count += 1u64
+                        if err == .AccessDenied {
+                            s.role_denied_count += 1u64
+                        }
+                        s.last_error = file_error_code(err)
+                    }
+                }
+            }
+        }
+        .DeleteFile => {
+            if guard_action(mut s, KEY_DELETE_FILE) {
+                let .Some(fid) = s.active_file_id else {
+                    s.blocked_count += 1u64
+                    s.last_error = "not_found"
+                    return cmds
+                }
+                let res: Result<(), lms.files.FileError> = try {
+                    s.store.delete_file(fid, s.actor_id, is_admin_role(s.role))?
+                }
+                match res {
+                    .Ok(_) => {
+                        s.active_file_id = .None
+                        s.is_draft = false
+                        s.screen = .Empty
+                        s.delete_count += 1u64
+                        s.last_error = ""
+                        s.focus_key = default_focus_key(s.screen, s.role, s.is_draft)
+                    }
+                    .Err(err) => {
+                        s.blocked_count += 1u64
+                        if err == .AccessDenied {
+                            s.role_denied_count += 1u64
+                        }
+                        s.last_error = file_error_code(err)
+                    }
+                }
+            }
+        }
+        .QuarantinePurge => {
+            if guard_action(mut s, KEY_QUARANTINE_PURGE) {
+                let .Some(fid) = s.active_file_id else {
+                    s.blocked_count += 1u64
+                    s.last_error = "not_found"
+                    return cmds
+                }
+                let res: Result<(), lms.files.FileError> = try {
+                    s.store.purge_quarantined(fid, s.actor_id, is_admin_role(s.role))?
+                }
+                match res {
+                    .Ok(_) => {
+                        s.active_file_id = .None
+                        s.is_draft = false
+                        s.screen = .Empty
+                        s.purge_count += 1u64
+                        s.last_error = ""
+                        s.focus_key = default_focus_key(s.screen, s.role, s.is_draft)
+                    }
+                    .Err(err) => {
+                        s.blocked_count += 1u64
+                        if err == .AccessDenied {
+                            s.role_denied_count += 1u64
+                        }
+                        s.last_error = file_error_code(err)
+                    }
+                }
+            }
+        }
+        .PortfolioExport => {
+            if guard_action(mut s, KEY_PORTFOLIO_EXPORT) {
+                let .Some(fid) = s.active_file_id else {
+                    s.blocked_count += 1u64
+                    s.last_error = "not_found"
+                    return cmds
+                }
+                let res: Result<str, lms.files.FileError> = try {
+                    s.store.export_portfolio(
+                        fid,
+                        s.rbac,
+                        s.users,
+                        s.actor_id,
+                        is_admin_role(s.role),
+                        s.now,
+                    )?
+                }
+                match res {
+                    .Ok(json) => {
+                        s.last_export_json = json
+                        s.export_count += 1u64
+                        s.last_error = ""
+                    }
+                    .Err(err) => {
+                        s.blocked_count += 1u64
+                        if err == .AccessDenied {
+                            s.role_denied_count += 1u64
+                        }
+                        s.last_error = file_error_code(err)
+                    }
+                }
+            }
+        }
+        .ConvertPdf => {
+            if guard_action(mut s, KEY_CONVERT_PDF) {
+                let .Some(fid) = s.active_file_id else {
+                    s.blocked_count += 1u64
+                    s.last_error = "not_found"
+                    return cmds
+                }
+                let res: Result<lms.files.ConvertedDocument, lms.files.FileError> = try {
+                    s.store.convert_document(
+                        fid,
+                        s.convert_kind,
+                        s.rbac,
+                        s.users,
+                        s.actor_id,
+                        is_admin_role(s.role),
+                    )?
+                }
+                match res {
+                    .Ok(doc) => {
+                        s.last_converted_pdf = doc.bytes
+                        s.last_convert_from_cache = doc.from_cache
+                        s.convert_count += 1u64
+                        s.last_error = ""
+                    }
+                    .Err(err) => {
+                        s.blocked_count += 1u64
+                        if err == .AccessDenied {
+                            s.role_denied_count += 1u64
+                        }
+                        s.last_error = file_error_code(err)
+                    }
+                }
+            }
+        }
+    }
+
+    if s.screen != prev_screen || s.is_draft != prev_is_draft {
+        let target = control_id(s.focus_key)
+        if target != ui.Id.none() {
+            cmds.focus(target)
+        }
+    }
+    cmds
+}

@@ -1,0 +1,674 @@
+namespace lms.ui.files
+
+priv const ROLE_ID_ADMIN: i64 = 1i64
+priv const ROLE_ID_TEACHER: i64 = 2i64
+priv const ROLE_ID_STUDENT: i64 = 3i64
+priv const ROLE_ID_GUEST: i64 = 4i64
+
+priv fn step_scene(
+    mut w: ui.Scene<FilesUiMsg>,
+    s: FilesUiState,
+    mut sh: ui.FakeShell,
+) {
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+}
+
+priv fn click_control(
+    mut w: ui.Scene<FilesUiMsg>,
+    mut s: FilesUiState,
+    mut sh: ui.FakeShell,
+    action_key: str,
+) {
+    let id = control_id(action_key)
+    let .Some(rect) = w.rect_of(id) else {
+        assert false
+        return
+    }
+    let cx = rect.x + rect.w * 0.5
+    let cy = rect.y + rect.h * 0.5
+    w.input_with(mut s, .Move { x: cx, y: cy }, draw, on)
+    w.input_with(mut s, .Down { x: cx, y: cy }, draw, on)
+    w.input_with(mut s, .Up { x: cx, y: cy }, draw, on)
+    step_scene(mut w, s, mut sh)
+}
+
+priv fn activate_control(
+    mut w: ui.Scene<FilesUiMsg>,
+    mut s: FilesUiState,
+    mut sh: ui.FakeShell,
+    action_key: str,
+) {
+    w.input_with(mut s, .Activate { id: control_id(action_key) }, draw, on)
+    step_scene(mut w, s, mut sh)
+}
+
+priv fn press_key(
+    mut w: ui.Scene<FilesUiMsg>,
+    mut s: FilesUiState,
+    mut sh: ui.FakeShell,
+    key: ui.KeyIn,
+    mods: ui.Mods,
+) {
+    w.input_with(mut s, .Key { key, mods }, draw, on)
+    step_scene(mut w, s, mut sh)
+}
+
+priv fn assert_ui_actions_gate(w: ui.Scene<FilesUiMsg>, s: FilesUiState) {
+    let req = required_actions(s.screen, s.role, s.is_draft)
+    let forb = forbidden_actions(s.screen, s.role, s.is_draft)
+    let all = all_action_keys()
+    assert req.len() + forb.len() == all.len()
+    for key in req {
+        assert !forb.contains(key)
+        assert control_visible(w, key)
+        assert control_enabled(w, key)
+        assert !a11y_role_for(key).is_empty()
+        assert !a11y_name_for(key).is_empty()
+    }
+    for key in forb {
+        assert !req.contains(key)
+        assert !control_visible(w, key)
+        assert !control_enabled(w, key)
+    }
+}
+
+priv fn build_fixture_state(
+    role: FileActorRole,
+    now: i64,
+) -> (FilesUiState, i64, i64) fails { lms.auth.AuthError } {
+    let users = lms.auth.UserStore.new()
+    let rbac = lms.auth.RbacStore.new()
+    let store = lms.files.FileStore.new(1i64)
+
+    let _ = rbac.create_role(ROLE_ID_ADMIN, "admin", "Administrator")?
+    let _ = rbac.create_role(ROLE_ID_TEACHER, "teacher", "Teacher")?
+    let _ = rbac.create_role(ROLE_ID_STUDENT, "student", "Student")?
+    let _ = rbac.create_role(ROLE_ID_GUEST, "guest", "Guest")?
+    rbac.set_role_permission(ROLE_ID_ADMIN, lms.files.CAP_FILES_DOWNLOAD, lms.auth.Permission.Allow)?
+    rbac.set_role_permission(ROLE_ID_TEACHER, lms.files.CAP_FILES_DOWNLOAD, lms.auth.Permission.Allow)?
+    rbac.set_role_permission(ROLE_ID_STUDENT, lms.files.CAP_FILES_DOWNLOAD, lms.auth.Permission.Allow)?
+
+    let owner = users.create_user(
+        lms.auth.NewUser {
+            username: "owner",
+            email: "owner@lms.org",
+            firstname: "File",
+            lastname: "Owner",
+            password_hash: "placeholder",
+            auth_plugin: "manual",
+        },
+        now,
+    )?
+    let other = users.create_user(
+        lms.auth.NewUser {
+            username: "other",
+            email: "other@lms.org",
+            firstname: "Other",
+            lastname: "User",
+            password_hash: "placeholder",
+            auth_plugin: "manual",
+        },
+        now,
+    )?
+
+    let actor_id = match role {
+        .Admin => {
+            rbac.assign_role(owner.id, ROLE_ID_ADMIN, lms.auth.SYSTEM_CONTEXT_ID)?
+            owner.id
+        }
+        .Teacher => {
+            rbac.assign_role(owner.id, ROLE_ID_TEACHER, lms.auth.SYSTEM_CONTEXT_ID)?
+            owner.id
+        }
+        .Student => {
+            rbac.assign_role(owner.id, ROLE_ID_STUDENT, lms.auth.SYSTEM_CONTEXT_ID)?
+            owner.id
+        }
+        .NonOwner => {
+            rbac.assign_role(other.id, ROLE_ID_GUEST, lms.auth.SYSTEM_CONTEXT_ID)?
+            other.id
+        }
+        .Guest => 0i64,
+    }
+
+    let s = FilesUiState.with_stores(
+        role,
+        actor_id,
+        move store,
+        move rbac,
+        move users,
+        now,
+    )
+    let payload = std.bytes.of_str("Lecture 05 notes for W5 UI test")
+    s.set_pending_upload("u-init-1", "/week5/", "lecture.txt", payload.view_of(), "cc-by", false)
+    (s, owner.id, other.id)
+}
+
+test "w5 ui actions matrix across all states roles draft toggle and zero guest nonowner mutations" {
+    let states: Vec<FileScreenState> = [
+        .Empty,
+        .DraftUploading,
+        .Scanning,
+        .CleanReady,
+        .Quarantined,
+        .ScanError,
+    ]
+    let roles: Vec<FileActorRole> = [
+        .Admin,
+        .Teacher,
+        .Student,
+        .NonOwner,
+        .Guest,
+    ]
+    let draft_flags: Vec<bool> = [true, false]
+
+    for sc in states {
+        for r in roles {
+            for is_d in draft_flags {
+                let s = FilesUiState.new(r, 10i64, 1000i64)
+                s.screen = sc
+                s.is_draft = is_d
+                let w = ui.Scene.open<FilesUiMsg>(256u64, 960.0, 640.0)
+                let sh = ui.FakeShell {}
+                step_scene(mut w, s, mut sh)
+                assert_ui_actions_gate(w, s)
+
+                let req = required_actions(sc, r, is_d)
+                match (sc, r) {
+                    (.Empty, .Admin) | (.Empty, .Teacher) | (.Empty, .Student) => {
+                        assert req.len() == 1u64
+                        assert req.contains(KEY_UPLOAD_DRAFT)
+                    }
+                    (.Empty, .Guest) | (.Empty, .NonOwner) => {
+                        assert req.is_empty()
+                    }
+                    (.DraftUploading, .Admin)
+                    | (.DraftUploading, .Teacher)
+                    | (.DraftUploading, .Student)
+                    | (.Scanning, .Admin)
+                    | (.Scanning, .Teacher)
+                    | (.Scanning, .Student) => {
+                        assert req.len() == 2u64
+                        assert req.contains(KEY_SCAN_FILE)
+                        assert req.contains(KEY_DELETE_FILE)
+                    }
+                    (.DraftUploading, .Guest)
+                    | (.DraftUploading, .NonOwner)
+                    | (.Scanning, .Guest)
+                    | (.Scanning, .NonOwner) => {
+                        assert req.is_empty()
+                    }
+                    (.CleanReady, .Admin) | (.CleanReady, .Teacher) | (.CleanReady, .Student) => {
+                        if is_d {
+                            assert req.len() == 5u64
+                            assert req.contains(KEY_PUBLISH_DRAFT)
+                        } else {
+                            assert req.len() == 4u64
+                            assert !req.contains(KEY_PUBLISH_DRAFT)
+                        }
+                        assert req.contains(KEY_DOWNLOAD_FILE)
+                        assert req.contains(KEY_DELETE_FILE)
+                        assert req.contains(KEY_PORTFOLIO_EXPORT)
+                        assert req.contains(KEY_CONVERT_PDF)
+                    }
+                    (.CleanReady, .Guest) | (.CleanReady, .NonOwner) => {
+                        assert req.is_empty()
+                    }
+                    (.Quarantined, .Admin) => {
+                        assert req.len() == 1u64
+                        assert req.contains(KEY_QUARANTINE_PURGE)
+                    }
+                    (.Quarantined, _) => {
+                        assert req.is_empty()
+                    }
+                    (.ScanError, .Admin) => {
+                        assert req.len() == 2u64
+                        assert req.contains(KEY_SCAN_FILE)
+                        assert req.contains(KEY_QUARANTINE_PURGE)
+                        assert !req.contains(KEY_DELETE_FILE)
+                    }
+                    (.ScanError, .Teacher) | (.ScanError, .Student) => {
+                        assert req.len() == 2u64
+                        assert req.contains(KEY_SCAN_FILE)
+                        assert req.contains(KEY_DELETE_FILE)
+                        assert !req.contains(KEY_QUARANTINE_PURGE)
+                    }
+                    (.ScanError, .Guest) | (.ScanError, .NonOwner) => {
+                        assert req.is_empty()
+                    }
+                }
+            }
+        }
+    }
+
+    // Guest and NonOwner direct dispatch of every message produces ZERO store mutations
+    let restricted: Vec<FileActorRole> = [.Guest, .NonOwner]
+    for r in restricted {
+        let (s, owner_id, _) = build_fixture_state(r, 1500i64)?
+        let payload = std.bytes.of_str("Owner private file")
+        let f = s.store.upload_draft(
+            "owner-seed-1",
+            owner_id,
+            "/",
+            "owner.txt",
+            payload.view_of(),
+            "allrightsreserved",
+            false,
+            1500i64,
+        )?
+        let _ = s.store.scan_file(f.id, lms.files.ScanStatus.Clean, 1501i64)?
+        s.active_file_id = .Some(f.id)
+        s.is_draft = true
+        s.screen = .CleanReady
+
+        let w = ui.Scene.open<FilesUiMsg>(256u64, 960.0, 640.0)
+        let sh = ui.FakeShell {}
+        step_scene(mut w, s, mut sh)
+        assert_ui_actions_gate(w, s)
+
+        let _ = on(mut s, .UploadDraft, ui.Cmds.new<FilesUiMsg>())
+        let _ = on(mut s, .ScanFile(lms.files.ScanStatus.Clean), ui.Cmds.new<FilesUiMsg>())
+        let _ = on(mut s, .PublishDraft, ui.Cmds.new<FilesUiMsg>())
+        let _ = on(mut s, .DownloadFile, ui.Cmds.new<FilesUiMsg>())
+        let _ = on(mut s, .DeleteFile, ui.Cmds.new<FilesUiMsg>())
+        let _ = on(mut s, .QuarantinePurge, ui.Cmds.new<FilesUiMsg>())
+        let _ = on(mut s, .PortfolioExport, ui.Cmds.new<FilesUiMsg>())
+        let _ = on(mut s, .ConvertPdf, ui.Cmds.new<FilesUiMsg>())
+
+        assert s.store.file_count() == 1u64
+        assert s.store.blob_count() == 1u64
+        assert s.store.refcount_sum() == 1u64
+        assert s.store.verify_refcount_invariant()
+        assert s.upload_count == 0u64
+        assert s.scan_count == 0u64
+        assert s.publish_count == 0u64
+        assert s.download_count == 0u64
+        assert s.delete_count == 0u64
+        assert s.purge_count == 0u64
+        assert s.export_count == 0u64
+        assert s.convert_count == 0u64
+        assert s.blocked_count == 8u64
+        assert s.last_downloaded_bytes.is_empty()
+        assert s.last_converted_pdf.is_empty()
+        assert s.last_export_json.is_empty()
+    }
+}
+
+test "w5 ui full lifecycle empty draft scan clean publish download convert export delete" {
+    let (s, _, _) = build_fixture_state(.Teacher, 2000i64)?
+    let w = ui.Scene.open<FilesUiMsg>(256u64, 960.0, 640.0)
+    let sh = ui.FakeShell {}
+    step_scene(mut w, s, mut sh)
+
+    assert s.screen == .Empty
+    assert_ui_actions_gate(w, s)
+
+    // 1. UploadDraft -> DraftUploading
+    click_control(mut w, mut s, mut sh, KEY_UPLOAD_DRAFT)
+    assert s.screen == .DraftUploading
+    assert s.is_draft
+    assert s.active_file_id.is_some()
+    assert s.upload_count == 1u64
+    assert s.store.file_count() == 1u64
+    assert s.store.blob_count() == 1u64
+    assert s.store.refcount_sum() == 1u64
+    assert_ui_actions_gate(w, s)
+
+    // Unscanned draft blocks publish / download / convert / export fail-closed
+    let blocked_before = s.blocked_count
+    let _ = on(mut s, .PublishDraft, ui.Cmds.new<FilesUiMsg>())
+    let _ = on(mut s, .DownloadFile, ui.Cmds.new<FilesUiMsg>())
+    let _ = on(mut s, .ConvertPdf, ui.Cmds.new<FilesUiMsg>())
+    let _ = on(mut s, .PortfolioExport, ui.Cmds.new<FilesUiMsg>())
+    assert s.blocked_count == blocked_before + 4u64
+    assert s.publish_count == 0u64
+    assert s.download_count == 0u64
+    assert s.convert_count == 0u64
+    assert s.export_count == 0u64
+    assert s.last_downloaded_bytes.is_empty()
+
+    // 2. ScanFile(Clean) -> CleanReady (still draft)
+    s.now = 2010i64
+    s.pending_scan_verdict = lms.files.ScanStatus.Clean
+    activate_control(mut w, mut s, mut sh, KEY_SCAN_FILE)
+    assert s.screen == .CleanReady
+    assert s.is_draft
+    assert s.scan_count == 1u64
+    assert s.last_error.is_empty()
+    assert_ui_actions_gate(w, s)
+    assert control_visible(w, KEY_PUBLISH_DRAFT)
+
+    // 3. PublishDraft -> CleanReady (no longer draft, refcount unchanged)
+    let draft_id = s.active_file_id ?? 0i64
+    s.now = 2020i64
+    click_control(mut w, mut s, mut sh, KEY_PUBLISH_DRAFT)
+    assert s.screen == .CleanReady
+    assert !s.is_draft
+    assert s.publish_count == 1u64
+    let pub_id = s.active_file_id ?? 0i64
+    assert pub_id != draft_id
+    assert s.store.get_file(draft_id).is_none()
+    assert s.store.get_file(pub_id).is_some()
+    assert s.store.file_count() == 1u64
+    assert s.store.refcount_sum() == 1u64
+    assert !control_visible(w, KEY_PUBLISH_DRAFT)
+    assert_ui_actions_gate(w, s)
+
+    // 4. DownloadFile -> verified bytes
+    click_control(mut w, mut s, mut sh, KEY_DOWNLOAD_FILE)
+    assert s.download_count == 1u64
+    assert s.last_downloaded_bytes == s.pending_bytes
+    assert s.last_error.is_empty()
+
+    // 5. ConvertPdf -> rendered PDF, then cached PDF on second call
+    click_control(mut w, mut s, mut sh, KEY_CONVERT_PDF)
+    assert s.convert_count == 1u64
+    assert !s.last_convert_from_cache
+    assert !s.last_converted_pdf.is_empty()
+    let pdf_str = std.text.from_utf8_slice(s.last_converted_pdf.view_of())?
+    assert pdf_str.starts_with("%PDF-1.4")
+
+    activate_control(mut w, mut s, mut sh, KEY_CONVERT_PDF)
+    assert s.convert_count == 2u64
+    assert s.last_convert_from_cache
+
+    // 6. PortfolioExport -> JSON bundle
+    s.now = 2030i64
+    click_control(mut w, mut s, mut sh, KEY_PORTFOLIO_EXPORT)
+    assert s.export_count == 1u64
+    assert s.last_export_json.contains("\"filename\":\"lecture.txt\"")
+    assert s.last_export_json.contains("\"license\":\"cc-by\"")
+    assert s.last_export_json.contains("\"component\":\"mod_resource\"")
+
+    // 7. DeleteFile -> Empty, refcount 0, blobs 0
+    click_control(mut w, mut s, mut sh, KEY_DELETE_FILE)
+    assert s.screen == .Empty
+    assert s.active_file_id.is_none()
+    assert !s.is_draft
+    assert s.delete_count == 1u64
+    assert s.store.file_count() == 0u64
+    assert s.store.blob_count() == 0u64
+    assert s.store.refcount_sum() == 0u64
+    assert s.store.verify_refcount_invariant()
+    assert_ui_actions_gate(w, s)
+}
+
+test "w5 ui interrupted upload mime mismatch and path traversal stay empty" {
+    let (s, _, _) = build_fixture_state(.Student, 2500i64)?
+    let w = ui.Scene.open<FilesUiMsg>(256u64, 960.0, 640.0)
+    let sh = ui.FakeShell {}
+    step_scene(mut w, s, mut sh)
+
+    // Interrupted upload leaves refcount 0 and screen Empty
+    let ok_bytes = std.bytes.of_str("partial upload")
+    s.set_pending_upload("u-int-1", "/", "draft.txt", ok_bytes.view_of(), "cc", true)
+    activate_control(mut w, mut s, mut sh, KEY_UPLOAD_DRAFT)
+    assert s.screen == .Empty
+    assert s.last_error == "upload_interrupted"
+    assert s.store.file_count() == 0u64
+    assert s.store.blob_count() == 0u64
+    assert s.store.refcount_sum() == 0u64
+
+    // Path traversal rejected
+    s.set_pending_upload("u-path-1", "/../secret/", "draft.txt", ok_bytes.view_of(), "cc", false)
+    activate_control(mut w, mut s, mut sh, KEY_UPLOAD_DRAFT)
+    assert s.screen == .Empty
+    assert s.last_error == "path_traversal"
+    assert s.store.file_count() == 0u64
+    assert s.store.refcount_sum() == 0u64
+
+    // MIME mismatch (PE MZ header disguised as .pdf) rejected
+    let pe_bytes: Vec<u8> = [77u8, 90u8, 144u8, 0u8, 3u8, 0u8]
+    s.set_pending_upload("u-mime-1", "/", "fake.pdf", pe_bytes.view_of(), "cc", false)
+    activate_control(mut w, mut s, mut sh, KEY_UPLOAD_DRAFT)
+    assert s.screen == .Empty
+    assert s.last_error == "mime_mismatch"
+    assert s.store.file_count() == 0u64
+    assert s.store.refcount_sum() == 0u64
+    assert s.store.verify_refcount_invariant()
+}
+
+test "w5 ui quarantine and scan error block access and enforce admin purge" {
+    // Part A: Quarantined blocks publish/download/convert/export; Teacher/Student/Guest denied purge; Admin purges
+    let (s, _, _) = build_fixture_state(.Teacher, 3000i64)?
+    let w = ui.Scene.open<FilesUiMsg>(256u64, 960.0, 640.0)
+    let sh = ui.FakeShell {}
+    step_scene(mut w, s, mut sh)
+
+    activate_control(mut w, mut s, mut sh, KEY_UPLOAD_DRAFT)
+    assert s.screen == .DraftUploading
+
+    s.pending_scan_verdict = lms.files.ScanStatus.Quarantined("EICAR-Test-Signature")
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    activate_control(mut w, mut s, mut sh, KEY_SCAN_FILE)
+    assert s.screen == .Quarantined
+    assert s.store.quarantined_count() == 1u64
+    assert_ui_actions_gate(w, s)
+
+    // Teacher sees zero controls and cannot publish/download/convert/export/delete/purge
+    for k in all_action_keys() {
+        assert !control_visible(w, k)
+        assert !control_enabled(w, k)
+    }
+    let _ = on(mut s, .PublishDraft, ui.Cmds.new<FilesUiMsg>())
+    let _ = on(mut s, .DownloadFile, ui.Cmds.new<FilesUiMsg>())
+    let _ = on(mut s, .ConvertPdf, ui.Cmds.new<FilesUiMsg>())
+    let _ = on(mut s, .PortfolioExport, ui.Cmds.new<FilesUiMsg>())
+    let _ = on(mut s, .DeleteFile, ui.Cmds.new<FilesUiMsg>())
+    let _ = on(mut s, .QuarantinePurge, ui.Cmds.new<FilesUiMsg>())
+    assert s.store.file_count() == 1u64
+    assert s.store.quarantined_count() == 1u64
+    assert s.publish_count == 0u64
+    assert s.download_count == 0u64
+    assert s.convert_count == 0u64
+    assert s.export_count == 0u64
+    assert s.delete_count == 0u64
+    assert s.purge_count == 0u64
+
+    // Student and Guest also refused purge
+    s.role = .Student
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    assert !control_visible(w, KEY_QUARANTINE_PURGE)
+    let _ = on(mut s, .QuarantinePurge, ui.Cmds.new<FilesUiMsg>())
+    assert s.purge_count == 0u64
+    assert s.store.file_count() == 1u64
+
+    s.role = .Guest
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    assert !control_visible(w, KEY_QUARANTINE_PURGE)
+    let _ = on(mut s, .QuarantinePurge, ui.Cmds.new<FilesUiMsg>())
+    assert s.purge_count == 0u64
+    assert s.store.file_count() == 1u64
+
+    // Admin sees ONLY KEY_QUARANTINE_PURGE and can purge -> Empty
+    s.role = .Admin
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    assert_ui_actions_gate(w, s)
+    assert control_visible(w, KEY_QUARANTINE_PURGE)
+    assert !control_visible(w, KEY_DOWNLOAD_FILE)
+    assert !control_visible(w, KEY_PUBLISH_DRAFT)
+    assert !control_visible(w, KEY_CONVERT_PDF)
+    assert !control_visible(w, KEY_PORTFOLIO_EXPORT)
+    assert !control_visible(w, KEY_DELETE_FILE)
+
+    click_control(mut w, mut s, mut sh, KEY_QUARANTINE_PURGE)
+    assert s.screen == .Empty
+    assert s.active_file_id.is_none()
+    assert s.purge_count == 1u64
+    assert s.store.file_count() == 0u64
+    assert s.store.quarantined_count() == 0u64
+    assert s.store.refcount_sum() == 0u64
+    assert s.store.verify_refcount_invariant()
+
+    // Part B: ScanError blocks publish/download/convert/export; Teacher can retry scan or delete (not purge); Admin can scan or purge (not delete)
+    let (s2, _, _) = build_fixture_state(.Teacher, 3100i64)?
+    let w2 = ui.Scene.open<FilesUiMsg>(256u64, 960.0, 640.0)
+    let sh2 = ui.FakeShell {}
+    step_scene(mut w2, s2, mut sh2)
+
+    activate_control(mut w2, mut s2, mut sh2, KEY_UPLOAD_DRAFT)
+    s2.pending_scan_verdict = lms.files.ScanStatus.ScanError("clamd_timeout")
+    w2.invalidate()
+    step_scene(mut w2, s2, mut sh2)
+    activate_control(mut w2, mut s2, mut sh2, KEY_SCAN_FILE)
+    assert s2.screen == .ScanError
+    assert_ui_actions_gate(w2, s2)
+    assert control_visible(w2, KEY_SCAN_FILE)
+    assert control_visible(w2, KEY_DELETE_FILE)
+    assert !control_visible(w2, KEY_QUARANTINE_PURGE)
+    assert !control_visible(w2, KEY_PUBLISH_DRAFT)
+    assert !control_visible(w2, KEY_DOWNLOAD_FILE)
+    assert !control_visible(w2, KEY_CONVERT_PDF)
+    assert !control_visible(w2, KEY_PORTFOLIO_EXPORT)
+
+    let _ = on(mut s2, .PublishDraft, ui.Cmds.new<FilesUiMsg>())
+    let _ = on(mut s2, .DownloadFile, ui.Cmds.new<FilesUiMsg>())
+    let _ = on(mut s2, .ConvertPdf, ui.Cmds.new<FilesUiMsg>())
+    let _ = on(mut s2, .PortfolioExport, ui.Cmds.new<FilesUiMsg>())
+    let _ = on(mut s2, .QuarantinePurge, ui.Cmds.new<FilesUiMsg>())
+    assert s2.publish_count == 0u64
+    assert s2.download_count == 0u64
+    assert s2.convert_count == 0u64
+    assert s2.export_count == 0u64
+    assert s2.purge_count == 0u64
+
+    // Retry scan -> CleanReady
+    s2.pending_scan_verdict = lms.files.ScanStatus.Clean
+    w2.invalidate()
+    step_scene(mut w2, s2, mut sh2)
+    click_control(mut w2, mut s2, mut sh2, KEY_SCAN_FILE)
+    assert s2.screen == .CleanReady
+    assert_ui_actions_gate(w2, s2)
+
+    // Admin in ScanError: can purge
+    let (s3, _, _) = build_fixture_state(.Admin, 3200i64)?
+    let w3 = ui.Scene.open<FilesUiMsg>(256u64, 960.0, 640.0)
+    let sh3 = ui.FakeShell {}
+    step_scene(mut w3, s3, mut sh3)
+    activate_control(mut w3, mut s3, mut sh3, KEY_UPLOAD_DRAFT)
+    s3.pending_scan_verdict = lms.files.ScanStatus.ScanError("scanner_crash")
+    w3.invalidate()
+    step_scene(mut w3, s3, mut sh3)
+    activate_control(mut w3, mut s3, mut sh3, KEY_SCAN_FILE)
+    assert s3.screen == .ScanError
+    assert_ui_actions_gate(w3, s3)
+    assert control_visible(w3, KEY_SCAN_FILE)
+    assert control_visible(w3, KEY_QUARANTINE_PURGE)
+    assert !control_visible(w3, KEY_DELETE_FILE)
+    click_control(mut w3, mut s3, mut sh3, KEY_QUARANTINE_PURGE)
+    assert s3.screen == .Empty
+    assert s3.purge_count == 1u64
+    assert s3.store.file_count() == 0u64
+
+    // API-only release_from_quarantine -> Unscanned synced into UI via sync_from_store
+    let (s4, _, _) = build_fixture_state(.Admin, 3300i64)?
+    let w4 = ui.Scene.open<FilesUiMsg>(256u64, 960.0, 640.0)
+    let sh4 = ui.FakeShell {}
+    step_scene(mut w4, s4, mut sh4)
+    activate_control(mut w4, mut s4, mut sh4, KEY_UPLOAD_DRAFT)
+    s4.pending_scan_verdict = lms.files.ScanStatus.Quarantined("FalsePositive")
+    w4.invalidate()
+    step_scene(mut w4, s4, mut sh4)
+    activate_control(mut w4, mut s4, mut sh4, KEY_SCAN_FILE)
+    assert s4.screen == .Quarantined
+    let qid = s4.active_file_id ?? 0i64
+    let _ = s4.store.release_from_quarantine(qid, s4.actor_id, true, "verified_false_positive", 3310i64)?
+    s4.sync_from_store()
+    assert s4.screen == .DraftUploading
+    w4.invalidate()
+    step_scene(mut w4, s4, mut sh4)
+    assert_ui_actions_gate(w4, s4)
+}
+
+test "w5 ui keyboard tab navigation a11y metadata and redraw allocation stability" {
+    let (s, _, _) = build_fixture_state(.Admin, 4000i64)?
+    let w = ui.Scene.open<FilesUiMsg>(256u64, 960.0, 640.0)
+    let sh = ui.FakeShell {}
+    step_scene(mut w, s, mut sh)
+
+    // Verify canonical key_path, reverse lookup, a11y role/name, state/role names
+    assert control_id(KEY_ROOT) != ui.Id.none()
+    assert control_key_from_id(control_id(KEY_ROOT)) == KEY_ROOT
+    assert control_key_path(KEY_ROOT) == KEY_ROOT
+    assert a11y_role_for(KEY_ROOT) == "region"
+    assert !a11y_name_for(KEY_ROOT).is_empty()
+
+    for key in all_action_keys() {
+        let id = control_id(key)
+        assert id != ui.Id.none()
+        assert control_key_from_id(id) == key
+        let kp = control_key_path(key)
+        assert kp.starts_with(KEY_ROOT)
+        assert kp.ends_with(key)
+        assert a11y_role_for(key) == "button"
+        assert !a11y_name_for(key).is_empty()
+    }
+    assert control_id("unknown_w5_key") == ui.Id.none()
+    assert control_key_from_id(ui.Id.none()) == ""
+    assert control_key_path("unknown_w5_key") == ""
+    assert a11y_role_for("unknown_w5_key") == ""
+    assert a11y_name_for("unknown_w5_key") == ""
+
+    assert screen_state_name(.Empty) == "Empty"
+    assert screen_state_name(.DraftUploading) == "DraftUploading"
+    assert screen_state_name(.Scanning) == "Scanning"
+    assert screen_state_name(.CleanReady) == "CleanReady"
+    assert screen_state_name(.Quarantined) == "Quarantined"
+    assert screen_state_name(.ScanError) == "ScanError"
+
+    assert role_name(.Admin) == "admin"
+    assert role_name(.Teacher) == "teacher"
+    assert role_name(.Student) == "student"
+    assert role_name(.NonOwner) == "non_owner"
+    assert role_name(.Guest) == "guest"
+
+    // Keyboard Tab + Enter from Empty uploads draft -> DraftUploading
+    let no_mods = ui.Mods {}
+    let shift_mods = ui.Mods { shift: true }
+    press_key(mut w, mut s, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(KEY_UPLOAD_DRAFT)
+    press_key(mut w, mut s, mut sh, .Enter, no_mods)
+    assert s.screen == .DraftUploading
+
+    // Scan to CleanReady (draft) and verify Tab / Shift+Tab traversal across all 5 controls
+    s.pending_scan_verdict = lms.files.ScanStatus.Clean
+    activate_control(mut w, mut s, mut sh, KEY_SCAN_FILE)
+    assert s.screen == .CleanReady
+    assert s.is_draft
+
+    w.input_with(mut s, .Focus { id: control_id(KEY_PUBLISH_DRAFT) }, draw, on)
+    step_scene(mut w, s, mut sh)
+    assert w.focused() == control_id(KEY_PUBLISH_DRAFT)
+
+    press_key(mut w, mut s, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(KEY_DOWNLOAD_FILE)
+    press_key(mut w, mut s, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(KEY_DELETE_FILE)
+    press_key(mut w, mut s, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(KEY_CONVERT_PDF)
+    press_key(mut w, mut s, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(KEY_PORTFOLIO_EXPORT)
+    press_key(mut w, mut s, mut sh, .Tab, shift_mods)
+    assert w.focused() == control_id(KEY_CONVERT_PDF)
+
+    // Warm 2 frames and verify identical redraw allocation deltas (d2 == d1)
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+
+    let presented_before = sh.presented
+    let a0 = std.perf.heap_allocs()
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    let a1 = std.perf.heap_allocs()
+    w.invalidate()
+    step_scene(mut w, s, mut sh)
+    let a2 = std.perf.heap_allocs()
+    assert sh.presented == presented_before + 2u64
+    assert (a2 - a1) == (a1 - a0)
+}

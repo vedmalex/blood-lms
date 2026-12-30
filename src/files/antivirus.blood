@@ -1,0 +1,142 @@
+namespace lms.files
+
+priv fn require_clean_status(status: ScanStatus) fails { FileError } {
+    match status {
+        ScanStatus.Clean => {}
+        ScanStatus.Unscanned => fail FileError.UnscannedFileBlocked,
+        ScanStatus.Quarantined(_) => fail FileError.Quarantined,
+        ScanStatus.ScanError(_) => fail FileError.ScanFailed,
+    }
+}
+
+pub fn FileStore.scan_file(
+    mut store: FileStore,
+    file_id: i64,
+    verdict: ScanStatus,
+    now: i64,
+) -> StoredFile fails { FileError } {
+    let .Some(existing) = store.files.lookup(file_id) else {
+        fail FileError.NotFound
+    }
+    match existing.status {
+        ScanStatus.Unscanned => {}
+        ScanStatus.ScanError(_) => {}
+        ScanStatus.Quarantined(_) => fail FileError.Quarantined,
+        ScanStatus.Clean => fail FileError.InvalidInput,
+    }
+
+    let next_status = match verdict {
+        ScanStatus.Unscanned => fail FileError.InvalidInput,
+        ScanStatus.Clean => ScanStatus.Clean,
+        ScanStatus.Quarantined(reason) => {
+            let rt = reason.trim()
+            if rt.is_empty() || has_control_char(rt) {
+                fail FileError.InvalidInput
+            }
+            ScanStatus.Quarantined(rt)
+        }
+        ScanStatus.ScanError(reason) => {
+            let rt = reason.trim()
+            if rt.is_empty() || has_control_char(rt) {
+                fail FileError.InvalidInput
+            }
+            ScanStatus.ScanError(rt)
+        }
+    }
+
+    let updated = StoredFile {
+        id: existing.id,
+        contenthash: existing.contenthash,
+        pathnamehash: existing.pathnamehash,
+        contextid: existing.contextid,
+        component: existing.component,
+        filearea: existing.filearea,
+        itemid: existing.itemid,
+        filepath: existing.filepath,
+        filename: existing.filename,
+        userid: existing.userid,
+        filesize: existing.filesize,
+        mimetype: existing.mimetype,
+        status: next_status,
+        license: existing.license,
+        timecreated: existing.timecreated,
+        timemodified: now,
+    }
+    store.files.insert(file_id, updated.clone())
+    updated
+}
+
+pub fn FileStore.release_from_quarantine(
+    mut store: FileStore,
+    file_id: i64,
+    admin_id: i64,
+    is_admin: bool,
+    reason: str,
+    now: i64,
+) -> StoredFile fails { FileError } {
+    if !is_admin {
+        fail FileError.AccessDenied
+    }
+    let rt = reason.trim()
+    if admin_id <= 0i64 || rt.is_empty() || has_control_char(rt) {
+        fail FileError.InvalidInput
+    }
+    let .Some(existing) = store.files.lookup(file_id) else {
+        fail FileError.NotFound
+    }
+    let prev_verdict = match existing.status {
+        ScanStatus.Quarantined(v) => v,
+        _ => fail FileError.InvalidInput,
+    }
+
+    let updated = StoredFile {
+        id: existing.id,
+        contenthash: existing.contenthash,
+        pathnamehash: existing.pathnamehash,
+        contextid: existing.contextid,
+        component: existing.component,
+        filearea: existing.filearea,
+        itemid: existing.itemid,
+        filepath: existing.filepath,
+        filename: existing.filename,
+        userid: existing.userid,
+        filesize: existing.filesize,
+        mimetype: existing.mimetype,
+        status: ScanStatus.Unscanned,
+        license: existing.license,
+        timecreated: existing.timecreated,
+        timemodified: now,
+    }
+    store.files.insert(file_id, updated.clone())
+    store.quarantine_audits.push(QuarantineAudit {
+        file_id,
+        actor_id: admin_id,
+        now,
+        reason: rt,
+        prev_verdict,
+    })
+    updated
+}
+
+pub fn FileStore.purge_quarantined(
+    mut store: FileStore,
+    file_id: i64,
+    admin_id: i64,
+    is_admin: bool,
+) fails { FileError } {
+    if !is_admin {
+        fail FileError.AccessDenied
+    }
+    if admin_id <= 0i64 {
+        fail FileError.InvalidInput
+    }
+    let .Some(existing) = store.files.lookup(file_id) else {
+        fail FileError.NotFound
+    }
+    match existing.status {
+        ScanStatus.Quarantined(_) => {}
+        ScanStatus.ScanError(_) => {}
+        _ => fail FileError.InvalidInput,
+    }
+    remove_file_and_release_blob(mut store, existing)
+}

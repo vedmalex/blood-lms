@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Replay W1 negative controls on disposable copies of the package."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+UNIT = {
+    'unknown_instance': ('return .Unknown\n    }\n    if !has_course', 'return .Existing\n    }\n    if !has_course'),
+    'unknown_user': (' || find_user(store, userid) is .None', ''),
+    'orphan_instance': ('!has_course(store, instance.courseid) || ', ''),
+    'modifier_reference': ('if find_user(store, store.modifierid) is .None {', 'if false {'),
+    'disabled': (' && instance.status == INSTANCE_ENABLED', ''),
+    'deleted': ('user.deleted != 0 || ', ''),
+    'suspended': ('row.status == USER_ACTIVE && ', ''),
+    'inclusive_start': ('row.timestart <= now', 'row.timestart < now'),
+    'exclusive_end': ('now < row.timeend', 'now <= row.timeend'),
+    'unlimited_end': ('row.timeend == 0 || ', ''),
+    'duplicate': ('if find_enrolment(store, enrolid, userid) is .Some(_) {', 'if false {'),
+    'stale': ('if draft.version != store.version {', 'if false {'),
+    'initial_id': ('next_id = highest + 1', 'next_id = highest'),
+    'published_id': ('id: store.next_id,', 'id: store.next_id + 1,'),
+    'id_increment': ('let next_id = store.next_id + 1', 'let next_id = store.next_id'),
+}
+DST = {
+    'duplicate-id': ('enrollment', 'id: store.next_id,', 'id: store.rows[0].id,', 'duplicate row id='),
+    'duplicate-pair': ('enrollment','.Existing => .Existing','.Existing => { let .Some(dup) = find_enrolment(store, enrolid, userid) else { return .Unknown }; dup.id = store.next_id; store.rows.push(dup); .Existing }','duplicate pair'),
+    'references': ('enrollment', 'userid: draft.userid,', 'userid: 0,', 'dangling reference'),
+    'count': ('enrollment', '    store.rows.push(move row)', '    if now < 0 { store.rows.push(move row) }', 'published row count'),
+    'created-fields': ('enrollment', 'timemodified: now', 'timemodified: now + 1', 'published row fields index=5'),
+    'preservation': ('enrollment', '    store.next_id = next_id', '    store.rows[0].timemodified += 1\n    store.next_id = next_id', 'published row fields index=0'),
+    'counter': ('enrollment', 'store.next_id = next_id', 'store.next_id = next_id + 1', 'next row id'),
+    'version': ('enrollment', 'store.version = next_version', 'store.version = next_version + 1', 'published version'),
+    'point': ('enrollment', 'if row.enrolid == enrolid && row.userid == userid', 'if row.id < 0 && row.enrolid == enrolid && row.userid == userid', 'pair read missing'),
+    'active': ('enrollment', 'now < row.timeend', 'now <= row.timeend', 'active read'),
+    'stale': ('enrollment', '        return .Stale', '        return .Existing', 'unexpected publication outcome'),
+    'progress': ('dst', 'for _ in 0..1024', 'for _ in 0..1', 'pending requests after draining'),
+}
+
+
+def run(*cmd):
+    result = subprocess.run(cmd, cwd=case, env=env, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    return result.returncode, result.stdout
+
+
+def verify(name, section, old, new, diagnostic=None):
+    target = case / "src" / section / ("simulation.blood" if section == "dst" else "enrollment.blood")
+    source = target.read_text()
+    if source.count(old) != 1:
+        raise SystemExit(f"{name}: mutation site changed")
+    target.write_text(source.replace(old, new))
+    try:
+        if diagnostic:
+            code, log = run("blood", "build", "-o", "dst")
+            if code:
+                raise SystemExit(log)
+            code, log = run("./dst")
+            caught = any(line.startswith("FAIL") and diagnostic in line for line in log.splitlines())
+        else:
+            code, log = run("blood", "test", "--engine", "native")
+            caught = "assert failed" in log
+        if code != 1 or not caught:
+            raise SystemExit(f"{name}: unexpected result {code}\n{log}")
+        print(f"{name}: RED", flush=True)
+    finally:
+        target.write_text(source)
+
+
+with tempfile.TemporaryDirectory() as temp:
+    case = Path(temp) / "package"
+    env = dict(os.environ, DST_SEED="42", BLOOD_DB=str(Path(temp) / "store"))
+    for directory in ("src", "tests"):
+        shutil.copytree(ROOT / directory, case / directory)
+    for filename in ("package.blood", "main.blood"):
+        shutil.copy(ROOT / filename, case)
+    for key, pair in UNIT.items():
+        verify(key, "enrollment", *pair)
+    for key, mutation in DST.items():
+        verify(key, *mutation)
+    for command in (("blood", "test", "--engine", "native"), ("blood", "build", "-o", "dst"), ("./dst",)):
+        result, output = run(*command)
+        if result:
+            raise SystemExit(output)
+    if output != (ROOT / "build/seed42.log").read_text():
+        raise SystemExit("Restored trace differs from scripts/check")
+    print("GREEN restored tests and seed 42")

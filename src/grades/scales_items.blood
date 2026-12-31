@@ -1,0 +1,898 @@
+namespace lms.grades
+
+pub fn register_grade_capabilities(mut rbac: lms.auth.RbacStore) fails { lms.auth.AuthError } {
+    let plugin_caps = plugin_capabilities()
+    for cap in plugin_caps {
+        rbac.register_capability(cap)?
+    }
+    let core_caps = core_rating_capabilities()
+    for cap in core_caps {
+        rbac.register_capability(cap)?
+    }
+}
+
+/// Moodle `grade_item.php:1214-1221`:
+/// True for `Mod`, any calculated item, and `Category`/`Course` when `override_cat_enabled`.
+/// False for `Manual` and `Outcome` (unless calculated).
+pub fn is_overridable_item(item: GradeItem, override_cat_enabled: bool) -> bool {
+    if !item.calculation.trim().is_empty() {
+        return true
+    }
+    match item.itemtype {
+        .Mod => true,
+        .Category | .Course => override_cat_enabled,
+        .Manual | .Outcome => false,
+    }
+}
+
+priv fn scale_in_use(store: GradeStore, scale_id: i64) -> bool {
+    let item_keys = store.items.keys_view().to_vec()
+    for iid in item_keys {
+        if store.items.lookup(iid) is .Some(it) {
+            if it.scale_id == .Some(scale_id) {
+                return true
+            }
+        }
+    }
+    let out_keys = store.outcomes.keys_view().to_vec()
+    for oid in out_keys {
+        if store.outcomes.lookup(oid) is .Some(out) {
+            if out.scale_id == .Some(scale_id) {
+                return true
+            }
+        }
+    }
+    let g_keys = store.grades.keys_view().to_vec()
+    for gid in g_keys {
+        if store.grades.lookup(gid) is .Some(g) {
+            if g.rawscale_id == .Some(scale_id) {
+                return true
+            }
+        }
+    }
+    let r_keys = store.ratings.keys_view().to_vec()
+    for rid in r_keys {
+        if store.ratings.lookup(rid) is .Some(r) {
+            if r.scale_id == .Some(scale_id) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn clean_scale_items(raw_items: [str]) -> Vec<str> fails { GradeError } {
+    if raw_items.len == 0u64 {
+        fail GradeError.InvalidInput
+    }
+    let out: Vec<str> = []
+    for i in 0u64..raw_items.len {
+        let trimmed = raw_items[i].trim()
+        if trimmed.is_empty() {
+            fail GradeError.InvalidInput
+        }
+        out.push(move trimmed)
+    }
+    out
+}
+
+pub fn GradeStore.create_scale(
+    mut store: GradeStore,
+    courses: lms.courses.CourseStore,
+    course_id: i64,
+    user_id: i64,
+    name: str,
+    raw_items: [str],
+    description: str,
+    now: i64,
+) -> Scale fails { GradeError } {
+    if course_id < 0i64 {
+        fail GradeError.InvalidInput
+    }
+    if course_id > 0i64 {
+        let _ = require_non_site_course(courses, course_id)?
+    }
+    let clean_name = name.trim()
+    if clean_name.is_empty() {
+        fail GradeError.InvalidInput
+    }
+    let items = clean_scale_items(raw_items)?
+    let id = store.next_scale_id
+    store.next_scale_id = saturating_add_i64(store.next_scale_id, 1i64)
+    let sc = Scale {
+        id,
+        course_id,
+        user_id,
+        name: clean_name,
+        items,
+        description: description.clone(),
+        timemodified: now,
+    }
+    store.scales.insert(id, sc.clone())
+    sc
+}
+
+pub fn GradeStore.update_scale(
+    mut store: GradeStore,
+    scale_id: i64,
+    name: str,
+    raw_items: [str],
+    description: str,
+    now: i64,
+) -> Scale fails { GradeError } {
+    let .Some(existing) = store.scales.lookup(scale_id) else {
+        fail GradeError.NotFound
+    }
+    let clean_name = name.trim()
+    if clean_name.is_empty() {
+        fail GradeError.InvalidInput
+    }
+    let items = clean_scale_items(raw_items)?
+    if items.len() < existing.items.len() && scale_in_use(store, scale_id) {
+        fail GradeError.ScaleInUse
+    }
+    let updated = Scale {
+        id: existing.id,
+        course_id: existing.course_id,
+        user_id: existing.user_id,
+        name: clean_name,
+        items,
+        description: description.clone(),
+        timemodified: now,
+    }
+    store.scales.insert(scale_id, updated.clone())
+    updated
+}
+
+pub fn GradeStore.delete_scale(mut store: GradeStore, scale_id: i64) fails { GradeError } {
+    if !store.scales.contains(scale_id) {
+        fail GradeError.NotFound
+    }
+    if scale_in_use(store, scale_id) {
+        fail GradeError.ScaleInUse
+    }
+    let _ = store.scales.remove(scale_id)
+}
+
+pub fn GradeStore.get_scale(store: GradeStore, scale_id: i64) -> Option<Scale> {
+    store.scales.lookup(scale_id)
+}
+
+pub fn GradeStore.list_scales(store: GradeStore, course_id: i64) -> Vec<Scale> {
+    let out: Vec<Scale> = []
+    let keys = store.scales.keys_view().to_vec()
+    keys.sort()
+    for sid in keys {
+        if store.scales.lookup(sid) is .Some(sc) {
+            if sc.course_id == 0i64 || sc.course_id == course_id {
+                out.push(move sc)
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Outcomes & grade_outcomes_modules (MDL-88881)
+// ============================================================================
+
+pub fn GradeStore.create_outcome(
+    mut store: GradeStore,
+    courses: lms.courses.CourseStore,
+    course_id: i64,
+    shortname: str,
+    fullname: str,
+    scale_id: Option<i64>,
+    description: str,
+    user_id: i64,
+    now: i64,
+) -> GradeOutcome fails { GradeError } {
+    if course_id < 0i64 {
+        fail GradeError.InvalidInput
+    }
+    if course_id > 0i64 {
+        let _ = require_non_site_course(courses, course_id)?
+    }
+    let sn = shortname.trim()
+    let fn_name = fullname.trim()
+    if sn.is_empty() || fn_name.is_empty() {
+        fail GradeError.InvalidInput
+    }
+    if scale_id is .Some(sid) {
+        let .Some(sc) = store.scales.lookup(sid) else {
+            fail GradeError.NotFound
+        }
+        if sc.course_id > 0i64 && sc.course_id != course_id {
+            fail GradeError.InvalidInput
+        }
+    }
+    let id = store.next_outcome_id
+    store.next_outcome_id = saturating_add_i64(store.next_outcome_id, 1i64)
+    let out = GradeOutcome {
+        id,
+        course_id,
+        shortname: sn,
+        fullname: fn_name,
+        scale_id,
+        description: description.clone(),
+        user_id,
+        timecreated: now,
+        timemodified: now,
+    }
+    store.outcomes.insert(id, out.clone())
+    out
+}
+
+pub fn GradeStore.get_outcome(store: GradeStore, outcome_id: i64) -> Option<GradeOutcome> {
+    store.outcomes.lookup(outcome_id)
+}
+
+pub fn GradeStore.add_outcome_to_module(
+    mut store: GradeStore,
+    courses: lms.courses.CourseStore,
+    outcome_id: i64,
+    course_id: i64,
+    cm_id: i64,
+    now: i64,
+) -> GradeOutcomeModule fails { GradeError } {
+    let _ = require_non_site_course(courses, course_id)?
+    if cm_id <= 0i64 {
+        fail GradeError.InvalidInput
+    }
+    let .Some(outcome) = store.outcomes.lookup(outcome_id) else {
+        fail GradeError.NotFound
+    }
+    if outcome.course_id > 0i64 && outcome.course_id != course_id {
+        fail GradeError.InvalidInput
+    }
+    let key = OutcomeModuleKey { outcome_id, cm_id }
+    if store.outcome_modules.lookup(key) is .Some(existing) {
+        return existing
+    }
+    let id = store.next_outcome_module_id
+    store.next_outcome_module_id = saturating_add_i64(store.next_outcome_module_id, 1i64)
+    let link = GradeOutcomeModule {
+        id,
+        outcome_id,
+        course_id,
+        cm_id,
+        timecreated: now,
+    }
+    store.outcome_modules.insert(key, link)
+    link
+}
+
+pub fn GradeStore.remove_outcome_from_module(
+    mut store: GradeStore,
+    outcome_id: i64,
+    cm_id: i64,
+) -> bool {
+    store.outcome_modules.remove(OutcomeModuleKey { outcome_id, cm_id }) is .Some(_)
+}
+
+pub fn GradeStore.get_outcomes_in_module(store: GradeStore, cm_id: i64) -> Vec<GradeOutcome> {
+    let out_ids: Vec<i64> = []
+    let keys = store.outcome_modules.keys_view().to_vec()
+    for k in keys {
+        if k.cm_id == cm_id {
+            out_ids.push(k.outcome_id)
+        }
+    }
+    out_ids.sort()
+    let out: Vec<GradeOutcome> = []
+    for oid in out_ids {
+        if store.outcomes.lookup(oid) is .Some(o) {
+            out.push(move o)
+        }
+    }
+    out
+}
+
+pub fn GradeStore.get_used_outcomes_in_course(store: GradeStore, course_id: i64) -> Vec<GradeOutcome> {
+    let seen: Set<i64> = Set.new()
+    let mod_keys = store.outcome_modules.keys_view().to_vec()
+    for k in mod_keys {
+        if store.outcome_modules.lookup(k) is .Some(link) {
+            if link.course_id == course_id {
+                let _ = seen.insert(link.outcome_id)
+            }
+        }
+    }
+    let item_keys = store.items.keys_view().to_vec()
+    for iid in item_keys {
+        if store.items.lookup(iid) is .Some(it) {
+            if it.course_id == course_id {
+                if it.outcome_id is .Some(oid) {
+                    let _ = seen.insert(oid)
+                }
+            }
+        }
+    }
+    let ids = seen.items_view().to_vec()
+    ids.sort()
+    let out: Vec<GradeOutcome> = []
+    for oid in ids {
+        if store.outcomes.lookup(oid) is .Some(o) {
+            out.push(move o)
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Categories & Grade Items
+// ============================================================================
+
+priv fn normalize_limit_rules(keephigh: i64, droplow: i64) -> (i64, i64) fails { GradeError } {
+    if keephigh < 0i64 || droplow < 0i64 {
+        fail GradeError.InvalidInput
+    }
+    // Mutual exclusion (grade_category.php:256-260): droplow > 0 resets keephigh to 0.
+    if droplow > 0i64 {
+        (0i64, droplow)
+    } else {
+        (keephigh, 0i64)
+    }
+}
+
+priv fn category_creates_cycle(store: GradeStore, cat_id: i64, new_parent_id: i64) -> bool {
+    if cat_id == new_parent_id {
+        return true
+    }
+    let visited: Set<i64> = Set.new()
+    let curr: Option<i64> = .Some(new_parent_id)
+    while curr is .Some(cid) {
+        if cid == cat_id {
+            return true
+        }
+        if visited.contains(cid) {
+            return true
+        }
+        let _ = visited.insert(cid)
+        match store.categories.lookup(cid) {
+            .Some(c) => { curr = c.parent_id }
+            .None => { curr = .None }
+        }
+    }
+    false
+}
+
+priv fn compute_category_depth_path(store: GradeStore, id: i64, parent_id: Option<i64>) -> (u64, str) {
+    match parent_id {
+        .None => (1u64, "/$id/"),
+        .Some(pid) => match store.categories.lookup(pid) {
+            .Some(p) => (p.depth + 1u64, "${p.path}$id/"),
+            .None => (1u64, "/$id/"),
+        },
+    }
+}
+
+pub fn GradeStore.create_category(
+    mut store: GradeStore,
+    courses: lms.courses.CourseStore,
+    input: NewGradeCategory,
+    now: i64,
+) -> GradeCategory fails { GradeError } {
+    let _ = require_non_site_course(courses, input.course_id)?
+    let name = input.fullname.trim()
+    if name.is_empty() {
+        fail GradeError.InvalidInput
+    }
+    if input.parent_id is .Some(pid) {
+        let .Some(parent) = store.categories.lookup(pid) else {
+            fail GradeError.NotFound
+        }
+        if parent.course_id != input.course_id {
+            fail GradeError.InvalidInput
+        }
+    }
+    let (eff_keephigh, eff_droplow) = normalize_limit_rules(input.keephigh, input.droplow)?
+    let id = store.next_category_id
+    store.next_category_id = saturating_add_i64(store.next_category_id, 1i64)
+    let (depth, path) = compute_category_depth_path(store, id, input.parent_id)
+    let cat = GradeCategory {
+        id,
+        course_id: input.course_id,
+        parent_id: input.parent_id,
+        depth,
+        path,
+        fullname: name,
+        aggregation: input.aggregation,
+        keephigh: eff_keephigh,
+        droplow: eff_droplow,
+        aggregateonlygraded: input.aggregateonlygraded,
+        aggregateoutcomes: input.aggregateoutcomes,
+        hidden: input.hidden,
+        timecreated: now,
+        timemodified: now,
+    }
+    store.categories.insert(id, cat.clone())
+    cat
+}
+
+priv fn recompute_descendant_depths(mut store: GradeStore, root_cat_id: i64, course_id: i64) {
+    let queue: Vec<i64> = [root_cat_id]
+    let visited: Set<i64> = Set.new()
+    let _ = visited.insert(root_cat_id)
+    let q_idx: u64 = 0u64
+    let all_cats = store.list_course_categories(course_id)
+    while q_idx < queue.len() {
+        let pid = queue[q_idx]
+        q_idx += 1u64
+        let .Some(parent) = store.categories.lookup(pid) else {
+            continue
+        }
+        for c in all_cats {
+            if c.parent_id == .Some(pid) && !visited.contains(c.id) {
+                let _ = visited.insert(c.id)
+                let updated_child = GradeCategory {
+                    id: c.id,
+                    course_id: c.course_id,
+                    parent_id: c.parent_id,
+                    depth: parent.depth + 1u64,
+                    path: "${parent.path}${c.id}/",
+                    fullname: c.fullname.clone(),
+                    aggregation: c.aggregation,
+                    keephigh: c.keephigh,
+                    droplow: c.droplow,
+                    aggregateonlygraded: c.aggregateonlygraded,
+                    aggregateoutcomes: c.aggregateoutcomes,
+                    hidden: c.hidden,
+                    timecreated: c.timecreated,
+                    timemodified: c.timemodified,
+                }
+                store.categories.insert(c.id, move updated_child)
+                queue.push(c.id)
+            }
+        }
+    }
+}
+
+pub fn GradeStore.update_category(
+    mut store: GradeStore,
+    courses: lms.courses.CourseStore,
+    category_id: i64,
+    parent_id: Option<i64>,
+    aggregation: AggregationType,
+    keephigh: i64,
+    droplow: i64,
+    aggregateonlygraded: bool,
+    now: i64,
+) -> GradeCategory fails { GradeError } {
+    let .Some(existing) = store.categories.lookup(category_id) else {
+        fail GradeError.NotFound
+    }
+    let _ = require_non_site_course(courses, existing.course_id)?
+    if parent_id is .Some(pid) {
+        let .Some(parent) = store.categories.lookup(pid) else {
+            fail GradeError.NotFound
+        }
+        if parent.course_id != existing.course_id {
+            fail GradeError.InvalidInput
+        }
+        if category_creates_cycle(store, category_id, pid) {
+            fail GradeError.CycleDetected
+        }
+    }
+    let (eff_keephigh, eff_droplow) = normalize_limit_rules(keephigh, droplow)?
+    let parent_changed = existing.parent_id != parent_id
+    let (depth, path) = compute_category_depth_path(store, category_id, parent_id)
+    let updated = GradeCategory {
+        id: existing.id,
+        course_id: existing.course_id,
+        parent_id,
+        depth,
+        path,
+        fullname: existing.fullname,
+        aggregation,
+        keephigh: eff_keephigh,
+        droplow: eff_droplow,
+        aggregateonlygraded,
+        aggregateoutcomes: existing.aggregateoutcomes,
+        hidden: existing.hidden,
+        timecreated: existing.timecreated,
+        timemodified: now,
+    }
+    store.categories.insert(category_id, updated.clone())
+    if parent_changed {
+        recompute_descendant_depths(mut store, category_id, existing.course_id)
+    }
+    updated
+}
+
+pub fn GradeStore.get_category(store: GradeStore, category_id: i64) -> Option<GradeCategory> {
+    store.categories.lookup(category_id)
+}
+
+pub fn GradeStore.list_course_categories(store: GradeStore, course_id: i64) -> Vec<GradeCategory> {
+    let out: Vec<GradeCategory> = []
+    let keys = store.categories.keys_view().to_vec()
+    keys.sort()
+    for cid in keys {
+        if store.categories.lookup(cid) is .Some(c) {
+            if c.course_id == course_id {
+                out.push(move c)
+            }
+        }
+    }
+    out
+}
+
+pub fn GradeStore.create_grade_item(
+    mut store: GradeStore,
+    courses: lms.courses.CourseStore,
+    input: NewGradeItem,
+    now: i64,
+) -> GradeItem fails { GradeError } {
+    let _ = require_non_site_course(courses, input.course_id)?
+    let name = input.itemname.trim()
+    if name.is_empty() {
+        fail GradeError.InvalidInput
+    }
+    if input.decimals > 5u8 {
+        fail GradeError.InvalidInput
+    }
+    if input.category_id is .Some(cid) {
+        let .Some(cat) = store.categories.lookup(cid) else {
+            fail GradeError.NotFound
+        }
+        if cat.course_id != input.course_id {
+            fail GradeError.InvalidInput
+        }
+    }
+    if input.scale_id is .Some(sid) {
+        let .Some(sc) = store.scales.lookup(sid) else {
+            fail GradeError.NotFound
+        }
+        if sc.course_id > 0i64 && sc.course_id != input.course_id {
+            fail GradeError.InvalidInput
+        }
+    }
+    if input.outcome_id is .Some(oid) {
+        let .Some(out) = store.outcomes.lookup(oid) else {
+            fail GradeError.NotFound
+        }
+        if out.course_id > 0i64 && out.course_id != input.course_id {
+            fail GradeError.InvalidInput
+        }
+    }
+    let clean_idnum = input.idnumber.trim()
+    if !clean_idnum.is_empty() {
+        if store.idnumber_index.contains(CourseIdnumKey { course_id: input.course_id, idnumber: clean_idnum.clone() }) {
+            fail GradeError.DuplicateIdnumber
+        }
+    }
+
+    let eff_min = input.grademin
+    let eff_max = input.grademax
+    match input.gradetype {
+        .Scale => {
+            let .Some(sid) = input.scale_id else {
+                fail GradeError.InvalidInput
+            }
+            let .Some(sc) = store.scales.lookup(sid) else {
+                fail GradeError.NotFound
+            }
+            eff_min = ScaledNum { micros5: GRADE_SCALE }
+            eff_max = ScaledNum.from_int(sc.items.len().to_i64())?
+        }
+        .Value => {
+            if input.grademin.micros5 > input.grademax.micros5 {
+                fail GradeError.InvalidInput
+            }
+            let _ = check_storable_grade_range(input.grademin)?
+            let _ = check_storable_grade_range(input.grademax)?
+        }
+        GradeType.r#None | GradeType.Text => {
+            if input.grademin.micros5 > input.grademax.micros5 {
+                fail GradeError.InvalidInput
+            }
+        }
+    }
+
+    let calc_trimmed = input.calculation.trim()
+    if !calc_trimmed.is_empty() {
+        let parsed = parse_formula(calc_trimmed)?
+        if !clean_idnum.is_empty() {
+            for r in parsed.refs {
+                if r == clean_idnum {
+                    fail GradeError.FormulaCycle
+                }
+            }
+        }
+        validate_item_formula(store, input.course_id, 0i64, calc_trimmed)?
+    }
+
+    let id = store.next_item_id
+    store.next_item_id = saturating_add_i64(store.next_item_id, 1i64)
+    let item = GradeItem {
+        id,
+        course_id: input.course_id,
+        category_id: input.category_id,
+        itemname: name,
+        itemtype: input.itemtype,
+        itemmodule: input.itemmodule.clone(),
+        iteminstance: input.iteminstance,
+        itemnumber: input.itemnumber,
+        idnumber: clean_idnum.clone(),
+        calculation: calc_trimmed,
+        gradetype: input.gradetype,
+        grademax: eff_max,
+        grademin: eff_min,
+        scale_id: input.scale_id,
+        outcome_id: input.outcome_id,
+        gradepass: input.gradepass,
+        multfactor: input.multfactor,
+        plusfactor: input.plusfactor,
+        aggregationcoef: input.aggregationcoef,
+        aggregationcoef2: input.aggregationcoef2,
+        sortorder: input.sortorder,
+        display: input.display,
+        decimals: input.decimals,
+        hidden: input.hidden,
+        locked: false,
+        locktime: 0i64,
+        weightoverride: input.weightoverride,
+        needsupdate: false,
+        timecreated: now,
+        timemodified: now,
+    }
+    store.items.insert(id, item.clone())
+    if !clean_idnum.is_empty() {
+        store.idnumber_index.insert(CourseIdnumKey { course_id: input.course_id, idnumber: clean_idnum }, id)
+    }
+    item
+}
+
+pub fn GradeStore.set_item_calculation(
+    mut store: GradeStore,
+    courses: lms.courses.CourseStore,
+    item_id: i64,
+    formula: str,
+    now: i64,
+) -> GradeItem fails { GradeError } {
+    let .Some(existing) = store.items.lookup(item_id) else {
+        fail GradeError.NotFound
+    }
+    let _ = require_non_site_course(courses, existing.course_id)?
+    if is_locked_at(existing.locked, existing.locktime, now) {
+        fail GradeError.GradeLocked
+    }
+    let clean = formula.trim()
+    if !clean.is_empty() {
+        validate_item_formula(store, existing.course_id, item_id, clean)?
+    }
+    let updated = GradeItem {
+        id: existing.id,
+        course_id: existing.course_id,
+        category_id: existing.category_id,
+        itemname: existing.itemname,
+        itemtype: existing.itemtype,
+        itemmodule: existing.itemmodule,
+        iteminstance: existing.iteminstance,
+        itemnumber: existing.itemnumber,
+        idnumber: existing.idnumber,
+        calculation: clean,
+        gradetype: existing.gradetype,
+        grademax: existing.grademax,
+        grademin: existing.grademin,
+        scale_id: existing.scale_id,
+        outcome_id: existing.outcome_id,
+        gradepass: existing.gradepass,
+        multfactor: existing.multfactor,
+        plusfactor: existing.plusfactor,
+        aggregationcoef: existing.aggregationcoef,
+        aggregationcoef2: existing.aggregationcoef2,
+        sortorder: existing.sortorder,
+        display: existing.display,
+        decimals: existing.decimals,
+        hidden: existing.hidden,
+        locked: existing.locked,
+        locktime: existing.locktime,
+        weightoverride: existing.weightoverride,
+        needsupdate: true,
+        timecreated: existing.timecreated,
+        timemodified: now,
+    }
+    store.items.insert(item_id, updated.clone())
+    updated
+}
+
+pub fn GradeStore.set_item_hidden(
+    mut store: GradeStore,
+    courses: lms.courses.CourseStore,
+    item_id: i64,
+    hidden: i64,
+    now: i64,
+) -> GradeItem fails { GradeError } {
+    let .Some(existing) = store.items.lookup(item_id) else {
+        fail GradeError.NotFound
+    }
+    let _ = require_non_site_course(courses, existing.course_id)?
+    if hidden < 0i64 {
+        fail GradeError.InvalidInput
+    }
+    let updated = GradeItem {
+        id: existing.id,
+        course_id: existing.course_id,
+        category_id: existing.category_id,
+        itemname: existing.itemname,
+        itemtype: existing.itemtype,
+        itemmodule: existing.itemmodule,
+        iteminstance: existing.iteminstance,
+        itemnumber: existing.itemnumber,
+        idnumber: existing.idnumber,
+        calculation: existing.calculation,
+        gradetype: existing.gradetype,
+        grademax: existing.grademax,
+        grademin: existing.grademin,
+        scale_id: existing.scale_id,
+        outcome_id: existing.outcome_id,
+        gradepass: existing.gradepass,
+        multfactor: existing.multfactor,
+        plusfactor: existing.plusfactor,
+        aggregationcoef: existing.aggregationcoef,
+        aggregationcoef2: existing.aggregationcoef2,
+        sortorder: existing.sortorder,
+        display: existing.display,
+        decimals: existing.decimals,
+        hidden,
+        locked: existing.locked,
+        locktime: existing.locktime,
+        weightoverride: existing.weightoverride,
+        needsupdate: existing.needsupdate,
+        timecreated: existing.timecreated,
+        timemodified: now,
+    }
+    store.items.insert(item_id, updated.clone())
+    updated
+}
+
+pub fn GradeStore.get_grade_item(store: GradeStore, item_id: i64) -> Option<GradeItem> {
+    store.items.lookup(item_id)
+}
+
+pub fn GradeStore.find_item_by_idnumber(
+    store: GradeStore,
+    course_id: i64,
+    idnumber: str,
+) -> Option<GradeItem> {
+    let clean = idnumber.trim()
+    if clean.is_empty() {
+        return .None
+    }
+    let .Some(iid) = store.idnumber_index.lookup(CourseIdnumKey { course_id, idnumber: clean }) else {
+        return .None
+    }
+    store.items.lookup(iid)
+}
+
+pub fn GradeStore.list_course_items(store: GradeStore, course_id: i64) -> Vec<GradeItem> {
+    let out: Vec<GradeItem> = []
+    let keys = store.items.keys_view().to_vec()
+    keys.sort()
+    for iid in keys {
+        if store.items.lookup(iid) is .Some(it) {
+            if it.course_id == course_id {
+                out.push(move it)
+            }
+        }
+    }
+    out
+}
+
+pub fn GradeStore.get_grade(store: GradeStore, item_id: i64, user_id: i64) -> Option<GradeGrade> {
+    let .Some(gid) = store.item_user_index.lookup(ItemUserKey { item_id, user_id }) else {
+        return .None
+    }
+    store.grades.lookup(gid)
+}
+
+// ============================================================================
+// Grade Letters (course -> category -> system -> default Moodle)
+// ============================================================================
+
+priv fn compare_letters_desc(a: GradeLetter, b: GradeLetter) -> Ordering {
+    if a.lowerboundary.micros5 > b.lowerboundary.micros5 {
+        Ordering.Less
+    } else if a.lowerboundary.micros5 < b.lowerboundary.micros5 {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+pub fn default_grade_letters() -> Vec<GradeLetter> {
+    [
+        GradeLetter { id: 1i64, context_id: lms.auth.SYSTEM_CONTEXT_ID, lowerboundary: ScaledNum { micros5: 9_300_000i64 }, letter: "A" },
+        GradeLetter { id: 2i64, context_id: lms.auth.SYSTEM_CONTEXT_ID, lowerboundary: ScaledNum { micros5: 9_000_000i64 }, letter: "A-" },
+        GradeLetter { id: 3i64, context_id: lms.auth.SYSTEM_CONTEXT_ID, lowerboundary: ScaledNum { micros5: 8_700_000i64 }, letter: "B+" },
+        GradeLetter { id: 4i64, context_id: lms.auth.SYSTEM_CONTEXT_ID, lowerboundary: ScaledNum { micros5: 8_300_000i64 }, letter: "B" },
+        GradeLetter { id: 5i64, context_id: lms.auth.SYSTEM_CONTEXT_ID, lowerboundary: ScaledNum { micros5: 8_000_000i64 }, letter: "B-" },
+        GradeLetter { id: 6i64, context_id: lms.auth.SYSTEM_CONTEXT_ID, lowerboundary: ScaledNum { micros5: 7_700_000i64 }, letter: "C+" },
+        GradeLetter { id: 7i64, context_id: lms.auth.SYSTEM_CONTEXT_ID, lowerboundary: ScaledNum { micros5: 7_300_000i64 }, letter: "C" },
+        GradeLetter { id: 8i64, context_id: lms.auth.SYSTEM_CONTEXT_ID, lowerboundary: ScaledNum { micros5: 7_000_000i64 }, letter: "C-" },
+        GradeLetter { id: 9i64, context_id: lms.auth.SYSTEM_CONTEXT_ID, lowerboundary: ScaledNum { micros5: 6_700_000i64 }, letter: "D+" },
+        GradeLetter { id: 10i64, context_id: lms.auth.SYSTEM_CONTEXT_ID, lowerboundary: ScaledNum { micros5: 6_000_000i64 }, letter: "D" },
+        GradeLetter { id: 11i64, context_id: lms.auth.SYSTEM_CONTEXT_ID, lowerboundary: ScaledNum { micros5: 0i64 }, letter: "F" },
+    ]
+}
+
+pub fn GradeStore.set_grade_letters(
+    mut store: GradeStore,
+    context_id: i64,
+    entries: [(ScaledNum, str)],
+) -> Vec<GradeLetter> fails { GradeError } {
+    if context_id <= 0i64 || entries.len == 0u64 {
+        fail GradeError.InvalidInput
+    }
+    let out: Vec<GradeLetter> = []
+    for i in 0u64..entries.len {
+        let (boundary, label) = entries[i]
+        let clean = label.trim()
+        if clean.is_empty() {
+            fail GradeError.InvalidInput
+        }
+        let id = store.next_letter_id
+        store.next_letter_id = saturating_add_i64(store.next_letter_id, 1i64)
+        out.push(GradeLetter {
+            id,
+            context_id,
+            lowerboundary: boundary,
+            letter: clean,
+        })
+    }
+    out.sort_by(compare_letters_desc)
+    store.letters.insert(context_id, out.clone())
+    out
+}
+
+pub fn GradeStore.get_effective_grade_letters(
+    store: GradeStore,
+    course_ctx_id: i64,
+    cat_ctx_id: Option<i64>,
+) -> Vec<GradeLetter> {
+    if course_ctx_id > 0i64 {
+        if store.letters.lookup(course_ctx_id) is .Some(ls) {
+            if !ls.is_empty() {
+                return ls
+            }
+        }
+    }
+    if cat_ctx_id is .Some(cid) {
+        if cid > 0i64 {
+            if store.letters.lookup(cid) is .Some(ls) {
+                if !ls.is_empty() {
+                    return ls
+                }
+            }
+        }
+    }
+    if store.letters.lookup(lms.auth.SYSTEM_CONTEXT_ID) is .Some(ls) {
+        if !ls.is_empty() {
+            return ls
+        }
+    }
+    default_grade_letters()
+}
+
+/// Clamps percentage into `[0, 100]` before matching descending letter boundaries.
+pub fn percentage_to_letter(pct: ScaledNum, letters: [GradeLetter]) -> str {
+    let clamped = if pct.micros5 < 0i64 {
+        0i64
+    } else if pct.micros5 > HUNDRED_PCT_MICROS5 {
+        HUNDRED_PCT_MICROS5
+    } else {
+        pct.micros5
+    }
+    for i in 0u64..letters.len {
+        if clamped >= letters[i].lowerboundary.micros5 {
+            return letters[i].letter.clone()
+        }
+    }
+    if letters.len > 0u64 {
+        letters[letters.len - 1u64].letter.clone()
+    } else {
+        ""
+    }
+}

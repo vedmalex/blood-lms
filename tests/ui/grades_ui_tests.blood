@@ -1,0 +1,1250 @@
+namespace lms.ui.grades
+
+priv const TEACHER_ROLE_ID: i64 = 3i64
+priv const STUDENT_ROLE_ID: i64 = 5i64
+
+priv fn mk_user(
+    mut users: lms.auth.UserStore,
+    username: str,
+    email: str,
+    now: i64,
+) -> i64 fails { lms.auth.AuthError } {
+    let u = users.create_user(
+        lms.auth.NewUser {
+            username: username.clone(),
+            email: email.clone(),
+            firstname: username.clone(),
+            lastname: "W9",
+            password_hash: "hash",
+            auth_plugin: "manual",
+        },
+        now,
+    )?
+    u.id
+}
+
+priv struct W9UiFixture {
+    pub state: GradesUiState,
+    pub admin_id: i64,
+    pub teacher_id: i64,
+    pub other_teacher_id: i64,
+    pub student1_id: i64,
+    pub student2_id: i64,
+    pub outsider_id: i64,
+    pub site_id: i64,
+    pub course_id: i64,
+    pub course_ctx_id: i64,
+    pub mod_ctx_id: i64,
+    pub manual_id: i64,
+    pub manual_item_id: i64,
+    pub mod_item_id: i64,
+    pub text_item_id: i64,
+    pub outcome_id: i64,
+    pub rubric_instance_id: i64,
+}
+
+priv fn build_fixture(
+    role: lms.ui_model.Role,
+    actor_kind: str,
+    now: i64,
+) -> W9UiFixture fails { lms.auth.AuthError, lms.courses.CourseError, lms.enrol.EnrolError, lms.grades.GradeError } {
+    let users = lms.auth.UserStore.new(1i64)
+    let admin_id = mk_user(mut users, "admin", "admin@example.org", 10i64)?
+    let teacher_id = mk_user(mut users, "owner_t", "t1@example.org", 10i64)?
+    let other_teacher_id = mk_user(mut users, "other_t", "t2@example.org", 10i64)?
+    let student1_id = mk_user(mut users, "student1", "s1@example.org", 10i64)?
+    let student2_id = mk_user(mut users, "student2", "s2@example.org", 10i64)?
+    let outsider_id = mk_user(mut users, "outsider", "out@example.org", 10i64)?
+
+    let rbac = lms.auth.RbacStore.new()
+    let cat_ctx_id = 10i64
+    let course_ctx_id = 20i64
+    let mod_ctx_id = 25i64
+    let _ = rbac.add_context(cat_ctx_id, .Category, 1i64, .Some(lms.auth.SYSTEM_CONTEXT_ID))?
+    let _ = rbac.add_context(course_ctx_id, .Course, 2i64, .Some(cat_ctx_id))?
+    let _ = rbac.add_context(mod_ctx_id, .Module, 100i64, .Some(course_ctx_id))?
+    let _ = rbac.create_role(TEACHER_ROLE_ID, "editingteacher", "Teacher")?
+    let _ = rbac.create_role(STUDENT_ROLE_ID, "student", "Student")?
+    lms.grades.register_grade_capabilities(mut rbac)?
+    for cap in lms.grades.plugin_capabilities() {
+        rbac.set_role_permission(TEACHER_ROLE_ID, cap, .Allow)?
+    }
+    rbac.set_role_permission(TEACHER_ROLE_ID, lms.grades.CAP_RATING_RATE, .Allow)?
+    rbac.set_role_permission(STUDENT_ROLE_ID, lms.grades.CAP_REPORT_USER_VIEW, .Allow)?
+    rbac.set_role_permission(STUDENT_ROLE_ID, lms.grades.CAP_REPORT_OVERVIEW_VIEW, .Allow)?
+
+    rbac.assign_role(admin_id, TEACHER_ROLE_ID, course_ctx_id)?
+    rbac.assign_role(teacher_id, TEACHER_ROLE_ID, course_ctx_id)?
+    rbac.assign_role(student1_id, STUDENT_ROLE_ID, course_ctx_id)?
+    rbac.assign_role(student2_id, STUDENT_ROLE_ID, course_ctx_id)?
+
+    // Reserve id = 1i64 for SITEID; real course gets id = 2i64.
+    let courses = lms.courses.CourseStore.new(1i64)
+    let cat = courses.create_category(lms.courses.NewCategory.basic("Main", 0i64), .Admin, 10i64)?
+    let site = courses.create_course(
+        lms.courses.NewCourse.basic(cat.id, admin_id, "Site Home", "site"),
+        .Admin,
+        10i64,
+    )?
+    let course = courses.create_course(
+        lms.courses.NewCourse.basic(cat.id, teacher_id, "Blood Grades 101", "BLD101"),
+        .Admin,
+        10i64,
+    )?
+
+    let enrol = lms.enrol.EnrolStore.new(1i64, admin_id)
+    enrol.register_course_context(course.id, course_ctx_id)?
+    let manual = enrol.add_instance(
+        courses,
+        lms.enrol.NewEnrolInstance.basic(.Manual, course.id, STUDENT_ROLE_ID),
+        admin_id,
+        .Admin,
+        10i64,
+    )?
+    let _ = enrol.manual_enrol_user(
+        courses,
+        users,
+        mut rbac,
+        manual.id,
+        student1_id,
+        lms.enrol.EnrolUpdateSpec { status: .Active, timestart: 10i64, timeend: 0i64 },
+        admin_id,
+        .Admin,
+        10i64,
+    )?
+    let _ = enrol.manual_enrol_user(
+        courses,
+        users,
+        mut rbac,
+        manual.id,
+        student2_id,
+        lms.enrol.EnrolUpdateSpec { status: .Active, timestart: 10i64, timeend: 0i64 },
+        admin_id,
+        .Admin,
+        10i64,
+    )?
+
+    let store = lms.grades.GradeStore.new(1i64)
+    let _ = store.create_category(
+        courses,
+        lms.grades.NewGradeCategory.basic(course.id, "Course Total", .Mean),
+        10i64,
+    )?
+    let manual_item = store.create_grade_item(
+        courses,
+        lms.grades.NewGradeItem.manual(course.id, "Homework 1", 100i64),
+        10i64,
+    )?
+    let mod_in = lms.grades.NewGradeItem.manual(course.id, "Quiz =SUM(A1)", 100i64)
+    let mod_item = store.create_grade_item(
+        courses,
+        lms.grades.NewGradeItem {
+            course_id: course.id,
+            category_id: mod_in.category_id,
+            itemname: mod_in.itemname,
+            itemtype: .Mod,
+            itemmodule: "quiz",
+            iteminstance: 42i64,
+            itemnumber: 0i64,
+            idnumber: "q1",
+            calculation: "",
+            gradetype: .Value,
+            grademax: mod_in.grademax,
+            grademin: mod_in.grademin,
+            scale_id: .None,
+            outcome_id: .None,
+            gradepass: lms.grades.ScaledNum.from_int(60i64)?,
+            multfactor: mod_in.multfactor,
+            plusfactor: mod_in.plusfactor,
+            aggregationcoef: mod_in.aggregationcoef,
+            aggregationcoef2: mod_in.aggregationcoef2,
+            sortorder: 2i64,
+            display: .Real,
+            decimals: 2u8,
+            hidden: 0i64,
+            weightoverride: false,
+        },
+        10i64,
+    )?
+    let text_in = lms.grades.NewGradeItem.manual(course.id, "Notes", 0i64)
+    let text_item = store.create_grade_item(
+        courses,
+        lms.grades.NewGradeItem {
+            course_id: course.id,
+            category_id: text_in.category_id,
+            itemname: text_in.itemname,
+            itemtype: .Manual,
+            itemmodule: "",
+            iteminstance: 0i64,
+            itemnumber: 0i64,
+            idnumber: "",
+            calculation: "",
+            gradetype: .Text,
+            grademax: lms.grades.ScaledNum.zero(),
+            grademin: lms.grades.ScaledNum.zero(),
+            scale_id: .None,
+            outcome_id: .None,
+            gradepass: lms.grades.ScaledNum.zero(),
+            multfactor: text_in.multfactor,
+            plusfactor: text_in.plusfactor,
+            aggregationcoef: text_in.aggregationcoef,
+            aggregationcoef2: text_in.aggregationcoef2,
+            sortorder: 3i64,
+            display: .Real,
+            decimals: 2u8,
+            hidden: 0i64,
+            weightoverride: false,
+        },
+        10i64,
+    )?
+
+    // MDL-88881 outcome without scale
+    let outcome = store.create_outcome(courses, course.id, "OUT1", "Critical Thinking", .None, "", teacher_id, 10i64)?
+    let _ = store.add_outcome_to_module(courses, outcome.id, course.id, 100i64, 10i64)?
+
+    // Due-date penalty rule: 10% for up to 3600s overdue
+    let _ = store.add_duedate_penalty_rule(mod_ctx_id, 1i64, 3600i64, lms.grades.ScaledNum.from_int(10i64)?, 10i64)?
+
+    // Ready rubric linked to manual_item
+    let area = store.create_grading_area(mod_ctx_id, "mod_assign", "submissions", .Rubric, .Some(manual_item.id))?
+    let def = store.create_grading_definition(
+        area.id,
+        .Rubric,
+        "Essay Rubric",
+        "Check clarity",
+        lms.grades.GradingFormOptions { lockzeropoints: true, allow_grade_decimals: true },
+        [
+            lms.grades.RubricCriterion {
+                id: 1i64,
+                sortorder: 1i64,
+                description: "Clarity",
+                levels: [
+                    lms.grades.RubricLevel { id: 10i64, score: lms.grades.ScaledNum.from_int(0i64)?, definition: "Poor" },
+                    lms.grades.RubricLevel { id: 11i64, score: lms.grades.ScaledNum.from_int(4i64)?, definition: "Good" },
+                ],
+            },
+        ],
+        [],
+        [],
+        10i64,
+    )?
+    let _ = store.publish_grading_definition(def.id, 11i64)?
+    let r_inst = store.create_grading_instance(
+        def.id,
+        teacher_id,
+        manual_item.id,
+        student1_id,
+        [lms.grades.RubricFilling { criterion_id: 1i64, level_id: 11i64, remark: "Clear" }],
+        [],
+        "Great rubric work",
+        12i64,
+    )?
+
+    let actor_id = match actor_kind {
+        "admin" => admin_id,
+        "owner" => teacher_id,
+        "other" => other_teacher_id,
+        "student1" => student1_id,
+        "student2" => student2_id,
+        "outsider" => outsider_id,
+        _ => 0i64,
+    }
+
+    let state = GradesUiState.with_stores(
+        role,
+        actor_id,
+        move store,
+        move courses,
+        move users,
+        move enrol,
+        move rbac,
+        now,
+    )
+    state.select_course(.Some(course.id), course_ctx_id)
+    state.select_item(.Some(manual_item.id))
+    state.set_subject_user(student1_id)
+    state.pending_module_ctx_id = mod_ctx_id
+    state.set_pending_rubric(r_inst, "Essay Rubric")
+
+    W9UiFixture {
+        state,
+        admin_id,
+        teacher_id,
+        other_teacher_id,
+        student1_id,
+        student2_id,
+        outsider_id,
+        site_id: site.id,
+        course_id: course.id,
+        course_ctx_id,
+        mod_ctx_id,
+        manual_id: manual.id,
+        manual_item_id: manual_item.id,
+        mod_item_id: mod_item.id,
+        text_item_id: text_item.id,
+        outcome_id: outcome.id,
+        rubric_instance_id: r_inst.id,
+    }
+}
+
+priv fn step_scene(
+    mut w: ui.Scene<GradesUiMsg>,
+    s: GradesUiState,
+    mut sh: ui.FakeShell,
+) {
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+}
+
+priv fn click_control(
+    mut w: ui.Scene<GradesUiMsg>,
+    mut s: GradesUiState,
+    mut sh: ui.FakeShell,
+    action_key: str,
+) {
+    let id = control_id(action_key)
+    let .Some(rect) = w.rect_of(id) else {
+        assert false
+        return
+    }
+    let cx = rect.x + rect.w * 0.5
+    let cy = rect.y + rect.h * 0.5
+    w.input_with(mut s, .Move { x: cx, y: cy }, draw, on)
+    w.input_with(mut s, .Down { x: cx, y: cy }, draw, on)
+    w.input_with(mut s, .Up { x: cx, y: cy }, draw, on)
+    step_scene(mut w, s, mut sh)
+}
+
+priv fn activate_control(
+    mut w: ui.Scene<GradesUiMsg>,
+    mut s: GradesUiState,
+    mut sh: ui.FakeShell,
+    action_key: str,
+) {
+    w.input_with(mut s, .Activate { id: control_id(action_key) }, draw, on)
+    step_scene(mut w, s, mut sh)
+}
+
+priv fn press_key(
+    mut w: ui.Scene<GradesUiMsg>,
+    mut s: GradesUiState,
+    mut sh: ui.FakeShell,
+    key: ui.KeyIn,
+    mods: ui.Mods,
+) {
+    w.input_with(mut s, .Key { key, mods }, draw, on)
+    step_scene(mut w, s, mut sh)
+}
+
+priv fn assert_ui_actions_gate(
+    w: ui.Scene<GradesUiMsg>,
+    status: GradesUiStateKind,
+    role: lms.ui_model.Role,
+    perms: GradesUiPerms,
+) {
+    let req = required_actions(status, role, perms)
+    let forb = forbidden_actions(status, role, perms)
+    let all = all_action_keys()
+    assert req.len() + forb.len() == all.len()
+    for k in req {
+        assert !forb.contains(k)
+        assert control_visible(w, k)
+        assert control_enabled(w, k)
+        assert a11y_role_for(k) == "button"
+        assert !a11y_name_for(k).is_empty()
+    }
+    for k in forb {
+        assert !req.contains(k)
+        assert !control_visible(w, k)
+        assert !control_enabled(w, k)
+    }
+}
+
+priv fn base_mgr_perms() -> GradesUiPerms {
+    GradesUiPerms {
+        actor_valid: true,
+        has_course: true,
+        course_showgrades: true,
+        is_enrolled_in_course: true,
+        is_gradable_item: true,
+        is_overridable_item: true,
+        is_selected_grade_visible: true,
+        can_grade: true,
+        can_view_own_grade: false,
+        item_locked: false,
+        grade_locked: false,
+        grade_overridden: false,
+        has_rubric_ready: true,
+        import_preview_ready: true,
+        in_flight: false,
+    }
+}
+
+test "w9 ui actions matrix all 10 rows and real scene guards" {
+    let bools: Vec<bool> = [false, true]
+
+    // Row 1: !has_course or !actor_valid -> all 12 forbidden
+    for role in [lms.ui_model.Role.Admin, lms.ui_model.Role.Teacher, lms.ui_model.Role.Student, lms.ui_model.Role.Guest] {
+        let p_no_course = GradesUiPerms { has_course: false, ..base_mgr_perms() }
+        assert required_actions(.Graded, role, p_no_course).is_empty()
+        let p_bad_actor = GradesUiPerms { actor_valid: false, ..base_mgr_perms() }
+        assert required_actions(.Graded, role, p_bad_actor).is_empty()
+        // Row 2: in_flight == true -> all 12 forbidden
+        let p_inflight = GradesUiPerms { in_flight: true, ..base_mgr_perms() }
+        assert required_actions(.Graded, role, p_inflight).is_empty()
+    }
+
+    // Row 3: Locked (grade_locked)
+    for it_lock in bools {
+        for imp_r in bools {
+            let p = GradesUiPerms {
+                grade_locked: true,
+                item_locked: it_lock,
+                import_preview_ready: imp_r,
+                ..base_mgr_perms()
+            }
+            let req = required_actions(.Locked, .Teacher, p)
+            assert req.contains(KEY_GRADE_UNLOCK) == !it_lock
+            assert req.contains(KEY_REGRADE)
+            assert req.contains(KEY_IMPORT_COMMIT) == imp_r
+            assert req.contains(KEY_EXPORT_RUN)
+            assert req.contains(KEY_REPORT_SWITCH)
+            assert !req.contains(KEY_GRADE_SAVE)
+            assert !req.contains(KEY_RUBRIC_APPLY)
+            assert !req.contains(KEY_GRADE_OVERRIDE)
+            assert !req.contains(KEY_OVERRIDE_CLEAR)
+            assert !req.contains(KEY_PENALTY_APPLY)
+            assert !req.contains(KEY_GRADE_LOCK)
+            assert !req.contains(KEY_VIEW_OWN_GRADE)
+        }
+    }
+
+    // Row 4: item_locked && !grade_locked
+    let p_il = GradesUiPerms { item_locked: true, grade_locked: false, ..base_mgr_perms() }
+    let req_il = required_actions(.Graded, .Admin, p_il)
+    assert req_il.len() == 5u64
+    assert req_il.contains(KEY_GRADE_LOCK)
+    assert req_il.contains(KEY_REGRADE)
+    assert req_il.contains(KEY_IMPORT_COMMIT)
+    assert req_il.contains(KEY_EXPORT_RUN)
+    assert req_il.contains(KEY_REPORT_SWITCH)
+    assert !req_il.contains(KEY_GRADE_UNLOCK)
+    assert !req_il.contains(KEY_GRADE_SAVE)
+
+    // Row 5: !item_locked && !grade_locked && !is_gradable_item
+    let p_ng = GradesUiPerms { is_gradable_item: false, ..base_mgr_perms() }
+    let req_ng = required_actions(.Ungraded, .Teacher, p_ng)
+    assert req_ng.len() == 5u64
+    assert req_ng.contains(KEY_GRADE_LOCK)
+    assert req_ng.contains(KEY_REGRADE)
+    assert req_ng.contains(KEY_IMPORT_COMMIT)
+    assert req_ng.contains(KEY_EXPORT_RUN)
+    assert req_ng.contains(KEY_REPORT_SWITCH)
+    assert !req_ng.contains(KEY_GRADE_SAVE)
+    assert !req_ng.contains(KEY_GRADE_OVERRIDE)
+
+    // Row 6: Ungraded / GradingDraft / Graded
+    for st in [GradesUiStateKind.Ungraded, GradesUiStateKind.GradingDraft, GradesUiStateKind.Graded] {
+        for rub in bools {
+            for ovr in bools {
+                for imp_r in bools {
+                    let p = GradesUiPerms {
+                        has_rubric_ready: rub,
+                        is_overridable_item: ovr,
+                        import_preview_ready: imp_r,
+                        ..base_mgr_perms()
+                    }
+                    let req = required_actions(st, .Teacher, p)
+                    assert req.contains(KEY_GRADE_SAVE)
+                    assert req.contains(KEY_RUBRIC_APPLY) == rub
+                    assert req.contains(KEY_GRADE_OVERRIDE) == ovr
+                    assert req.contains(KEY_PENALTY_APPLY)
+                    assert req.contains(KEY_GRADE_LOCK)
+                    assert req.contains(KEY_REGRADE)
+                    assert req.contains(KEY_IMPORT_COMMIT) == imp_r
+                    assert req.contains(KEY_EXPORT_RUN)
+                    assert req.contains(KEY_REPORT_SWITCH)
+                    assert !req.contains(KEY_OVERRIDE_CLEAR)
+                    assert !req.contains(KEY_GRADE_UNLOCK)
+                    assert !req.contains(KEY_VIEW_OWN_GRADE)
+                }
+            }
+        }
+    }
+
+    // Row 7: Overridden
+    for ovr in bools {
+        for imp_r in bools {
+            let p = GradesUiPerms {
+                grade_overridden: true,
+                is_overridable_item: ovr,
+                import_preview_ready: imp_r,
+                ..base_mgr_perms()
+            }
+            let req = required_actions(.Overridden, .Admin, p)
+            assert req.contains(KEY_GRADE_OVERRIDE) == ovr
+            assert req.contains(KEY_OVERRIDE_CLEAR)
+            assert req.contains(KEY_GRADE_LOCK)
+            assert req.contains(KEY_REGRADE)
+            assert req.contains(KEY_IMPORT_COMMIT) == imp_r
+            assert req.contains(KEY_EXPORT_RUN)
+            assert req.contains(KEY_REPORT_SWITCH)
+            assert !req.contains(KEY_GRADE_SAVE)
+            assert !req.contains(KEY_RUBRIC_APPLY)
+            assert !req.contains(KEY_PENALTY_APPLY)
+            assert !req.contains(KEY_GRADE_UNLOCK)
+            assert !req.contains(KEY_VIEW_OWN_GRADE)
+        }
+    }
+
+    // Row 8 & 9: Student enrolled/showgrades/visible vs unenrolled or showgrades==false
+    for enr in bools {
+        for sg in bools {
+            for vis in bools {
+                let p = GradesUiPerms {
+                    actor_valid: true,
+                    has_course: true,
+                    course_showgrades: sg,
+                    is_enrolled_in_course: enr,
+                    is_gradable_item: true,
+                    is_overridable_item: true,
+                    is_selected_grade_visible: vis,
+                    can_grade: false,
+                    can_view_own_grade: enr && sg && vis,
+                    item_locked: false,
+                    grade_locked: false,
+                    grade_overridden: false,
+                    has_rubric_ready: false,
+                    import_preview_ready: false,
+                    in_flight: false,
+                }
+                let req = required_actions(.Graded, .Student, p)
+                if enr && sg {
+                    assert req.contains(KEY_VIEW_OWN_GRADE) == vis
+                    assert req.contains(KEY_REPORT_SWITCH)
+                    let expected_n = if vis { 2u64 } else { 1u64 }
+                    assert req.len() == expected_n
+                } else {
+                    assert req.is_empty()
+                }
+            }
+        }
+    }
+
+    // Row 10: Non-owner Teacher & Guest -> all 12 forbidden
+    let p_non_owner = GradesUiPerms { can_grade: false, ..base_mgr_perms() }
+    assert required_actions(.Graded, .Teacher, p_non_owner).is_empty()
+    assert required_actions(.Graded, .Guest, p_non_owner).is_empty()
+
+    // Real Scene checks: SITEID, None, DeletionPending, non-gradable Text, item_locked, showgrades=false, outsider
+    let fx = build_fixture(.Admin, "admin", 1000i64)?
+    let w = ui.Scene.open<GradesUiMsg>(256u64, 1024.0, 768.0)
+    let sh = ui.FakeShell {}
+
+    // No course
+    fx.state.select_course(.None, 0i64)
+    step_scene(mut w, fx.state, mut sh)
+    assert !compute_perms(fx.state).has_course
+    assert_ui_actions_gate(w, fx.state.status, fx.state.role, compute_perms(fx.state))
+
+    // SITEID=1
+    fx.state.select_course(.Some(fx.site_id), 0i64)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert !compute_perms(fx.state).has_course
+    assert_ui_actions_gate(w, fx.state.status, fx.state.role, compute_perms(fx.state))
+
+    // Non-gradable Text item
+    fx.state.select_course(.Some(fx.course_id), fx.course_ctx_id)
+    fx.state.select_item(.Some(fx.text_item_id))
+    fx.state.set_subject_user(fx.student1_id)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert !compute_perms(fx.state).is_gradable_item
+    assert_ui_actions_gate(w, fx.state.status, fx.state.role, compute_perms(fx.state))
+
+    // item_locked && !grade_locked
+    fx.state.select_item(.Some(fx.manual_item_id))
+    let _ = fx.state.store.set_item_lock(fx.state.courses, fx.manual_item_id, .Locked, 0i64, 1001i64)?
+    fx.state.sync_from_store()
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert compute_perms(fx.state).item_locked
+    assert !compute_perms(fx.state).grade_locked
+    assert_ui_actions_gate(w, fx.state.status, fx.state.role, compute_perms(fx.state))
+    let _ = fx.state.store.set_item_lock(fx.state.courses, fx.manual_item_id, .Unlocked, 0i64, 1002i64)?
+
+    // Unenrolled Student (outsider) -> all 12 forbidden
+    fx.state.set_actor(.Student, fx.outsider_id)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert !compute_perms(fx.state).is_enrolled_in_course
+    assert_ui_actions_gate(w, fx.state.status, fx.state.role, compute_perms(fx.state))
+
+    // Enrolled Student with course.showgrades == false -> all 12 forbidden
+    let .Some(orig_c) = fx.state.courses.get_course(fx.course_id) else {
+        assert false
+        return
+    }
+    let upd_c = lms.courses.UpdateCourse { showgrades: false, ..lms.courses.UpdateCourse.from_course(orig_c) }
+    let _ = fx.state.courses.update_course(fx.course_id, upd_c, fx.admin_id, .Admin, 1003i64)?
+    fx.state.set_actor(.Student, fx.student1_id)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert !compute_perms(fx.state).course_showgrades
+    assert_ui_actions_gate(w, fx.state.status, fx.state.role, compute_perms(fx.state))
+    let scroll = ui.key(KEY_ROOT).child("grades_scroll")
+    assert w.rect_of(scroll.child("student_own_grade_section")).is_none()
+    assert w.rect_of(scroll.child("student_restricted_section")).is_some()
+
+    // Non-owner Teacher & Guest -> all 12 forbidden
+    fx.state.set_actor(.Teacher, fx.other_teacher_id)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert_ui_actions_gate(w, fx.state.status, fx.state.role, compute_perms(fx.state))
+
+    fx.state.set_actor(.Guest, 0i64)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert_ui_actions_gate(w, fx.state.status, fx.state.role, compute_perms(fx.state))
+
+    // DeletionPending blocks Admin
+    fx.state.set_actor(.Admin, fx.admin_id)
+    let _ = fx.state.courses.begin_delete_course(fx.course_id, .Admin, 1010i64)?
+    fx.state.sync_from_store()
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert !compute_perms(fx.state).has_course
+    assert_ui_actions_gate(w, fx.state.status, fx.state.role, compute_perms(fx.state))
+}
+
+test "w9 ui teacher flow save manual vs mod rubric penalty lock unlock regrade import export reports" {
+    let fx = build_fixture(.Teacher, "owner", 2000i64)?
+    let w = ui.Scene.open<GradesUiMsg>(256u64, 1024.0, 768.0)
+    let sh = ui.FakeShell {}
+    step_scene(mut w, fx.state, mut sh)
+
+    // 1. GRADE_SAVE on Manual item -> Graded (overridden == 0)
+    fx.state.pending_grade_value = .Some(lms.grades.ScaledNum.from_int(80i64)?)
+    fx.state.pending_feedback = "Solid manual work"
+    click_control(mut w, mut fx.state, mut sh, KEY_GRADE_SAVE)
+    assert fx.state.grade_save_count == 1u64
+    assert fx.state.status == .Graded
+    let .Some(gm) = fx.state.store.get_grade(fx.manual_item_id, fx.student1_id) else {
+        assert false
+        return
+    }
+    assert gm.overridden == 0i64
+    assert gm.finalgrade == .Some(lms.grades.ScaledNum.from_int(80i64)?)
+
+    // 2. PENALTY_APPLY (10% overdue -> deductedmark = 10, final = 70)
+    fx.state.pending_due_time = 1000i64
+    fx.state.pending_submission_time = 2800i64
+    click_control(mut w, mut fx.state, mut sh, KEY_PENALTY_APPLY)
+    assert fx.state.penalty_apply_count == 1u64
+    let .Some(gp) = fx.state.store.get_grade(fx.manual_item_id, fx.student1_id) else {
+        assert false
+        return
+    }
+    assert gp.deductedmark == lms.grades.ScaledNum.from_int(10i64)?
+    assert gp.finalgrade == .Some(lms.grades.ScaledNum.from_int(70i64)?)
+
+    // 3. RUBRIC_APPLY (4/4 -> 100 raw, minus 10 deductedmark -> 90 final)
+    click_control(mut w, mut fx.state, mut sh, KEY_RUBRIC_APPLY)
+    assert fx.state.rubric_apply_count == 1u64
+    let .Some(gr) = fx.state.store.get_grade(fx.manual_item_id, fx.student1_id) else {
+        assert false
+        return
+    }
+    assert gr.rawgrade == .Some(lms.grades.ScaledNum.from_int(100i64)?)
+    assert gr.finalgrade == .Some(lms.grades.ScaledNum.from_int(90i64)?)
+    assert fx.state.rubric_breakdown_user_id == fx.student1_id
+
+    // 4. LOCK / UNLOCK on Graded (with expired locktime -> reset to 0, restores Graded)
+    fx.state.pending_locktime = 1500i64
+    click_control(mut w, mut fx.state, mut sh, KEY_GRADE_LOCK)
+    assert fx.state.status == .Locked
+    assert_ui_actions_gate(w, .Locked, .Teacher, compute_perms(fx.state))
+    click_control(mut w, mut fx.state, mut sh, KEY_GRADE_UNLOCK)
+    assert fx.state.status == .Graded
+    let .Some(gu_g) = fx.state.store.get_grade(fx.manual_item_id, fx.student1_id) else {
+        assert false
+        return
+    }
+    assert gu_g.locktime == 0i64
+    assert !gu_g.locked
+
+    // 5. GRADE_SAVE on Mod item -> routes through override_final_grade -> Overridden (overridden > 0)
+    fx.state.select_item(.Some(fx.mod_item_id))
+    fx.state.pending_grade_value = .Some(lms.grades.ScaledNum.from_int(88i64)?)
+    fx.state.pending_feedback = "Override via save"
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    click_control(mut w, mut fx.state, mut sh, KEY_GRADE_SAVE)
+    assert fx.state.status == .Overridden
+    let .Some(gmod) = fx.state.store.get_grade(fx.mod_item_id, fx.student1_id) else {
+        assert false
+        return
+    }
+    assert gmod.overridden > 0i64
+    assert gmod.finalgrade == .Some(lms.grades.ScaledNum.from_int(88i64)?)
+    assert_ui_actions_gate(w, .Overridden, .Teacher, compute_perms(fx.state))
+
+    // 6. LOCK / UNLOCK on Overridden -> restores Overridden
+    click_control(mut w, mut fx.state, mut sh, KEY_GRADE_LOCK)
+    assert fx.state.status == .Locked
+    click_control(mut w, mut fx.state, mut sh, KEY_GRADE_UNLOCK)
+    assert fx.state.status == .Overridden
+
+    // 7. LOCK / UNLOCK on Ungraded (student2 on mod_item) -> restores Ungraded
+    fx.state.set_subject_user(fx.student2_id)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert fx.state.status == .Ungraded
+    click_control(mut w, mut fx.state, mut sh, KEY_GRADE_LOCK)
+    assert fx.state.status == .Locked
+    click_control(mut w, mut fx.state, mut sh, KEY_GRADE_UNLOCK)
+    assert fx.state.status == .Ungraded
+
+    // 8. REGRADE preserves student1 Overridden mod_item grade
+    click_control(mut w, mut fx.state, mut sh, KEY_REGRADE)
+    assert fx.state.regrade_count == 1u64
+    let .Some(gmod_after) = fx.state.store.get_grade(fx.mod_item_id, fx.student1_id) else {
+        assert false
+        return
+    }
+    assert gmod_after.finalgrade == .Some(lms.grades.ScaledNum.from_int(88i64)?)
+
+    // 9. IMPORT_COMMIT skips locked student2 even under OverrideExisting
+    let _ = fx.state.store.set_grade_lock(fx.state.courses, fx.manual_item_id, fx.student2_id, .Locked, 0i64, fx.teacher_id, 2001i64)?
+    let direct_txt = "item_id,user_id,finalgrade,feedback\n${fx.manual_item_id},${fx.student2_id},55,=BAD()\n${fx.manual_item_id},${fx.student1_id},-5.00,ok"
+    let _ = fx.state.store.stage_import_direct(fx.state.courses, "imp-w9b", fx.course_id, fx.teacher_id, direct_txt, 2002i64)?
+    fx.state.pending_import_code = "imp-w9b"
+    fx.state.pending_import_mode = .OverrideExisting
+    fx.state.import_preview_ready = true
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    click_control(mut w, mut fx.state, mut sh, KEY_IMPORT_COMMIT)
+    assert fx.state.import_commit_count == 1u64
+    let .Some(imp_res) = fx.state.last_import_result else {
+        assert false
+        return
+    }
+    assert imp_res.skipped_locked == 1u64
+    assert imp_res.applied == 1u64
+    assert !fx.state.import_preview_ready
+
+    // 10. EXPORT_RUN neutralizes formula in text feedback while keeping numeric negative grade intact
+    let neg_in = lms.grades.NewGradeItem.manual(fx.course_id, "Penalty Adj", 100i64)
+    let neg_item = fx.state.store.create_grade_item(
+        fx.state.courses,
+        lms.grades.NewGradeItem { grademin: lms.grades.ScaledNum.from_int(-10i64)?, ..neg_in },
+        2003i64,
+    )?
+    let _ = fx.state.store.update_raw_grade(
+        fx.state.courses,
+        fx.state.users,
+        neg_item.id,
+        fx.student1_id,
+        .Some(lms.grades.ScaledNum.from_int(-5i64)?),
+        .Some("=SUM(A1)"),
+        fx.teacher_id,
+        2003i64,
+    )?
+    fx.state.pending_export_format = .Txt
+    fx.state.pending_export_action = .View
+    click_control(mut w, mut fx.state, mut sh, KEY_EXPORT_RUN)
+    assert fx.state.export_run_count == 1u64
+    let .Some(exp_res) = fx.state.last_export_result else {
+        assert false
+        return
+    }
+    assert exp_res.payload.contains("'=SUM(A1)")
+    assert exp_res.payload.contains(",-5.00,")
+    assert !exp_res.payload.contains(",'-5.00,")
+
+    // 11. REPORT_SWITCH covers Outcomes (MDL-88881) and Summary (no grade_report_viewed event)
+    fx.state.set_report_kind(.Outcomes)
+    click_control(mut w, mut fx.state, mut sh, KEY_REPORT_SWITCH)
+    let .Some(rep_out) = fx.state.last_report_result else {
+        assert false
+        return
+    }
+    assert rep_out.kind == .Outcomes
+    assert rep_out.outcomes.len() == 1u64
+    assert rep_out.event_emitted
+
+    fx.state.set_report_kind(.Summary)
+    click_control(mut w, mut fx.state, mut sh, KEY_REPORT_SWITCH)
+    let .Some(rep_sum) = fx.state.last_report_result else {
+        assert false
+        return
+    }
+    assert rep_sum.kind == .Summary
+    assert !rep_sum.event_emitted
+}
+
+test "w9 ui student view strict isolation hidden_until and non-owner teacher reset" {
+    let fx = build_fixture(.Teacher, "owner", 3000i64)?
+    // Grade student1 (92) and student2 (41) on manual_item
+    let _ = fx.state.store.update_raw_grade(
+        fx.state.courses,
+        fx.state.users,
+        fx.manual_item_id,
+        fx.student1_id,
+        .Some(lms.grades.ScaledNum.from_int(92i64)?),
+        .Some("Student 1 feedback"),
+        fx.teacher_id,
+        3000i64,
+    )?
+    let _ = fx.state.store.update_raw_grade(
+        fx.state.courses,
+        fx.state.users,
+        fx.manual_item_id,
+        fx.student2_id,
+        .Some(lms.grades.ScaledNum.from_int(41i64)?),
+        .Some("Student 2 SECRET"),
+        fx.teacher_id,
+        3000i64,
+    )?
+    // Apply rubric so student1 has rubric breakdown
+    let w = ui.Scene.open<GradesUiMsg>(256u64, 1024.0, 768.0)
+    let sh = ui.FakeShell {}
+    fx.state.set_subject_user(fx.student1_id)
+    step_scene(mut w, fx.state, mut sh)
+    click_control(mut w, mut fx.state, mut sh, KEY_RUBRIC_APPLY)
+
+    // Switch to Student 1 -> M9 clears teacher transient rubric breakdown; student still sees own grade + VIEW_OWN_GRADE
+    fx.state.set_actor(.Student, fx.student1_id)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    let scroll = ui.key(KEY_ROOT).child("grades_scroll")
+    let own_sec = scroll.child("student_own_grade_section")
+    assert w.rect_of(own_sec.child("student_grade_visible")).is_some()
+    assert w.rect_of(own_sec.child("student_rubric_breakdown")).is_none()
+    assert w.rect_of(own_sec.child("student_grade_hidden")).is_none()
+    assert control_visible(w, KEY_VIEW_OWN_GRADE)
+    click_control(mut w, mut fx.state, mut sh, KEY_VIEW_OWN_GRADE)
+    assert fx.state.view_own_grade_count == 1u64
+
+    // Load student1's own rubric breakdown in Student 1's session -> visible to Student 1 only
+    fx.state.rubric_breakdown_user_id = fx.student1_id
+    fx.state.rubric_breakdown_item_id = fx.manual_item_id
+    fx.state.rubric_breakdown_text = "Essay Rubric: 100.00 (Great rubric work)"
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert w.rect_of(own_sec.child("student_rubric_breakdown")).is_some()
+
+    // Direct mutation of subject_user_id to student2 MUST NOT leak student2 grade or rubric!
+    fx.state.subject_user_id = fx.student2_id
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert w.rect_of(scroll.child("teacher_grading_section")).is_none()
+    assert w.rect_of(own_sec.child("student_grade_visible")).is_some()
+    assert w.rect_of(own_sec.child("student_rubric_breakdown")).is_some()
+
+    // Switch to Student 2 -> must NOT see student1's rubric breakdown!
+    fx.state.set_actor(.Student, fx.student2_id)
+    fx.state.subject_user_id = fx.student1_id
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert w.rect_of(own_sec.child("student_rubric_breakdown")).is_none()
+
+    // hidden_until (now=3000 < 5000) suppresses grade for Student
+    let _ = fx.state.store.set_grade_hidden(fx.state.courses, fx.manual_item_id, fx.student1_id, 5000i64, fx.teacher_id, 3001i64)?
+    fx.state.set_actor(.Student, fx.student1_id)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert !compute_perms(fx.state).is_selected_grade_visible
+    assert !control_visible(w, KEY_VIEW_OWN_GRADE)
+    assert w.rect_of(own_sec.child("student_grade_hidden")).is_some()
+    assert w.rect_of(own_sec.child("student_grade_visible")).is_none()
+    assert w.rect_of(own_sec.child("student_rubric_breakdown")).is_none()
+
+    // At now == hidden (5000 == 5000), grade becomes visible again!
+    fx.state.now = 5000i64
+    fx.state.sync_from_store()
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert compute_perms(fx.state).is_selected_grade_visible
+    assert control_visible(w, KEY_VIEW_OWN_GRADE)
+    assert w.rect_of(own_sec.child("student_grade_visible")).is_some()
+
+    // Non-owner Teacher after set_actor resets subject_user_id and clears cached report/export
+    fx.state.set_actor(.Teacher, fx.teacher_id)
+    fx.state.set_subject_user(fx.student1_id)
+    fx.state.set_report_kind(.Grader)
+    let _ = on(mut fx.state, .ReportSwitch, ui.Cmds.new<GradesUiMsg>())
+    assert fx.state.last_report_result.is_some()
+
+    fx.state.set_actor(.Teacher, fx.other_teacher_id)
+    assert fx.state.subject_user_id == fx.other_teacher_id
+    assert fx.state.last_report_result.is_none()
+    assert fx.state.last_export_result.is_none()
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert w.rect_of(scroll.child("teacher_grading_section")).is_none()
+    assert w.rect_of(scroll.child("restricted_section")).is_some()
+}
+
+test "w9 ui double activate guard and unconditional in_flight reset on error" {
+    let fx = build_fixture(.Teacher, "owner", 4000i64)?
+    let w = ui.Scene.open<GradesUiMsg>(256u64, 1024.0, 768.0)
+    let sh = ui.FakeShell {}
+    step_scene(mut w, fx.state, mut sh)
+
+    assert control_visible(w, KEY_GRADE_SAVE)
+    let _ = on(mut fx.state, .BeginGuardedAction, ui.Cmds.new<GradesUiMsg>())
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert fx.state.in_flight
+    for k in all_action_keys() {
+        assert !control_visible(w, k)
+        assert !control_enabled(w, k)
+    }
+
+    // Second click while in_flight is blocked cleanly
+    let _ = on(mut fx.state, .GradeSave, ui.Cmds.new<GradesUiMsg>())
+    assert fx.state.double_activate_blocked_count == 1u64
+    assert fx.state.grade_save_count == 0u64
+    assert fx.state.last_error == "in_flight"
+
+    let _ = on(mut fx.state, .CompleteGuardedAction, ui.Cmds.new<GradesUiMsg>())
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert !fx.state.in_flight
+    assert control_visible(w, KEY_GRADE_SAVE)
+
+    // Force InvalidInput/Overflow error on GradeSave -> in_flight MUST reset to false!
+    fx.state.pending_grade_value = .Some(lms.grades.ScaledNum { micros5: 99_999_999_999i64 })
+    click_control(mut w, mut fx.state, mut sh, KEY_GRADE_SAVE)
+    assert !fx.state.last_error.is_empty()
+    assert !fx.state.in_flight
+    assert control_visible(w, KEY_GRADE_SAVE)
+
+    // Force GradeLocked error on RubricApply via direct item lock -> in_flight MUST reset to false!
+    fx.state.pending_grade_value = .Some(lms.grades.ScaledNum.from_int(50i64)?)
+    let _ = fx.state.store.set_item_lock(fx.state.courses, fx.manual_item_id, .Locked, 0i64, 4001i64)?
+    let _ = on(mut fx.state, .RubricApply, ui.Cmds.new<GradesUiMsg>())
+    assert !fx.state.in_flight
+    assert !fx.state.last_error.is_empty()
+}
+
+test "w9 ui keyboard rtl arabic motion pref a11y and redraw allocs" {
+    let fx = build_fixture(.Teacher, "owner", 5000i64)?
+    let w = ui.Scene.open<GradesUiMsg>(256u64, 1024.0, 768.0)
+    let sh = ui.FakeShell {}
+    sync_motion_pref(mut w, fx.state.motion)
+    step_scene(mut w, fx.state, mut sh)
+
+    let no_mods = ui.Mods {}
+    let shift_mods = ui.Mods { shift: true }
+
+    // 1. Tab / Shift+Tab focus order + Enter activation
+    press_key(mut w, mut fx.state, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(KEY_GRADE_SAVE)
+    assert w.focus_visible()
+    press_key(mut w, mut fx.state, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(KEY_RUBRIC_APPLY)
+    press_key(mut w, mut fx.state, mut sh, .Tab, shift_mods)
+    assert w.focused() == control_id(KEY_GRADE_SAVE)
+
+    fx.state.pending_grade_value = .Some(lms.grades.ScaledNum.from_int(75i64)?)
+    press_key(mut w, mut fx.state, mut sh, .Enter, no_mods)
+    assert fx.state.grade_save_count == 1u64
+
+    // 2. RTL Arabic flips horizontal order in teacher_actions
+    let .Some(r_save_ltr) = w.rect_of(control_id(KEY_GRADE_SAVE)) else {
+        assert false
+        return
+    }
+    let .Some(r_rub_ltr) = w.rect_of(control_id(KEY_RUBRIC_APPLY)) else {
+        assert false
+        return
+    }
+    assert r_save_ltr.x < r_rub_ltr.x
+
+    fx.state.locale = .Ar
+    assert lms.ui_model.locale_direction(fx.state.locale) == .Rtl
+    assert to_ui_direction(.Rtl) == .RightToLeft
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    let .Some(r_save_rtl) = w.rect_of(control_id(KEY_GRADE_SAVE)) else {
+        assert false
+        return
+    }
+    let .Some(r_rub_rtl) = w.rect_of(control_id(KEY_RUBRIC_APPLY)) else {
+        assert false
+        return
+    }
+    assert r_save_rtl.x > r_rub_rtl.x
+
+    // 3. Reduced / Instant motion + Ru/Ar labels
+    fx.state.locale = .Ru
+    assert !localized_label(.Ru, KEY_GRADE_SAVE).is_empty()
+    assert !localized_label(.Ar, KEY_VIEW_OWN_GRADE).is_empty()
+    fx.state.motion = .Reduced
+    sync_motion_pref(mut w, fx.state.motion)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    click_control(mut w, mut fx.state, mut sh, KEY_REGRADE)
+    assert fx.state.regrade_count == 1u64
+
+    fx.state.motion = .Instant
+    sync_motion_pref(mut w, fx.state.motion)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    activate_control(mut w, mut fx.state, mut sh, KEY_REGRADE)
+    assert fx.state.regrade_count == 2u64
+
+    // 4. Canonical IDs, key paths, and a11y metadata
+    assert control_id(KEY_ROOT) != ui.Id.none()
+    assert control_key_from_id(control_id(KEY_ROOT)) == KEY_ROOT
+    assert control_key_path(KEY_ROOT) == KEY_ROOT
+    assert a11y_role_for(KEY_ROOT) == "region"
+    assert !a11y_name_for(KEY_ROOT).is_empty()
+    for k in all_action_keys() {
+        let id = control_id(k)
+        assert id != ui.Id.none()
+        assert control_key_from_id(id) == k
+        assert control_key_path(k).starts_with(KEY_ROOT)
+        assert control_key_path(k).ends_with(k)
+        assert a11y_role_for(k) == "button"
+        assert !a11y_name_for(k).is_empty()
+    }
+    assert control_id("unknown_w9_key") == ui.Id.none()
+    assert control_key_from_id(ui.Id.none()) == ""
+
+    // 5. Redraw allocation stability (warm 2 frames, assert d2 == d1)
+    fx.state.locale = .En
+    step_scene(mut w, fx.state, mut sh)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+
+    let presented_before = sh.presented
+    let a0 = std.perf.heap_allocs()
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    let a1 = std.perf.heap_allocs()
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    let a2 = std.perf.heap_allocs()
+
+    assert sh.presented == presented_before + 2u64
+    assert (a2 - a1) == (a1 - a0)
+}
+
+priv fn seed_all_transient_fields(mut s: GradesUiState, inst_id: i64, user_id: i64, item_id: i64) {
+    s.pending_grade_value = .Some(lms.grades.ScaledNum.from_micros5(77_00000i64))
+    s.pending_override_value = .Some(lms.grades.ScaledNum.from_micros5(88_00000i64))
+    s.pending_feedback = "stale feedback"
+    s.rubric_ready = true
+    s.pending_grading_instance_id = .Some(inst_id)
+    s.pending_rubric_label = "Stale Rubric"
+    s.pending_rubric_user_id = user_id
+    s.pending_rubric_item_id = item_id
+    s.rubric_breakdown_user_id = user_id
+    s.rubric_breakdown_item_id = item_id
+    s.rubric_breakdown_text = "Stale breakdown"
+    s.import_preview_ready = true
+    s.pending_import_code = "stale-import"
+    s.draft_active = true
+    s.last_import_result = .Some(lms.grades.ImportCommitResult {
+        already_committed: false,
+        applied: 1u64,
+        skipped_locked: 0u64,
+        skipped_overridden: 0u64,
+        skipped_invalid: 0u64,
+    })
+    s.last_export_result = .Some(lms.grades.ExportResult {
+        format: .Txt,
+        payload: "stale",
+        rows_exported: 1u64,
+        suppressed_hidden: 0u64,
+    })
+    s.last_report_result = .Some(lms.grades.ReportResult {
+        kind: .Grader,
+        rows: [],
+        outcomes: [],
+        history_rows: [],
+        summary_buckets: [],
+        overview_course_ids: [],
+        event_emitted: false,
+    })
+    s.last_own_grade_summary = "own_rows=1"
+}
+
+priv fn assert_all_transient_fields_cleared(s: GradesUiState) {
+    assert s.pending_grade_value.is_none()
+    assert s.pending_override_value.is_none()
+    assert s.pending_feedback.is_empty()
+    assert !s.rubric_ready
+    assert s.pending_grading_instance_id.is_none()
+    assert s.pending_rubric_label.is_empty()
+    assert s.pending_rubric_user_id == 0i64
+    assert s.pending_rubric_item_id == 0i64
+    assert s.rubric_breakdown_user_id == 0i64
+    assert s.rubric_breakdown_item_id == 0i64
+    assert s.rubric_breakdown_text.is_empty()
+    assert !s.import_preview_ready
+    assert s.pending_import_code.is_empty()
+    assert !s.draft_active
+    assert s.last_report_result.is_none()
+    assert s.last_export_result.is_none()
+    assert s.last_import_result.is_none()
+    assert s.last_own_grade_summary.is_empty()
+}
+
+test "w9 ui m9 transient state reset on select_course set_actor and inaccessible course" {
+    let fx = build_fixture(.Teacher, "owner", 6000i64)?
+
+    // 1. select_course clears all transient/pending/import/rubric/draft/summary fields
+    seed_all_transient_fields(mut fx.state, fx.rubric_instance_id, fx.student1_id, fx.manual_item_id)
+    fx.state.select_course(.Some(fx.course_id), fx.course_ctx_id)
+    assert_all_transient_fields_cleared(fx.state)
+
+    // 2. set_actor (role change to Student) clears all transient fields
+    fx.state.select_item(.Some(fx.manual_item_id))
+    seed_all_transient_fields(mut fx.state, fx.rubric_instance_id, fx.student1_id, fx.manual_item_id)
+    fx.state.set_actor(.Student, fx.student1_id)
+    assert_all_transient_fields_cleared(fx.state)
+
+    // 3. set_actor (non-owner Teacher) clears all transient fields
+    seed_all_transient_fields(mut fx.state, fx.rubric_instance_id, fx.student1_id, fx.manual_item_id)
+    fx.state.set_actor(.Teacher, fx.other_teacher_id)
+    assert_all_transient_fields_cleared(fx.state)
+
+    // 4. sync_from_store with inaccessible course clears last_report_result, last_export_result, last_import_result, last_own_grade_summary
+    fx.state.set_actor(.Admin, fx.admin_id)
+    seed_all_transient_fields(mut fx.state, fx.rubric_instance_id, fx.student1_id, fx.manual_item_id)
+    let _ = fx.state.courses.begin_delete_course(fx.course_id, .Admin, 6001i64)?
+    fx.state.sync_from_store()
+    assert fx.state.last_report_result.is_none()
+    assert fx.state.last_export_result.is_none()
+    assert fx.state.last_import_result.is_none()
+    assert fx.state.last_own_grade_summary.is_empty()
+}
+
+test "w9 ui m9 rubric apply refuses target mismatch without mutation" {
+    let fx = build_fixture(.Teacher, "owner", 6100i64)?
+    let w = ui.Scene.open<GradesUiMsg>(256u64, 1024.0, 768.0)
+    let sh = ui.FakeShell {}
+
+    // Rubric in fixture is bound to (student1_id, manual_item_id)
+    assert fx.state.pending_rubric_user_id == fx.student1_id
+    assert fx.state.pending_rubric_item_id == fx.manual_item_id
+
+    // Mismatch A: wrong subject user (student2 instead of student1)
+    fx.state.set_subject_user(fx.student2_id)
+    step_scene(mut w, fx.state, mut sh)
+    click_control(mut w, mut fx.state, mut sh, KEY_RUBRIC_APPLY)
+    assert fx.state.last_error == "rubric_target_mismatch"
+    assert !fx.state.in_flight
+    assert fx.state.rubric_apply_count == 0u64
+    assert fx.state.blocked_count == 1u64
+    assert fx.state.store.get_grade(fx.manual_item_id, fx.student2_id).is_none()
+    assert fx.state.store.get_grade(fx.manual_item_id, fx.student1_id).is_none()
+
+    // Mismatch B: wrong grade item (mod_item instead of manual_item)
+    fx.state.set_subject_user(fx.student1_id)
+    fx.state.select_item(.Some(fx.mod_item_id))
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    click_control(mut w, mut fx.state, mut sh, KEY_RUBRIC_APPLY)
+    assert fx.state.last_error == "rubric_target_mismatch"
+    assert !fx.state.in_flight
+    assert fx.state.rubric_apply_count == 0u64
+    assert fx.state.blocked_count == 2u64
+    assert fx.state.store.get_grade(fx.mod_item_id, fx.student1_id).is_none()
+    assert fx.state.store.get_grade(fx.manual_item_id, fx.student1_id).is_none()
+
+    // Matching target (student1_id, manual_item_id) succeeds cleanly
+    fx.state.select_item(.Some(fx.manual_item_id))
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    click_control(mut w, mut fx.state, mut sh, KEY_RUBRIC_APPLY)
+    assert fx.state.last_error.is_empty()
+    assert !fx.state.in_flight
+    assert fx.state.rubric_apply_count == 1u64
+    assert fx.state.store.get_grade(fx.manual_item_id, fx.student1_id).is_some()
+}
+
+test "w9 ui l14 sync_from_store runs when regrade fails after mutation" {
+    let fx = build_fixture(.Teacher, "owner", 6200i64)?
+
+    // Create source item (idnumber="ov_src") and a calculated item that overflows on regrade when ov_src == 100
+    let src_in = lms.grades.NewGradeItem.manual(fx.course_id, "Overflow Source", 100i64)
+    let src_item = fx.state.store.create_grade_item(
+        fx.state.courses,
+        lms.grades.NewGradeItem { idnumber: "ov_src", ..src_in },
+        6200i64,
+    )?
+    let calc_in = lms.grades.NewGradeItem.manual(fx.course_id, "Overflow Calc", 100i64)
+    let calc_item = fx.state.store.create_grade_item(
+        fx.state.courses,
+        lms.grades.NewGradeItem {
+            idnumber: "ov_calc",
+            calculation: "=([[ov_src]]*[[ov_src]]*[[ov_src]]*[[ov_src]]*[[ov_src]]*[[ov_src]]*[[ov_src]]*[[ov_src]]*[[ov_src]]*[[ov_src]])",
+            ..calc_in
+        },
+        6200i64,
+    )?
+
+    // 1. GradeSave succeeds in store, safe_regrade_after_mutation fails with Overflow -> status MUST sync to Graded
+    fx.state.select_item(.Some(src_item.id))
+    fx.state.set_subject_user(fx.student1_id)
+    assert fx.state.status == .Ungraded
+    fx.state.pending_grade_value = .Some(lms.grades.ScaledNum.from_int(100i64)?)
+    let _ = on(mut fx.state, .GradeSave, ui.Cmds.new<GradesUiMsg>())
+    assert !fx.state.in_flight
+    assert fx.state.last_error == "overflow"
+    assert fx.state.grade_save_count == 0u64
+    assert fx.state.store.get_grade(src_item.id, fx.student1_id).is_some()
+    assert fx.state.status == .Graded
+
+    // 2. PenaltyApply succeeds in store, regrade fails with Overflow -> status & deductedmark remain synced
+    fx.state.pending_due_time = 1000i64
+    fx.state.pending_submission_time = 2800i64
+    let _ = on(mut fx.state, .PenaltyApply, ui.Cmds.new<GradesUiMsg>())
+    assert !fx.state.in_flight
+    assert fx.state.last_error == "overflow"
+    assert fx.state.penalty_apply_count == 0u64
+    assert fx.state.status == .Graded
+    let .Some(gp) = fx.state.store.get_grade(src_item.id, fx.student1_id) else {
+        assert false
+        return
+    }
+    assert gp.deductedmark == lms.grades.ScaledNum.from_int(10i64)?
+
+    // 3. GradeOverride on overridable Mod item succeeds in store, regrade fails -> status MUST sync to Overridden
+    fx.state.select_item(.Some(fx.mod_item_id))
+    assert fx.state.status == .Ungraded
+    fx.state.pending_override_value = .Some(lms.grades.ScaledNum.from_int(95i64)?)
+    let _ = on(mut fx.state, .GradeOverride, ui.Cmds.new<GradesUiMsg>())
+    assert !fx.state.in_flight
+    assert fx.state.last_error == "overflow"
+    assert fx.state.grade_override_count == 0u64
+    assert fx.state.status == .Overridden
+
+    // 4. OverrideClear on Mod item succeeds in store, regrade fails -> status MUST sync back to Ungraded
+    let _ = on(mut fx.state, .OverrideClear, ui.Cmds.new<GradesUiMsg>())
+    assert !fx.state.in_flight
+    assert fx.state.last_error == "overflow"
+    assert fx.state.override_clear_count == 0u64
+    assert fx.state.status == .Ungraded
+
+    // 5. GradeUnlock (with item.needsupdate == true via set_item_calculation) succeeds in store, regrade fails -> status MUST sync back from Locked
+    let _ = fx.state.store.set_item_calculation(
+        fx.state.courses,
+        calc_item.id,
+        "=([[ov_src]]*[[ov_src]]*[[ov_src]]*[[ov_src]]*[[ov_src]]*[[ov_src]]*[[ov_src]]*[[ov_src]]*[[ov_src]]*[[ov_src]])",
+        6201i64,
+    )?
+    let _ = fx.state.store.set_grade_lock(fx.state.courses, calc_item.id, fx.student1_id, .Locked, 0i64, fx.teacher_id, 6202i64)?
+    fx.state.select_item(.Some(calc_item.id))
+    assert fx.state.status == .Locked
+    let _ = on(mut fx.state, .GradeUnlock, ui.Cmds.new<GradesUiMsg>())
+    assert !fx.state.in_flight
+    assert fx.state.last_error == "overflow"
+    assert fx.state.grade_unlock_count == 0u64
+    assert fx.state.status == .Ungraded
+}

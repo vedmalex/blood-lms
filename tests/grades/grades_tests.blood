@@ -1,0 +1,1400 @@
+namespace lms.grades
+
+priv struct W9Fixture {
+    pub courses: lms.courses.CourseStore,
+    pub users: lms.auth.UserStore,
+    pub rbac: lms.auth.RbacStore,
+    pub enrol: lms.enrol.EnrolStore,
+    pub store: GradeStore,
+    pub site_id: i64,
+    pub course_id: i64,
+    pub hidden_course_id: i64,
+    pub del_course_id: i64,
+    pub course_ctx_id: i64,
+    pub mod_ctx_id: i64,
+    pub hidden_course_ctx_id: i64,
+    pub admin_id: i64,
+    pub teacher_id: i64,
+    pub student1_id: i64,
+    pub student2_id: i64,
+    pub outsider_id: i64,
+    pub teacher_role_id: i64,
+    pub student_role_id: i64,
+}
+
+priv fn mk_user(mut users: lms.auth.UserStore, username: str, email: str) -> i64 fails { lms.auth.AuthError } {
+    let u = users.create_user(
+        lms.auth.NewUser {
+            username: username.clone(),
+            email: email.clone(),
+            firstname: username.clone(),
+            lastname: "W9",
+            password_hash: "h",
+            auth_plugin: "manual",
+        },
+        10i64,
+    )?
+    u.id
+}
+
+priv fn mk_w9_fixture() -> W9Fixture fails { lms.auth.AuthError, lms.courses.CourseError, lms.enrol.EnrolError } {
+    let users = lms.auth.UserStore.new(1i64)
+    let admin_id = mk_user(mut users, "admin", "admin@example.org")?
+    let teacher_id = mk_user(mut users, "teacher1", "t1@example.org")?
+    let student1_id = mk_user(mut users, "student1", "s1@example.org")?
+    let student2_id = mk_user(mut users, "student2", "s2@example.org")?
+    let outsider_id = mk_user(mut users, "outsider", "out@example.org")?
+
+    let rbac = lms.auth.RbacStore.new()
+    let cat_ctx_id = 10i64
+    let course_ctx_id = 20i64
+    let mod_ctx_id = 25i64
+    let hidden_course_ctx_id = 30i64
+    let _ = rbac.add_context(cat_ctx_id, lms.auth.ContextLevel.Category, 1i64, .Some(lms.auth.SYSTEM_CONTEXT_ID))?
+    let _ = rbac.add_context(course_ctx_id, lms.auth.ContextLevel.Course, 2i64, .Some(cat_ctx_id))?
+    let _ = rbac.add_context(mod_ctx_id, lms.auth.ContextLevel.Module, 100i64, .Some(course_ctx_id))?
+    let _ = rbac.add_context(hidden_course_ctx_id, lms.auth.ContextLevel.Course, 3i64, .Some(cat_ctx_id))?
+
+    let teacher_role_id = 3i64
+    let student_role_id = 5i64
+    let _ = rbac.create_role(teacher_role_id, "editingteacher", "Teacher")?
+    let _ = rbac.create_role(student_role_id, "student", "Student")?
+    register_grade_capabilities(mut rbac)?
+
+    for cap in plugin_capabilities() {
+        rbac.set_role_permission(teacher_role_id, cap, lms.auth.Permission.Allow)?
+    }
+    rbac.set_role_permission(teacher_role_id, CAP_RATING_RATE, lms.auth.Permission.Allow)?
+    rbac.set_role_permission(student_role_id, CAP_REPORT_USER_VIEW, lms.auth.Permission.Allow)?
+    rbac.set_role_permission(student_role_id, CAP_REPORT_OVERVIEW_VIEW, lms.auth.Permission.Allow)?
+
+    rbac.assign_role(teacher_id, teacher_role_id, course_ctx_id)?
+    rbac.assign_role(student1_id, student_role_id, course_ctx_id)?
+    rbac.assign_role(student2_id, student_role_id, course_ctx_id)?
+    rbac.assign_role(student1_id, student_role_id, hidden_course_ctx_id)?
+
+    let courses = lms.courses.CourseStore.new(1i64)
+    let cat = courses.create_category(lms.courses.NewCategory.basic("Main", 0i64), lms.ui_model.Role.Admin, 10i64)?
+    let site = courses.create_course(lms.courses.NewCourse.basic(cat.id, admin_id, "Site", "site"), lms.ui_model.Role.Admin, 10i64)?
+    let course = courses.create_course(lms.courses.NewCourse.basic(cat.id, teacher_id, "Algebra", "alg101"), lms.ui_model.Role.Admin, 10i64)?
+    let hidden_in = lms.courses.NewCourse.basic(cat.id, teacher_id, "Hidden", "hid101")
+    let hidden_in2 = lms.courses.NewCourse {
+        category_id: hidden_in.category_id,
+        owner_id: hidden_in.owner_id,
+        fullname: hidden_in.fullname,
+        shortname: hidden_in.shortname,
+        idnumber: hidden_in.idnumber,
+        summary: hidden_in.summary,
+        format: hidden_in.format,
+        num_sections: hidden_in.num_sections,
+        startdate: hidden_in.startdate,
+        enddate: hidden_in.enddate,
+        visible: false,
+        showgrades: true,
+        newsitems: hidden_in.newsitems,
+        downloadcontent: hidden_in.downloadcontent,
+        groupmode: hidden_in.groupmode,
+        groupmodeforce: hidden_in.groupmodeforce,
+        defaultgroupingid: hidden_in.defaultgroupingid,
+        lang: hidden_in.lang,
+        theme: hidden_in.theme,
+        enablecompletion: hidden_in.enablecompletion,
+        originalcourseid: hidden_in.originalcourseid,
+    }
+    let hidden_course = courses.create_course(hidden_in2, lms.ui_model.Role.Admin, 10i64)?
+    let del_course = courses.create_course(lms.courses.NewCourse.basic(cat.id, teacher_id, "Deleting", "del101"), lms.ui_model.Role.Admin, 10i64)?
+    let _ = courses.begin_delete_course(del_course.id, lms.ui_model.Role.Admin, 11i64)?
+
+    let enrol = lms.enrol.EnrolStore.new(1i64, admin_id)
+    enrol.register_course_context(course.id, course_ctx_id)?
+    enrol.register_course_context(hidden_course.id, hidden_course_ctx_id)?
+    let ue_spec = lms.enrol.EnrolUpdateSpec {
+        status: lms.enrol.UserEnrolmentStatus.Active,
+        timestart: 0i64,
+        timeend: 0i64,
+    }
+    let m1 = enrol.add_instance(courses, lms.enrol.NewEnrolInstance.basic(lms.enrol.EnrolMethod.Manual, course.id, student_role_id), admin_id, lms.ui_model.Role.Admin, 10i64)?
+    let _ = enrol.manual_enrol_user(courses, users, mut rbac, m1.id, student1_id, ue_spec, admin_id, lms.ui_model.Role.Admin, 10i64)?
+    let _ = enrol.manual_enrol_user(courses, users, mut rbac, m1.id, student2_id, ue_spec, admin_id, lms.ui_model.Role.Admin, 10i64)?
+    let m2 = enrol.add_instance(courses, lms.enrol.NewEnrolInstance.basic(lms.enrol.EnrolMethod.Manual, hidden_course.id, student_role_id), admin_id, lms.ui_model.Role.Admin, 10i64)?
+    let _ = enrol.manual_enrol_user(courses, users, mut rbac, m2.id, student1_id, ue_spec, admin_id, lms.ui_model.Role.Admin, 10i64)?
+
+    W9Fixture {
+        courses,
+        users,
+        rbac,
+        enrol,
+        store: GradeStore.new(1i64),
+        site_id: site.id,
+        course_id: course.id,
+        hidden_course_id: hidden_course.id,
+        del_course_id: del_course.id,
+        course_ctx_id,
+        mod_ctx_id,
+        hidden_course_ctx_id,
+        admin_id,
+        teacher_id,
+        student1_id,
+        student2_id,
+        outsider_id,
+        teacher_role_id,
+        student_role_id,
+    }
+}
+
+priv fn mk_cat_with_total(
+    mut store: GradeStore,
+    courses: lms.courses.CourseStore,
+    course_id: i64,
+    name: str,
+    agg: AggregationType,
+    parent_id: Option<i64>,
+    is_course_total: bool,
+    grademax_int: i64,
+    keephigh: i64,
+    droplow: i64,
+    only_graded: bool,
+) -> (GradeCategory, GradeItem) fails { GradeError } {
+    let cat = store.create_category(
+        courses,
+        NewGradeCategory {
+            course_id,
+            parent_id,
+            fullname: name.clone(),
+            aggregation: agg,
+            keephigh,
+            droplow,
+            aggregateonlygraded: only_graded,
+            aggregateoutcomes: false,
+            hidden: 0i64,
+        },
+        10i64,
+    )?
+    let tot_parent: Option<i64> = match parent_id {
+        .Some(pid) => Option.Some(pid),
+        .None => Option.Some(cat.id),
+    }
+    let tot_in = NewGradeItem {
+        course_id,
+        category_id: tot_parent,
+        itemname: "$name Total",
+        itemtype: if is_course_total { ItemType.Course } else { ItemType.Category },
+        itemmodule: "",
+        iteminstance: cat.id,
+        itemnumber: 0i64,
+        idnumber: "",
+        calculation: "",
+        gradetype: GradeType.Value,
+        grademax: ScaledNum.from_int(grademax_int)?,
+        grademin: ScaledNum.zero(),
+        scale_id: .None,
+        outcome_id: .None,
+        gradepass: ScaledNum.zero(),
+        multfactor: ScaledNum.from_int(1i64)?,
+        plusfactor: ScaledNum.zero(),
+        aggregationcoef: ScaledNum.zero(),
+        aggregationcoef2: ScaledNum.zero(),
+        sortorder: 0i64,
+        display: DisplayType.Real,
+        decimals: 2u8,
+        hidden: 0i64,
+        weightoverride: false,
+    }
+    let tot = store.create_grade_item(courses, tot_in, 10i64)?
+    (cat, tot)
+}
+
+test "w9 scaled_num exact 128bit mul_div i64_min and half_away" {
+    // > 30370 * 30370 would overflow i32; 10^12 * 10^12 would overflow i64!
+    let r = mul_div_round_half_away(1_000_000_000_000i64, 1_000_000_000_000i64, 1_000_000_000_000i64)?
+    assert r == 1_000_000_000_000i64
+
+    // Half-away-from-zero for both positive and negative
+    assert mul_div_round_half_away(5i64, 1i64, 2i64)? == 3i64
+    assert mul_div_round_half_away(-5i64, 1i64, 2i64)? == -3i64
+    assert mul_div_round_half_away(3i64, 1i64, 2i64)? == 2i64
+    assert mul_div_round_half_away(-3i64, 1i64, 2i64)? == -2i64
+
+    // std.i64.MIN must NOT trap
+    let m_half = mul_div_round_half_away(std.i64.MIN, 1i64, 2i64)?
+    assert m_half == -4_611_686_018_427_387_904i64
+    let m_same = mul_div_round_half_away(std.i64.MIN, 1i64, 1i64)?
+    assert m_same == std.i64.MIN
+
+    // Division by zero & overflow
+    let div0_err = try {
+        let _ = mul_div_round_half_away(10i64, 1i64, 0i64)?
+        false
+    } catch {
+        GradeError.DivisionByZero => true,
+        other => fail other,
+    }
+    assert div0_err
+
+    let ov_err = try {
+        let _ = mul_div_round_half_away(std.i64.MIN, -1i64, 1i64)?
+        false
+    } catch {
+        GradeError.Overflow => true,
+        other => fail other,
+    }
+    assert ov_err
+
+    // parse_scaled / format_scaled / None vs 0
+    assert parse_scaled("92.345675")?.micros5 == 9_234_568i64
+    assert format_scaled(parse_scaled("-5.125")?, 3u8)? == "-5.125"
+    assert grade_floats_equal(.None, .None)
+    assert grade_floats_different(.None, .Some(ScaledNum.zero()))
+    assert is_hidden_at(0i64, 100i64) == false
+    assert is_hidden_at(1i64, 100i64) == true
+    assert is_hidden_at(200i64, 199i64) == true
+    assert is_hidden_at(200i64, 200i64) == false
+    assert is_locked_at(false, 200i64, 199i64) == false
+    assert is_locked_at(false, 200i64, 200i64) == true
+    assert is_locked_at(true, 0i64, 100i64) == true
+}
+
+test "w9 scales bounded_grade and mdl_88881 outcomes_modules" {
+    let f = mk_w9_fixture()?
+    // Reject SITEID and deletioninprogress
+    let site_err = try {
+        let _ = f.store.create_grade_item(f.courses, NewGradeItem.manual(f.site_id, "bad", 10i64), 10i64)?
+        false
+    } catch { GradeError.SiteCourseForbidden => true, other => fail other }
+    assert site_err
+
+    let del_err = try {
+        let _ = f.store.create_grade_item(f.courses, NewGradeItem.manual(f.del_course_id, "bad", 10i64), 10i64)?
+        false
+    } catch { GradeError.CourseDeletionInProgress => true, other => fail other }
+    assert del_err
+
+    // Scale with 4 values + round(v + 0.00001)
+    let sc = f.store.create_scale(f.courses, f.course_id, f.teacher_id, "PassScale", ["Poor", "Fair", "Good", "Great"], "d", 10i64)?
+    let sc_item_in = NewGradeItem {
+        course_id: f.course_id,
+        category_id: .None,
+        itemname: "Lab",
+        itemtype: ItemType.Manual,
+        itemmodule: "",
+        iteminstance: 0i64,
+        itemnumber: 0i64,
+        idnumber: "lab_sc",
+        calculation: "",
+        gradetype: GradeType.Scale,
+        grademax: ScaledNum.zero(),
+        grademin: ScaledNum.zero(),
+        scale_id: .Some(sc.id),
+        outcome_id: .None,
+        gradepass: ScaledNum.zero(),
+        multfactor: ScaledNum.from_int(1i64)?,
+        plusfactor: ScaledNum.zero(),
+        aggregationcoef: ScaledNum.zero(),
+        aggregationcoef2: ScaledNum.zero(),
+        sortorder: 0i64,
+        display: DisplayType.Real,
+        decimals: 2u8,
+        hidden: 0i64,
+        weightoverride: false,
+    }
+    let sc_item = f.store.create_grade_item(f.courses, sc_item_in, 10i64)?
+    // 2.49999 + 0.00001 = 2.50000 -> rounds half-away to 3 ("Good")
+    let b1 = bounded_grade(sc_item, .Some(ScaledNum { micros5: 249_999i64 }), f.store.config, 0i64)?
+    assert b1 == .Some(ScaledNum { micros5: 300_000i64 })
+    let label = f.store.format_grade_value(sc_item, b1, DisplayType.Real, f.course_ctx_id, .None)?
+    assert label == "Good"
+
+    // Cannot shrink or delete scale in use
+    let shrink_err = try {
+        let _ = f.store.update_scale(sc.id, "PassScale", ["Poor", "Fair"], "d", 11i64)?
+        false
+    } catch { GradeError.ScaleInUse => true, other => fail other }
+    assert shrink_err
+
+    let del_sc_err = try {
+        f.store.delete_scale(sc.id)?
+        false
+    } catch { GradeError.ScaleInUse => true, other => fail other }
+    assert del_sc_err
+
+    // MDL-88881: Outcome WITHOUT scale + grade_outcomes_modules
+    let outcome = f.store.create_outcome(f.courses, f.course_id, "lo1", "Critical Thinking", .None, "no scale", f.teacher_id, 10i64)?
+    assert outcome.scale_id is .None
+    let _ = f.store.add_outcome_to_module(f.courses, outcome.id, f.course_id, 501i64, 10i64)?
+    let mod_outs = f.store.get_outcomes_in_module(501i64)
+    assert mod_outs.len() == 1u64
+    assert mod_outs[0].id == outcome.id
+    let used = f.store.get_used_outcomes_in_course(f.course_id)
+    assert used.len() == 1u64
+    assert f.store.remove_outcome_from_module(outcome.id, 501i64) == true
+    assert f.store.get_outcomes_in_module(501i64).is_empty()
+
+    // unlimited_grades & max_coef
+    let val_item = f.store.create_grade_item(f.courses, NewGradeItem.manual(f.course_id, "Bonus", 100i64), 10i64)?
+    let capped = bounded_grade(val_item, .Some(ScaledNum.from_int(150i64)?), f.store.config, 0i64)?
+    assert capped == .Some(ScaledNum.from_int(100i64)?)
+    let unlim_cfg = GradeStoreConfig {
+        unlimited_grades: true,
+        max_coef: 2i64,
+        override_cat_enabled: true,
+        auto_update_max: true,
+        aggregate_null_strict: false,
+    }
+    assert bounded_grade(val_item, .Some(ScaledNum.from_int(150i64)?), unlim_cfg, 0i64)? == .Some(ScaledNum.from_int(150i64)?)
+    assert bounded_grade(val_item, .Some(ScaledNum.from_int(250i64)?), unlim_cfg, 0i64)? == .Some(ScaledNum.from_int(200i64)?)
+}
+
+test "w9 all 9 aggregations droplow mode extra_credit and auto_update_max" {
+    let f = mk_w9_fixture()?
+
+    // Mode tie-breaking: {40, 40, 80, 80} -> highest numeric value 80 wins!
+    let (cat_mode, tot_mode) = mk_cat_with_total(mut f.store, f.courses, f.course_id, "ModeCat", AggregationType.Mode, .None, false, 100i64, 0i64, 0i64, true)?
+    let vals_mode = [40i64, 40i64, 80i64, 80i64]
+    for i in 0u64..vals_mode.len() {
+        let it_in = NewGradeItem.manual(f.course_id, "m$i", 100i64)
+        let it = f.store.create_grade_item(f.courses, NewGradeItem {
+            category_id: .Some(cat_mode.id),
+            course_id: it_in.course_id, itemname: it_in.itemname, itemtype: it_in.itemtype,
+            itemmodule: "", iteminstance: 0i64, itemnumber: 0i64, idnumber: "", calculation: "",
+            gradetype: GradeType.Value, grademax: it_in.grademax, grademin: it_in.grademin,
+            scale_id: .None, outcome_id: .None, gradepass: ScaledNum.zero(),
+            multfactor: it_in.multfactor, plusfactor: it_in.plusfactor,
+            aggregationcoef: ScaledNum.zero(), aggregationcoef2: ScaledNum.zero(),
+            sortorder: 0i64, display: DisplayType.Real, decimals: 2u8, hidden: 0i64, weightoverride: false,
+        }, 10i64)?
+        let _ = f.store.update_raw_grade(f.courses, f.users, it.id, f.student1_id, .Some(ScaledNum.from_int(vals_mode[i])?), .None, f.teacher_id, 10i64)?
+    }
+    f.store.regrade_course(f.courses, f.course_id, f.teacher_id, 12i64)?
+    assert f.store.get_grade(tot_mode.id, f.student1_id).unwrap_or(GradeGrade {
+        id: 0i64, item_id: 0i64, user_id: 0i64, rawgrade: .None, rawgrademax: ScaledNum.zero(), rawgrademin: ScaledNum.zero(),
+        rawscale_id: .None, usermodified: 0i64, finalgrade: .None, hidden: 0i64, locked: false, locktime: 0i64,
+        exported: 0i64, overridden: 0i64, excluded: false, feedback: "", information: "",
+        aggregationstatus: AggregationStatus.Unknown, aggregationweight: ScaledNum.zero(),
+        deductedmark: ScaledNum.zero(), submission_time: 0i64, due_time: 0i64, timecreated: 0i64, timemodified: 0i64,
+    }).finalgrade == .Some(ScaledNum.from_int(80i64)?)
+
+    // droplow tie-breaking + mutual exclusion with keephigh (droplow>0 resets keephigh=0)
+    let (cat_dl, tot_dl) = mk_cat_with_total(mut f.store, f.courses, f.course_id, "DropCat", AggregationType.Mean, .None, false, 100i64, 5i64, 1i64, true)?
+    assert cat_dl.keephigh == 0i64
+    assert cat_dl.droplow == 1i64
+    let a = f.store.create_grade_item(f.courses, NewGradeItem {
+        course_id: f.course_id, category_id: .Some(cat_dl.id), itemname: "A50", itemtype: ItemType.Manual,
+        itemmodule: "", iteminstance: 0i64, itemnumber: 0i64, idnumber: "", calculation: "",
+        gradetype: GradeType.Value, grademax: ScaledNum.from_int(50i64)?, grademin: ScaledNum.zero(),
+        scale_id: .None, outcome_id: .None, gradepass: ScaledNum.zero(),
+        multfactor: ScaledNum.from_int(1i64)?, plusfactor: ScaledNum.zero(),
+        aggregationcoef: ScaledNum.zero(), aggregationcoef2: ScaledNum.zero(),
+        sortorder: 0i64, display: DisplayType.Real, decimals: 2u8, hidden: 0i64, weightoverride: false,
+    }, 10i64)?
+    let b = f.store.create_grade_item(f.courses, NewGradeItem {
+        course_id: f.course_id, category_id: .Some(cat_dl.id), itemname: "B100", itemtype: ItemType.Manual,
+        itemmodule: "", iteminstance: 0i64, itemnumber: 0i64, idnumber: "", calculation: "",
+        gradetype: GradeType.Value, grademax: ScaledNum.from_int(100i64)?, grademin: ScaledNum.zero(),
+        scale_id: .None, outcome_id: .None, gradepass: ScaledNum.zero(),
+        multfactor: ScaledNum.from_int(1i64)?, plusfactor: ScaledNum.zero(),
+        aggregationcoef: ScaledNum.zero(), aggregationcoef2: ScaledNum.zero(),
+        sortorder: 0i64, display: DisplayType.Real, decimals: 2u8, hidden: 0i64, weightoverride: false,
+    }, 10i64)?
+    let c = f.store.create_grade_item(f.courses, NewGradeItem {
+        course_id: f.course_id, category_id: .Some(cat_dl.id), itemname: "C100", itemtype: ItemType.Manual,
+        itemmodule: "", iteminstance: 0i64, itemnumber: 0i64, idnumber: "", calculation: "",
+        gradetype: GradeType.Value, grademax: ScaledNum.from_int(100i64)?, grademin: ScaledNum.zero(),
+        scale_id: .None, outcome_id: .None, gradepass: ScaledNum.zero(),
+        multfactor: ScaledNum.from_int(1i64)?, plusfactor: ScaledNum.zero(),
+        aggregationcoef: ScaledNum.zero(), aggregationcoef2: ScaledNum.zero(),
+        sortorder: 0i64, display: DisplayType.Real, decimals: 2u8, hidden: 0i64, weightoverride: false,
+    }, 10i64)?
+    // A=25/50 (50%), B=50/100 (50%), C=100/100 (100%) -> B dropped (larger grademax)!
+    let _ = f.store.update_raw_grade(f.courses, f.users, a.id, f.student1_id, .Some(ScaledNum.from_int(25i64)?), .None, f.teacher_id, 10i64)?
+    let _ = f.store.update_raw_grade(f.courses, f.users, b.id, f.student1_id, .Some(ScaledNum.from_int(50i64)?), .None, f.teacher_id, 10i64)?
+    let _ = f.store.update_raw_grade(f.courses, f.users, c.id, f.student1_id, .Some(ScaledNum.from_int(100i64)?), .None, f.teacher_id, 10i64)?
+    f.store.regrade_course(f.courses, f.course_id, f.teacher_id, 13i64)?
+    let .Some(gb) = f.store.get_grade(b.id, f.student1_id) else { fail GradeError.NotFound }
+    assert gb.aggregationstatus == AggregationStatus.Dropped
+    let .Some(gdl) = f.store.get_grade(tot_dl.id, f.student1_id) else { fail GradeError.NotFound }
+    assert gdl.finalgrade == .Some(ScaledNum.from_int(75i64)?)
+
+    // ExtraCreditMean with ONLY extra credit graded (no regular grades) -> returns EC contribution, not None
+    let (cat_ec, tot_ec) = mk_cat_with_total(mut f.store, f.courses, f.course_id, "ECCat", AggregationType.ExtraCreditMean, .None, false, 100i64, 0i64, 0i64, true)?
+    let ec_it = f.store.create_grade_item(f.courses, NewGradeItem {
+        course_id: f.course_id, category_id: .Some(cat_ec.id), itemname: "EC", itemtype: ItemType.Manual,
+        itemmodule: "", iteminstance: 0i64, itemnumber: 0i64, idnumber: "", calculation: "",
+        gradetype: GradeType.Value, grademax: ScaledNum.from_int(100i64)?, grademin: ScaledNum.zero(),
+        scale_id: .None, outcome_id: .None, gradepass: ScaledNum.zero(),
+        multfactor: ScaledNum.from_int(1i64)?, plusfactor: ScaledNum.zero(),
+        aggregationcoef: ScaledNum { micros5: 20_000i64 }, aggregationcoef2: ScaledNum.zero(),
+        sortorder: 0i64, display: DisplayType.Real, decimals: 2u8, hidden: 0i64, weightoverride: false,
+    }, 10i64)?
+    let _ = f.store.update_raw_grade(f.courses, f.users, ec_it.id, f.student2_id, .Some(ScaledNum.from_int(50i64)?), .None, f.teacher_id, 10i64)?
+    f.store.regrade_course(f.courses, f.course_id, f.teacher_id, 14i64)?
+    let .Some(gec) = f.store.get_grade(tot_ec.id, f.student2_id) else { fail GradeError.NotFound }
+    assert gec.finalgrade == .Some(ScaledNum.from_int(10i64)?)
+
+    // Sum + auto_update_max (excludes extra credit and weightoverride<=0) + can_apply_limit_rules
+    let (cat_sum, tot_sum) = mk_cat_with_total(mut f.store, f.courses, f.course_id, "SumCat", AggregationType.Sum, .None, false, 100i64, 0i64, 0i64, true)?
+    let s1 = f.store.create_grade_item(f.courses, NewGradeItem {
+        course_id: f.course_id, category_id: .Some(cat_sum.id), itemname: "S1", itemtype: ItemType.Manual,
+        itemmodule: "", iteminstance: 0i64, itemnumber: 0i64, idnumber: "", calculation: "",
+        gradetype: GradeType.Value, grademax: ScaledNum.from_int(40i64)?, grademin: ScaledNum.zero(),
+        scale_id: .None, outcome_id: .None, gradepass: ScaledNum.zero(),
+        multfactor: ScaledNum.from_int(1i64)?, plusfactor: ScaledNum.zero(),
+        aggregationcoef: ScaledNum.zero(), aggregationcoef2: ScaledNum.zero(),
+        sortorder: 0i64, display: DisplayType.Real, decimals: 2u8, hidden: 0i64, weightoverride: false,
+    }, 10i64)?
+    let s2 = f.store.create_grade_item(f.courses, NewGradeItem {
+        course_id: f.course_id, category_id: .Some(cat_sum.id), itemname: "S2", itemtype: ItemType.Manual,
+        itemmodule: "", iteminstance: 0i64, itemnumber: 0i64, idnumber: "", calculation: "",
+        gradetype: GradeType.Value, grademax: ScaledNum.from_int(60i64)?, grademin: ScaledNum.zero(),
+        scale_id: .None, outcome_id: .None, gradepass: ScaledNum.zero(),
+        multfactor: ScaledNum.from_int(1i64)?, plusfactor: ScaledNum.zero(),
+        aggregationcoef: ScaledNum.zero(), aggregationcoef2: ScaledNum.zero(),
+        sortorder: 0i64, display: DisplayType.Real, decimals: 2u8, hidden: 0i64, weightoverride: false,
+    }, 10i64)?
+    let _ = f.store.create_grade_item(f.courses, NewGradeItem {
+        course_id: f.course_id, category_id: .Some(cat_sum.id), itemname: "S_EC", itemtype: ItemType.Manual,
+        itemmodule: "", iteminstance: 0i64, itemnumber: 0i64, idnumber: "", calculation: "",
+        gradetype: GradeType.Value, grademax: ScaledNum.from_int(10i64)?, grademin: ScaledNum.zero(),
+        scale_id: .None, outcome_id: .None, gradepass: ScaledNum.zero(),
+        multfactor: ScaledNum.from_int(1i64)?, plusfactor: ScaledNum.zero(),
+        aggregationcoef: ScaledNum.from_int(1i64)?, aggregationcoef2: ScaledNum.zero(),
+        sortorder: 0i64, display: DisplayType.Real, decimals: 2u8, hidden: 0i64, weightoverride: false,
+    }, 10i64)?
+    assert can_apply_limit_rules(f.store, cat_sum) == false
+    let _ = f.store.update_raw_grade(f.courses, f.users, s1.id, f.student1_id, .Some(ScaledNum.from_int(30i64)?), .None, f.teacher_id, 10i64)?
+    let _ = f.store.update_raw_grade(f.courses, f.users, s2.id, f.student1_id, .Some(ScaledNum.from_int(50i64)?), .None, f.teacher_id, 10i64)?
+    f.store.regrade_course(f.courses, f.course_id, f.teacher_id, 15i64)?
+    let .Some(sum_item_after) = f.store.get_grade_item(tot_sum.id) else { fail GradeError.NotFound }
+    assert sum_item_after.grademax == ScaledNum.from_int(100i64)?
+    let .Some(gsum) = f.store.get_grade(tot_sum.id, f.student1_id) else { fail GradeError.NotFound }
+    assert gsum.finalgrade == .Some(ScaledNum.from_int(80i64)?)
+
+    // Median, Min, Max, WeightedMean, SimpleWeightedMean
+    let (cat_med, tot_med) = mk_cat_with_total(mut f.store, f.courses, f.course_id, "Med", AggregationType.Median, .None, false, 100i64, 0i64, 0i64, true)?
+    let (cat_min, tot_min) = mk_cat_with_total(mut f.store, f.courses, f.course_id, "Min", AggregationType.Min, .None, false, 100i64, 0i64, 0i64, true)?
+    let (cat_max, tot_max) = mk_cat_with_total(mut f.store, f.courses, f.course_id, "Max", AggregationType.Max, .None, false, 100i64, 0i64, 0i64, true)?
+    let (cat_wm, tot_wm) = mk_cat_with_total(mut f.store, f.courses, f.course_id, "WM", AggregationType.WeightedMean, .None, false, 100i64, 0i64, 0i64, true)?
+    let (cat_swm, tot_swm) = mk_cat_with_total(mut f.store, f.courses, f.course_id, "SWM", AggregationType.SimpleWeightedMean, .None, false, 100i64, 0i64, 0i64, true)?
+    let cats_list = [(cat_med.id, tot_med.id, 60i64), (cat_min.id, tot_min.id, 20i64), (cat_max.id, tot_max.id, 90i64)]
+    for pair in cats_list {
+        let (cid, _, _) = pair
+        let vs = [20i64, 60i64, 90i64]
+        for vi in 0u64..vs.len() {
+            let it = f.store.create_grade_item(f.courses, NewGradeItem {
+                course_id: f.course_id, category_id: .Some(cid), itemname: "x$vi", itemtype: ItemType.Manual,
+                itemmodule: "", iteminstance: 0i64, itemnumber: 0i64, idnumber: "", calculation: "",
+                gradetype: GradeType.Value, grademax: ScaledNum.from_int(100i64)?, grademin: ScaledNum.zero(),
+                scale_id: .None, outcome_id: .None, gradepass: ScaledNum.zero(),
+                multfactor: ScaledNum.from_int(1i64)?, plusfactor: ScaledNum.zero(),
+                aggregationcoef: ScaledNum.zero(), aggregationcoef2: ScaledNum.zero(),
+                sortorder: 0i64, display: DisplayType.Real, decimals: 2u8, hidden: 0i64, weightoverride: false,
+            }, 10i64)?
+            let _ = f.store.update_raw_grade(f.courses, f.users, it.id, f.student1_id, .Some(ScaledNum.from_int(vs[vi])?), .None, f.teacher_id, 10i64)?
+        }
+    }
+    let w1 = f.store.create_grade_item(f.courses, NewGradeItem {
+        course_id: f.course_id, category_id: .Some(cat_wm.id), itemname: "w1", itemtype: ItemType.Manual,
+        itemmodule: "", iteminstance: 0i64, itemnumber: 0i64, idnumber: "", calculation: "",
+        gradetype: GradeType.Value, grademax: ScaledNum.from_int(100i64)?, grademin: ScaledNum.zero(),
+        scale_id: .None, outcome_id: .None, gradepass: ScaledNum.zero(),
+        multfactor: ScaledNum.from_int(1i64)?, plusfactor: ScaledNum.zero(),
+        aggregationcoef: ScaledNum.from_int(3i64)?, aggregationcoef2: ScaledNum.zero(),
+        sortorder: 0i64, display: DisplayType.Real, decimals: 2u8, hidden: 0i64, weightoverride: false,
+    }, 10i64)?
+    let w2 = f.store.create_grade_item(f.courses, NewGradeItem {
+        course_id: f.course_id, category_id: .Some(cat_wm.id), itemname: "w2", itemtype: ItemType.Manual,
+        itemmodule: "", iteminstance: 0i64, itemnumber: 0i64, idnumber: "", calculation: "",
+        gradetype: GradeType.Value, grademax: ScaledNum.from_int(100i64)?, grademin: ScaledNum.zero(),
+        scale_id: .None, outcome_id: .None, gradepass: ScaledNum.zero(),
+        multfactor: ScaledNum.from_int(1i64)?, plusfactor: ScaledNum.zero(),
+        aggregationcoef: ScaledNum.from_int(1i64)?, aggregationcoef2: ScaledNum.zero(),
+        sortorder: 0i64, display: DisplayType.Real, decimals: 2u8, hidden: 0i64, weightoverride: false,
+    }, 10i64)?
+    let _ = f.store.update_raw_grade(f.courses, f.users, w1.id, f.student1_id, .Some(ScaledNum.from_int(80i64)?), .None, f.teacher_id, 10i64)?
+    let _ = f.store.update_raw_grade(f.courses, f.users, w2.id, f.student1_id, .Some(ScaledNum.from_int(40i64)?), .None, f.teacher_id, 10i64)?
+
+    let sw1 = f.store.create_grade_item(f.courses, NewGradeItem {
+        course_id: f.course_id, category_id: .Some(cat_swm.id), itemname: "sw1", itemtype: ItemType.Manual,
+        itemmodule: "", iteminstance: 0i64, itemnumber: 0i64, idnumber: "", calculation: "",
+        gradetype: GradeType.Value, grademax: ScaledNum.from_int(50i64)?, grademin: ScaledNum.zero(),
+        scale_id: .None, outcome_id: .None, gradepass: ScaledNum.zero(),
+        multfactor: ScaledNum.from_int(1i64)?, plusfactor: ScaledNum.zero(),
+        aggregationcoef: ScaledNum.zero(), aggregationcoef2: ScaledNum.zero(),
+        sortorder: 0i64, display: DisplayType.Real, decimals: 2u8, hidden: 0i64, weightoverride: false,
+    }, 10i64)?
+    let sw2 = f.store.create_grade_item(f.courses, NewGradeItem {
+        course_id: f.course_id, category_id: .Some(cat_swm.id), itemname: "sw2", itemtype: ItemType.Manual,
+        itemmodule: "", iteminstance: 0i64, itemnumber: 0i64, idnumber: "", calculation: "",
+        gradetype: GradeType.Value, grademax: ScaledNum.from_int(150i64)?, grademin: ScaledNum.zero(),
+        scale_id: .None, outcome_id: .None, gradepass: ScaledNum.zero(),
+        multfactor: ScaledNum.from_int(1i64)?, plusfactor: ScaledNum.zero(),
+        aggregationcoef: ScaledNum.zero(), aggregationcoef2: ScaledNum.zero(),
+        sortorder: 0i64, display: DisplayType.Real, decimals: 2u8, hidden: 0i64, weightoverride: false,
+    }, 10i64)?
+    let _ = f.store.update_raw_grade(f.courses, f.users, sw1.id, f.student1_id, .Some(ScaledNum.from_int(50i64)?), .None, f.teacher_id, 10i64)?
+    let _ = f.store.update_raw_grade(f.courses, f.users, sw2.id, f.student1_id, .Some(ScaledNum.from_int(100i64)?), .None, f.teacher_id, 10i64)?
+
+    f.store.regrade_course(f.courses, f.course_id, f.teacher_id, 20i64)?
+    for pair in cats_list {
+        let (_, tid, exp) = pair
+        let .Some(gr) = f.store.get_grade(tid, f.student1_id) else { fail GradeError.NotFound }
+        assert gr.finalgrade == .Some(ScaledNum.from_int(exp)?)
+    }
+    let .Some(gwm) = f.store.get_grade(tot_wm.id, f.student1_id) else { fail GradeError.NotFound }
+    assert gwm.finalgrade == .Some(ScaledNum.from_int(70i64)?)
+    let .Some(gswm) = f.store.get_grade(tot_swm.id, f.student1_id) else { fail GradeError.NotFound }
+    assert gswm.finalgrade == .Some(ScaledNum.from_int(75i64)?)
+
+    // Letter clamping: >100% -> A, <0% -> F
+    let letters = default_grade_letters()
+    assert percentage_to_letter(ScaledNum.from_int(150i64)?, letters.view_of()) == "A"
+    assert percentage_to_letter(ScaledNum.from_int(-25i64)?, letters.view_of()) == "F"
+}
+
+test "w9 mathslib all 8 rules cycles div0 mod power if" {
+    let f = mk_w9_fixture()?
+    let q1 = f.store.create_grade_item(f.courses, NewGradeItem {
+        course_id: f.course_id, category_id: .None, itemname: "Q1", itemtype: ItemType.Manual,
+        itemmodule: "", iteminstance: 0i64, itemnumber: 0i64, idnumber: "q1", calculation: "",
+        gradetype: GradeType.Value, grademax: ScaledNum.from_int(100i64)?, grademin: ScaledNum.zero(),
+        scale_id: .None, outcome_id: .None, gradepass: ScaledNum.zero(),
+        multfactor: ScaledNum.from_int(1i64)?, plusfactor: ScaledNum.zero(),
+        aggregationcoef: ScaledNum.zero(), aggregationcoef2: ScaledNum.zero(),
+        sortorder: 0i64, display: DisplayType.Real, decimals: 2u8, hidden: 0i64, weightoverride: false,
+    }, 10i64)?
+    let calc = f.store.create_grade_item(f.courses, NewGradeItem {
+        course_id: f.course_id, category_id: .None, itemname: "Calc", itemtype: ItemType.Manual,
+        itemmodule: "", iteminstance: 0i64, itemnumber: 0i64, idnumber: "calc", calculation: "",
+        gradetype: GradeType.Value, grademax: ScaledNum.from_int(1000i64)?, grademin: ScaledNum.from_int(-1000i64)?,
+        scale_id: .None, outcome_id: .None, gradepass: ScaledNum.zero(),
+        multfactor: ScaledNum.from_int(1i64)?, plusfactor: ScaledNum.zero(),
+        aggregationcoef: ScaledNum.zero(), aggregationcoef2: ScaledNum.zero(),
+        sortorder: 0i64, display: DisplayType.Real, decimals: 2u8, hidden: 0i64, weightoverride: false,
+    }, 10i64)?
+    let _ = f.store.update_raw_grade(f.courses, f.users, q1.id, f.student1_id, .Some(ScaledNum.from_int(10i64)?), .None, f.teacher_id, 10i64)?
+
+    // Unknown ref
+    let unk_err = try {
+        let _ = f.store.set_item_calculation(f.courses, calc.id, "[[missing]] + 1", 11i64)?
+        false
+    } catch { GradeError.UnknownFormulaRef => true, other => fail other }
+    assert unk_err
+
+    // Self cycle
+    let cyc_err = try {
+        let _ = f.store.set_item_calculation(f.courses, calc.id, "[[calc]] + 1", 11i64)?
+        false
+    } catch { GradeError.FormulaCycle => true, other => fail other }
+    assert cyc_err
+
+    // Fractional exponent rejected during evaluation
+    let frac_err = try {
+        let pf = parse_formula("2 ^ 0.5")?
+        let _ = eval_parsed_formula(pf, Map.new(), false)?
+        false
+    } catch { GradeError.InvalidFormula => true, other => fail other }
+    assert frac_err
+
+    // Valid formula: if + comparison + power (right-assoc) + mod (trunc toward 0) + round
+    let _ = f.store.set_item_calculation(f.courses, calc.id, "=if([[q1]] >= 10, mod(-7, 4) + round(2.345, 2) + 2^3, 0)", 11i64)?
+    let res = eval_item_formula(f.store, calc.id, f.student1_id)?
+    // -3 + 2.35 + 8 = 7.35
+    assert res == .Some(parse_scaled("7.35")?)
+
+    // Division by zero: eval_item_formula fails DivisionByZero, regrade_course sets .None cleanly
+    let _ = f.store.set_item_calculation(f.courses, calc.id, "[[q1]] / 0", 12i64)?
+    let div0_err = try {
+        let _ = eval_item_formula(f.store, calc.id, f.student1_id)?
+        false
+    } catch { GradeError.DivisionByZero => true, other => fail other }
+    assert div0_err
+    f.store.regrade_course(f.courses, f.course_id, f.teacher_id, 13i64)?
+    let g_calc = f.store.get_grade(calc.id, f.student1_id)
+    assert g_calc is .None
+}
+
+test "w9 locks locktime_reset overrides and is_overridable_item" {
+    let f = mk_w9_fixture()?
+    let manual = f.store.create_grade_item(f.courses, NewGradeItem.manual(f.course_id, "Manual", 100i64), 10i64)?
+    let mod_it = f.store.create_grade_item(f.courses, NewGradeItem {
+        course_id: f.course_id, category_id: .None, itemname: "Assign1", itemtype: ItemType.Mod,
+        itemmodule: "assign", iteminstance: 1i64, itemnumber: 0i64, idnumber: "", calculation: "",
+        gradetype: GradeType.Value, grademax: ScaledNum.from_int(100i64)?, grademin: ScaledNum.zero(),
+        scale_id: .None, outcome_id: .None, gradepass: ScaledNum.zero(),
+        multfactor: ScaledNum.from_int(1i64)?, plusfactor: ScaledNum.zero(),
+        aggregationcoef: ScaledNum.zero(), aggregationcoef2: ScaledNum.zero(),
+        sortorder: 0i64, display: DisplayType.Real, decimals: 2u8, hidden: 0i64, weightoverride: false,
+    }, 10i64)?
+    assert is_overridable_item(manual, true) == false
+    assert is_overridable_item(mod_it, true) == true
+
+    // Manual override rejected
+    let not_ov = try {
+        let _ = f.store.override_final_grade(f.courses, f.users, manual.id, f.student1_id, .Some(ScaledNum.from_int(50i64)?), .None, f.teacher_id, 10i64)?
+        false
+    } catch { GradeError.NotOverridable => true, other => fail other }
+    assert not_ov
+
+    // Mod override sets overridden > 0; update_raw_grade updates rawgrade keeping finalgrade
+    let _ = f.store.update_raw_grade(f.courses, f.users, mod_it.id, f.student1_id, .Some(ScaledNum.from_int(60i64)?), .None, f.teacher_id, 10i64)?
+    let ov = f.store.override_final_grade(f.courses, f.users, mod_it.id, f.student1_id, .Some(ScaledNum.from_int(95i64)?), .None, f.teacher_id, 20i64)?
+    assert ov.overridden > 0i64
+    let after_raw = f.store.update_raw_grade(f.courses, f.users, mod_it.id, f.student1_id, .Some(ScaledNum.from_int(70i64)?), .None, f.teacher_id, 25i64)?
+    assert after_raw.rawgrade == .Some(ScaledNum.from_int(70i64)?)
+    assert after_raw.finalgrade == .Some(ScaledNum.from_int(95i64)?)
+
+    // Clear override restores computed finalgrade (70)
+    let cleared = f.store.clear_override(f.courses, mod_it.id, f.student1_id, f.teacher_id, 30i64)?
+    assert cleared.overridden == 0i64
+    assert cleared.finalgrade == .Some(ScaledNum.from_int(70i64)?)
+
+    // Expired locktime is cleared on unlock
+    let _ = f.store.set_grade_lock(f.courses, mod_it.id, f.student1_id, LockSetting.Locked, 100i64, f.teacher_id, 50i64)?
+    let locked_err = try {
+        let _ = f.store.update_raw_grade(f.courses, f.users, mod_it.id, f.student1_id, .Some(ScaledNum.from_int(80i64)?), .None, f.teacher_id, 150i64)?
+        false
+    } catch { GradeError.GradeLocked => true, other => fail other }
+    assert locked_err
+    let unlocked = f.store.set_grade_lock(f.courses, mod_it.id, f.student1_id, LockSetting.Unlocked, 100i64, f.teacher_id, 150i64)?
+    assert unlocked.locked == false
+    assert unlocked.locktime == 0i64
+    let ok_after = f.store.update_raw_grade(f.courses, f.users, mod_it.id, f.student1_id, .Some(ScaledNum.from_int(80i64)?), .None, f.teacher_id, 151i64)?
+    assert ok_after.finalgrade == .Some(ScaledNum.from_int(80i64)?)
+
+    // Delete writes HistoryAction.Delete
+    assert f.store.delete_grade(f.courses, mod_it.id, f.student1_id, f.teacher_id, 160i64)? == true
+    let hist = f.store.get_history()
+    assert hist[hist.len() - 1u64].action == HistoryAction.Delete
+}
+
+test "w9 penalties duedate and ratings atomicity" {
+    let f = mk_w9_fixture()?
+    let it = f.store.create_grade_item(f.courses, NewGradeItem {
+        course_id: f.course_id, category_id: .None, itemname: "Essay", itemtype: ItemType.Mod,
+        itemmodule: "assign", iteminstance: 2i64, itemnumber: 0i64, idnumber: "", calculation: "",
+        gradetype: GradeType.Value, grademax: ScaledNum.from_int(100i64)?, grademin: ScaledNum.zero(),
+        scale_id: .None, outcome_id: .None, gradepass: ScaledNum.zero(),
+        multfactor: ScaledNum.from_int(1i64)?, plusfactor: ScaledNum.from_int(5i64)?,
+        aggregationcoef: ScaledNum.zero(), aggregationcoef2: ScaledNum.zero(),
+        sortorder: 0i64, display: DisplayType.Real, decimals: 2u8, hidden: 0i64, weightoverride: false,
+    }, 10i64)?
+    // Rule hierarchy: system 50%, course 10% (<=3600s) / 25% (>3600s)
+    let _ = f.store.add_duedate_penalty_rule(lms.auth.SYSTEM_CONTEXT_ID, 1i64, 3600i64, ScaledNum.from_int(50i64)?, 10i64)?
+    let _ = f.store.add_duedate_penalty_rule(f.course_ctx_id, 1i64, 3600i64, ScaledNum.from_int(10i64)?, 10i64)?
+    let _ = f.store.add_duedate_penalty_rule(f.course_ctx_id, 2i64, 7200i64, ScaledNum.from_int(25i64)?, 10i64)?
+    let _ = f.store.update_raw_grade(f.courses, f.users, it.id, f.student1_id, .Some(ScaledNum.from_int(80i64)?), .None, f.teacher_id, 10i64)?
+    // 1800s overdue -> 10% of 100 = 10 deducted BEFORE plusfactor(+5): (80 - 10) + 5 = 75
+    let pen = f.store.apply_duedate_penalty(f.courses, it.id, f.student1_id, f.mod_ctx_id, f.course_ctx_id, 11800i64, 10000i64, f.teacher_id, 20i64)?
+    assert pen.deductedmark == ScaledNum.from_int(10i64)?
+    assert pen.finalgrade == .Some(ScaledNum.from_int(75i64)?)
+    // Clear penalty restores 80 + 5 = 85
+    let clr = f.store.clear_duedate_penalty(f.courses, it.id, f.student1_id, f.teacher_id, 25i64)?
+    assert clr.deductedmark == ScaledNum.zero()
+    assert clr.finalgrade == .Some(ScaledNum.from_int(85i64)?)
+
+    // Rating: self-rating without capability forbidden
+    let self_err = try {
+        let _ = f.store.add_rating(f.courses, f.users, f.rbac, NewRatingInput {
+            context_id: f.course_ctx_id, component: "mod_forum", ratingarea: "post", item_id: 99i64,
+            scale_id: .None, rating: ScaledNum.from_int(50i64)?, target_user_id: f.student1_id,
+            rater_id: f.student1_id, agg: RatingAggregate.Average, linked_grade_item_id: .Some(it.id),
+        }, 30i64)?
+        false
+    } catch { GradeError.SelfRatingForbidden => true, other => fail other }
+    assert self_err
+
+    // Atomic reject on locked grade item: rating MUST NOT be stored!
+    let _ = f.store.set_item_lock(f.courses, it.id, LockSetting.Locked, 0i64, 31i64)?
+    let lock_rat_err = try {
+        let _ = f.store.add_rating(f.courses, f.users, f.rbac, NewRatingInput {
+            context_id: f.course_ctx_id, component: "mod_forum", ratingarea: "post", item_id: 99i64,
+            scale_id: .None, rating: ScaledNum.from_int(70i64)?, target_user_id: f.student1_id,
+            rater_id: f.teacher_id, agg: RatingAggregate.Average, linked_grade_item_id: .Some(it.id),
+        }, 32i64)?
+        false
+    } catch { GradeError.GradeLocked => true, other => fail other }
+    assert lock_rat_err
+    assert f.store.rating_count_for_item(f.course_ctx_id, "mod_forum", "post", 99i64) == 0u64
+
+    // Unlock + upsert + RatingAggregate.r#None
+    let _ = f.store.set_item_lock(f.courses, it.id, LockSetting.Unlocked, 0i64, 33i64)?
+    let _ = f.store.add_rating(f.courses, f.users, f.rbac, NewRatingInput {
+        context_id: f.course_ctx_id, component: "mod_forum", ratingarea: "post", item_id: 99i64,
+        scale_id: .None, rating: ScaledNum.from_int(60i64)?, target_user_id: f.student1_id,
+        rater_id: f.teacher_id, agg: RatingAggregate.Average, linked_grade_item_id: .Some(it.id),
+    }, 34i64)?
+    let _ = f.store.add_rating(f.courses, f.users, f.rbac, NewRatingInput {
+        context_id: f.course_ctx_id, component: "mod_forum", ratingarea: "post", item_id: 99i64,
+        scale_id: .None, rating: ScaledNum.from_int(80i64)?, target_user_id: f.student1_id,
+        rater_id: f.teacher_id, agg: RatingAggregate.Average, linked_grade_item_id: .Some(it.id),
+    }, 35i64)?
+    // Upsert keeps count == 1
+    assert f.store.rating_count_for_item(f.course_ctx_id, "mod_forum", "post", 99i64) == 1u64
+    assert f.store.compute_rating_aggregate(f.course_ctx_id, "mod_forum", "post", 99i64, RatingAggregate.r#None)? is .None
+}
+
+test "w9 rubric both branches lockzeropoints guide and lock atomicity" {
+    let f = mk_w9_fixture()?
+    let it = f.store.create_grade_item(f.courses, NewGradeItem.manual(f.course_id, "Project", 100i64), 10i64)?
+    let area = f.store.create_grading_area(f.mod_ctx_id, "mod_assign", "submissions", GradingMethod.Rubric, .Some(it.id))?
+    let criteria: Vec<RubricCriterion> = [
+        RubricCriterion {
+            id: 1i64, sortorder: 1i64, description: "Quality",
+            levels: [
+                RubricLevel { id: 10i64, score: ScaledNum.from_int(2i64)?, definition: "Low" },
+                RubricLevel { id: 11i64, score: ScaledNum.from_int(6i64)?, definition: "High" },
+            ],
+        },
+    ]
+    // Branch 1: lockzeropoints == true -> max(mingrade, curscore / maxscore * maxgrade) = 2 / 6 * 100 = 33.33333
+    let def_locked = f.store.create_grading_definition(
+        area.id, GradingMethod.Rubric, "RubricL", "", GradingFormOptions { lockzeropoints: true, allow_grade_decimals: true },
+        criteria, [], [], 10i64,
+    )?
+    let s_locked = score_rubric_fillings(def_locked, [RubricFilling { criterion_id: 1i64, level_id: 10i64, remark: "" }], ScaledNum.zero(), ScaledNum.from_int(100i64)?)?
+    assert s_locked == parse_scaled("33.33333")?
+
+    // Branch 2: lockzeropoints == false -> (2 - 2) / (6 - 2) * 100 + 0 = 0
+    let def_unlocked = f.store.create_grading_definition(
+        area.id, GradingMethod.Rubric, "RubricU", "", GradingFormOptions { lockzeropoints: false, allow_grade_decimals: false },
+        criteria, [], [], 10i64,
+    )?
+    let def_ready = f.store.publish_grading_definition(def_unlocked.id, 11i64)?
+    let s_unlocked = score_rubric_fillings(def_ready, [RubricFilling { criterion_id: 1i64, level_id: 10i64, remark: "" }], ScaledNum.zero(), ScaledNum.from_int(100i64)?)?
+    assert s_unlocked == ScaledNum.zero()
+
+    // Invalid rubric: maxscore == minscore rejected
+    let bad_crit: Vec<RubricCriterion> = [
+        RubricCriterion {
+            id: 1i64, sortorder: 1i64, description: "Flat",
+            levels: [RubricLevel { id: 1i64, score: ScaledNum.from_int(5i64)?, definition: "Only" }],
+        },
+    ]
+    let bad_err = try {
+        let _ = f.store.create_grading_definition(
+            area.id, GradingMethod.Rubric, "Bad", "", GradingFormOptions { lockzeropoints: true, allow_grade_decimals: true },
+            bad_crit, [], [], 10i64,
+        )?
+        false
+    } catch { GradeError.InvalidGradingDefinition => true, other => fail other }
+    assert bad_err
+
+    // Atomic reject on locked grade item
+    let inst = f.store.create_grading_instance(def_ready.id, f.teacher_id, it.id, f.student1_id, [RubricFilling { criterion_id: 1i64, level_id: 11i64, remark: "ok" }], [], "Good", 12i64)?
+    let _ = f.store.set_item_lock(f.courses, it.id, LockSetting.Locked, 0i64, 13i64)?
+    let lock_err = try {
+        let _ = f.store.complete_grading_instance(f.courses, f.users, inst.id, f.teacher_id, 14i64)?
+        false
+    } catch { GradeError.GradeLocked => true, other => fail other }
+    assert lock_err
+
+    // Guide scoring with allow_grade_decimals = false
+    let g_crit: Vec<GuideCriterion> = [
+        GuideCriterion { id: 1i64, sortorder: 1i64, shortname: "C1", description: "", maxscore: ScaledNum.from_int(3i64)? },
+    ]
+    let g_def = f.store.create_grading_definition(
+        area.id, GradingMethod.Guide, "Guide1", "", GradingFormOptions { lockzeropoints: false, allow_grade_decimals: false },
+        [], g_crit, [GuideComment { id: 1i64, sortorder: 1i64, description: "Nice work" }], 15i64,
+    )?
+    let gs = score_guide_fillings(g_def, [GuideFilling { criterion_id: 1i64, score: ScaledNum.from_int(2i64)?, remark: "" }], ScaledNum.zero(), ScaledNum.from_int(100i64)?)?
+    assert gs == ScaledNum.from_int(67i64)?
+}
+
+test "w9 import direct idempotent export formula_injection and all 7 reports" {
+    let f = mk_w9_fixture()?
+    let it = f.store.create_grade_item(f.courses, NewGradeItem {
+        course_id: f.course_id, category_id: .None, itemname: "  =SUM(A1)", itemtype: ItemType.Manual,
+        itemmodule: "", iteminstance: 0i64, itemnumber: 0i64, idnumber: "", calculation: "",
+        gradetype: GradeType.Value, grademax: ScaledNum.from_int(100i64)?, grademin: ScaledNum.from_int(-20i64)?,
+        scale_id: .None, outcome_id: .None, gradepass: ScaledNum.from_int(50i64)?,
+        multfactor: ScaledNum.from_int(1i64)?, plusfactor: ScaledNum.zero(),
+        aggregationcoef: ScaledNum.zero(), aggregationcoef2: ScaledNum.zero(),
+        sortorder: 0i64, display: DisplayType.Real, decimals: 5u8, hidden: 0i64, weightoverride: false,
+    }, 10i64)?
+
+    // gradeimport_direct (0 upstream tests!) + negative grade + idempotent commit + locked always skipped
+    let direct_text = "item_id\tuser_id\tfinalgrade\tfeedback\n${it.id}\t${f.student1_id}\t-5.00000\t=HYPERLINK(\"x\")\n${it.id}\t${f.student2_id}\t75.00000\tGreat"
+    let staged = f.store.stage_import_direct(f.courses, "imp-1", f.course_id, f.teacher_id, direct_text, 20i64)?
+    assert staged == 2u64
+    let _ = f.store.set_grade_lock(f.courses, it.id, f.student2_id, LockSetting.Locked, 0i64, f.teacher_id, 21i64)?
+    let res1 = f.store.commit_import(f.courses, f.users, "imp-1", ImportCommitMode.OverrideExisting, f.teacher_id, 22i64)?
+    assert res1.already_committed == false
+    assert res1.applied == 1u64
+    assert res1.skipped_locked == 1u64
+    let hist_before = f.store.history_len()
+    let res2 = f.store.commit_import(f.courses, f.users, "imp-1", ImportCommitMode.OverrideExisting, f.teacher_id, 23i64)?
+    assert res2.already_committed == true
+    assert f.store.history_len() == hist_before
+
+    // gradeexport: negative numeric untouched, text cells escaped with ' (incl. leading spaces), exported=now without changing timemodified/finalgrade
+    assert csv_escape_text_cell("  =SUM(A1)") == "'  =SUM(A1)"
+    assert csv_escape_text_cell("  +1+1") == "'  +1+1"
+    assert csv_escape_text_cell("\tcmd") == "'\tcmd"
+    assert csv_escape_text_cell("\rcmd") == "'\rcmd"
+    let .Some(g1_before) = f.store.get_grade(it.id, f.student1_id) else { fail GradeError.NotFound }
+    let exp_txt = f.store.export_grades(f.courses, f.users, f.rbac, ExportRequest {
+        course_id: f.course_id, context_id: f.course_ctx_id, actor_id: f.teacher_id,
+        format: ExportFormat.Txt, action: ExportAction.View, include_hidden: true,
+    }, 99i64)?
+    assert exp_txt.payload.contains(",-5.00000,")
+    assert exp_txt.payload.contains("'=SUM(A1)")
+    assert exp_txt.payload.contains("'=HYPERLINK(")
+    let .Some(g1_after) = f.store.get_grade(it.id, f.student1_id) else { fail GradeError.NotFound }
+    assert g1_after.exported == 99i64
+    assert g1_after.timemodified == g1_before.timemodified
+    assert g1_after.finalgrade == g1_before.finalgrade
+
+    // All 4 export formats emit grade_exported; export_grades does not fail on locked student2
+    for fmt in [ExportFormat.Xml, ExportFormat.Ods, ExportFormat.Xls] {
+        let _ = f.store.export_grades(f.courses, f.users, f.rbac, ExportRequest {
+            course_id: f.course_id, context_id: f.course_ctx_id, actor_id: f.teacher_id,
+            format: fmt, action: ExportAction.Publish, include_hidden: true,
+        }, 100i64)?
+    }
+
+    // All 7 gradereport plugins (outcomes & summary have 0 upstream tests!)
+    let o_none = f.store.create_outcome(f.courses, f.course_id, "o1", "Outcome 1", .None, "", f.teacher_id, 10i64)?
+    let _ = f.store.add_outcome_to_module(f.courses, o_none.id, f.course_id, 77i64, 10i64)?
+    let rep_out = f.store.view_report(f.courses, f.users, f.enrol, f.rbac, ReportRequest {
+        kind: ReportKind.Outcomes, course_id: f.course_id, context_id: f.course_ctx_id,
+        actor_id: f.teacher_id, actor_role: lms.ui_model.Role.Teacher, target_user_id: 0i64,
+    }, 105i64)?
+    assert rep_out.outcomes.len() == 1u64
+    assert rep_out.event_emitted == true
+
+    let rep_sum = f.store.view_report(f.courses, f.users, f.enrol, f.rbac, ReportRequest {
+        kind: ReportKind.Summary, course_id: f.course_id, context_id: f.course_ctx_id,
+        actor_id: f.teacher_id, actor_role: lms.ui_model.Role.Teacher, target_user_id: 0i64,
+    }, 106i64)?
+    assert rep_sum.event_emitted == false
+    assert rep_sum.summary_buckets.len() == 1u64
+    assert rep_sum.summary_buckets[0].graded_count == 1u64
+    assert rep_sum.summary_buckets[0].failed_count == 1u64
+
+    // Student isolation: student1 cannot view student2's grades; overview excludes hidden courses
+    let leak_err = try {
+        let _ = f.store.view_report(f.courses, f.users, f.enrol, f.rbac, ReportRequest {
+            kind: ReportKind.User, course_id: f.course_id, context_id: f.course_ctx_id,
+            actor_id: f.student1_id, actor_role: lms.ui_model.Role.Student, target_user_id: f.student2_id,
+        }, 107i64)?
+        false
+    } catch { GradeError.AccessDenied => true, other => fail other }
+    assert leak_err
+
+    let rep_ov = f.store.view_report(f.courses, f.users, f.enrol, f.rbac, ReportRequest {
+        kind: ReportKind.Overview, course_id: 0i64, context_id: f.course_ctx_id,
+        actor_id: f.student1_id, actor_role: lms.ui_model.Role.Student, target_user_id: f.student1_id,
+    }, 108i64)?
+    assert rep_ov.overview_course_ids.len() == 1u64
+    assert rep_ov.overview_course_ids[0] == f.course_id
+
+    // course.showgrades == false blocks student User report
+    let .Some(c_obj) = f.courses.get_course(f.course_id) else { fail GradeError.NotFound }
+    let up = lms.courses.UpdateCourse.from_course(c_obj)
+    let _ = f.courses.update_course(f.course_id, lms.courses.UpdateCourse {
+        fullname: up.fullname, shortname: up.shortname, idnumber: up.idnumber, summary: up.summary,
+        format: up.format, startdate: up.startdate, enddate: up.enddate, showgrades: false,
+        newsitems: up.newsitems, downloadcontent: up.downloadcontent, groupmode: up.groupmode,
+        groupmodeforce: up.groupmodeforce, defaultgroupingid: up.defaultgroupingid, lang: up.lang,
+        theme: up.theme, enablecompletion: up.enablecompletion,
+    }, f.admin_id, lms.ui_model.Role.Admin, 109i64)?
+    let hide_err = try {
+        let _ = f.store.view_report(f.courses, f.users, f.enrol, f.rbac, ReportRequest {
+            kind: ReportKind.User, course_id: f.course_id, context_id: f.course_ctx_id,
+            actor_id: f.student1_id, actor_role: lms.ui_model.Role.Student, target_user_id: f.student1_id,
+        }, 110i64)?
+        false
+    } catch { GradeError.GradesHidden => true, other => fail other }
+    assert hide_err
+}
+
+test "w9 export view_vs_publish singleview hidden_until and event_counts" {
+    let f = mk_w9_fixture()?
+    let it = f.store.create_grade_item(f.courses, NewGradeItem.manual(f.course_id, "Exam", 100i64), 10i64)?
+    let _ = f.store.update_raw_grade(f.courses, f.users, it.id, f.student1_id, .Some(ScaledNum.from_int(80i64)?), .None, f.teacher_id, 10i64)?
+    let _ = f.store.update_raw_grade(f.courses, f.users, it.id, f.student2_id, .Some(ScaledNum.from_int(60i64)?), .None, f.teacher_id, 10i64)?
+
+    // Student lacks gradeexport/txt:publish -> CapabilityForbidden
+    let pub_err = try {
+        let _ = f.store.export_grades(f.courses, f.users, f.rbac, ExportRequest {
+            course_id: f.course_id, context_id: f.course_ctx_id, actor_id: f.student1_id,
+            format: ExportFormat.Txt, action: ExportAction.Publish, include_hidden: false,
+        }, 20i64)?
+        false
+    } catch { GradeError.CapabilityForbidden => true, other => fail other }
+    assert pub_err
+
+    // Hidden grade until 100: invisible to student at 99, visible at 100
+    let _ = f.store.set_grade_hidden(f.courses, it.id, f.student1_id, 100i64, f.teacher_id, 20i64)?
+    let r99 = f.store.view_report(f.courses, f.users, f.enrol, f.rbac, ReportRequest {
+        kind: ReportKind.User, course_id: f.course_id, context_id: f.course_ctx_id,
+        actor_id: f.student1_id, actor_role: lms.ui_model.Role.Student, target_user_id: f.student1_id,
+    }, 99i64)?
+    assert r99.rows.is_empty()
+    let r100 = f.store.view_report(f.courses, f.users, f.enrol, f.rbac, ReportRequest {
+        kind: ReportKind.User, course_id: f.course_id, context_id: f.course_ctx_id,
+        actor_id: f.student1_id, actor_role: lms.ui_model.Role.Student, target_user_id: f.student1_id,
+    }, 100i64)?
+    assert r100.rows.len() == 1u64
+
+    // Singleview bulk update skips locked row
+    let _ = f.store.set_grade_lock(f.courses, it.id, f.student2_id, LockSetting.Locked, 0i64, f.teacher_id, 101i64)?
+    let (sv_applied, sv_skipped) = f.store.apply_singleview_updates(
+        f.courses, f.users,
+        [
+            ImportRowInput { item_id: it.id, user_id: f.student1_id, finalgrade: .Some(ScaledNum.from_int(88i64)?), feedback: "ok" },
+            ImportRowInput { item_id: it.id, user_id: f.student2_id, finalgrade: .Some(ScaledNum.from_int(99i64)?), feedback: "no" },
+        ],
+        f.teacher_id, 102i64,
+    )?
+    assert sv_applied == 1u64
+    assert sv_skipped == 1u64
+
+    // Remaining report plugins emit grade_report_viewed
+    for k in [ReportKind.Grader, ReportKind.Singleview, ReportKind.History, ReportKind.Outcomes, ReportKind.Overview] {
+        let rr = f.store.view_report(f.courses, f.users, f.enrol, f.rbac, ReportRequest {
+            kind: k, course_id: f.course_id, context_id: f.course_ctx_id,
+            actor_id: f.teacher_id, actor_role: lms.ui_model.Role.Teacher, target_user_id: f.student1_id,
+        }, 103i64)?
+        assert rr.event_emitted == true
+    }
+    let rs = f.store.view_report(f.courses, f.users, f.enrol, f.rbac, ReportRequest {
+        kind: ReportKind.Summary, course_id: f.course_id, context_id: f.course_ctx_id,
+        actor_id: f.teacher_id, actor_role: lms.ui_model.Role.Teacher, target_user_id: 0i64,
+    }, 104i64)?
+    assert rs.event_emitted == false
+
+    // Equal min/max -> empty percentage string
+    let flat_item = f.store.create_grade_item(f.courses, NewGradeItem {
+        course_id: f.course_id, category_id: .None, itemname: "Flat", itemtype: ItemType.Manual,
+        itemmodule: "", iteminstance: 0i64, itemnumber: 0i64, idnumber: "", calculation: "",
+        gradetype: GradeType.Value, grademax: ScaledNum.from_int(10i64)?, grademin: ScaledNum.from_int(10i64)?,
+        scale_id: .None, outcome_id: .None, gradepass: ScaledNum.zero(),
+        multfactor: ScaledNum.from_int(1i64)?, plusfactor: ScaledNum.zero(),
+        aggregationcoef: ScaledNum.zero(), aggregationcoef2: ScaledNum.zero(),
+        sortorder: 0i64, display: DisplayType.Percentage, decimals: 2u8, hidden: 0i64, weightoverride: false,
+    }, 105i64)?
+    assert f.store.format_grade_value(flat_item, .Some(ScaledNum.from_int(10i64)?), DisplayType.Percentage, f.course_ctx_id, .None)? == ""
+}
+
+test "w9 rubric zero_maxscore mathslib two_node_cycle and subcategory rollup" {
+    let f = mk_w9_fixture()?
+    // Rubric with maxscore <= 0 under lockzeropoints == true -> InvalidGradingDefinition
+    let area = f.store.create_grading_area(f.mod_ctx_id, "mod_assign", "sub", GradingMethod.Rubric, .None)?
+    let neg_crit: Vec<RubricCriterion> = [
+        RubricCriterion {
+            id: 1i64, sortorder: 1i64, description: "Neg",
+            levels: [
+                RubricLevel { id: 1i64, score: ScaledNum.from_int(-5i64)?, definition: "Bad" },
+                RubricLevel { id: 2i64, score: ScaledNum.zero(), definition: "Zero" },
+            ],
+        },
+    ]
+    let z_err = try {
+        let _ = f.store.create_grading_definition(
+            area.id, GradingMethod.Rubric, "ZeroMax", "", GradingFormOptions { lockzeropoints: true, allow_grade_decimals: true },
+            neg_crit, [], [], 10i64,
+        )?
+        false
+    } catch { GradeError.InvalidGradingDefinition => true, other => fail other }
+    assert z_err
+
+    // Two-node formula cycle [[a]] -> [[b]] -> [[a]]
+    let ia = f.store.create_grade_item(f.courses, NewGradeItem {
+        course_id: f.course_id, category_id: .None, itemname: "A", itemtype: ItemType.Manual,
+        itemmodule: "", iteminstance: 0i64, itemnumber: 0i64, idnumber: "fa", calculation: "",
+        gradetype: GradeType.Value, grademax: ScaledNum.from_int(100i64)?, grademin: ScaledNum.zero(),
+        scale_id: .None, outcome_id: .None, gradepass: ScaledNum.zero(),
+        multfactor: ScaledNum.from_int(1i64)?, plusfactor: ScaledNum.zero(),
+        aggregationcoef: ScaledNum.zero(), aggregationcoef2: ScaledNum.zero(),
+        sortorder: 0i64, display: DisplayType.Real, decimals: 2u8, hidden: 0i64, weightoverride: false,
+    }, 10i64)?
+    let ib = f.store.create_grade_item(f.courses, NewGradeItem {
+        course_id: f.course_id, category_id: .None, itemname: "B", itemtype: ItemType.Manual,
+        itemmodule: "", iteminstance: 0i64, itemnumber: 0i64, idnumber: "fb", calculation: "",
+        gradetype: GradeType.Value, grademax: ScaledNum.from_int(100i64)?, grademin: ScaledNum.zero(),
+        scale_id: .None, outcome_id: .None, gradepass: ScaledNum.zero(),
+        multfactor: ScaledNum.from_int(1i64)?, plusfactor: ScaledNum.zero(),
+        aggregationcoef: ScaledNum.zero(), aggregationcoef2: ScaledNum.zero(),
+        sortorder: 0i64, display: DisplayType.Real, decimals: 2u8, hidden: 0i64, weightoverride: false,
+    }, 10i64)?
+    let _ = f.store.set_item_calculation(f.courses, ia.id, "[[fb]] + 1", 11i64)?
+    let cyc2 = try {
+        let _ = f.store.set_item_calculation(f.courses, ib.id, "[[fa]] + 1", 12i64)?
+        false
+    } catch { GradeError.FormulaCycle => true, other => fail other }
+    assert cyc2
+
+    // Subcategory total rolls up into parent course total
+    let (course_cat, course_tot) = mk_cat_with_total(mut f.store, f.courses, f.course_id, "Course", AggregationType.Mean, .None, true, 100i64, 0i64, 0i64, true)?
+    let (sub_cat, sub_tot) = mk_cat_with_total(mut f.store, f.courses, f.course_id, "Sub", AggregationType.Mean, .Some(course_cat.id), false, 100i64, 0i64, 0i64, true)?
+    // Attach sub_tot to parent course_cat
+    let sub_it_in = NewGradeItem {
+        course_id: f.course_id, category_id: .Some(sub_cat.id), itemname: "SubItem", itemtype: ItemType.Manual,
+        itemmodule: "", iteminstance: 0i64, itemnumber: 0i64, idnumber: "", calculation: "",
+        gradetype: GradeType.Value, grademax: ScaledNum.from_int(100i64)?, grademin: ScaledNum.zero(),
+        scale_id: .None, outcome_id: .None, gradepass: ScaledNum.zero(),
+        multfactor: ScaledNum.from_int(1i64)?, plusfactor: ScaledNum.zero(),
+        aggregationcoef: ScaledNum.zero(), aggregationcoef2: ScaledNum.zero(),
+        sortorder: 0i64, display: DisplayType.Real, decimals: 2u8, hidden: 0i64, weightoverride: false,
+    }
+    let si = f.store.create_grade_item(f.courses, sub_it_in, 10i64)?
+    let _ = f.store.update_raw_grade(f.courses, f.users, si.id, f.student1_id, .Some(ScaledNum.from_int(90i64)?), .None, f.teacher_id, 10i64)?
+    f.store.regrade_course(f.courses, f.course_id, f.teacher_id, 20i64)?
+    let .Some(gsub) = f.store.get_grade(sub_tot.id, f.student1_id) else { fail GradeError.NotFound }
+    assert gsub.finalgrade == .Some(ScaledNum.from_int(90i64)?)
+    let .Some(gc) = f.store.get_grade(course_tot.id, f.student1_id) else { fail GradeError.NotFound }
+    assert gc.finalgrade == .Some(ScaledNum.from_int(90i64)?)
+}
+
+test "w9 da h1 singleview vs grader capability separation" {
+    let f = mk_w9_fixture()?
+    let it = f.store.create_grade_item(f.courses, NewGradeItem.manual(f.course_id, "Quiz", 100i64), 10i64)?
+    let _ = f.store.update_raw_grade(f.courses, f.users, it.id, f.student1_id, .Some(ScaledNum.from_int(77i64)?), .None, f.teacher_id, 10i64)?
+
+    let sv_only_role = 11i64
+    let gr_only_role = 12i64
+    let _ = f.rbac.create_role(sv_only_role, "svonly", "SV Only")?
+    let _ = f.rbac.create_role(gr_only_role, "gronly", "Grader Only")?
+    f.rbac.set_role_permission(sv_only_role, CAP_REPORT_SINGLEVIEW_VIEW, lms.auth.Permission.Allow)?
+    f.rbac.set_role_permission(gr_only_role, CAP_REPORT_GRADER_VIEW, lms.auth.Permission.Allow)?
+
+    let sv_user = mk_user(mut f.users, "sv_user", "sv@example.org")?
+    let gr_user = mk_user(mut f.users, "gr_user", "gr@example.org")?
+    f.rbac.assign_role(sv_user, sv_only_role, f.course_ctx_id)?
+    f.rbac.assign_role(gr_user, gr_only_role, f.course_ctx_id)?
+
+    // Has singleview:view without grader:view -> Singleview OK, Grader AccessDenied
+    let ok_sv = f.store.view_report(f.courses, f.users, f.enrol, f.rbac, ReportRequest {
+        kind: ReportKind.Singleview, course_id: f.course_id, context_id: f.course_ctx_id,
+        actor_id: sv_user, actor_role: lms.ui_model.Role.Student, target_user_id: 0i64,
+    }, 20i64)?
+    assert ok_sv.rows.len() == 1u64
+    let deny_gr = try {
+        let _ = f.store.view_report(f.courses, f.users, f.enrol, f.rbac, ReportRequest {
+            kind: ReportKind.Grader, course_id: f.course_id, context_id: f.course_ctx_id,
+            actor_id: sv_user, actor_role: lms.ui_model.Role.Student, target_user_id: 0i64,
+        }, 21i64)?
+        false
+    } catch { GradeError.AccessDenied => true, other => fail other }
+    assert deny_gr
+
+    // Has grader:view without singleview:view -> Grader OK, Singleview AccessDenied
+    let ok_gr = f.store.view_report(f.courses, f.users, f.enrol, f.rbac, ReportRequest {
+        kind: ReportKind.Grader, course_id: f.course_id, context_id: f.course_ctx_id,
+        actor_id: gr_user, actor_role: lms.ui_model.Role.Student, target_user_id: 0i64,
+    }, 22i64)?
+    assert ok_gr.rows.len() == 1u64
+    let deny_sv = try {
+        let _ = f.store.view_report(f.courses, f.users, f.enrol, f.rbac, ReportRequest {
+            kind: ReportKind.Singleview, course_id: f.course_id, context_id: f.course_ctx_id,
+            actor_id: gr_user, actor_role: lms.ui_model.Role.Student, target_user_id: 0i64,
+        }, 23i64)?
+        false
+    } catch { GradeError.AccessDenied => true, other => fail other }
+    assert deny_sv
+}
+
+test "w9 da h2 topological regrade formula chain and calc child in category" {
+    let f = mk_w9_fixture()?
+    // Chain created in reverse id order: c1 (id low) = [[b]] + 1, b = [[a]] + 1, a (id high) = 10
+    let (cat, cat_tot) = mk_cat_with_total(mut f.store, f.courses, f.course_id, "CalcCat", AggregationType.Mean, .None, false, 100i64, 0i64, 0i64, true)?
+    let c1 = f.store.create_grade_item(f.courses, NewGradeItem {
+        course_id: f.course_id, category_id: .Some(cat.id), itemname: "C1", itemtype: ItemType.Manual,
+        itemmodule: "", iteminstance: 0i64, itemnumber: 0i64, idnumber: "c1", calculation: "",
+        gradetype: GradeType.Value, grademax: ScaledNum.from_int(100i64)?, grademin: ScaledNum.zero(),
+        scale_id: .None, outcome_id: .None, gradepass: ScaledNum.zero(),
+        multfactor: ScaledNum.from_int(1i64)?, plusfactor: ScaledNum.zero(),
+        aggregationcoef: ScaledNum.zero(), aggregationcoef2: ScaledNum.zero(),
+        sortorder: 0i64, display: DisplayType.Real, decimals: 2u8, hidden: 0i64, weightoverride: false,
+    }, 10i64)?
+    let b = f.store.create_grade_item(f.courses, NewGradeItem {
+        course_id: f.course_id, category_id: .None, itemname: "B", itemtype: ItemType.Manual,
+        itemmodule: "", iteminstance: 0i64, itemnumber: 0i64, idnumber: "b", calculation: "",
+        gradetype: GradeType.Value, grademax: ScaledNum.from_int(100i64)?, grademin: ScaledNum.zero(),
+        scale_id: .None, outcome_id: .None, gradepass: ScaledNum.zero(),
+        multfactor: ScaledNum.from_int(1i64)?, plusfactor: ScaledNum.zero(),
+        aggregationcoef: ScaledNum.zero(), aggregationcoef2: ScaledNum.zero(),
+        sortorder: 0i64, display: DisplayType.Real, decimals: 2u8, hidden: 0i64, weightoverride: false,
+    }, 10i64)?
+    let a = f.store.create_grade_item(f.courses, NewGradeItem {
+        course_id: f.course_id, category_id: .None, itemname: "A", itemtype: ItemType.Manual,
+        itemmodule: "", iteminstance: 0i64, itemnumber: 0i64, idnumber: "a", calculation: "",
+        gradetype: GradeType.Value, grademax: ScaledNum.from_int(100i64)?, grademin: ScaledNum.zero(),
+        scale_id: .None, outcome_id: .None, gradepass: ScaledNum.zero(),
+        multfactor: ScaledNum.from_int(1i64)?, plusfactor: ScaledNum.zero(),
+        aggregationcoef: ScaledNum.zero(), aggregationcoef2: ScaledNum.zero(),
+        sortorder: 0i64, display: DisplayType.Real, decimals: 2u8, hidden: 0i64, weightoverride: false,
+    }, 10i64)?
+    let _ = f.store.set_item_calculation(f.courses, c1.id, "[[b]] + 1", 11i64)?
+    let _ = f.store.set_item_calculation(f.courses, b.id, "[[a]] + 1", 12i64)?
+    let _ = f.store.update_raw_grade(f.courses, f.users, a.id, f.student1_id, .Some(ScaledNum.from_int(10i64)?), .None, f.teacher_id, 13i64)?
+
+    // Single regrade_course must converge: a=10 -> b=11 -> c1=12 -> cat_tot=12!
+    f.store.regrade_course(f.courses, f.course_id, f.teacher_id, 14i64)?
+    let .Some(gb) = f.store.get_grade(b.id, f.student1_id) else { fail GradeError.NotFound }
+    let .Some(gc1) = f.store.get_grade(c1.id, f.student1_id) else { fail GradeError.NotFound }
+    let .Some(gtot) = f.store.get_grade(cat_tot.id, f.student1_id) else { fail GradeError.NotFound }
+    assert gb.finalgrade == .Some(ScaledNum.from_int(11i64)?)
+    assert gc1.finalgrade == .Some(ScaledNum.from_int(12i64)?)
+    assert gtot.finalgrade == .Some(ScaledNum.from_int(12i64)?)
+}
+
+test "w9 da h3 stage_import cross_course and commit_import rollback atomicity" {
+    let f = mk_w9_fixture()?
+    let it = f.store.create_grade_item(f.courses, NewGradeItem.manual(f.course_id, "Lab", 100i64), 10i64)?
+    let _ = f.store.update_raw_grade(f.courses, f.users, it.id, f.student1_id, .Some(ScaledNum.from_int(40i64)?), .None, f.teacher_id, 10i64)?
+
+    // Mixing different course_id under same importcode rejected
+    let _ = f.store.stage_import_rows(
+        f.courses, "mix-1", f.course_id, f.teacher_id, ImportFormat.Csv,
+        [ImportRowInput { item_id: it.id, user_id: f.student1_id, finalgrade: .Some(ScaledNum.from_int(50i64)?), feedback: "ok" }],
+        11i64,
+    )?
+    let mix_err = try {
+        let _ = f.store.stage_import_rows(
+            f.courses, "mix-1", f.hidden_course_id, f.teacher_id, ImportFormat.Csv,
+            [ImportRowInput { item_id: it.id, user_id: f.student2_id, finalgrade: .Some(ScaledNum.from_int(50i64)?), feedback: "bad" }],
+            12i64,
+        )?
+        false
+    } catch { GradeError.InvalidInput => true, other => fail other }
+    assert mix_err
+
+    // Commit rollback on Overflow in row 2 leaves row 1, history, and committed_imports untouched
+    let _ = f.store.stage_import_rows(
+        f.courses, "rb-1", f.course_id, f.teacher_id, ImportFormat.Csv,
+        [
+            ImportRowInput { item_id: it.id, user_id: f.student1_id, finalgrade: .Some(ScaledNum.from_int(80i64)?), feedback: "row1" },
+            ImportRowInput { item_id: it.id, user_id: f.student2_id, finalgrade: .Some(ScaledNum { micros5: MAX_ABS_GRADE_MICROS5 + 1i64 }), feedback: "row2" },
+        ],
+        13i64,
+    )?
+    let hist_before = f.store.history_len()
+    let ov_err = try {
+        let _ = f.store.commit_import(f.courses, f.users, "rb-1", ImportCommitMode.Standard, f.teacher_id, 14i64)?
+        false
+    } catch { GradeError.Overflow => true, other => fail other }
+    assert ov_err
+    assert f.store.history_len() == hist_before
+    let .Some(g1_after) = f.store.get_grade(it.id, f.student1_id) else { fail GradeError.NotFound }
+    assert g1_after.finalgrade == .Some(ScaledNum.from_int(40i64)?)
+    assert f.store.get_grade(it.id, f.student2_id) is .None
+}
+
+test "w9 da m4 rating non_self cap and prospective sum overflow atomicity" {
+    let f = mk_w9_fixture()?
+    let it = f.store.create_grade_item(f.courses, NewGradeItem.manual(f.course_id, "Forum", 99_999i64), 10i64)?
+
+    // Non-self rating by student2 without CAP_RATING_RATE -> CapabilityForbidden
+    let cap_err = try {
+        let _ = f.store.add_rating(f.courses, f.users, f.rbac, NewRatingInput {
+            context_id: f.course_ctx_id, component: "mod_forum", ratingarea: "post", item_id: 201i64,
+            scale_id: .None, rating: ScaledNum.from_int(10i64)?, target_user_id: f.student1_id,
+            rater_id: f.student2_id, agg: RatingAggregate.Sum, linked_grade_item_id: .Some(it.id),
+        }, 11i64)?
+        false
+    } catch { GradeError.CapabilityForbidden => true, other => fail other }
+    assert cap_err
+
+    // Grant CAP_RATING_RATE to second teacher (admin) so two raters sum 80000 + 50000 -> Overflow
+    f.rbac.assign_role(f.admin_id, f.teacher_role_id, f.course_ctx_id)?
+    let _ = f.store.add_rating(f.courses, f.users, f.rbac, NewRatingInput {
+        context_id: f.course_ctx_id, component: "mod_forum", ratingarea: "post", item_id: 202i64,
+        scale_id: .None, rating: ScaledNum.from_int(80_000i64)?, target_user_id: f.student1_id,
+        rater_id: f.teacher_id, agg: RatingAggregate.Sum, linked_grade_item_id: .Some(it.id),
+    }, 12i64)?
+    let ov_rat = try {
+        let _ = f.store.add_rating(f.courses, f.users, f.rbac, NewRatingInput {
+            context_id: f.course_ctx_id, component: "mod_forum", ratingarea: "post", item_id: 202i64,
+            scale_id: .None, rating: ScaledNum.from_int(50_000i64)?, target_user_id: f.student1_id,
+            rater_id: f.admin_id, agg: RatingAggregate.Sum, linked_grade_item_id: .Some(it.id),
+        }, 13i64)?
+        false
+    } catch { GradeError.Overflow => true, other => fail other }
+    assert ov_rat
+    // Atomic: second rating was NOT persisted!
+    assert f.store.rating_count_for_item(f.course_ctx_id, "mod_forum", "post", 202i64) == 1u64
+}
+
+test "w9 da m5 duplicate criteria mismatch item_id and m6 locked auto_update_max" {
+    let f = mk_w9_fixture()?
+    let it1 = f.store.create_grade_item(f.courses, NewGradeItem.manual(f.course_id, "P1", 100i64), 10i64)?
+    let it2 = f.store.create_grade_item(f.courses, NewGradeItem.manual(f.course_id, "P2", 100i64), 10i64)?
+    let area = f.store.create_grading_area(f.mod_ctx_id, "mod_assign", "sub", GradingMethod.Rubric, .Some(it1.id))?
+    let r_crit: Vec<RubricCriterion> = [
+        RubricCriterion {
+            id: 1i64, sortorder: 1i64, description: "Q",
+            levels: [
+                RubricLevel { id: 10i64, score: ScaledNum.zero(), definition: "L" },
+                RubricLevel { id: 11i64, score: ScaledNum.from_int(4i64)?, definition: "H" },
+            ],
+        },
+    ]
+    let r_def = f.store.create_grading_definition(
+        area.id, GradingMethod.Rubric, "R", "", GradingFormOptions { lockzeropoints: true, allow_grade_decimals: true },
+        r_crit, [], [], 10i64,
+    )?
+    let r_ready = f.store.publish_grading_definition(r_def.id, 11i64)?
+
+    // Duplicate rubric criterion_id rejected
+    let dup_r = try {
+        let _ = score_rubric_fillings(
+            r_ready,
+            [
+                RubricFilling { criterion_id: 1i64, level_id: 11i64, remark: "" },
+                RubricFilling { criterion_id: 1i64, level_id: 10i64, remark: "" },
+            ],
+            ScaledNum.zero(), ScaledNum.from_int(100i64)?,
+        )?
+        false
+    } catch { GradeError.InvalidInput => true, other => fail other }
+    assert dup_r
+
+    // Duplicate guide criterion_id rejected
+    let g_area = f.store.create_grading_area(f.mod_ctx_id, "mod_assign", "sub_g", GradingMethod.Guide, .Some(it1.id))?
+    let g_crit: Vec<GuideCriterion> = [
+        GuideCriterion { id: 7i64, sortorder: 1i64, shortname: "G1", description: "", maxscore: ScaledNum.from_int(10i64)? },
+    ]
+    let g_def = f.store.create_grading_definition(
+        g_area.id, GradingMethod.Guide, "G", "", GradingFormOptions { lockzeropoints: false, allow_grade_decimals: true },
+        [], g_crit, [], 10i64,
+    )?
+    let dup_g = try {
+        let _ = score_guide_fillings(
+            g_def,
+            [
+                GuideFilling { criterion_id: 7i64, score: ScaledNum.from_int(5i64)?, remark: "" },
+                GuideFilling { criterion_id: 7i64, score: ScaledNum.from_int(5i64)?, remark: "" },
+            ],
+            ScaledNum.zero(), ScaledNum.from_int(100i64)?,
+        )?
+        false
+    } catch { GradeError.InvalidInput => true, other => fail other }
+    assert dup_g
+
+    // Mismatched inst.item_id != area.linked_grade_item_id rejected
+    let bad_inst = f.store.create_grading_instance(
+        r_ready.id, f.teacher_id, it2.id, f.student1_id,
+        [RubricFilling { criterion_id: 1i64, level_id: 11i64, remark: "" }], [], "", 12i64,
+    )?
+    let mm_err = try {
+        let _ = f.store.complete_grading_instance(f.courses, f.users, bad_inst.id, f.teacher_id, 13i64)?
+        false
+    } catch { GradeError.InvalidInput => true, other => fail other }
+    assert mm_err
+
+    // M6: locked Sum category total item keeps grademax unchanged during regrade_course
+    let (cat_sum, tot_sum) = mk_cat_with_total(mut f.store, f.courses, f.course_id, "LockSum", AggregationType.Sum, .None, false, 100i64, 0i64, 0i64, true)?
+    let _ = f.store.create_grade_item(f.courses, NewGradeItem {
+        course_id: f.course_id, category_id: .Some(cat_sum.id), itemname: "Ch1", itemtype: ItemType.Manual,
+        itemmodule: "", iteminstance: 0i64, itemnumber: 0i64, idnumber: "", calculation: "",
+        gradetype: GradeType.Value, grademax: ScaledNum.from_int(40i64)?, grademin: ScaledNum.zero(),
+        scale_id: .None, outcome_id: .None, gradepass: ScaledNum.zero(),
+        multfactor: ScaledNum.from_int(1i64)?, plusfactor: ScaledNum.zero(),
+        aggregationcoef: ScaledNum.zero(), aggregationcoef2: ScaledNum.zero(),
+        sortorder: 0i64, display: DisplayType.Real, decimals: 2u8, hidden: 0i64, weightoverride: false,
+    }, 10i64)?
+    let _ = f.store.set_item_lock(f.courses, tot_sum.id, LockSetting.Locked, 0i64, 15i64)?
+    f.store.regrade_course(f.courses, f.course_id, f.teacher_id, 16i64)?
+    let .Some(tot_after) = f.store.get_grade_item(tot_sum.id) else { fail GradeError.NotFound }
+    assert tot_after.grademax == ScaledNum.from_int(100i64)?
+}
+
+test "w9 da m7 checked overflow l10 cross_course and depth l11 csv_quotes context_check" {
+    let f = mk_w9_fixture()?
+
+    // M7: penalty submission_time - due_time overflow returns GradeError.Overflow (no trap!)
+    let it = f.store.create_grade_item(f.courses, NewGradeItem.manual(f.course_id, "DueItem", 100i64), 10i64)?
+    let _ = f.store.update_raw_grade(f.courses, f.users, it.id, f.student1_id, .Some(ScaledNum.from_int(80i64)?), .None, f.teacher_id, 10i64)?
+    let sub_ov = try {
+        let _ = f.store.apply_duedate_penalty(f.courses, it.id, f.student1_id, f.mod_ctx_id, f.course_ctx_id, std.i64.MAX, std.i64.MIN, f.teacher_id, 11i64)?
+        false
+    } catch { GradeError.Overflow => true, other => fail other }
+    assert sub_ov
+
+    // L10: cross-course scale and outcome rejected on create_grade_item
+    let h_scale = f.store.create_scale(f.courses, f.hidden_course_id, f.teacher_id, "HScale", ["No", "Yes"], "", 10i64)?
+    let h_out = f.store.create_outcome(f.courses, f.hidden_course_id, "ho1", "HOut", .None, "", f.teacher_id, 10i64)?
+    let cs_err = try {
+        let _ = f.store.create_grade_item(f.courses, NewGradeItem {
+            course_id: f.course_id, category_id: .None, itemname: "XS", itemtype: ItemType.Manual,
+            itemmodule: "", iteminstance: 0i64, itemnumber: 0i64, idnumber: "", calculation: "",
+            gradetype: GradeType.Scale, grademax: ScaledNum.zero(), grademin: ScaledNum.zero(),
+            scale_id: .Some(h_scale.id), outcome_id: .None, gradepass: ScaledNum.zero(),
+            multfactor: ScaledNum.from_int(1i64)?, plusfactor: ScaledNum.zero(),
+            aggregationcoef: ScaledNum.zero(), aggregationcoef2: ScaledNum.zero(),
+            sortorder: 0i64, display: DisplayType.Real, decimals: 2u8, hidden: 0i64, weightoverride: false,
+        }, 10i64)?
+        false
+    } catch { GradeError.InvalidInput => true, other => fail other }
+    assert cs_err
+
+    let co_err = try {
+        let _ = f.store.create_grade_item(f.courses, NewGradeItem {
+            course_id: f.course_id, category_id: .None, itemname: "XO", itemtype: ItemType.Outcome,
+            itemmodule: "", iteminstance: 0i64, itemnumber: 0i64, idnumber: "", calculation: "",
+            gradetype: GradeType.Value, grademax: ScaledNum.from_int(10i64)?, grademin: ScaledNum.zero(),
+            scale_id: .None, outcome_id: .Some(h_out.id), gradepass: ScaledNum.zero(),
+            multfactor: ScaledNum.from_int(1i64)?, plusfactor: ScaledNum.zero(),
+            aggregationcoef: ScaledNum.zero(), aggregationcoef2: ScaledNum.zero(),
+            sortorder: 0i64, display: DisplayType.Real, decimals: 2u8, hidden: 0i64, weightoverride: false,
+        }, 10i64)?
+        false
+    } catch { GradeError.InvalidInput => true, other => fail other }
+    assert co_err
+
+    // L10: update_category recomputes descendant depth and path
+    let root1 = f.store.create_category(f.courses, NewGradeCategory.basic(f.course_id, "R1", AggregationType.Mean), 10i64)?
+    let child = f.store.create_category(f.courses, NewGradeCategory {
+        course_id: f.course_id, parent_id: .Some(root1.id), fullname: "Ch", aggregation: AggregationType.Mean,
+        keephigh: 0i64, droplow: 0i64, aggregateonlygraded: true, aggregateoutcomes: false, hidden: 0i64,
+    }, 10i64)?
+    let grand = f.store.create_category(f.courses, NewGradeCategory {
+        course_id: f.course_id, parent_id: .Some(child.id), fullname: "Grand", aggregation: AggregationType.Mean,
+        keephigh: 0i64, droplow: 0i64, aggregateonlygraded: true, aggregateoutcomes: false, hidden: 0i64,
+    }, 10i64)?
+    let new_parent = f.store.create_category(f.courses, NewGradeCategory.basic(f.course_id, "NP", AggregationType.Mean), 10i64)?
+    let _ = f.store.update_category(f.courses, root1.id, .Some(new_parent.id), AggregationType.Mean, 0i64, 0i64, true, 12i64)?
+    let .Some(grand_after) = f.store.get_category(grand.id) else { fail GradeError.NotFound }
+    assert grand_after.depth == 4u64
+    assert grand_after.path == "/${new_parent.id}/${root1.id}/${child.id}/${grand.id}/"
+
+    // L11: header-only direct import rejected; quoted CSV with comma & doubled quotes parsed cleanly
+    let hdr_only = try {
+        let _ = f.store.stage_import_direct(f.courses, "hdr-only", f.course_id, f.teacher_id, "item_id,user_id,finalgrade,feedback", 15i64)?
+        false
+    } catch { GradeError.InvalidInput => true, other => fail other }
+    assert hdr_only
+
+    let q_csv = "item_id,user_id,finalgrade,feedback\n${it.id},${f.student1_id},88.5,\"Good, \"\"solid\"\" — work\""
+    assert f.store.stage_import_direct(f.courses, "quoted-1", f.course_id, f.teacher_id, q_csv, 16i64)? == 1u64
+    let _ = f.store.commit_import(f.courses, f.users, "quoted-1", ImportCommitMode.Standard, f.teacher_id, 17i64)?
+    let .Some(gq) = f.store.get_grade(it.id, f.student1_id) else { fail GradeError.NotFound }
+    assert gq.feedback == "Good, \"solid\" — work"
+
+    // L11: view_report rejects mismatched context_id for registered course
+    let bad_ctx = try {
+        let _ = f.store.view_report(f.courses, f.users, f.enrol, f.rbac, ReportRequest {
+            kind: ReportKind.Grader, course_id: f.course_id, context_id: f.hidden_course_ctx_id,
+            actor_id: f.teacher_id, actor_role: lms.ui_model.Role.Teacher, target_user_id: 0i64,
+        }, 18i64)?
+        false
+    } catch { GradeError.AccessDenied => true, other => fail other }
+    assert bad_ctx
+
+    // L11: apply_singleview_updates rolls back row 1 on Overflow in row 2
+    let sv_rb = try {
+        let _ = f.store.apply_singleview_updates(
+            f.courses, f.users,
+            [
+                ImportRowInput { item_id: it.id, user_id: f.student1_id, finalgrade: .Some(ScaledNum.from_int(12i64)?), feedback: "rb1" },
+                ImportRowInput { item_id: it.id, user_id: f.student2_id, finalgrade: .Some(ScaledNum { micros5: MAX_ABS_GRADE_MICROS5 + 1i64 }), feedback: "rb2" },
+            ],
+            f.teacher_id, 19i64,
+        )?
+        false
+    } catch { GradeError.Overflow => true, other => fail other }
+    assert sv_rb
+    let .Some(gq_after) = f.store.get_grade(it.id, f.student1_id) else { fail GradeError.NotFound }
+    assert gq_after.finalgrade == .Some(parse_scaled("88.5")?)
+}

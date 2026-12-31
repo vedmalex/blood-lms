@@ -1,0 +1,885 @@
+namespace lms.grades
+
+// ============================================================================
+// Formula-injection sanitization for text cells ONLY
+// ============================================================================
+
+/// Neutralizes CSV/spreadsheet formula injection on TEXT cells (including leading spaces
+/// before `= + - @ \t \r`). NEVER call this on numeric grade cells!
+pub fn csv_escape_text_cell(raw: str) -> str {
+    let n = raw.len()
+    if n == 0u64 {
+        return ""
+    }
+    let first = raw.byte(0u64)
+    let needs_prefix = first == 9u8 || first == 13u8
+    if !needs_prefix {
+        let i: u64 = 0u64
+        while i < n && raw.byte(i) == 32u8 {
+            i += 1u64
+        }
+        if i < n {
+            let b = raw.byte(i)
+            if b == 61u8 || b == 43u8 || b == 45u8 || b == 64u8 || b == 9u8 || b == 13u8 {
+                needs_prefix = true
+            }
+        }
+    }
+    if needs_prefix {
+        "'$raw"
+    } else {
+        raw.clone()
+    }
+}
+
+priv fn csv_quote_if_needed(cell: str) -> str {
+    if cell.contains(",") || cell.contains("\"") || cell.contains("\n") || cell.contains("\r") {
+        let escaped = cell.replace("\"", "\"\"")
+        "\"$escaped\""
+    } else {
+        cell
+    }
+}
+
+priv fn xml_escape(raw: str) -> str {
+    let s = raw.replace("&", "&amp;")
+    let s2 = s.replace("<", "&lt;")
+    let s3 = s2.replace(">", "&gt;")
+    let s4 = s3.replace("\"", "&quot;")
+    s4.replace("'", "&apos;")
+}
+
+// ============================================================================
+// gradeimport (csv, direct, xml)
+// ============================================================================
+
+pub fn GradeStore.stage_import_rows(
+    mut store: GradeStore,
+    courses: lms.courses.CourseStore,
+    importcode: str,
+    course_id: i64,
+    importer_id: i64,
+    format: ImportFormat,
+    rows: [ImportRowInput],
+    now: i64,
+) -> u64 fails { GradeError } {
+    let _ = require_non_site_course(courses, course_id)?
+    let code = importcode.trim()
+    if code.is_empty() {
+        fail GradeError.InvalidInput
+    }
+    if store.committed_imports.contains(code) {
+        fail GradeError.AlreadyCommitted
+    }
+    let staged: Vec<GradeImportValue> = store.import_values.lookup(code) ?? []
+    if !staged.is_empty() && staged[0].course_id != course_id {
+        fail GradeError.InvalidInput
+    }
+    for i in 0u64..rows.len {
+        let r = rows[i]
+        let id = store.next_import_id
+        store.next_import_id = saturating_add_i64(store.next_import_id, 1i64)
+        staged.push(GradeImportValue {
+            id,
+            importcode: code.clone(),
+            course_id,
+            item_id: r.item_id,
+            user_id: r.user_id,
+            finalgrade: r.finalgrade,
+            feedback: r.feedback.clone(),
+            importer_id,
+            format,
+            timecreated: now,
+        })
+    }
+    let count = staged.len()
+    store.import_values.insert(code, move staged)
+    count
+}
+
+priv fn split_delimited_row(line: str, delim_byte: u8) -> Vec<str> fails { GradeError } {
+    let cols: Vec<str> = []
+    let n = line.len()
+    let i: u64 = 0u64
+    loop {
+        if i >= n {
+            if n > 0u64 && line.byte(n - 1u64) == delim_byte {
+                cols.push("")
+            }
+            break
+        }
+        if line.byte(i) == 34u8 {
+            // Quoted CSV field supporting doubled "" escapes and multi-byte UTF-8
+            i += 1u64
+            let cell = ""
+            let seg_start = i
+            let closed = false
+            while i < n {
+                if line.byte(i) == 34u8 {
+                    if i > seg_start {
+                        let seg: view str = line[seg_start..i]
+                        cell.push(seg.to_owned())
+                    }
+                    if i + 1u64 < n && line.byte(i + 1u64) == 34u8 {
+                        cell.push("\"")
+                        i += 2u64
+                        seg_start = i
+                    } else {
+                        i += 1u64
+                        closed = true
+                        break
+                    }
+                } else {
+                    i += 1u64
+                }
+            }
+            if !closed {
+                fail GradeError.InvalidInput
+            }
+            cols.push(cell)
+            if i < n {
+                if line.byte(i) == delim_byte {
+                    i += 1u64
+                } else {
+                    fail GradeError.InvalidInput
+                }
+            }
+        } else {
+            let start = i
+            while i < n && line.byte(i) != delim_byte {
+                i += 1u64
+            }
+            let raw_slice: view str = line[start..i]
+            cols.push(raw_slice.to_owned())
+            if i < n {
+                i += 1u64
+            }
+        }
+    }
+    cols
+}
+
+/// `gradeimport_direct`: parse pasted TSV or CSV text directly (header: `item_id,user_id,finalgrade,feedback`).
+pub fn GradeStore.stage_import_direct(
+    mut store: GradeStore,
+    courses: lms.courses.CourseStore,
+    importcode: str,
+    course_id: i64,
+    importer_id: i64,
+    raw_text: str,
+    now: i64,
+) -> u64 fails { GradeError } {
+    let _ = require_non_site_course(courses, course_id)?
+    let lines = raw_text.lines()
+    if lines.is_empty() {
+        fail GradeError.InvalidInput
+    }
+    let delim_byte: u8 = if lines[0].contains("\t") { 9u8 } else { 44u8 }
+    let parsed_rows: Vec<ImportRowInput> = []
+    for li in 1u64..lines.len() {
+        let line = lines[li].trim()
+        if line.is_empty() {
+            continue
+        }
+        let cols = split_delimited_row(line, delim_byte)?
+        if cols.len() < 3u64 {
+            fail GradeError.InvalidInput
+        }
+        let item_id = std.num.parse_i64(cols[0].trim()) catch {
+            _ => fail GradeError.InvalidInput,
+        }
+        let user_id = std.num.parse_i64(cols[1].trim()) catch {
+            _ => fail GradeError.InvalidInput,
+        }
+        let g_str = cols[2].trim()
+        let finalgrade: Option<ScaledNum> = if g_str.is_empty() || g_str == "-" {
+            .None
+        } else {
+            .Some(parse_scaled(g_str)?)
+        }
+        let feedback = if cols.len() >= 4u64 { cols[3].trim() } else { "" }
+        parsed_rows.push(ImportRowInput {
+            item_id,
+            user_id,
+            finalgrade,
+            feedback,
+        })
+    }
+    if parsed_rows.is_empty() {
+        fail GradeError.InvalidInput
+    }
+    store.stage_import_rows(
+        courses,
+        importcode,
+        course_id,
+        importer_id,
+        ImportFormat.Direct,
+        parsed_rows.view_of(),
+        now,
+    )?
+}
+
+pub fn GradeStore.commit_import(
+    mut store: GradeStore,
+    courses: lms.courses.CourseStore,
+    users: lms.auth.UserStore,
+    importcode: str,
+    mode: ImportCommitMode,
+    actor_id: i64,
+    now: i64,
+) -> ImportCommitResult fails { GradeError } {
+    let code = importcode.trim()
+    if code.is_empty() {
+        fail GradeError.InvalidInput
+    }
+    // Idempotent commit: repeat call with same importcode performs ZERO mutations or history entries.
+    if store.committed_imports.contains(code) {
+        return ImportCommitResult {
+            already_committed: true,
+            applied: 0u64,
+            skipped_locked: 0u64,
+            skipped_overridden: 0u64,
+            skipped_invalid: 0u64,
+        }
+    }
+    let .Some(rows) = store.import_values.lookup(code) else {
+        fail GradeError.NotFound
+    }
+    if rows.is_empty() {
+        let _ = store.committed_imports.insert(code)
+        return ImportCommitResult {
+            already_committed: false,
+            applied: 0u64,
+            skipped_locked: 0u64,
+            skipped_overridden: 0u64,
+            skipped_invalid: 0u64,
+        }
+    }
+    let course_id = rows[0].course_id
+    let _ = require_non_site_course(courses, course_id)?
+
+    let snap = snapshot_tx(store)
+    let commit_res: Result<ImportCommitResult, GradeError> = try {
+        let applied: u64 = 0u64
+        let skipped_locked: u64 = 0u64
+        let skipped_overridden: u64 = 0u64
+        let skipped_invalid: u64 = 0u64
+
+        for r in rows {
+            let .Some(item) = store.items.lookup(r.item_id) else {
+                skipped_invalid += 1u64
+                continue
+            }
+            if item.course_id != course_id || !is_gradable_type(item.gradetype) || users.get(r.user_id) is .None {
+                skipped_invalid += 1u64
+                continue
+            }
+            let existing_opt = store.get_grade(r.item_id, r.user_id)
+            let locked = is_locked_at(item.locked, item.locktime, now) || match existing_opt {
+                .Some(g) => is_locked_at(g.locked, g.locktime, now),
+                .None => false,
+            }
+            // Locked rows are ALWAYS skipped, even under OverrideExisting!
+            if locked {
+                skipped_locked += 1u64
+                continue
+            }
+
+            match mode {
+                .OnlyFeedback => {
+                    if existing_opt is .Some(g) {
+                        let updated = GradeGrade {
+                            id: g.id,
+                            item_id: g.item_id,
+                            user_id: g.user_id,
+                            rawgrade: g.rawgrade,
+                            rawgrademax: g.rawgrademax,
+                            rawgrademin: g.rawgrademin,
+                            rawscale_id: g.rawscale_id,
+                            usermodified: actor_id,
+                            finalgrade: g.finalgrade,
+                            hidden: g.hidden,
+                            locked: g.locked,
+                            locktime: g.locktime,
+                            exported: g.exported,
+                            overridden: g.overridden,
+                            excluded: g.excluded,
+                            feedback: r.feedback.clone(),
+                            information: g.information,
+                            aggregationstatus: g.aggregationstatus,
+                            aggregationweight: g.aggregationweight,
+                            deductedmark: g.deductedmark,
+                            submission_time: g.submission_time,
+                            due_time: g.due_time,
+                            timecreated: g.timecreated,
+                            timemodified: now,
+                        }
+                        store.grades.insert(g.id, updated.clone())
+                        append_history(mut store, HistoryAction.Update, updated, "import_feedback", actor_id, now)
+                        applied += 1u64
+                    } else {
+                        skipped_invalid += 1u64
+                    }
+                }
+                .Standard => {
+                    if existing_opt is .Some(g) {
+                        if g.overridden > 0i64 {
+                            skipped_overridden += 1u64
+                            continue
+                        }
+                    }
+                    let _ = store.update_final_grade(
+                        courses,
+                        users,
+                        r.item_id,
+                        r.user_id,
+                        r.finalgrade,
+                        if r.feedback.is_empty() { .None } else { .Some(r.feedback.clone()) },
+                        actor_id,
+                        now,
+                    )?
+                    applied += 1u64
+                }
+                .OverrideExisting => {
+                    let fb: Option<str> = if r.feedback.is_empty() { Option.None } else { .Some(r.feedback.clone()) }
+                    if is_overridable_item(item, store.config.override_cat_enabled) {
+                        let _ = store.update_final_grade(courses, users, r.item_id, r.user_id, r.finalgrade, fb, actor_id, now)?
+                    } else {
+                        let _ = store.update_raw_grade(courses, users, r.item_id, r.user_id, r.finalgrade, fb, actor_id, now)?
+                    }
+                    applied += 1u64
+                }
+            }
+        }
+
+        store.regrade_course(courses, course_id, actor_id, now)?
+        let _ = store.committed_imports.insert(code)
+        ImportCommitResult {
+            already_committed: false,
+            applied,
+            skipped_locked,
+            skipped_overridden,
+            skipped_invalid,
+        }
+    }
+    match commit_res {
+        .Ok(r) => r,
+        .Err(e) => {
+            restore_tx(mut store, move snap)
+            fail e
+        }
+    }
+}
+
+// ============================================================================
+// gradeexport (ods, txt, xls, xml)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct ExportRequest {
+    pub course_id: i64,
+    pub context_id: i64,
+    pub actor_id: i64,
+    pub format: ExportFormat,
+    pub action: ExportAction,
+    pub include_hidden: bool,
+}
+
+@derive(Eq, Show)
+pub struct ExportResult {
+    pub format: ExportFormat,
+    pub payload: str,
+    pub rows_exported: u64,
+    pub suppressed_hidden: u64,
+}
+
+pub fn GradeStore.export_grades(
+    mut store: GradeStore,
+    courses: lms.courses.CourseStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    req: ExportRequest,
+    now: i64,
+) -> ExportResult fails { GradeError } {
+    let course = require_non_site_course(courses, req.course_id)?
+    let cap = export_capability(req.format, req.action)
+    if !rbac.has_capability(users, req.actor_id, cap, req.context_id) {
+        fail GradeError.CapabilityForbidden
+    }
+    let can_see_hidden = req.include_hidden &&
+        rbac.has_capability(users, req.actor_id, CAP_REPORT_GRADER_VIEW, req.context_id)
+
+    let items = store.list_course_items(req.course_id)
+    let out = ""
+    let rows_exported: u64 = 0u64
+    let suppressed_hidden: u64 = 0u64
+
+    match req.format {
+        .Txt => {
+            out.push("user_id,item_id,item_name,finalgrade,feedback\n")
+        }
+        .Xml => {
+            out.push("<?xml version=\"1.0\" encoding=\"UTF-8\"?><results course=\"${course.id}\">")
+        }
+        .Ods => {
+            out.push("<office:document-content><office:spreadsheet><table:table>")
+        }
+        .Xls => {
+            out.push("<Workbook><Worksheet><Table>")
+        }
+    }
+
+    for it in items {
+        let item_hidden = is_hidden_at(it.hidden, now)
+        if item_hidden && !can_see_hidden {
+            suppressed_hidden += 1u64
+            continue
+        }
+        let g_keys = store.grades.keys_view().to_vec()
+        g_keys.sort()
+        for gid in g_keys {
+            let .Some(g) = store.grades.lookup(gid) else {
+                continue
+            }
+            if g.item_id != it.id {
+                continue
+            }
+            if is_hidden_at(g.hidden, now) && !can_see_hidden {
+                suppressed_hidden += 1u64
+                continue
+            }
+            let num_cell = match g.finalgrade {
+                .Some(v) => format_scaled(v, it.decimals)?,
+                .None => "",
+            }
+            let safe_name = csv_escape_text_cell(it.itemname)
+            let safe_fb = csv_escape_text_cell(g.feedback)
+
+            match req.format {
+                .Txt => {
+                    let qname = csv_quote_if_needed(safe_name)
+                    let qfb = csv_quote_if_needed(safe_fb)
+                    out.push("${g.user_id},${it.id},$qname,$num_cell,$qfb\n")
+                }
+                .Xml => {
+                    let xname = xml_escape(safe_name)
+                    let xfb = xml_escape(safe_fb)
+                    out.push("<result><user>${g.user_id}</user><item>${it.id}</item><name>$xname</name><score>$num_cell</score><feedback>$xfb</feedback></result>")
+                }
+                .Ods => {
+                    let xname = xml_escape(safe_name)
+                    let xfb = xml_escape(safe_fb)
+                    out.push("<table:table-row><table:table-cell>$xname</table:table-cell><table:table-cell>$num_cell</table:table-cell><table:table-cell>$xfb</table:table-cell></table:table-row>")
+                }
+                .Xls => {
+                    let xname = xml_escape(safe_name)
+                    let xfb = xml_escape(safe_fb)
+                    out.push("<Row><Cell><Data>$xname</Data></Cell><Cell><Data>$num_cell</Data></Cell><Cell><Data>$xfb</Data></Cell></Row>")
+                }
+            }
+
+            // Update ONLY `exported = now` (never touch finalgrade/timemodified, never fail on locked/overridden).
+            let marked = GradeGrade {
+                id: g.id,
+                item_id: g.item_id,
+                user_id: g.user_id,
+                rawgrade: g.rawgrade,
+                rawgrademax: g.rawgrademax,
+                rawgrademin: g.rawgrademin,
+                rawscale_id: g.rawscale_id,
+                usermodified: g.usermodified,
+                finalgrade: g.finalgrade,
+                hidden: g.hidden,
+                locked: g.locked,
+                locktime: g.locktime,
+                exported: now,
+                overridden: g.overridden,
+                excluded: g.excluded,
+                feedback: g.feedback,
+                information: g.information,
+                aggregationstatus: g.aggregationstatus,
+                aggregationweight: g.aggregationweight,
+                deductedmark: g.deductedmark,
+                submission_time: g.submission_time,
+                due_time: g.due_time,
+                timecreated: g.timecreated,
+                timemodified: g.timemodified,
+            }
+            store.grades.insert(g.id, move marked)
+            rows_exported += 1u64
+        }
+    }
+
+    match req.format {
+        .Txt => {}
+        .Xml => { out.push("</results>") }
+        .Ods => { out.push("</table:table></office:spreadsheet></office:document-content>") }
+        .Xls => { out.push("</Table></Worksheet></Workbook>") }
+    }
+
+    emit_grade_event(
+        mut store,
+        export_event_key(req.format),
+        "course=${req.course_id};format=${export_format_name(req.format)};rows=$rows_exported",
+    )
+
+    ExportResult {
+        format: req.format,
+        payload: out,
+        rows_exported,
+        suppressed_hidden,
+    }
+}
+
+// ============================================================================
+// All 7 gradereport plugins
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct ReportRequest {
+    pub kind: ReportKind,
+    pub course_id: i64,
+    pub context_id: i64,
+    pub actor_id: i64,
+    pub actor_role: lms.ui_model.Role,
+    pub target_user_id: i64,
+}
+
+@derive(Eq, Show)
+pub struct ReportGradeRow {
+    pub item_id: i64,
+    pub user_id: i64,
+    pub item_name: str,
+    pub finalgrade: Option<ScaledNum>,
+    pub feedback: str,
+    pub locked: bool,
+    pub overridden: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub struct SummaryBucket {
+    pub item_id: i64,
+    pub graded_count: u64,
+    pub passed_count: u64,
+    pub failed_count: u64,
+    pub average: Option<ScaledNum>,
+}
+
+@derive(Eq, Show)
+pub struct ReportResult {
+    pub kind: ReportKind,
+    pub rows: Vec<ReportGradeRow>,
+    pub outcomes: Vec<GradeOutcome>,
+    pub history_rows: Vec<GradeHistoryEntry>,
+    pub summary_buckets: Vec<SummaryBucket>,
+    pub overview_course_ids: Vec<i64>,
+    pub event_emitted: bool,
+}
+
+priv fn require_report_course_context(
+    enrol: lms.enrol.EnrolStore,
+    course_id: i64,
+    context_id: i64,
+) fails { GradeError } {
+    if enrol.get_course_context(course_id) is .Some(expected_ctx) {
+        if context_id != expected_ctx {
+            fail GradeError.AccessDenied
+        }
+    }
+}
+
+priv fn collect_course_grade_rows(
+    store: GradeStore,
+    course_id: i64,
+    now: i64,
+) -> Vec<ReportGradeRow> {
+    let out: Vec<ReportGradeRow> = []
+    let items = store.list_course_items(course_id)
+    for it in items {
+        let g_keys = store.grades.keys_view().to_vec()
+        g_keys.sort()
+        for gid in g_keys {
+            if store.grades.lookup(gid) is .Some(g) {
+                if g.item_id == it.id {
+                    out.push(ReportGradeRow {
+                        item_id: it.id,
+                        user_id: g.user_id,
+                        item_name: it.itemname.clone(),
+                        finalgrade: g.finalgrade,
+                        feedback: g.feedback.clone(),
+                        locked: is_locked_at(g.locked, g.locktime, now),
+                        overridden: g.overridden > 0i64,
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn GradeStore.view_report(
+    mut store: GradeStore,
+    courses: lms.courses.CourseStore,
+    users: lms.auth.UserStore,
+    enrol: lms.enrol.EnrolStore,
+    rbac: lms.auth.RbacStore,
+    req: ReportRequest,
+    now: i64,
+) -> ReportResult fails { GradeError } {
+    if !users.is_active(req.actor_id) {
+        fail GradeError.AccessDenied
+    }
+    let rows: Vec<ReportGradeRow> = []
+    let outcomes: Vec<GradeOutcome> = []
+    let history_rows: Vec<GradeHistoryEntry> = []
+    let summary_buckets: Vec<SummaryBucket> = []
+    let overview_course_ids: Vec<i64> = []
+
+    match req.kind {
+        .Overview => {
+            let is_mgr = req.actor_role == lms.ui_model.Role.Admin ||
+                (req.context_id > 0i64 && rbac.has_capability(users, req.actor_id, CAP_REPORT_GRADER_VIEW, req.context_id))
+            let subject = if is_mgr && req.target_user_id > 0i64 { req.target_user_id } else { req.actor_id }
+            if subject != req.actor_id && !is_mgr {
+                fail GradeError.AccessDenied
+            }
+            let enrolled_courses = enrol.get_users_courses(courses, users, subject, true, now)
+            for c in enrolled_courses {
+                if c.id == SITEID || c.deletioninprogress {
+                    continue
+                }
+                if !is_mgr && (!c.visible || !c.showgrades) {
+                    continue
+                }
+                overview_course_ids.push(c.id)
+                let items = store.list_course_items(c.id)
+                for it in items {
+                    if it.itemtype == ItemType.Course {
+                        if !is_mgr && is_hidden_at(it.hidden, now) {
+                            continue
+                        }
+                        if store.get_grade(it.id, subject) is .Some(g) {
+                            if !is_mgr && is_hidden_at(g.hidden, now) {
+                                continue
+                            }
+                            rows.push(ReportGradeRow {
+                                item_id: it.id,
+                                user_id: subject,
+                                item_name: it.itemname.clone(),
+                                finalgrade: g.finalgrade,
+                                feedback: g.feedback.clone(),
+                                locked: is_locked_at(g.locked, g.locktime, now),
+                                overridden: g.overridden > 0i64,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        .User => {
+            let course = require_non_site_course(courses, req.course_id)?
+            require_report_course_context(enrol, req.course_id, req.context_id)?
+            let is_mgr = lms.courses.can_manage_course(req.actor_id, req.actor_role, course.owner_id) ||
+                rbac.has_capability(users, req.actor_id, CAP_REPORT_GRADER_VIEW, req.context_id)
+            if !is_mgr {
+                if req.target_user_id != req.actor_id {
+                    fail GradeError.AccessDenied
+                }
+                if !enrol.is_enrolled(courses, users, req.course_id, req.actor_id, true, now) {
+                    fail GradeError.UserNotEnrolled
+                }
+                if !course.showgrades {
+                    fail GradeError.GradesHidden
+                }
+            }
+            let subject = if req.target_user_id > 0i64 { req.target_user_id } else { req.actor_id }
+            let items = store.list_course_items(req.course_id)
+            for it in items {
+                if !is_mgr && is_hidden_at(it.hidden, now) {
+                    continue
+                }
+                if store.get_grade(it.id, subject) is .Some(g) {
+                    if !is_mgr && is_hidden_at(g.hidden, now) {
+                        continue
+                    }
+                    rows.push(ReportGradeRow {
+                        item_id: it.id,
+                        user_id: subject,
+                        item_name: it.itemname.clone(),
+                        finalgrade: g.finalgrade,
+                        feedback: g.feedback.clone(),
+                        locked: is_locked_at(g.locked, g.locktime, now),
+                        overridden: g.overridden > 0i64,
+                    })
+                }
+            }
+        }
+        .Grader => {
+            let course = require_non_site_course(courses, req.course_id)?
+            require_report_course_context(enrol, req.course_id, req.context_id)?
+            let allowed = lms.courses.can_manage_course(req.actor_id, req.actor_role, course.owner_id) ||
+                rbac.has_capability(users, req.actor_id, CAP_REPORT_GRADER_VIEW, req.context_id)
+            if !allowed {
+                fail GradeError.AccessDenied
+            }
+            rows = collect_course_grade_rows(store, req.course_id, now)
+        }
+        .Singleview => {
+            let course = require_non_site_course(courses, req.course_id)?
+            require_report_course_context(enrol, req.course_id, req.context_id)?
+            let allowed = lms.courses.can_manage_course(req.actor_id, req.actor_role, course.owner_id) ||
+                rbac.has_capability(users, req.actor_id, CAP_REPORT_SINGLEVIEW_VIEW, req.context_id)
+            if !allowed {
+                fail GradeError.AccessDenied
+            }
+            rows = collect_course_grade_rows(store, req.course_id, now)
+        }
+        .History => {
+            let course = require_non_site_course(courses, req.course_id)?
+            require_report_course_context(enrol, req.course_id, req.context_id)?
+            let allowed = lms.courses.can_manage_course(req.actor_id, req.actor_role, course.owner_id) ||
+                rbac.has_capability(users, req.actor_id, CAP_REPORT_HISTORY_VIEW, req.context_id)
+            if !allowed {
+                fail GradeError.AccessDenied
+            }
+            let course_item_ids: Set<i64> = Set.new()
+            for it in store.list_course_items(req.course_id) {
+                let _ = course_item_ids.insert(it.id)
+            }
+            for h in store.history {
+                if course_item_ids.contains(h.item_id) {
+                    if req.target_user_id <= 0i64 || h.user_id == req.target_user_id {
+                        history_rows.push(h.clone())
+                    }
+                }
+            }
+        }
+        .Outcomes => {
+            let course = require_non_site_course(courses, req.course_id)?
+            require_report_course_context(enrol, req.course_id, req.context_id)?
+            let allowed = lms.courses.can_manage_course(req.actor_id, req.actor_role, course.owner_id) ||
+                rbac.has_capability(users, req.actor_id, CAP_REPORT_OUTCOMES_VIEW, req.context_id)
+            if !allowed {
+                fail GradeError.AccessDenied
+            }
+            outcomes = store.get_used_outcomes_in_course(req.course_id)
+        }
+        .Summary => {
+            let course = require_non_site_course(courses, req.course_id)?
+            require_report_course_context(enrol, req.course_id, req.context_id)?
+            let allowed = lms.courses.can_manage_course(req.actor_id, req.actor_role, course.owner_id) ||
+                rbac.has_capability(users, req.actor_id, CAP_REPORT_SUMMARY_VIEW, req.context_id)
+            if !allowed {
+                fail GradeError.AccessDenied
+            }
+            let items = store.list_course_items(req.course_id)
+            for it in items {
+                if !is_gradable_type(it.gradetype) {
+                    continue
+                }
+                let graded: u64 = 0u64
+                let passed: u64 = 0u64
+                let failed: u64 = 0u64
+                let sum_m: i64 = 0i64
+                let g_keys = store.grades.keys_view().to_vec()
+                for gid in g_keys {
+                    if store.grades.lookup(gid) is .Some(g) {
+                        if g.item_id == it.id {
+                            if g.finalgrade is .Some(fv) {
+                                graded += 1u64
+                                sum_m = std.i64.checked_add(sum_m, fv.micros5) catch {
+                                    std.Overflow => fail GradeError.Overflow
+                                }
+                                if fv.micros5 >= it.gradepass.micros5 {
+                                    passed += 1u64
+                                } else {
+                                    failed += 1u64
+                                }
+                            }
+                        }
+                    }
+                }
+                let avg: Option<ScaledNum> = if graded == 0u64 {
+                    .None
+                } else {
+                    .Some(ScaledNum { micros5: mul_div_round_half_away(sum_m, 1i64, graded.to_i64())? })
+                }
+                summary_buckets.push(SummaryBucket {
+                    item_id: it.id,
+                    graded_count: graded,
+                    passed_count: passed,
+                    failed_count: failed,
+                    average: avg,
+                })
+            }
+        }
+    }
+
+    let emitted = match report_event_key(req.kind) {
+        .Some(ev_key) => {
+            emit_grade_event(mut store, ev_key, "course=${req.course_id};actor=${req.actor_id}")
+            true
+        }
+        .None => false,
+    }
+
+    ReportResult {
+        kind: req.kind,
+        rows,
+        outcomes,
+        history_rows,
+        summary_buckets,
+        overview_course_ids,
+        event_emitted: emitted,
+    }
+}
+
+/// Bulk Singleview save: skips locked rows without aborting unlocked rows; atomic rollback on error.
+pub fn GradeStore.apply_singleview_updates(
+    mut store: GradeStore,
+    courses: lms.courses.CourseStore,
+    users: lms.auth.UserStore,
+    rows: [ImportRowInput],
+    actor_id: i64,
+    now: i64,
+) -> (u64, u64) fails { GradeError } {
+    let snap = snapshot_tx(store)
+    let res: Result<(u64, u64), GradeError> = try {
+        let applied: u64 = 0u64
+        let skipped_locked: u64 = 0u64
+        for i in 0u64..rows.len {
+            let r = rows[i]
+            let .Some(item) = store.items.lookup(r.item_id) else {
+                continue
+            }
+            let existing_opt = store.get_grade(r.item_id, r.user_id)
+            let locked = is_locked_at(item.locked, item.locktime, now) || match existing_opt {
+                .Some(g) => is_locked_at(g.locked, g.locktime, now),
+                .None => false,
+            }
+            if locked {
+                skipped_locked += 1u64
+                continue
+            }
+            let _ = store.update_final_grade(
+                courses,
+                users,
+                r.item_id,
+                r.user_id,
+                r.finalgrade,
+                if r.feedback.is_empty() { .None } else { .Some(r.feedback.clone()) },
+                actor_id,
+                now,
+            )?
+            applied += 1u64
+        }
+        (applied, skipped_locked)
+    }
+    match res {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            restore_tx(mut store, move snap)
+            fail e
+        }
+    }
+}

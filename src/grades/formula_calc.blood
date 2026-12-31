@@ -1,0 +1,765 @@
+namespace lms.grades
+
+@derive(Eq, Show)
+priv enum TokKind {
+    Number(ScaledNum),
+    ItemRef(str),
+    Ident(str),
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Caret,
+    LParen,
+    RParen,
+    Comma,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    EqEq,
+    Ne,
+}
+
+@derive(Copy, Eq, Show)
+priv enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Pow,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    EqEq,
+    Ne,
+}
+
+@derive(Eq, Show)
+priv enum ExprNode {
+    Lit(ScaledNum),
+    Ref(str),
+    Neg(u64),
+    Bin { op: BinOp, lhs: u64, rhs: u64 },
+    Call { name: str, args: Vec<u64> },
+}
+
+pub struct ParsedFormula {
+    priv nodes: Vec<ExprNode>,
+    priv root: u64,
+    priv refs: Vec<str>,
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    is_ident_start(b) || is_ascii_digit(b)
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn tokenize_formula(raw: str) -> Vec<TokKind> fails { GradeError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail GradeError.InvalidFormula
+    }
+    let start: u64 = if trimmed.byte(0u64) == 61u8 { 1u64 } else { 0u64 }
+    let n = trimmed.len()
+    let i = start
+    let toks: Vec<TokKind> = []
+
+    while i < n {
+        if toks.len() >= MAX_FORMULA_NODES {
+            fail GradeError.InvalidFormula
+        }
+        let b = trimmed.byte(i)
+        if is_ws(b) {
+            i += 1u64
+        } else if b == 43u8 {
+            toks.push(TokKind.Plus)
+            i += 1u64
+        } else if b == 45u8 {
+            toks.push(TokKind.Minus)
+            i += 1u64
+        } else if b == 42u8 {
+            toks.push(TokKind.Star)
+            i += 1u64
+        } else if b == 47u8 {
+            toks.push(TokKind.Slash)
+            i += 1u64
+        } else if b == 94u8 {
+            toks.push(TokKind.Caret)
+            i += 1u64
+        } else if b == 40u8 {
+            toks.push(TokKind.LParen)
+            i += 1u64
+        } else if b == 41u8 {
+            toks.push(TokKind.RParen)
+            i += 1u64
+        } else if b == 44u8 || b == 59u8 {
+            toks.push(TokKind.Comma)
+            i += 1u64
+        } else if b == 60u8 {
+            if i + 1u64 < n && trimmed.byte(i + 1u64) == 61u8 {
+                toks.push(TokKind.Le)
+                i += 2u64
+            } else {
+                toks.push(TokKind.Lt)
+                i += 1u64
+            }
+        } else if b == 62u8 {
+            if i + 1u64 < n && trimmed.byte(i + 1u64) == 61u8 {
+                toks.push(TokKind.Ge)
+                i += 2u64
+            } else {
+                toks.push(TokKind.Gt)
+                i += 1u64
+            }
+        } else if b == 61u8 {
+            if i + 1u64 < n && trimmed.byte(i + 1u64) == 61u8 {
+                toks.push(TokKind.EqEq)
+                i += 2u64
+            } else {
+                fail GradeError.InvalidFormula
+            }
+        } else if b == 33u8 {
+            if i + 1u64 < n && trimmed.byte(i + 1u64) == 61u8 {
+                toks.push(TokKind.Ne)
+                i += 2u64
+            } else {
+                fail GradeError.InvalidFormula
+            }
+        } else if b == 91u8 {
+            // [[idnumber]]
+            if i + 1u64 >= n || trimmed.byte(i + 1u64) != 91u8 {
+                fail GradeError.InvalidFormula
+            }
+            let ref_start = i + 2u64
+            let close = trimmed.find_from("]]", ref_start) catch {
+                NotFound => fail GradeError.InvalidFormula
+            }
+            let ref_slice: view str = trimmed[ref_start..close]
+            let ref_name = ref_slice.trim()
+            if ref_name.is_empty() {
+                fail GradeError.InvalidFormula
+            }
+            toks.push(TokKind.ItemRef(ref_name))
+            i = close + 2u64
+        } else if is_ascii_digit(b) || b == 46u8 {
+            let num_start = i
+            let seen_dot = false
+            while i < n {
+                let c = trimmed.byte(i)
+                if is_ascii_digit(c) {
+                    i += 1u64
+                } else if c == 46u8 && !seen_dot {
+                    seen_dot = true
+                    i += 1u64
+                } else {
+                    break
+                }
+            }
+            let num_slice: view str = trimmed[num_start..i]
+            let val = parse_scaled(num_slice.to_owned()) catch {
+                GradeError.Overflow => fail GradeError.Overflow,
+                _ => fail GradeError.InvalidFormula,
+            }
+            toks.push(TokKind.Number(val))
+        } else if is_ident_start(b) {
+            let id_start = i
+            while i < n && is_ident_char(trimmed.byte(i)) {
+                i += 1u64
+            }
+            let id_slice: view str = trimmed[id_start..i]
+            toks.push(TokKind.Ident(std.text.ascii_lower_str(id_slice.to_owned())))
+        } else {
+            fail GradeError.InvalidFormula
+        }
+    }
+
+    if toks.is_empty() {
+        fail GradeError.InvalidFormula
+    }
+    toks
+}
+
+priv struct FormulaParser {
+    toks: Vec<TokKind>,
+    pos: u64,
+    nodes: Vec<ExprNode>,
+    refs: Vec<str>,
+    ref_set: Set<str>,
+}
+
+priv fn push_node(mut p: FormulaParser, move node: ExprNode) -> u64 fails { GradeError } {
+    if p.nodes.len() >= MAX_FORMULA_NODES {
+        fail GradeError.InvalidFormula
+    }
+    let idx = p.nodes.len()
+    p.nodes.push(move node)
+    idx
+}
+
+priv fn peek_tok(p: FormulaParser) -> Option<TokKind> {
+    p.toks.get_cloned(p.pos)
+}
+
+priv fn parse_expr(mut p: FormulaParser, depth: u64) -> u64 fails { GradeError } {
+    if depth > MAX_FORMULA_DEPTH {
+        fail GradeError.InvalidFormula
+    }
+    parse_comparison(mut p, depth)?
+}
+
+priv fn parse_comparison(mut p: FormulaParser, depth: u64) -> u64 fails { GradeError } {
+    let lhs = parse_add(mut p, depth)?
+    loop {
+        let op_opt: Option<BinOp> = match peek_tok(p) {
+            .Some(TokKind.Lt) => .Some(BinOp.Lt),
+            .Some(TokKind.Le) => .Some(BinOp.Le),
+            .Some(TokKind.Gt) => .Some(BinOp.Gt),
+            .Some(TokKind.Ge) => .Some(BinOp.Ge),
+            .Some(TokKind.EqEq) => .Some(BinOp.EqEq),
+            .Some(TokKind.Ne) => .Some(BinOp.Ne),
+            _ => .None,
+        }
+        let .Some(op) = op_opt else {
+            break
+        }
+        p.pos += 1u64
+        let rhs = parse_add(mut p, depth)?
+        lhs = push_node(mut p, ExprNode.Bin { op, lhs, rhs })?
+    }
+    lhs
+}
+
+priv fn parse_add(mut p: FormulaParser, depth: u64) -> u64 fails { GradeError } {
+    let lhs = parse_mul(mut p, depth)?
+    loop {
+        let op_opt: Option<BinOp> = match peek_tok(p) {
+            .Some(TokKind.Plus) => .Some(BinOp.Add),
+            .Some(TokKind.Minus) => .Some(BinOp.Sub),
+            _ => .None,
+        }
+        let .Some(op) = op_opt else {
+            break
+        }
+        p.pos += 1u64
+        let rhs = parse_mul(mut p, depth)?
+        lhs = push_node(mut p, ExprNode.Bin { op, lhs, rhs })?
+    }
+    lhs
+}
+
+priv fn parse_mul(mut p: FormulaParser, depth: u64) -> u64 fails { GradeError } {
+    let lhs = parse_unary(mut p, depth)?
+    loop {
+        let op_opt: Option<BinOp> = match peek_tok(p) {
+            .Some(TokKind.Star) => .Some(BinOp.Mul),
+            .Some(TokKind.Slash) => .Some(BinOp.Div),
+            _ => .None,
+        }
+        let .Some(op) = op_opt else {
+            break
+        }
+        p.pos += 1u64
+        let rhs = parse_unary(mut p, depth)?
+        lhs = push_node(mut p, ExprNode.Bin { op, lhs, rhs })?
+    }
+    lhs
+}
+
+priv fn parse_unary(mut p: FormulaParser, depth: u64) -> u64 fails { GradeError } {
+    if depth > MAX_FORMULA_DEPTH {
+        fail GradeError.InvalidFormula
+    }
+    if peek_tok(p) is .Some(TokKind.Minus) {
+        p.pos += 1u64
+        let inner = parse_unary(mut p, depth + 1u64)?
+        return push_node(mut p, ExprNode.Neg(inner))?
+    }
+    if peek_tok(p) is .Some(TokKind.Plus) {
+        p.pos += 1u64
+        return parse_unary(mut p, depth + 1u64)?
+    }
+    parse_power(mut p, depth)?
+}
+
+priv fn parse_power(mut p: FormulaParser, depth: u64) -> u64 fails { GradeError } {
+    let base = parse_primary(mut p, depth)?
+    if peek_tok(p) is .Some(TokKind.Caret) {
+        p.pos += 1u64
+        let exp = parse_unary(mut p, depth + 1u64)?
+        return push_node(mut p, ExprNode.Bin { op: BinOp.Pow, lhs: base, rhs: exp })?
+    }
+    base
+}
+
+priv fn is_known_func(name: str) -> bool {
+    match name {
+        "sum" | "average" | "min" | "max" | "round" | "ceil" | "floor" | "abs" | "mod" | "power" | "if" | "ifthenelse" | "and" | "or" => true,
+        _ => false,
+    }
+}
+
+priv fn validate_func_arity(name: str, arity: u64) fails { GradeError } {
+    match name {
+        "sum" | "average" | "min" | "max" | "and" | "or" => {
+            if arity == 0u64 {
+                fail GradeError.InvalidFormula
+            }
+        }
+        "round" => {
+            if arity != 1u64 && arity != 2u64 {
+                fail GradeError.InvalidFormula
+            }
+        }
+        "ceil" | "floor" | "abs" => {
+            if arity != 1u64 {
+                fail GradeError.InvalidFormula
+            }
+        }
+        "mod" | "power" => {
+            if arity != 2u64 {
+                fail GradeError.InvalidFormula
+            }
+        }
+        "if" | "ifthenelse" => {
+            if arity != 3u64 {
+                fail GradeError.InvalidFormula
+            }
+        }
+        _ => fail GradeError.InvalidFormula,
+    }
+}
+
+priv fn parse_primary(mut p: FormulaParser, depth: u64) -> u64 fails { GradeError } {
+    if depth > MAX_FORMULA_DEPTH {
+        fail GradeError.InvalidFormula
+    }
+    let .Some(tok) = peek_tok(p) else {
+        fail GradeError.InvalidFormula
+    }
+    match move tok {
+        TokKind.Number(v) => {
+            p.pos += 1u64
+            push_node(mut p, ExprNode.Lit(v))?
+        }
+        TokKind.ItemRef(idnum) => {
+            p.pos += 1u64
+            if !p.ref_set.contains(idnum) {
+                let _ = p.ref_set.insert(idnum.clone())
+                p.refs.push(idnum.clone())
+            }
+            push_node(mut p, ExprNode.Ref(idnum))?
+        }
+        TokKind.LParen => {
+            p.pos += 1u64
+            let inner = parse_expr(mut p, depth + 1u64)?
+            if !(peek_tok(p) is .Some(TokKind.RParen)) {
+                fail GradeError.InvalidFormula
+            }
+            p.pos += 1u64
+            inner
+        }
+        TokKind.Ident(name) => {
+            p.pos += 1u64
+            if !is_known_func(name) {
+                fail GradeError.InvalidFormula
+            }
+            if !(peek_tok(p) is .Some(TokKind.LParen)) {
+                fail GradeError.InvalidFormula
+            }
+            p.pos += 1u64
+            let args: Vec<u64> = []
+            if !(peek_tok(p) is .Some(TokKind.RParen)) {
+                loop {
+                    let arg = parse_expr(mut p, depth + 1u64)?
+                    args.push(arg)
+                    if peek_tok(p) is .Some(TokKind.Comma) {
+                        p.pos += 1u64
+                    } else {
+                        break
+                    }
+                }
+            }
+            if !(peek_tok(p) is .Some(TokKind.RParen)) {
+                fail GradeError.InvalidFormula
+            }
+            p.pos += 1u64
+            validate_func_arity(name, args.len())?
+            push_node(mut p, ExprNode.Call { name, args })?
+        }
+        _ => fail GradeError.InvalidFormula,
+    }
+}
+
+pub fn parse_formula(raw: str) -> ParsedFormula fails { GradeError } {
+    let toks = tokenize_formula(raw)?
+    let parser = FormulaParser {
+        toks,
+        pos: 0u64,
+        nodes: [],
+        refs: [],
+        ref_set: Set.new(),
+    }
+    let root = parse_expr(mut parser, 0u64)?
+    if parser.pos != parser.toks.len() {
+        fail GradeError.InvalidFormula
+    }
+    ParsedFormula {
+        nodes: parser.nodes,
+        root,
+        refs: parser.refs,
+    }
+}
+
+pub fn formula_refs(parsed: ParsedFormula) -> Vec<str> {
+    parsed.refs.clone()
+}
+
+priv fn eval_power(base: ScaledNum, exp_val: ScaledNum) -> ScaledNum fails { GradeError } {
+    // Exponent must be an exact integer with |exp| <= MAX_POWER_EXPONENT.
+    if exp_val.micros5 % GRADE_SCALE != 0i64 {
+        fail GradeError.InvalidFormula
+    }
+    let exp = exp_val.micros5 / GRADE_SCALE
+    if exp > MAX_POWER_EXPONENT || exp < 0i64 - MAX_POWER_EXPONENT {
+        fail GradeError.InvalidFormula
+    }
+    if exp == 0i64 {
+        return ScaledNum { micros5: GRADE_SCALE }
+    }
+    let neg_exp = exp < 0i64
+    let n = if neg_exp { 0i64 - exp } else { exp }
+    let acc = ScaledNum { micros5: GRADE_SCALE }
+    let i: i64 = 0i64
+    while i < n {
+        acc = scaled_mul(acc, base)?
+        i += 1i64
+    }
+    if neg_exp {
+        scaled_div(ScaledNum { micros5: GRADE_SCALE }, acc)?
+    } else {
+        acc
+    }
+}
+
+priv fn eval_mod_trunc(a: ScaledNum, b: ScaledNum) -> ScaledNum fails { GradeError } {
+    if b.micros5 == 0i64 {
+        fail GradeError.DivisionByZero
+    }
+    let rem = std.i64.checked_rem(a.micros5, b.micros5) catch {
+        std.DivByZero => fail GradeError.DivisionByZero,
+        std.Overflow => fail GradeError.Overflow,
+    }
+    ScaledNum { micros5: rem }
+}
+
+priv fn eval_ceil(x: ScaledNum) -> ScaledNum fails { GradeError } {
+    if x.micros5 == 0i64 {
+        return x
+    }
+    let q = x.micros5 / GRADE_SCALE
+    let r = x.micros5 % GRADE_SCALE
+    let res_int = if r > 0i64 {
+        std.i64.checked_add(q, 1i64) catch {
+            std.Overflow => fail GradeError.Overflow
+        }
+    } else {
+        q
+    }
+    ScaledNum.from_int(res_int)?
+}
+
+priv fn eval_floor(x: ScaledNum) -> ScaledNum fails { GradeError } {
+    if x.micros5 == 0i64 {
+        return x
+    }
+    let q = x.micros5 / GRADE_SCALE
+    let r = x.micros5 % GRADE_SCALE
+    let res_int = if r < 0i64 {
+        std.i64.checked_sub(q, 1i64) catch {
+            std.Overflow => fail GradeError.Overflow
+        }
+    } else {
+        q
+    }
+    ScaledNum.from_int(res_int)?
+}
+
+priv fn eval_node(
+    parsed: ParsedFormula,
+    node_idx: u64,
+    values: Map<str, Option<ScaledNum>>,
+    strict_null: bool,
+    depth: u64,
+) -> Option<ScaledNum> fails { GradeError } {
+    if depth > MAX_FORMULA_DEPTH {
+        fail GradeError.InvalidFormula
+    }
+    let .Some(node) = parsed.nodes.get_cloned(node_idx) else {
+        fail GradeError.InvalidFormula
+    }
+    match move node {
+        ExprNode.Lit(v) => .Some(v),
+        ExprNode.Ref(idnum) => {
+            let .Some(opt_val) = values.lookup(idnum) else {
+                fail GradeError.UnknownFormulaRef
+            }
+            match opt_val {
+                .Some(v) => .Some(v),
+                .None => {
+                    if strict_null {
+                        .None
+                    } else {
+                        .Some(ScaledNum.zero())
+                    }
+                }
+            }
+        }
+        ExprNode.Neg(inner) => {
+            let .Some(v) = eval_node(parsed, inner, values, strict_null, depth + 1u64)? else {
+                return .None
+            }
+            .Some(ScaledNum.neg(v)?)
+        }
+        ExprNode.Bin { op, lhs, rhs } => {
+            let .Some(lv) = eval_node(parsed, lhs, values, strict_null, depth + 1u64)? else {
+                return .None
+            }
+            let .Some(rv) = eval_node(parsed, rhs, values, strict_null, depth + 1u64)? else {
+                return .None
+            }
+            let res = match op {
+                BinOp.Add => ScaledNum.add(lv, rv)?,
+                BinOp.Sub => ScaledNum.sub(lv, rv)?,
+                BinOp.Mul => scaled_mul(lv, rv)?,
+                BinOp.Div => scaled_div(lv, rv)?,
+                BinOp.Pow => eval_power(lv, rv)?,
+                BinOp.Lt => ScaledNum { micros5: if lv.micros5 < rv.micros5 { GRADE_SCALE } else { 0i64 } },
+                BinOp.Le => ScaledNum { micros5: if lv.micros5 <= rv.micros5 { GRADE_SCALE } else { 0i64 } },
+                BinOp.Gt => ScaledNum { micros5: if lv.micros5 > rv.micros5 { GRADE_SCALE } else { 0i64 } },
+                BinOp.Ge => ScaledNum { micros5: if lv.micros5 >= rv.micros5 { GRADE_SCALE } else { 0i64 } },
+                BinOp.EqEq => ScaledNum { micros5: if lv.micros5 == rv.micros5 { GRADE_SCALE } else { 0i64 } },
+                BinOp.Ne => ScaledNum { micros5: if lv.micros5 != rv.micros5 { GRADE_SCALE } else { 0i64 } },
+            }
+            .Some(res)
+        }
+        ExprNode.Call { name, args } => {
+            if name == "if" || name == "ifthenelse" {
+                let .Some(cond) = eval_node(parsed, args[0], values, strict_null, depth + 1u64)? else {
+                    return .None
+                }
+                if cond.micros5 != 0i64 {
+                    return eval_node(parsed, args[1], values, strict_null, depth + 1u64)?
+                } else {
+                    return eval_node(parsed, args[2], values, strict_null, depth + 1u64)?
+                }
+            }
+            if name == "and" {
+                for a_idx in args {
+                    let .Some(av) = eval_node(parsed, a_idx, values, strict_null, depth + 1u64)? else {
+                        return .None
+                    }
+                    if av.micros5 == 0i64 {
+                        return .Some(ScaledNum.zero())
+                    }
+                }
+                return .Some(ScaledNum { micros5: GRADE_SCALE })
+            }
+            if name == "or" {
+                for a_idx in args {
+                    let .Some(av) = eval_node(parsed, a_idx, values, strict_null, depth + 1u64)? else {
+                        return .None
+                    }
+                    if av.micros5 != 0i64 {
+                        return .Some(ScaledNum { micros5: GRADE_SCALE })
+                    }
+                }
+                return .Some(ScaledNum.zero())
+            }
+
+            let eval_args: Vec<ScaledNum> = []
+            for a_idx in args {
+                let .Some(av) = eval_node(parsed, a_idx, values, strict_null, depth + 1u64)? else {
+                    return .None
+                }
+                eval_args.push(av)
+            }
+            let res = match name {
+                "sum" => {
+                    let acc = ScaledNum.zero()
+                    for v in eval_args {
+                        acc = ScaledNum.add(acc, v)?
+                    }
+                    acc
+                }
+                "average" => {
+                    let acc = ScaledNum.zero()
+                    for v in eval_args {
+                        acc = ScaledNum.add(acc, v)?
+                    }
+                    let count = eval_args.len().to_i64()
+                    ScaledNum { micros5: mul_div_round_half_away(acc.micros5, 1i64, count)? }
+                }
+                "min" => {
+                    let m = eval_args[0]
+                    for v in eval_args {
+                        if v.micros5 < m.micros5 {
+                            m = v
+                        }
+                    }
+                    m
+                }
+                "max" => {
+                    let m = eval_args[0]
+                    for v in eval_args {
+                        if v.micros5 > m.micros5 {
+                            m = v
+                        }
+                    }
+                    m
+                }
+                "round" => {
+                    let dec: u8 = if eval_args.len() == 2u64 {
+                        let d_val = eval_args[1]
+                        if d_val.micros5 % GRADE_SCALE != 0i64 {
+                            fail GradeError.InvalidFormula
+                        }
+                        let d_int = d_val.micros5 / GRADE_SCALE
+                        if d_int < 0i64 || d_int > 5i64 {
+                            fail GradeError.InvalidFormula
+                        }
+                        d_int.to_u8()
+                    } else {
+                        0u8
+                    }
+                    round_scaled_decimals(eval_args[0], dec)?
+                }
+                "ceil" => eval_ceil(eval_args[0])?,
+                "floor" => eval_floor(eval_args[0])?,
+                "abs" => ScaledNum.abs(eval_args[0])?,
+                "mod" => eval_mod_trunc(eval_args[0], eval_args[1])?,
+                "power" => eval_power(eval_args[0], eval_args[1])?,
+                _ => fail GradeError.InvalidFormula,
+            }
+            .Some(res)
+        }
+    }
+}
+
+pub fn eval_parsed_formula(
+    parsed: ParsedFormula,
+    values: Map<str, Option<ScaledNum>>,
+    strict_null: bool,
+) -> Option<ScaledNum> fails { GradeError } {
+    eval_node(parsed, parsed.root, values, strict_null, 0u64)?
+}
+
+priv fn dfs_check_formula_cycles(
+    store: GradeStore,
+    course_id: i64,
+    curr_item_id: i64,
+    formula_override: Option<str>,
+    target_item_id: i64,
+    mut state: Map<i64, u8>,
+) fails { GradeError } {
+    let st = state.lookup(curr_item_id) ?? 0u8
+    if st == 1u8 {
+        fail GradeError.FormulaCycle
+    }
+    if st == 2u8 {
+        return
+    }
+    state.insert(curr_item_id, 1u8)
+
+    let formula_text = if curr_item_id == target_item_id {
+        match formula_override {
+            .Some(f) => f.clone(),
+            .None => match store.items.lookup(curr_item_id) {
+                .Some(it) => it.calculation.clone(),
+                .None => "",
+            },
+        }
+    } else {
+        match store.items.lookup(curr_item_id) {
+            .Some(it) => it.calculation.clone(),
+            .None => "",
+        }
+    }
+
+    if !formula_text.trim().is_empty() {
+        let parsed = parse_formula(formula_text)?
+        for r in parsed.refs {
+            let .Some(ref_item_id) = store.idnumber_index.lookup(CourseIdnumKey { course_id, idnumber: r.clone() }) else {
+                fail GradeError.UnknownFormulaRef
+            }
+            if ref_item_id == curr_item_id {
+                fail GradeError.FormulaCycle
+            }
+            dfs_check_formula_cycles(store, course_id, ref_item_id, formula_override, target_item_id, mut state)?
+        }
+    }
+
+    state.insert(curr_item_id, 2u8)
+}
+
+pub fn validate_item_formula(
+    store: GradeStore,
+    course_id: i64,
+    item_id: i64,
+    formula: str,
+) fails { GradeError } {
+    let state: Map<i64, u8> = Map.new()
+    dfs_check_formula_cycles(store, course_id, item_id, .Some(formula.clone()), item_id, mut state)?
+}
+
+pub fn validate_course_formulas(store: GradeStore, course_id: i64) fails { GradeError } {
+    let state: Map<i64, u8> = Map.new()
+    let keys = store.items.keys_view().to_vec()
+    keys.sort()
+    for iid in keys {
+        if store.items.lookup(iid) is .Some(it) {
+            if it.course_id == course_id && !it.calculation.trim().is_empty() {
+                dfs_check_formula_cycles(store, course_id, iid, .None, 0i64, mut state)?
+            }
+        }
+    }
+}
+
+pub fn eval_item_formula(
+    store: GradeStore,
+    item_id: i64,
+    user_id: i64,
+) -> Option<ScaledNum> fails { GradeError } {
+    let .Some(item) = store.items.lookup(item_id) else {
+        fail GradeError.NotFound
+    }
+    if item.calculation.trim().is_empty() {
+        fail GradeError.InvalidFormula
+    }
+    validate_item_formula(store, item.course_id, item_id, item.calculation)?
+    let parsed = parse_formula(item.calculation)?
+    let values: Map<str, Option<ScaledNum>> = Map.new()
+    for r in parsed.refs {
+        let .Some(ref_item_id) = store.idnumber_index.lookup(CourseIdnumKey { course_id: item.course_id, idnumber: r.clone() }) else {
+            fail GradeError.UnknownFormulaRef
+        }
+        let val: Option<ScaledNum> = match store.get_grade(ref_item_id, user_id) {
+            .Some(g) => g.finalgrade,
+            .None => Option.None,
+        }
+        values.insert(r.clone(), val)
+    }
+    eval_parsed_formula(parsed, values, store.config.aggregate_null_strict)?
+}

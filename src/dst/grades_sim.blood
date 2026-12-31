@@ -1,0 +1,3395 @@
+namespace lms
+
+pub const DST_W9_FORMAT_VERSION: str = "w9-jsonl-1"
+pub const DST_W9_BLOOD_VERSION: str = "0.0.28"
+pub const DST_W9_MOODLE_VERSION: str = "2026100502.02"
+pub const DST_W9_PROFILE: str = "grades-ui"
+pub const DST_W9_REVISION: str = "0917f63"
+pub const DST_W9_SCENARIO: str = "w9-grades-ui-dst"
+pub const DST_W9_FONTS: str = "outline-deterministic-v1"
+pub const DST_W9_ACTOR_BUDGET: u64 = 4u64
+pub const DST_W9_STEP_BUDGET: u64 = 64u64
+pub const DST_W9_SWEEP_COUNT: u64 = 100u64
+pub const DST_W9_MIN_UNIQUE_DIGESTS: u64 = 90u64
+
+pub struct GradesSweepSummary {
+    pub start_seed: i64,
+    pub count: u64,
+    pub passed: u64,
+    pub failed: u64,
+    pub unique_digests: u64,
+    pub deterministic: bool,
+    pub digests: Vec<str>,
+    pub first_error: str,
+}
+
+priv struct GradesDstFixture {
+    base_id: i64,
+    init_now: i64,
+    viewport_w: u64,
+    viewport_h: u64,
+    viewport_wf: f32,
+    viewport_hf: f32,
+    scale: f64,
+    scale_f32: f32,
+    theme: str,
+    locale_enum: lms.ui_model.Locale,
+    locale: str,
+    motion_enum: lms.ui_model.MotionPref,
+    motion: str,
+    fixture_hash: str,
+}
+
+priv struct GradesDstStepInput {
+    key: str,
+    msg: str,
+    role: str,
+}
+
+@derive(Copy)
+priv struct GradesDstInvariants {
+    empty_and_rounding_exact: bool,
+    history_and_rubric_consistent: bool,
+    import_export_safe_and_consistent: bool,
+    locked_grades_immutable: bool,
+    overrides_preserved_on_regrade: bool,
+    role_hidden_and_ui_actions_enforced: bool,
+    total_matches_reference: bool,
+}
+
+priv fn GradesDstInvariants.all_ok(inv: GradesDstInvariants) -> bool {
+    inv.empty_and_rounding_exact &&
+        inv.history_and_rubric_consistent &&
+        inv.import_export_safe_and_consistent &&
+        inv.locked_grades_immutable &&
+        inv.overrides_preserved_on_regrade &&
+        inv.role_hidden_and_ui_actions_enforced &&
+        inv.total_matches_reference
+}
+
+@derive(Copy)
+priv struct GradesStepCheckFlags {
+    empty_round_ok: bool,
+    hist_rubric_ok: bool,
+    io_reports_ok: bool,
+    locked_ok: bool,
+    override_ok: bool,
+    role_ui_ok: bool,
+    total_ok: bool,
+}
+
+priv fn grades_checks_all_true() -> GradesStepCheckFlags {
+    GradesStepCheckFlags {
+        empty_round_ok: true,
+        hist_rubric_ok: true,
+        io_reports_ok: true,
+        locked_ok: true,
+        override_ok: true,
+        role_ui_ok: true,
+        total_ok: true,
+    }
+}
+
+priv struct GradesDstSnapshot {
+    course_total: str,
+    graded_count: u64,
+    history_count: u64,
+    locked_count: u64,
+    overridden_count: u64,
+    status: str,
+    state_digest: str,
+}
+
+priv struct GradesDstVerdict {
+    status: str,
+    first_divergence: str,
+    expected: str,
+    observed: str,
+}
+
+priv struct LockedGradeSnap {
+    rawgrade: Option<lms.grades.ScaledNum>,
+    finalgrade: Option<lms.grades.ScaledNum>,
+    feedback: str,
+    overridden: i64,
+    locked: bool,
+}
+
+@derive(Copy)
+priv struct OverrideGradeSnap {
+    finalgrade: Option<lms.grades.ScaledNum>,
+    overridden: i64,
+}
+
+@derive(Copy)
+priv struct RefCatCheck {
+    cat_id: i64,
+    total_item_id: i64,
+    user_id: i64,
+    agg: lms.grades.AggregationType,
+    only_graded: bool,
+    keephigh: i64,
+    droplow: i64,
+}
+
+priv struct RubricRefCheck {
+    item_id: i64,
+    user_id: i64,
+    curscore_m: i64,
+    minscore_m: i64,
+    maxscore_m: i64,
+    mingrade_m: i64,
+    maxgrade_m: i64,
+    lockzeropoints: bool,
+    actual_m: i64,
+}
+
+priv struct GradesDstOracle {
+    admin_id: i64,
+    owner_id: i64,
+    other_teacher_id: i64,
+    student1_id: i64,
+    student2_id: i64,
+    student3_id: i64,
+    cat_id: i64,
+    course1_id: i64,
+    course1_ctx_id: i64,
+    course2_id: i64,
+    course2_ctx_id: i64,
+    course3_id: i64,
+    course3_ctx_id: i64,
+    site_id: i64,
+    student_role_id: i64,
+    teacher_role_id: i64,
+    primary_course_total_item_id: i64,
+    primary_subject_id: i64,
+    tracked_course_ids: Vec<i64>,
+    tracked_item_ids: Vec<i64>,
+    locked_snapshots: Map<lms.grades.ItemUserKey, LockedGradeSnap>,
+    override_snapshots: Map<lms.grades.ItemUserKey, OverrideGradeSnap>,
+    ref_cat_checks: Vec<RefCatCheck>,
+    rubric_ref_checks: Vec<RubricRefCheck>,
+    scale_probe_item_id: i64,
+    scale_probe_user_id: i64,
+    scale_probe_expected_m: i64,
+    empty_probe_cat_id: i64,
+    empty_probe_total_item_id: i64,
+    empty_probe_user_id: i64,
+    empty_probe_expect_none: bool,
+    expected_min_history: u64,
+    csv_export_payload: str,
+    csv_expect_neg_literal: str,
+    csv_expect_escaped_formula: str,
+    export_meta_ok: bool,
+    direct_import_ok: bool,
+    reports_ok: bool,
+    acl_hidden_ok: bool,
+}
+
+priv struct GradesDstState {
+    seed: i64,
+    revision: str,
+    fixture: GradesDstFixture,
+    ui: lms.ui.grades.GradesUiState,
+    scene: ui.Scene<lms.ui.grades.GradesUiMsg>,
+    shell: ui.FakeShell,
+    oracle: GradesDstOracle,
+    vtime: i64,
+    step: u64,
+    delivery_order: u64,
+    faults_hit: Vec<str>,
+    trace: str,
+}
+
+priv struct GradesDstStepMeta {
+    actor: u64,
+    action: str,
+    control_key: str,
+    input_kind: str,
+    fault: str,
+    focus_before: str,
+    focus_after: str,
+    observed: str,
+}
+
+// ============================================================================
+// Independent 128-bit Fixed-Point Reference Math (zero SUT calls)
+// ============================================================================
+
+priv const REF_GRADE_SCALE: i64 = 100_000i64
+
+priv fn grades_dst_abs_u64(x: i64) -> u64 {
+    if x >= 0i64 {
+        x.to_u64()
+    } else if x == std.i64.MIN {
+        9_223_372_036_854_775_808u64
+    } else {
+        (0i64 - x).to_u64()
+    }
+}
+
+priv fn grades_dst_mul_u64_pair(a: u64, b: u64) -> (u64, u64) {
+    let mask32: u64 = 0xFFFFFFFFu64
+    let a0 = a & mask32
+    let a1 = a >> 32u64
+    let b0 = b & mask32
+    let b1 = b >> 32u64
+
+    let p00 = a0 * b0
+    let p01 = a0 * b1
+    let p10 = a1 * b0
+    let p11 = a1 * b1
+
+    let mid = (p00 >> 32u64) + (p01 & mask32) + (p10 & mask32)
+    let lo = (p00 & mask32) | ((mid & mask32) << 32u64)
+    let hi = p11 + (p01 >> 32u64) + (p10 >> 32u64) + (mid >> 32u64)
+    (hi, lo)
+}
+
+priv fn grades_dst_div_128_by_64(hi: u64, lo: u64, d: u64) -> (u64, u64) fails { lms.grades.GradeError } {
+    if d == 0u64 {
+        fail lms.grades.GradeError.DivisionByZero
+    }
+    if hi >= d {
+        fail lms.grades.GradeError.Overflow
+    }
+    let rem = hi
+    let q: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let shift = 63u64 - i
+        let top_bit = (lo >> shift) & 1u64
+        let rem_carry = rem >> 63u64
+        rem = (rem << 1u64) | top_bit
+        if rem_carry != 0u64 || rem >= d {
+            rem = rem.wrapping_sub(d)
+            q |= 1u64 << shift
+        }
+        i += 1u64
+    }
+    (q, rem)
+}
+
+priv fn grades_dst_ref_mul_div_half_away(a: i64, b: i64, den: i64) -> i64 fails { lms.grades.GradeError } {
+    if den == 0i64 {
+        fail lms.grades.GradeError.DivisionByZero
+    }
+    let neg = ((a < 0i64) != (b < 0i64)) != (den < 0i64)
+    let ua = grades_dst_abs_u64(a)
+    let ub = grades_dst_abs_u64(b)
+    let ud = grades_dst_abs_u64(den)
+    if ua == 0u64 || ub == 0u64 {
+        return 0i64
+    }
+    let (hi, lo) = grades_dst_mul_u64_pair(ua, ub)
+    let (q, rem) = grades_dst_div_128_by_64(hi, lo, ud)?
+    let q_r = if rem >= ud - rem {
+        if q == std.u64.MAX {
+            fail lms.grades.GradeError.Overflow
+        }
+        q + 1u64
+    } else {
+        q
+    }
+    let max_pos: u64 = 9_223_372_036_854_775_807u64
+    let max_neg: u64 = 9_223_372_036_854_775_808u64
+    if neg {
+        if q_r > max_neg {
+            fail lms.grades.GradeError.Overflow
+        }
+        if q_r == max_neg {
+            return std.i64.MIN
+        }
+        0i64 - q_r.to_i64()
+    } else {
+        if q_r > max_pos {
+            fail lms.grades.GradeError.Overflow
+        }
+        q_r.to_i64()
+    }
+}
+
+priv fn grades_dst_ref_scale_clamp(val_m: i64, min_m: i64, max_m: i64) -> i64 fails { lms.grades.GradeError } {
+    let rounded_int = grades_dst_ref_mul_div_half_away(val_m + 1i64, 1i64, REF_GRADE_SCALE)?
+    let rm = rounded_int * REF_GRADE_SCALE
+    if rm < min_m {
+        min_m
+    } else if rm > max_m {
+        max_m
+    } else {
+        rm
+    }
+}
+
+priv fn grades_dst_ref_rubric_score(
+    curscore_m: i64,
+    minscore_m: i64,
+    maxscore_m: i64,
+    mingrade_m: i64,
+    maxgrade_m: i64,
+    lockzeropoints: bool,
+) -> Option<i64> fails { lms.grades.GradeError } {
+    if lockzeropoints {
+        if maxscore_m <= 0i64 {
+            return .None
+        }
+        let raw = grades_dst_ref_mul_div_half_away(curscore_m, maxgrade_m, maxscore_m)?
+        .Some(if raw < mingrade_m { mingrade_m } else if raw > maxgrade_m { maxgrade_m } else { raw })
+    } else {
+        let s_range = maxscore_m - minscore_m
+        if s_range <= 0i64 {
+            return .None
+        }
+        let g_range = maxgrade_m - mingrade_m
+        let raw = mingrade_m + grades_dst_ref_mul_div_half_away(curscore_m - minscore_m, g_range, s_range)?
+        .Some(if raw < mingrade_m { mingrade_m } else if raw > maxgrade_m { maxgrade_m } else { raw })
+    }
+}
+
+@derive(Copy)
+priv struct RefAggItem {
+    item_id: i64,
+    norm: i64,
+    raw_val: i64,
+    grademin: i64,
+    grademax: i64,
+    coef: i64,
+    coef2: i64,
+    weightoverride: bool,
+}
+
+priv fn grades_dst_cmp_ref_drop_asc(a: RefAggItem, b: RefAggItem) -> Ordering {
+    if a.norm < b.norm {
+        Ordering.Less
+    } else if a.norm > b.norm {
+        Ordering.Greater
+    } else if a.grademax > b.grademax {
+        Ordering.Less
+    } else if a.grademax < b.grademax {
+        Ordering.Greater
+    } else if a.item_id > b.item_id {
+        Ordering.Less
+    } else if a.item_id < b.item_id {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn grades_dst_cmp_i64_asc(a: i64, b: i64) -> Ordering {
+    if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+}
+
+/// Completely independent reference computation of category/course totals from stored child grades.
+/// Does NOT call any internal aggregator or `bounded_grade` helper inside `lms.grades`.
+priv fn grades_dst_ref_compute_category_total(
+    store: lms.grades.GradeStore,
+    chk: RefCatCheck,
+    child_items: [lms.grades.GradeItem],
+    target_min_m: i64,
+    target_max_m: i64,
+) -> Option<i64> fails { lms.grades.GradeError } {
+    let regular: Vec<RefAggItem> = []
+    let extras: Vec<RefAggItem> = []
+    let supports_ec = chk.agg == .ExtraCreditMean || chk.agg == .SimpleWeightedMean || chk.agg == .Sum
+
+    for i in 0u64..child_items.len {
+        let ch = child_items[i]
+        if ch.gradetype != .Value && ch.gradetype != .Scale {
+            continue
+        }
+        let g_opt = store.get_grade(ch.id, chk.user_id)
+        if g_opt is .Some(g) {
+            if g.excluded {
+                continue
+            }
+        }
+        let val_opt: Option<i64> = match g_opt {
+            .Some(g) => match g.finalgrade {
+                .Some(fv) => .Some(fv.micros5),
+                .None => .None,
+            },
+            .None => .None,
+        }
+        let eff_v = match val_opt {
+            .Some(v) => v,
+            .None => {
+                if chk.only_graded {
+                    continue
+                }
+                ch.grademin.micros5
+            }
+        }
+        let rng = ch.grademax.micros5 - ch.grademin.micros5
+        let norm = if rng > 0i64 {
+            grades_dst_ref_mul_div_half_away(eff_v - ch.grademin.micros5, REF_GRADE_SCALE, rng)?
+        } else {
+            0i64
+        }
+        let item = RefAggItem {
+            item_id: ch.id,
+            norm,
+            raw_val: eff_v,
+            grademin: ch.grademin.micros5,
+            grademax: ch.grademax.micros5,
+            coef: ch.aggregationcoef.micros5,
+            coef2: ch.aggregationcoef2.micros5,
+            weightoverride: ch.weightoverride,
+        }
+        if supports_ec && ch.aggregationcoef.micros5 > 0i64 {
+            extras.push(item)
+        } else {
+            regular.push(item)
+        }
+    }
+
+    // Apply keephigh/droplow limit rules if eligible
+    let limits_ok = if chk.agg == .Sum {
+        let ok = true
+        let has_ref = false
+        let rmin = 0i64
+        let rmax = 0i64
+        for c in regular {
+            if c.weightoverride {
+                ok = false
+            } else if !has_ref {
+                rmin = c.grademin
+                rmax = c.grademax
+                has_ref = true
+            } else if c.grademin != rmin || c.grademax != rmax {
+                ok = false
+            }
+        }
+        ok
+    } else {
+        true
+    }
+    if limits_ok && (chk.droplow > 0i64 || chk.keephigh > 0i64) && !regular.is_empty() {
+        regular.sort_by(grades_dst_cmp_ref_drop_asc)
+        let n = regular.len()
+        let drop_cnt: u64 = if chk.droplow > 0i64 {
+            let d = chk.droplow.to_u64()
+            if d > n { n } else { d }
+        } else {
+            let k = chk.keephigh.to_u64()
+            if k >= n { 0u64 } else { n - k }
+        }
+        let kept: Vec<RefAggItem> = []
+        for idx in drop_cnt..n {
+            kept.push(regular[idx])
+        }
+        regular = kept
+    }
+
+    if regular.is_empty() && extras.is_empty() {
+        return .None
+    }
+
+    let t_rng = target_max_m - target_min_m
+    let unclamped: Option<i64> = match chk.agg {
+        .Mean => {
+            if regular.is_empty() {
+                .None
+            } else {
+                let s = 0i64
+                for c in regular { s += c.norm }
+                let mn = grades_dst_ref_mul_div_half_away(s, 1i64, regular.len().to_i64())?
+                .Some(target_min_m + grades_dst_ref_mul_div_half_away(mn, t_rng, REF_GRADE_SCALE)?)
+            }
+        }
+        .Median => {
+            if regular.is_empty() {
+                .None
+            } else {
+                let ns: Vec<i64> = []
+                for c in regular { ns.push(c.norm) }
+                ns.sort_by(grades_dst_cmp_i64_asc)
+                let m = ns.len()
+                let med = if m % 2u64 == 1u64 {
+                    ns[m / 2u64]
+                } else {
+                    grades_dst_ref_mul_div_half_away(ns[m / 2u64 - 1u64] + ns[m / 2u64], 1i64, 2i64)?
+                }
+                .Some(target_min_m + grades_dst_ref_mul_div_half_away(med, t_rng, REF_GRADE_SCALE)?)
+            }
+        }
+        .Min => {
+            if regular.is_empty() {
+                .None
+            } else {
+                let best = regular[0].norm
+                for c in regular { if c.norm < best { best = c.norm } }
+                .Some(target_min_m + grades_dst_ref_mul_div_half_away(best, t_rng, REF_GRADE_SCALE)?)
+            }
+        }
+        .Max => {
+            if regular.is_empty() {
+                .None
+            } else {
+                let best = regular[0].norm
+                for c in regular { if c.norm > best { best = c.norm } }
+                .Some(target_min_m + grades_dst_ref_mul_div_half_away(best, t_rng, REF_GRADE_SCALE)?)
+            }
+        }
+        .Mode => {
+            if regular.is_empty() {
+                .None
+            } else {
+                let freq: Map<i64, u64> = Map.new()
+                for c in regular {
+                    let prev = freq.lookup(c.norm) ?? 0u64
+                    freq.insert(c.norm, prev + 1u64)
+                }
+                let best_v = regular[0].norm
+                let best_c: u64 = 0u64
+                for nv in freq.keys_view().to_vec() {
+                    let cnt = freq.lookup(nv) ?? 0u64
+                    if cnt > best_c || (cnt == best_c && nv > best_v) {
+                        best_c = cnt
+                        best_v = nv
+                    }
+                }
+                .Some(target_min_m + grades_dst_ref_mul_div_half_away(best_v, t_rng, REF_GRADE_SCALE)?)
+            }
+        }
+        .WeightedMean => {
+            let ws = 0i64
+            let ns = 0i64
+            for c in regular {
+                if c.coef > 0i64 {
+                    ws += c.coef
+                    ns += grades_dst_ref_mul_div_half_away(c.norm, c.coef, REF_GRADE_SCALE)?
+                }
+            }
+            if ws == 0i64 {
+                .None
+            } else {
+                let mn = grades_dst_ref_mul_div_half_away(ns, REF_GRADE_SCALE, ws)?
+                .Some(target_min_m + grades_dst_ref_mul_div_half_away(mn, t_rng, REF_GRADE_SCALE)?)
+            }
+        }
+        .SimpleWeightedMean => {
+            let ms = 0i64
+            let ns = 0i64
+            for c in regular {
+                let r = c.grademax - c.grademin
+                if r > 0i64 {
+                    ms += r
+                    ns += grades_dst_ref_mul_div_half_away(c.norm, r, REF_GRADE_SCALE)?
+                }
+            }
+            let ecs = 0i64
+            for c in extras {
+                let r = c.grademax - c.grademin
+                if r > 0i64 {
+                    ecs += grades_dst_ref_mul_div_half_away(c.norm, r, REF_GRADE_SCALE)?
+                }
+            }
+            if ms == 0i64 {
+                if extras.is_empty() {
+                    .None
+                } else {
+                    let en = if t_rng > 0i64 { grades_dst_ref_mul_div_half_away(ecs, REF_GRADE_SCALE, t_rng)? } else { 0i64 }
+                    .Some(target_min_m + grades_dst_ref_mul_div_half_away(en, t_rng, REF_GRADE_SCALE)?)
+                }
+            } else {
+                let tn = grades_dst_ref_mul_div_half_away(ns + ecs, REF_GRADE_SCALE, ms)?
+                .Some(target_min_m + grades_dst_ref_mul_div_half_away(tn, t_rng, REF_GRADE_SCALE)?)
+            }
+        }
+        .ExtraCreditMean => {
+            let ecn = 0i64
+            for c in extras {
+                ecn += grades_dst_ref_mul_div_half_away(c.norm, c.coef, REF_GRADE_SCALE)?
+            }
+            if regular.is_empty() {
+                if extras.is_empty() {
+                    .None
+                } else {
+                    .Some(target_min_m + grades_dst_ref_mul_div_half_away(ecn, t_rng, REF_GRADE_SCALE)?)
+                }
+            } else {
+                let s = 0i64
+                for c in regular { s += c.norm }
+                let mn = grades_dst_ref_mul_div_half_away(s, 1i64, regular.len().to_i64())?
+                .Some(target_min_m + grades_dst_ref_mul_div_half_away(mn + ecn, t_rng, REF_GRADE_SCALE)?)
+            }
+        }
+        .Sum => {
+            let sv = 0i64
+            for c in regular {
+                if c.weightoverride && c.coef2 <= 0i64 {
+                    continue
+                }
+                if c.weightoverride && c.coef2 > 0i64 {
+                    sv += grades_dst_ref_mul_div_half_away(c.norm, c.coef2, REF_GRADE_SCALE)?
+                } else {
+                    sv += c.raw_val
+                }
+            }
+            for c in extras {
+                sv += c.raw_val
+            }
+            .Some(sv)
+        }
+    }
+
+    match unclamped {
+        .None => .None,
+        .Some(v) => {
+            if target_min_m == target_max_m {
+                .Some(target_min_m)
+            } else if v < target_min_m {
+                .Some(target_min_m)
+            } else if v > target_max_m {
+                .Some(target_max_m)
+            } else {
+                .Some(v)
+            }
+        }
+    }
+}
+
+priv fn grades_dst_ref_collect_children(store: lms.grades.GradeStore, course_id: i64, cat_id: i64) -> Vec<lms.grades.GradeItem> {
+    let out: Vec<lms.grades.GradeItem> = []
+    let items = store.list_course_items(course_id)
+    for it in items {
+        if it.category_id == .Some(cat_id) {
+            let is_self_total = (it.itemtype == .Category || it.itemtype == .Course) && it.iteminstance == cat_id
+            if !is_self_total {
+                out.push(it.clone())
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Fixture, hashing, UI helpers
+// ============================================================================
+
+priv fn grades_dst_blake3_tag(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let digest = std.hash.blake3(bytes.view_of())
+    "blake3:${std.enc.hex_32(digest)}"
+}
+
+priv fn grades_dst_build_fixture(seed: i64, mut rng: std.rand.Rng) -> GradesDstFixture {
+    let base_id = rng.range_i64(1000i64, 99999i64)
+    let init_now = 60_000i64 + rng.range_i64(0i64, 50_000i64)
+
+    let vp_idx = rng.below(3u64)
+    let (viewport_w, viewport_h, viewport_wf, viewport_hf): (u64, u64, f32, f32) = if vp_idx == 0u64 {
+        (800u64, 600u64, 800.0, 600.0)
+    } else if vp_idx == 1u64 {
+        (960u64, 640u64, 960.0, 640.0)
+    } else {
+        (1024u64, 768u64, 1024.0, 768.0)
+    }
+    let scale_idx = rng.below(2u64)
+    let (scale, scale_f32): (f64, f32) = if scale_idx == 0u64 {
+        (1.0, 1.0)
+    } else {
+        (2.0, 2.0)
+    }
+
+    let themes = ["light", "dark", "high_contrast"]
+    let theme = themes[rng.below(themes.len())].clone()
+
+    let loc_idx = rng.below(3u64)
+    let locale_enum = if loc_idx == 0u64 {
+        lms.ui_model.Locale.En
+    } else if loc_idx == 1u64 {
+        lms.ui_model.Locale.Ru
+    } else {
+        lms.ui_model.Locale.Ar
+    }
+    let locale = lms.ui_model.locale_code(locale_enum)
+
+    let mot_idx = rng.below(3u64)
+    let motion_enum = if mot_idx == 0u64 {
+        lms.ui_model.MotionPref.Full
+    } else if mot_idx == 1u64 {
+        lms.ui_model.MotionPref.Reduced
+    } else {
+        lms.ui_model.MotionPref.Instant
+    }
+    let motion = lms.ui_model.motion_name(motion_enum)
+
+    let canonical = "moodle=$DST_W9_MOODLE_VERSION|profile=$DST_W9_PROFILE|seed=$seed|base=$base_id|now=$init_now|vp=${viewport_w}x${viewport_h}|sc=$scale|th=$theme|loc=$locale|mot=$motion"
+    let fixture_hash = grades_dst_blake3_tag(canonical)
+
+    GradesDstFixture {
+        base_id,
+        init_now,
+        viewport_w,
+        viewport_h,
+        viewport_wf,
+        viewport_hf,
+        scale,
+        scale_f32,
+        theme,
+        locale_enum,
+        locale,
+        motion_enum,
+        motion,
+        fixture_hash,
+    }
+}
+
+priv fn grades_dst_mk_user(
+    mut users: lms.auth.UserStore,
+    username: str,
+    email: str,
+    now: i64,
+) -> i64 fails { lms.grades.GradeError } {
+    let u = users.create_user(
+        lms.auth.NewUser {
+            username: username.clone(),
+            email: email.clone(),
+            firstname: username.clone(),
+            lastname: "W9Dst",
+            password_hash: "hash_$username",
+            auth_plugin: "manual",
+        },
+        now,
+    ) catch {
+        _ => fail lms.grades.GradeError.AccessDenied,
+    }
+    u.id
+}
+
+priv fn grades_dst_step_scene(mut s: GradesDstState) {
+    let _ = s.scene.step_with(s.ui, mut s.shell, ui.OutlineText {}, lms.ui.grades.draw)
+}
+
+priv fn grades_dst_sync_and_step(mut s: GradesDstState) {
+    s.ui.sync_from_store()
+    s.scene.invalidate()
+    grades_dst_step_scene(mut s)
+}
+
+priv fn grades_dst_current_focus_key(s: GradesDstState) -> str {
+    let k = lms.ui.grades.control_key_from_id(s.scene.focused())
+    if k.is_empty() {
+        s.ui.focus_key.clone()
+    } else {
+        k
+    }
+}
+
+priv fn grades_dst_click_control(mut s: GradesDstState, action_key: str) -> bool {
+    let id = lms.ui.grades.control_id(action_key)
+    let .Some(rect) = s.scene.rect_of(id) else {
+        return false
+    }
+    let cx = rect.x + rect.w * 0.5
+    let cy = rect.y + rect.h * 0.5
+    s.scene.input_with(mut s.ui, .Move { x: cx, y: cy }, lms.ui.grades.draw, lms.ui.grades.on)
+    s.scene.input_with(mut s.ui, .Down { x: cx, y: cy }, lms.ui.grades.draw, lms.ui.grades.on)
+    s.scene.input_with(mut s.ui, .Up { x: cx, y: cy }, lms.ui.grades.draw, lms.ui.grades.on)
+    grades_dst_step_scene(mut s)
+    true
+}
+
+priv fn grades_dst_activate_control(mut s: GradesDstState, action_key: str) {
+    s.scene.input_with(
+        mut s.ui,
+        .Activate { id: lms.ui.grades.control_id(action_key) },
+        lms.ui.grades.draw,
+        lms.ui.grades.on,
+    )
+    grades_dst_step_scene(mut s)
+}
+
+priv fn grades_dst_record_fault(mut s: GradesDstState, marker: str) {
+    if !s.faults_hit.contains(marker) {
+        s.faults_hit.push(marker.clone())
+        s.faults_hit.sort()
+    }
+}
+
+priv fn grades_dst_advance(mut s: GradesDstState, dt: i64) {
+    s.step += 1u64
+    s.vtime += dt
+    s.ui.now = s.vtime
+    s.delivery_order += 1u64
+}
+
+priv fn grades_dst_step_input(key: str, msg: str, role: str) -> GradesDstStepInput {
+    GradesDstStepInput {
+        key: key.clone(),
+        msg: msg.clone(),
+        role: role.clone(),
+    }
+}
+
+priv fn grades_dst_role_actor(role: lms.ui_model.Role) -> u64 {
+    match role {
+        .Admin => 0u64,
+        .Teacher => 1u64,
+        .Student => 2u64,
+        .Guest => 3u64,
+    }
+}
+
+priv fn grades_dst_opt_scaled_eq(a: Option<lms.grades.ScaledNum>, b: Option<lms.grades.ScaledNum>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => x.micros5 == y.micros5,
+        _ => false,
+    }
+}
+
+priv fn grades_dst_fmt_opt_m(v: Option<lms.grades.ScaledNum>) -> str {
+    match v {
+        .None => "-",
+        .Some(sn) => lms.grades.format_scaled(sn, 2u8) catch { e => "ERR:$e" },
+    }
+}
+
+priv fn grades_dst_validate_csv_safety(
+    payload: str,
+    neg_literal: str,
+    escaped_formula: str,
+) -> bool {
+    if payload.is_empty() {
+        return false
+    }
+    if !neg_literal.is_empty() {
+        if !payload.contains(neg_literal) || payload.contains("'$neg_literal") {
+            return false
+        }
+    }
+    if !escaped_formula.is_empty() {
+        if !payload.contains(escaped_formula) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn grades_dst_track_locked(mut s: GradesDstState, item_id: i64, user_id: i64) {
+    if s.ui.store.get_grade(item_id, user_id) is .Some(g) {
+        s.oracle.locked_snapshots.insert(
+            lms.grades.ItemUserKey { item_id, user_id },
+            LockedGradeSnap {
+                rawgrade: g.rawgrade,
+                finalgrade: g.finalgrade,
+                feedback: g.feedback.clone(),
+                overridden: g.overridden,
+                locked: g.locked,
+            },
+        )
+    }
+}
+
+priv fn grades_dst_track_override(mut s: GradesDstState, item_id: i64, user_id: i64) {
+    if s.ui.store.get_grade(item_id, user_id) is .Some(g) {
+        s.oracle.override_snapshots.insert(
+            lms.grades.ItemUserKey { item_id, user_id },
+            OverrideGradeSnap {
+                finalgrade: g.finalgrade,
+                overridden: g.overridden,
+            },
+        )
+    }
+}
+
+priv fn grades_dst_count_grades_stats(s: GradesDstState) -> (u64, u64, u64) {
+    let graded: u64 = 0u64
+    let locked: u64 = 0u64
+    let overridden: u64 = 0u64
+    let known = [s.oracle.student1_id, s.oracle.student2_id, s.oracle.student3_id]
+    for iid in s.oracle.tracked_item_ids {
+        for uid in known {
+            if s.ui.store.get_grade(iid, uid) is .Some(g) {
+                if g.finalgrade.is_some() || g.rawgrade.is_some() {
+                    graded += 1u64
+                }
+                if lms.grades.is_locked_at(g.locked, g.locktime, s.vtime) {
+                    locked += 1u64
+                }
+                if g.overridden > 0i64 {
+                    overridden += 1u64
+                }
+            }
+        }
+    }
+    (graded, locked, overridden)
+}
+
+priv fn grades_dst_compute_state_digest(
+    s: GradesDstState,
+    course_total: str,
+    graded_count: u64,
+    locked_count: u64,
+    overridden_count: u64,
+) -> str {
+    let i_acc = ""
+    let known = [s.oracle.student1_id, s.oracle.student2_id, s.oracle.student3_id]
+    for iid in s.oracle.tracked_item_ids {
+        for uid in known {
+            if s.ui.store.get_grade(iid, uid) is .Some(g) {
+                let rv = match g.rawgrade { .Some(v) => "${v.micros5}", .None => "-" }
+                let fv = match g.finalgrade { .Some(v) => "${v.micros5}", .None => "-" }
+                let lk = if g.locked { "L" } else { "U" }
+                let ov = if g.overridden > 0i64 { "O" } else { "N" }
+                i_acc.push("$iid:$uid:$rv:$fv:$lk:$ov:${g.deductedmark.micros5}:${g.exported};")
+            }
+        }
+    }
+    let buf = "base=${s.fixture.base_id}|vtime=${s.vtime}|step=${s.step}|deliv=${s.delivery_order}|st=${lms.ui.grades.state_kind_name(s.ui.status)}|role=${lms.ui_model.role_name(s.ui.role)}|loc=${s.fixture.locale}|mot=${s.fixture.motion}|tot=$course_total|gc=$graded_count|lc=$locked_count|oc=$overridden_count|hc=${s.ui.store.history_len()}|ev=${s.ui.store.event_delivery_count()}|us=${s.ui.grade_save_count}|ur=${s.ui.rubric_apply_count}|uo=${s.ui.grade_override_count}|uoc=${s.ui.override_clear_count}|ul=${s.ui.grade_lock_count}|uu=${s.ui.grade_unlock_count}|up=${s.ui.penalty_apply_count}|urg=${s.ui.regrade_count}|uim=${s.ui.import_commit_count}|uex=${s.ui.export_run_count}|urp=${s.ui.report_switch_count}|uvw=${s.ui.view_own_grade_count}|uda=${s.ui.double_activate_blocked_count}|urd=${s.ui.role_denied_count}|ublk=${s.ui.blocked_count}|foc=${grades_dst_current_focus_key(s)}|a11y=${s.scene.a11y_count()}|$i_acc"
+    grades_dst_blake3_tag(buf)
+}
+
+priv fn grades_dst_check_invariants(
+    mut s: GradesDstState,
+    control_key: str,
+    flags: GradesStepCheckFlags,
+) -> (GradesDstInvariants, GradesDstSnapshot, str, str, str) {
+    let empty_round_ok = flags.empty_round_ok
+    let hist_rubric_ok = flags.hist_rubric_ok
+    let io_reports_ok = flags.io_reports_ok
+    let locked_ok = flags.locked_ok
+    let override_ok = flags.override_ok
+    let role_ui_ok = flags.role_ui_ok
+    let total_ok = flags.total_ok
+
+    // 1. locked_grades_immutable: byte-for-byte check of every locked snapshot.
+    for lkey in s.oracle.locked_snapshots.keys_view().to_vec() {
+        if s.oracle.locked_snapshots.lookup(lkey) is .Some(snap) {
+            match s.ui.store.get_grade(lkey.item_id, lkey.user_id) {
+                .Some(g) => {
+                    if !grades_dst_opt_scaled_eq(g.rawgrade, snap.rawgrade) ||
+                        !grades_dst_opt_scaled_eq(g.finalgrade, snap.finalgrade) ||
+                        g.feedback != snap.feedback ||
+                        g.overridden != snap.overridden ||
+                        g.locked != snap.locked {
+                        locked_ok = false
+                    }
+                }
+                .None => {
+                    locked_ok = false
+                }
+            }
+        }
+    }
+
+    // 2. overrides_preserved_on_regrade: every overridden snapshot kept finalgrade & overridden > 0.
+    for okey in s.oracle.override_snapshots.keys_view().to_vec() {
+        if s.oracle.override_snapshots.lookup(okey) is .Some(snap) {
+            match s.ui.store.get_grade(okey.item_id, okey.user_id) {
+                .Some(g) => {
+                    if g.overridden <= 0i64 || !grades_dst_opt_scaled_eq(g.finalgrade, snap.finalgrade) {
+                        override_ok = false
+                    }
+                }
+                .None => {
+                    override_ok = false
+                }
+            }
+        }
+    }
+
+    // 3. total_matches_reference: independent reference calculation of category/course totals.
+    for chk in s.oracle.ref_cat_checks {
+        let .Some(total_item) = s.ui.store.get_grade_item(chk.total_item_id) else {
+            total_ok = false
+            continue
+        }
+        let existing_total = s.ui.store.get_grade(chk.total_item_id, chk.user_id)
+        if existing_total is .Some(et) {
+            if et.overridden > 0i64 || lms.grades.is_locked_at(et.locked, et.locktime, s.vtime) {
+                continue
+            }
+        }
+        let children = grades_dst_ref_collect_children(s.ui.store, total_item.course_id, chk.cat_id)
+        let ref_res: Result<Option<i64>, lms.grades.GradeError> = try {
+            grades_dst_ref_compute_category_total(
+                s.ui.store,
+                chk,
+                children.view_of(),
+                total_item.grademin.micros5,
+                total_item.grademax.micros5,
+            )?
+        }
+        match ref_res {
+            .Ok(exp_opt) => {
+                let got_opt: Option<i64> = match existing_total {
+                    .Some(eg) => match eg.finalgrade {
+                        .Some(fv) => .Some(fv.micros5),
+                        .None => .None,
+                    },
+                    .None => .None,
+                }
+                if exp_opt != got_opt {
+                    total_ok = false
+                }
+            }
+            .Err(_) => {
+                total_ok = false
+            }
+        }
+    }
+
+    // 4. empty_and_rounding_exact: scale v+0.00001, empty vs 0, and independent mul_div_round_half_away.
+    let ref_md: Result<i64, lms.grades.GradeError> = try {
+        grades_dst_ref_mul_div_half_away(149_999i64 + 1i64, 1i64, 100_000i64)?
+    }
+    let sut_md: Result<i64, lms.grades.GradeError> = try {
+        lms.grades.mul_div_round_half_away(149_999i64 + 1i64, 1i64, 100_000i64)?
+    }
+    if ref_md != .Ok(2i64) || sut_md != .Ok(2i64) {
+        empty_round_ok = false
+    }
+    let ref_neg: Result<i64, lms.grades.GradeError> = try {
+        grades_dst_ref_mul_div_half_away(std.i64.MIN, 1i64, 2i64)?
+    }
+    let sut_neg: Result<i64, lms.grades.GradeError> = try {
+        lms.grades.mul_div_round_half_away(std.i64.MIN, 1i64, 2i64)?
+    }
+    if ref_neg != sut_neg {
+        empty_round_ok = false
+    }
+    if s.oracle.scale_probe_item_id > 0i64 {
+        match s.ui.store.get_grade(s.oracle.scale_probe_item_id, s.oracle.scale_probe_user_id) {
+            .Some(sg) => {
+                if sg.finalgrade != .Some(lms.grades.ScaledNum { micros5: s.oracle.scale_probe_expected_m }) {
+                    empty_round_ok = false
+                }
+            }
+            .None => {
+                empty_round_ok = false
+            }
+        }
+    }
+    if s.oracle.empty_probe_total_item_id > 0i64 {
+        let eg_val: Option<lms.grades.ScaledNum> = match s.ui.store.get_grade(s.oracle.empty_probe_total_item_id, s.oracle.empty_probe_user_id) {
+            .Some(g) => g.finalgrade,
+            .None => .None,
+        }
+        if s.oracle.empty_probe_expect_none {
+            if eg_val.is_some() {
+                empty_round_ok = false
+            }
+        } else {
+            if eg_val != .Some(lms.grades.ScaledNum.zero()) {
+                empty_round_ok = false
+            }
+        }
+    }
+
+    // 5. history_and_rubric_consistent: monotonic history IDs, valid action codes, rubric ref check.
+    let hist = s.ui.store.get_history()
+    if hist.len() < s.oracle.expected_min_history {
+        hist_rubric_ok = false
+    }
+    let prev_hid = 0i64
+    for h in hist {
+        if h.id <= prev_hid || h.item_id <= 0i64 || h.user_id <= 0i64 {
+            hist_rubric_ok = false
+        }
+        let ac = lms.grades.history_action_code(h.action)
+        if ac != 1i64 && ac != 2i64 && ac != 3i64 {
+            hist_rubric_ok = false
+        }
+        prev_hid = h.id
+    }
+    for rc in s.oracle.rubric_ref_checks {
+        let exp_r: Result<Option<i64>, lms.grades.GradeError> = try {
+            grades_dst_ref_rubric_score(
+                rc.curscore_m,
+                rc.minscore_m,
+                rc.maxscore_m,
+                rc.mingrade_m,
+                rc.maxgrade_m,
+                rc.lockzeropoints,
+            )?
+        }
+        let observed_m: Option<i64> = if rc.item_id > 0i64 {
+            match s.ui.store.get_grade(rc.item_id, rc.user_id) {
+                .Some(rg) => match rg.finalgrade {
+                    .Some(fv) => .Some(fv.micros5),
+                    .None => .None,
+                },
+                .None => .None,
+            }
+        } else {
+            .Some(rc.actual_m)
+        }
+        match (exp_r, observed_m) {
+            (.Ok(.Some(ev)), .Some(ov)) => {
+                if ev != ov {
+                    hist_rubric_ok = false
+                }
+            }
+            _ => {
+                hist_rubric_ok = false
+            }
+        }
+    }
+
+    // 6. import_export_safe_and_consistent: CSV negative/formula safety + direct import + reports.
+    if !s.oracle.export_meta_ok || !s.oracle.direct_import_ok || !s.oracle.reports_ok {
+        io_reports_ok = false
+    }
+    if !s.oracle.csv_export_payload.is_empty() {
+        if !grades_dst_validate_csv_safety(
+            s.oracle.csv_export_payload,
+            s.oracle.csv_expect_neg_literal,
+            s.oracle.csv_expect_escaped_formula,
+        ) {
+            io_reports_ok = false
+        }
+    }
+
+    // 7. role_hidden_and_ui_actions_enforced: live ui.Scene parity across all 12 wf_w9_* keys.
+    if !s.oracle.acl_hidden_ok {
+        role_ui_ok = false
+    }
+    let perms = s.ui.perms()
+    let req = lms.ui.grades.required_actions(s.ui.status, s.ui.role, perms)
+    let forb = lms.ui.grades.forbidden_actions(s.ui.status, s.ui.role, perms)
+    if req.len() + forb.len() != lms.ui.grades.all_action_keys().len() {
+        role_ui_ok = false
+    }
+    for k in req {
+        if !lms.ui.grades.control_visible(s.scene, k) ||
+            !lms.ui.grades.control_enabled(s.scene, k) ||
+            lms.ui.grades.a11y_role_for(k).is_empty() ||
+            lms.ui.grades.a11y_name_for(k).is_empty() {
+            role_ui_ok = false
+        }
+    }
+    for k in forb {
+        if lms.ui.grades.control_visible(s.scene, k) ||
+            lms.ui.grades.control_enabled(s.scene, k) {
+            role_ui_ok = false
+        }
+    }
+    if s.scene.a11y_count() == 0u64 ||
+        lms.ui.grades.control_key_path(control_key).is_empty() ||
+        lms.ui.grades.a11y_role_for(control_key).is_empty() ||
+        lms.ui.grades.a11y_name_for(control_key).is_empty() {
+        role_ui_ok = false
+    }
+
+    let inv = GradesDstInvariants {
+        empty_and_rounding_exact: empty_round_ok,
+        history_and_rubric_consistent: hist_rubric_ok,
+        import_export_safe_and_consistent: io_reports_ok,
+        locked_grades_immutable: locked_ok,
+        overrides_preserved_on_regrade: override_ok,
+        role_hidden_and_ui_actions_enforced: role_ui_ok,
+        total_matches_reference: total_ok,
+    }
+
+    let (graded_count, locked_count, overridden_count) = grades_dst_count_grades_stats(s)
+    let course_total = if s.oracle.primary_course_total_item_id > 0i64 && s.oracle.primary_subject_id > 0i64 {
+        match s.ui.store.get_grade(s.oracle.primary_course_total_item_id, s.oracle.primary_subject_id) {
+            .Some(tg) => grades_dst_fmt_opt_m(tg.finalgrade),
+            .None => "-",
+        }
+    } else {
+        "-"
+    }
+    let snap = GradesDstSnapshot {
+        course_total: course_total.clone(),
+        graded_count,
+        history_count: hist.len(),
+        locked_count,
+        overridden_count,
+        status: lms.ui.grades.state_kind_name(s.ui.status),
+        state_digest: grades_dst_compute_state_digest(s, course_total, graded_count, locked_count, overridden_count),
+    }
+
+    let first_div = ""
+    let exp_msg = ""
+    let obs_msg = "ok"
+    if !empty_round_ok {
+        first_div = "invariant:empty_and_rounding_exact"
+        exp_msg = "scale v+0.00001 rounding, empty(.None) vs 0, and half-away-from-zero match reference"
+        obs_msg = "rounding or empty-vs-zero mismatch detected"
+    } else if !hist_rubric_ok {
+        first_div = "invariant:history_and_rubric_consistent"
+        exp_msg = "monotonic grade history and rubric/guide scores match independent reference"
+        obs_msg = "history gap/invalid entry or rubric score mismatch"
+    } else if !io_reports_ok {
+        first_div = "invariant:import_export_safe_and_consistent"
+        exp_msg = "direct import idempotent/skips locked, CSV preserves negative numbers and escapes formulas, all 7 reports match contract"
+        obs_msg = "import/export safety or report contract mismatch"
+    } else if !locked_ok {
+        first_div = "invariant:locked_grades_immutable"
+        exp_msg = "locked grades remain byte-for-byte unchanged across edits, imports, penalties and regrades"
+        obs_msg = "locked grade mutation detected"
+    } else if !override_ok {
+        first_div = "invariant:overrides_preserved_on_regrade"
+        exp_msg = "overridden finalgrade and overridden>0 are preserved across rawgrade updates, penalties and regrades"
+        obs_msg = "overridden grade overwritten or cleared unexpectedly"
+    } else if !role_ui_ok {
+        first_div = "invariant:role_hidden_and_ui_actions_enforced"
+        exp_msg = "all 12 wf_w9_* UI_ACTIONS match live ui.Scene with a11y metadata and hidden/showgrades/unenrolled isolation"
+        obs_msg = "UI_ACTIONS mismatch, missing a11y metadata, or hidden/ACL leak"
+    } else if !total_ok {
+        first_div = "invariant:total_matches_reference"
+        exp_msg = "category and course totals match independent reference aggregator"
+        obs_msg = "course/category total diverged from independent reference"
+    }
+
+    (inv, snap, first_div, exp_msg, obs_msg)
+}
+
+// ============================================================================
+// Canonical w9-jsonl-1 Serialization (std.json.Writer, sorted keys)
+// ============================================================================
+
+priv fn grades_dst_write_header(s: GradesDstState) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("actor_budget", DST_W9_ACTOR_BUDGET)
+    w.field_str("blood_version", DST_W9_BLOOD_VERSION)
+    w.field_str("fixture_hash", s.fixture.fixture_hash)
+    w.field_str("fonts", DST_W9_FONTS)
+    w.field_str("format_version", DST_W9_FORMAT_VERSION)
+    w.field_str("locale", s.fixture.locale)
+    w.field_str("moodle_version", DST_W9_MOODLE_VERSION)
+    w.field_str("motion", s.fixture.motion)
+    w.field_str("profile", DST_W9_PROFILE)
+    w.field_str("record", "header")
+    w.field_str("revision", s.revision)
+    w.field_f64("scale", s.fixture.scale)
+    w.field_str("scenario", DST_W9_SCENARIO)
+    w.field_i64("seed", s.seed)
+    w.field_u64("step_budget", DST_W9_STEP_BUDGET)
+    w.field_str("theme", s.fixture.theme)
+    w.field_u64("viewport_h", s.fixture.viewport_h)
+    w.field_u64("viewport_w", s.fixture.viewport_w)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn grades_dst_write_step(
+    s: GradesDstState,
+    meta: GradesDstStepMeta,
+    inp: GradesDstStepInput,
+    inv: GradesDstInvariants,
+    snap: GradesDstSnapshot,
+) -> str {
+    let a11y_name = lms.ui.grades.a11y_name_for(meta.control_key)
+    let a11y_role = lms.ui.grades.a11y_role_for(meta.control_key)
+    let action_enabled = lms.ui.grades.control_enabled(s.scene, meta.control_key)
+    let action_visible = lms.ui.grades.control_visible(s.scene, meta.control_key)
+    let key_path = lms.ui.grades.control_key_path(meta.control_key)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("a11y_name", a11y_name)
+    w.field_str("a11y_role", a11y_role)
+    w.field_str("action", meta.action)
+    w.field_bool("action_enabled", action_enabled)
+    w.field_bool("action_visible", action_visible)
+    w.field_u64("actor", meta.actor)
+    w.field_u64("delivery_order", s.delivery_order)
+    w.field_str("fault", meta.fault)
+    w.field_str("focus_after", meta.focus_after)
+    w.field_str("focus_before", meta.focus_before)
+    w.field_object("input") { mut iw =>
+        iw.field_str("key", inp.key)
+        iw.field_str("msg", inp.msg)
+        iw.field_str("role", inp.role)
+    }
+    w.field_str("input_kind", meta.input_kind)
+    w.field_object("invariants") { mut ivw =>
+        ivw.field_bool("empty_and_rounding_exact", inv.empty_and_rounding_exact)
+        ivw.field_bool("history_and_rubric_consistent", inv.history_and_rubric_consistent)
+        ivw.field_bool("import_export_safe_and_consistent", inv.import_export_safe_and_consistent)
+        ivw.field_bool("locked_grades_immutable", inv.locked_grades_immutable)
+        ivw.field_bool("overrides_preserved_on_regrade", inv.overrides_preserved_on_regrade)
+        ivw.field_bool("role_hidden_and_ui_actions_enforced", inv.role_hidden_and_ui_actions_enforced)
+        ivw.field_bool("total_matches_reference", inv.total_matches_reference)
+    }
+    w.field_str("key_path", key_path)
+    w.field_str("observed", meta.observed)
+    w.field_str("record", "step")
+    w.field_object("state") { mut sw =>
+        sw.field_str("course_total", snap.course_total)
+        sw.field_u64("graded_count", snap.graded_count)
+        sw.field_u64("history_count", snap.history_count)
+        sw.field_u64("locked_count", snap.locked_count)
+        sw.field_u64("overridden_count", snap.overridden_count)
+        sw.field_str("status", snap.status)
+    }
+    w.field_u64("step", s.step)
+    w.field_i64("vtime", s.vtime)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn grades_dst_write_summary(
+    s: GradesDstState,
+    state_digest: str,
+    verdict: GradesDstVerdict,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("expected", verdict.expected)
+    w.field_array("faults_hit") { mut fw =>
+        for i in 0u64..s.faults_hit.len() {
+            fw.str(s.faults_hit[i])
+        }
+    }
+    w.field_str("first_divergence", verdict.first_divergence)
+    w.field_str("observed", verdict.observed)
+    w.field_str("record", "summary")
+    w.field_str("replay_cmd", "DST_MODE=w9 DST_SEED=${s.seed} ./scripts/dst")
+    w.field_i64("seed", s.seed)
+    w.field_str("state_digest", state_digest)
+    w.field_str("status", verdict.status)
+    w.field_u64("steps", s.step)
+    w.field_i64("vtime", s.vtime)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn grades_dst_finish_step(
+    mut s: GradesDstState,
+    actor: u64,
+    action: str,
+    control_key: str,
+    input_kind: str,
+    inp: GradesDstStepInput,
+    fault: str,
+    focus_before: str,
+    observed: str,
+    flags: GradesStepCheckFlags,
+) -> (bool, GradesDstSnapshot, str, str, str) {
+    if fault != "none" {
+        grades_dst_record_fault(mut s, fault)
+    }
+    let focus_after = grades_dst_current_focus_key(s)
+    let (inv, snap, div, exp_m, obs_m) = grades_dst_check_invariants(mut s, control_key, flags)
+    let meta = GradesDstStepMeta {
+        actor,
+        action: action.clone(),
+        control_key: control_key.clone(),
+        input_kind: input_kind.clone(),
+        fault: fault.clone(),
+        focus_before: focus_before.clone(),
+        focus_after,
+        observed: observed.clone(),
+    }
+    s.trace.push(grades_dst_write_step(s, meta, inp, inv, snap))
+    if !inv.all_ok() {
+        return (false, snap, div, exp_m, obs_m)
+    }
+    (true, snap, "", "", "ok")
+}
+
+priv fn grades_dst_fail_trace(
+    mut s: GradesDstState,
+    snap: GradesDstSnapshot,
+    div: str,
+    exp_m: str,
+    obs_m: str,
+) -> str {
+    let v = GradesDstVerdict {
+        status: "FAIL",
+        first_divergence: div.clone(),
+        expected: exp_m.clone(),
+        observed: obs_m.clone(),
+    }
+    s.trace.push(grades_dst_write_summary(s, snap.state_digest, v))
+    s.trace.clone()
+}
+
+priv fn grades_dst_has_all_mandatory_faults(hits: [str]) -> (bool, str) {
+    let required = [
+        "empty_vs_zero_and_rounding_edge",
+        "formula_cycle_or_divzero_rejected",
+        "locked_grade_mutation_blocked",
+        "override_preserved_on_regrade",
+        "penalty_or_rubric_push_blocked",
+        "regrade_during_manual_edit",
+        "unauthorized_or_hidden_leak_blocked",
+    ]
+    for req in required {
+        let present = false
+        for h in hits {
+            if h == req {
+                present = true
+            }
+        }
+        if !present {
+            return (false, req.clone())
+        }
+    }
+    (true, "")
+}
+
+// ============================================================================
+// State Initialization & Real Store Wiring
+// ============================================================================
+
+priv fn grades_dst_init_state(seed: i64, revision: str) -> (GradesDstState, std.rand.Rng) fails { lms.grades.GradeError } {
+    let rng = std.rand.seeded(seed.to_u64())
+    let fixture = grades_dst_build_fixture(seed, mut rng)
+    let vtime = fixture.init_now
+
+    let users = lms.auth.UserStore.new(1i64)
+    let admin_id = grades_dst_mk_user(mut users, "admin_${fixture.base_id}", "admin@example.org", vtime)?
+    let owner_id = grades_dst_mk_user(mut users, "owner_${fixture.base_id}", "owner@example.org", vtime)?
+    let other_teacher_id = grades_dst_mk_user(mut users, "other_t_${fixture.base_id}", "other@example.org", vtime)?
+    let student1_id = grades_dst_mk_user(mut users, "stud1_${fixture.base_id}", "s1@example.org", vtime)?
+    let student2_id = grades_dst_mk_user(mut users, "stud2_${fixture.base_id}", "s2@example.org", vtime)?
+    let student3_id = grades_dst_mk_user(mut users, "stud3_${fixture.base_id}", "s3@example.org", vtime)?
+
+    let rbac = lms.auth.RbacStore.new()
+    let student_role_id = 5i64
+    let teacher_role_id = 3i64
+    let _ = rbac.create_role(student_role_id, "student", "Student") catch { _ => fail lms.grades.GradeError.AccessDenied }
+    let _ = rbac.create_role(teacher_role_id, "editingteacher", "Teacher") catch { _ => fail lms.grades.GradeError.AccessDenied }
+    lms.grades.register_grade_capabilities(mut rbac) catch { _ => fail lms.grades.GradeError.AccessDenied }
+    // Grant all 20 plugin + 4 core rating capabilities to Teacher role; grant view/rate to Student as appropriate.
+    for cap in lms.grades.plugin_capabilities() {
+        rbac.set_role_permission(teacher_role_id, cap, lms.auth.Permission.Allow) catch { _ => fail lms.grades.GradeError.AccessDenied }
+    }
+    for cap in lms.grades.core_rating_capabilities() {
+        rbac.set_role_permission(teacher_role_id, cap, lms.auth.Permission.Allow) catch { _ => fail lms.grades.GradeError.AccessDenied }
+    }
+    rbac.set_role_permission(student_role_id, lms.grades.CAP_REPORT_USER_VIEW, lms.auth.Permission.Allow) catch { _ => fail lms.grades.GradeError.AccessDenied }
+    rbac.set_role_permission(student_role_id, lms.grades.CAP_REPORT_OVERVIEW_VIEW, lms.auth.Permission.Allow) catch { _ => fail lms.grades.GradeError.AccessDenied }
+    rbac.set_role_permission(student_role_id, lms.grades.CAP_RATING_VIEW, lms.auth.Permission.Allow) catch { _ => fail lms.grades.GradeError.AccessDenied }
+
+    let courses = lms.courses.CourseStore.new(1i64)
+    let cat = courses.create_category(lms.courses.NewCategory.basic("W9 Main", 0i64), .Admin, vtime) catch {
+        _ => fail lms.grades.GradeError.InvalidInput,
+    }
+    let site_course = courses.create_course(
+        lms.courses.NewCourse.basic(cat.id, admin_id, "Site Home", "site"),
+        .Admin,
+        vtime,
+    ) catch {
+        _ => fail lms.grades.GradeError.InvalidInput,
+    }
+
+    let c1_spec = lms.courses.NewCourse.basic(cat.id, owner_id, "Grades Core", "GRD-W9-${fixture.base_id}")
+    let c1 = courses.create_course(c1_spec, .Admin, vtime) catch { _ => fail lms.grades.GradeError.InvalidInput }
+    let c2_spec = lms.courses.NewCourse.basic(cat.id, owner_id, "Hidden Grades Course", "HGRD-W9-${fixture.base_id}")
+    c2_spec.showgrades = false
+    let c2 = courses.create_course(c2_spec, .Admin, vtime) catch { _ => fail lms.grades.GradeError.InvalidInput }
+    let c3 = courses.create_course(
+        lms.courses.NewCourse.basic(cat.id, owner_id, "Deleting Grades Course", "DGRD-W9-${fixture.base_id}"),
+        .Admin,
+        vtime,
+    ) catch {
+        _ => fail lms.grades.GradeError.InvalidInput,
+    }
+
+    let cat_ctx_id = 10i64
+    let c1_ctx_id = 101i64
+    let c2_ctx_id = 102i64
+    let c3_ctx_id = 103i64
+    let _ = rbac.add_context(cat_ctx_id, .Category, cat.id, .Some(lms.auth.SYSTEM_CONTEXT_ID)) catch { _ => fail lms.grades.GradeError.AccessDenied }
+    let _ = rbac.add_context(c1_ctx_id, .Course, c1.id, .Some(cat_ctx_id)) catch { _ => fail lms.grades.GradeError.AccessDenied }
+    let _ = rbac.add_context(c2_ctx_id, .Course, c2.id, .Some(cat_ctx_id)) catch { _ => fail lms.grades.GradeError.AccessDenied }
+    let _ = rbac.add_context(c3_ctx_id, .Course, c3.id, .Some(cat_ctx_id)) catch { _ => fail lms.grades.GradeError.AccessDenied }
+    rbac.assign_role(owner_id, teacher_role_id, c1_ctx_id) catch { _ => fail lms.grades.GradeError.AccessDenied }
+    rbac.assign_role(student1_id, student_role_id, c1_ctx_id) catch { _ => fail lms.grades.GradeError.AccessDenied }
+    rbac.assign_role(student2_id, student_role_id, c1_ctx_id) catch { _ => fail lms.grades.GradeError.AccessDenied }
+    rbac.assign_role(student1_id, student_role_id, c2_ctx_id) catch { _ => fail lms.grades.GradeError.AccessDenied }
+
+    let enrol = lms.enrol.EnrolStore.new(1i64, admin_id)
+    enrol.register_course_context(c1.id, c1_ctx_id) catch { _ => fail lms.grades.GradeError.AccessDenied }
+    enrol.register_course_context(c2.id, c2_ctx_id) catch { _ => fail lms.grades.GradeError.AccessDenied }
+    enrol.register_course_context(c3.id, c3_ctx_id) catch { _ => fail lms.grades.GradeError.AccessDenied }
+    let m1_inst = enrol.add_instance(
+        courses,
+        lms.enrol.NewEnrolInstance.basic(.Manual, c1.id, student_role_id),
+        admin_id,
+        .Admin,
+        vtime,
+    ) catch {
+        _ => fail lms.grades.GradeError.AccessDenied,
+    }
+    let m2_inst = enrol.add_instance(
+        courses,
+        lms.enrol.NewEnrolInstance.basic(.Manual, c2.id, student_role_id),
+        admin_id,
+        .Admin,
+        vtime,
+    ) catch {
+        _ => fail lms.grades.GradeError.AccessDenied,
+    }
+    // Enrol student1 and student2 in c1; student1 in c2. Leave student3 UNENROLLED.
+    let _ = enrol.manual_enrol_user(
+        courses, users, mut rbac, m1_inst.id, student1_id,
+        lms.enrol.EnrolUpdateSpec { status: .Active, timestart: vtime, timeend: 0i64 },
+        admin_id, .Admin, vtime,
+    ) catch { _ => fail lms.grades.GradeError.AccessDenied }
+    let _ = enrol.manual_enrol_user(
+        courses, users, mut rbac, m1_inst.id, student2_id,
+        lms.enrol.EnrolUpdateSpec { status: .Active, timestart: vtime, timeend: 0i64 },
+        admin_id, .Admin, vtime,
+    ) catch { _ => fail lms.grades.GradeError.AccessDenied }
+    let _ = enrol.manual_enrol_user(
+        courses, users, mut rbac, m2_inst.id, student1_id,
+        lms.enrol.EnrolUpdateSpec { status: .Active, timestart: vtime, timeend: 0i64 },
+        admin_id, .Admin, vtime,
+    ) catch { _ => fail lms.grades.GradeError.AccessDenied }
+
+    let store = lms.grades.GradeStore.new(1i64)
+    // Subscribe to all 4 grade_exported and 6 grade_report_viewed event-class keys.
+    store.subscribe_event(lms.grades.export_event_key(.Ods), "dst_exp_ods")
+    store.subscribe_event(lms.grades.export_event_key(.Txt), "dst_exp_txt")
+    store.subscribe_event(lms.grades.export_event_key(.Xls), "dst_exp_xls")
+    store.subscribe_event(lms.grades.export_event_key(.Xml), "dst_exp_xml")
+    if lms.grades.report_event_key(.Grader) is .Some(ek) { store.subscribe_event(ek, "dst_rep_grader") }
+    if lms.grades.report_event_key(.User) is .Some(ek) { store.subscribe_event(ek, "dst_rep_user") }
+    if lms.grades.report_event_key(.Overview) is .Some(ek) { store.subscribe_event(ek, "dst_rep_overview") }
+    if lms.grades.report_event_key(.Singleview) is .Some(ek) { store.subscribe_event(ek, "dst_rep_singleview") }
+    if lms.grades.report_event_key(.History) is .Some(ek) { store.subscribe_event(ek, "dst_rep_history") }
+    if lms.grades.report_event_key(.Outcomes) is .Some(ek) { store.subscribe_event(ek, "dst_rep_outcomes") }
+
+    let ui_state = lms.ui.grades.GradesUiState.with_stores(
+        .Admin,
+        admin_id,
+        move store,
+        move courses,
+        move users,
+        move enrol,
+        move rbac,
+        vtime,
+    )
+    ui_state.locale = fixture.locale_enum
+    ui_state.motion = fixture.motion_enum
+
+    let scene = ui.Scene.open<lms.ui.grades.GradesUiMsg>(256u64, fixture.viewport_wf, fixture.viewport_hf)
+    scene.set_pixel_scale(fixture.scale_f32)
+    lms.ui.grades.sync_motion_pref(mut scene, ui_state.motion)
+    let shell = ui.FakeShell {}
+
+    let oracle = GradesDstOracle {
+        admin_id,
+        owner_id,
+        other_teacher_id,
+        student1_id,
+        student2_id,
+        student3_id,
+        cat_id: cat.id,
+        course1_id: c1.id,
+        course1_ctx_id: c1_ctx_id,
+        course2_id: c2.id,
+        course2_ctx_id: c2_ctx_id,
+        course3_id: c3.id,
+        course3_ctx_id: c3_ctx_id,
+        site_id: site_course.id,
+        student_role_id,
+        teacher_role_id,
+        primary_course_total_item_id: 0i64,
+        primary_subject_id: student1_id,
+        tracked_course_ids: [c1.id, c2.id, c3.id],
+        tracked_item_ids: [],
+        locked_snapshots: Map.new(),
+        override_snapshots: Map.new(),
+        ref_cat_checks: [],
+        rubric_ref_checks: [],
+        scale_probe_item_id: 0i64,
+        scale_probe_user_id: student2_id,
+        scale_probe_expected_m: 0i64,
+        empty_probe_cat_id: 0i64,
+        empty_probe_total_item_id: 0i64,
+        empty_probe_user_id: student2_id,
+        empty_probe_expect_none: true,
+        expected_min_history: 0u64,
+        csv_export_payload: "",
+        csv_expect_neg_literal: "",
+        csv_expect_escaped_formula: "",
+        export_meta_ok: true,
+        direct_import_ok: true,
+        reports_ok: true,
+        acl_hidden_ok: true,
+    }
+
+    let state = GradesDstState {
+        seed,
+        revision: revision.clone(),
+        fixture,
+        ui: move ui_state,
+        scene: move scene,
+        shell: move shell,
+        oracle,
+        vtime,
+        step: 0u64,
+        delivery_order: 0u64,
+        faults_hit: [],
+        trace: "",
+    }
+    state.trace.push(grades_dst_write_header(state))
+    grades_dst_sync_and_step(mut state)
+    (state, rng)
+}
+
+// ============================================================================
+// Full W9 Grades/UI DST Scenario
+// ============================================================================
+
+priv fn simulate_grades_inner(seed: i64, revision: str) -> str {
+    let init_res: Result<(GradesDstState, std.rand.Rng), lms.grades.GradeError> = try {
+        grades_dst_init_state(seed, revision)?
+    }
+    let .Ok((s, rng)) = init_res else {
+        return "{\"expected\":\"init ok\",\"faults_hit\":[],\"first_divergence\":\"init\",\"observed\":\"init failed\",\"record\":\"summary\",\"replay_cmd\":\"DST_MODE=w9 DST_SEED=$seed ./scripts/dst\",\"seed\":$seed,\"state_digest\":\"blake3:0\",\"status\":\"FAIL\",\"steps\":0,\"vtime\":0}\n"
+    }
+
+    let c1_id = s.oracle.course1_id
+    let c1_ctx = s.oracle.course1_ctx_id
+    let c2_id = s.oracle.course2_id
+    let c2_ctx = s.oracle.course2_ctx_id
+    let c3_id = s.oracle.course3_id
+    let c3_ctx = s.oracle.course3_ctx_id
+    let admin_id = s.oracle.admin_id
+    let owner_id = s.oracle.owner_id
+    let other_t_id = s.oracle.other_teacher_id
+    let s1 = s.oracle.student1_id
+    let s2 = s.oracle.student2_id
+    let s3 = s.oracle.student3_id
+
+    let s1_m1_val = (60i64 + rng.range_i64(0i64, 25i64)) * REF_GRADE_SCALE
+    let s1_m2_val = (50i64 + rng.range_i64(0i64, 30i64)) * REF_GRADE_SCALE
+    let s2_m1_val = (40i64 + rng.range_i64(0i64, 35i64)) * REF_GRADE_SCALE
+    let s1_ov_val = (88i64 + rng.range_i64(0i64, 10i64)) * REF_GRADE_SCALE
+
+    let last_snap = GradesDstSnapshot {
+        course_total: "-",
+        graded_count: 0u64,
+        history_count: 0u64,
+        locked_count: 0u64,
+        overridden_count: 0u64,
+        status: "Ungraded",
+        state_digest: grades_dst_blake3_tag("empty"),
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 1: SITEID=1 blocked & empty course UI gate
+    // -------------------------------------------------------------------------
+    grades_dst_advance(mut s, 5i64)
+    let fb1 = grades_dst_current_focus_key(s)
+    let fl1 = grades_checks_all_true()
+    s.ui.select_course(.Some(s.oracle.site_id), 0i64)
+    grades_dst_sync_and_step(mut s)
+    let site_item_r: Result<lms.grades.GradeItem, lms.grades.GradeError> = try {
+        s.ui.store.create_grade_item(
+            s.ui.courses,
+            lms.grades.NewGradeItem.manual(s.oracle.site_id, "Illegal Site Item", 100i64),
+            s.vtime,
+        )?
+    }
+    if site_item_r != .Err(.SiteCourseForbidden) {
+        fl1.role_ui_ok = false
+    }
+    for k in lms.ui.grades.all_action_keys() {
+        if lms.ui.grades.control_visible(s.scene, k) {
+            fl1.role_ui_ok = false
+        }
+    }
+    let inp1 = grades_dst_step_input(lms.ui.grades.KEY_ROOT, "SiteIdBlockedProbe", lms.ui_model.role_name(s.ui.role))
+    let (ok1, snap1, div1, exp1, obs1) = grades_dst_finish_step(
+        mut s, grades_dst_role_actor(s.ui.role), "siteid_and_empty_blocked", lms.ui.grades.KEY_ROOT, "api",
+        inp1, "unauthorized_or_hidden_leak_blocked", fb1, "siteid_rejected_and_all_ui_hidden", fl1,
+    )
+    last_snap = snap1
+    if !ok1 { return grades_dst_fail_trace(mut s, last_snap, div1, exp1, obs1) }
+
+    // -------------------------------------------------------------------------
+    // Step 2: Scale rounding (v + 0.00001) & empty(.None) vs 0
+    // -------------------------------------------------------------------------
+    grades_dst_advance(mut s, 7i64)
+    let fb2 = grades_dst_current_focus_key(s)
+    let fl2 = grades_checks_all_true()
+    s.ui.select_course(.Some(c1_id), c1_ctx)
+    s.ui.set_actor(.Teacher, owner_id)
+
+    let sc = s.ui.store.create_scale(s.ui.courses, c1_id, owner_id, "DST Scale", ["Poor", "Good", "Excellent"], "3-level scale", s.vtime) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:scale", "ok", "$e"),
+    }
+    let empty_cat = s.ui.store.create_category(
+        s.ui.courses,
+        lms.grades.NewGradeCategory.basic(c1_id, "EmptyProbe", .Mean),
+        s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:empty_cat", "ok", "$e"),
+    }
+    let empty_tot_item = s.ui.store.create_grade_item(
+        s.ui.courses,
+        lms.grades.NewGradeItem {
+            course_id: c1_id,
+            category_id: .None,
+            itemname: "EmptyProbe Total",
+            itemtype: .Category,
+            itemmodule: "",
+            iteminstance: empty_cat.id,
+            itemnumber: 0i64,
+            idnumber: "",
+            calculation: "",
+            gradetype: .Value,
+            grademax: lms.grades.ScaledNum { micros5: 100i64 * REF_GRADE_SCALE },
+            grademin: lms.grades.ScaledNum.zero(),
+            scale_id: .None,
+            outcome_id: .None,
+            gradepass: lms.grades.ScaledNum.zero(),
+            multfactor: lms.grades.ScaledNum { micros5: REF_GRADE_SCALE },
+            plusfactor: lms.grades.ScaledNum.zero(),
+            aggregationcoef: lms.grades.ScaledNum.zero(),
+            aggregationcoef2: lms.grades.ScaledNum.zero(),
+            sortorder: 0i64,
+            display: .Real,
+            decimals: 2u8,
+            hidden: 0i64,
+            weightoverride: false,
+        },
+        s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:empty_tot", "ok", "$e"),
+    }
+    let scale_item_spec = lms.grades.NewGradeItem {
+        course_id: c1_id,
+        category_id: .Some(empty_cat.id),
+        itemname: "Scale Probe",
+        itemtype: .Manual,
+        itemmodule: "",
+        iteminstance: 0i64,
+        itemnumber: 0i64,
+        idnumber: "sc_probe",
+        calculation: "",
+        gradetype: .Scale,
+        grademax: lms.grades.ScaledNum { micros5: 3i64 * REF_GRADE_SCALE },
+        grademin: lms.grades.ScaledNum { micros5: 1i64 * REF_GRADE_SCALE },
+        scale_id: .Some(sc.id),
+        outcome_id: .None,
+        gradepass: lms.grades.ScaledNum.zero(),
+        multfactor: lms.grades.ScaledNum { micros5: REF_GRADE_SCALE },
+        plusfactor: lms.grades.ScaledNum.zero(),
+        aggregationcoef: lms.grades.ScaledNum.zero(),
+        aggregationcoef2: lms.grades.ScaledNum.zero(),
+        sortorder: 1i64,
+        display: .Real,
+        decimals: 0u8,
+        hidden: 0i64,
+        weightoverride: false,
+    }
+    let scale_item = s.ui.store.create_grade_item(s.ui.courses, scale_item_spec, s.vtime) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:scale_item", "ok", "$e"),
+    }
+    // 1.49999 + 0.00001 = 1.50000 -> rounds half-away-from-zero to 2.00000
+    let _ = s.ui.store.update_raw_grade(
+        s.ui.courses, s.ui.users, scale_item.id, s2,
+        .Some(lms.grades.ScaledNum.from_micros5(149_999i64)), .None, owner_id, s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:scale_grade", "ok", "$e"),
+    }
+    // Scale in use cannot be deleted or shrunk below its current size
+    let del_sc_r: Result<(), lms.grades.GradeError> = try { s.ui.store.delete_scale(sc.id)? }
+    if del_sc_r != .Err(.ScaleInUse) {
+        fl2.empty_round_ok = false
+    }
+    let shrink_sc_r: Result<lms.grades.Scale, lms.grades.GradeError> = try {
+        s.ui.store.update_scale(sc.id, "DST Scale Shrink", ["Poor", "Good"], "too small", s.vtime)?
+    }
+    if shrink_sc_r != .Err(.ScaleInUse) {
+        fl2.empty_round_ok = false
+    }
+    let upd_sc = s.ui.store.update_scale(sc.id, "DST Scale v2", ["Poor", "Good", "Excellent"], "3-level scale updated", s.vtime) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:upd_scale", "ok", "$e"),
+    }
+    if upd_sc.items.len() != 3u64 || upd_sc.name != "DST Scale v2" {
+        fl2.empty_round_ok = false
+    }
+    let empty_ch_spec = lms.grades.NewGradeItem.manual(c1_id, "Empty Child", 100i64)
+    let empty_ch = s.ui.store.create_grade_item(
+        s.ui.courses,
+        lms.grades.NewGradeItem {
+            course_id: empty_ch_spec.course_id,
+            category_id: .Some(empty_cat.id),
+            itemname: empty_ch_spec.itemname,
+            itemtype: empty_ch_spec.itemtype,
+            itemmodule: "",
+            iteminstance: 0i64,
+            itemnumber: 0i64,
+            idnumber: "empty_ch",
+            calculation: "",
+            gradetype: .Value,
+            grademax: empty_ch_spec.grademax,
+            grademin: empty_ch_spec.grademin,
+            scale_id: .None,
+            outcome_id: .None,
+            gradepass: lms.grades.ScaledNum.zero(),
+            multfactor: empty_ch_spec.multfactor,
+            plusfactor: empty_ch_spec.plusfactor,
+            aggregationcoef: empty_ch_spec.aggregationcoef,
+            aggregationcoef2: empty_ch_spec.aggregationcoef2,
+            sortorder: 2i64,
+            display: .Real,
+            decimals: 2u8,
+            hidden: 0i64,
+            weightoverride: false,
+        },
+        s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:empty_ch", "ok", "$e"),
+    }
+    // Keep student1 completely ungraded inside empty_cat (aggregateonlygraded=true -> .None).
+    let _ = s.ui.store.update_raw_grade(s.ui.courses, s.ui.users, empty_ch.id, s1, .None, .None, owner_id, s.vtime) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:empty_ch_g", "ok", "$e"),
+    }
+    s.ui.store.regrade_course(s.ui.courses, c1_id, owner_id, s.vtime) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:empty_regrade", "ok", "$e"),
+    }
+    // Exercise get_category + update_category + independent Sum aggregation check (L12).
+    if s.ui.store.get_category(empty_cat.id) is .Some(ec_got) {
+        if !ec_got.aggregateonlygraded || ec_got.aggregation != .Mean {
+            fl2.total_ok = false
+        }
+    } else {
+        fl2.total_ok = false
+    }
+    let sum_cat = s.ui.store.create_category(
+        s.ui.courses,
+        lms.grades.NewGradeCategory.basic(c1_id, "SumCat", .Mean),
+        s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:sum_cat", "ok", "$e"),
+    }
+    let sum_cat_upd = s.ui.store.update_category(
+        s.ui.courses, sum_cat.id, .None, .Sum, 0i64, 0i64, true, s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:sum_cat_upd", "ok", "$e"),
+    }
+    if sum_cat_upd.aggregation != .Sum {
+        fl2.total_ok = false
+    }
+    let sum_tot_item = s.ui.store.create_grade_item(
+        s.ui.courses,
+        lms.grades.NewGradeItem {
+            course_id: c1_id,
+            category_id: .None,
+            itemname: "SumCat Total",
+            itemtype: .Category,
+            itemmodule: "",
+            iteminstance: sum_cat.id,
+            itemnumber: 0i64,
+            idnumber: "sum_tot",
+            calculation: "",
+            gradetype: .Value,
+            grademax: lms.grades.ScaledNum { micros5: 100i64 * REF_GRADE_SCALE },
+            grademin: lms.grades.ScaledNum.zero(),
+            scale_id: .None,
+            outcome_id: .None,
+            gradepass: lms.grades.ScaledNum.zero(),
+            multfactor: lms.grades.ScaledNum { micros5: REF_GRADE_SCALE },
+            plusfactor: lms.grades.ScaledNum.zero(),
+            aggregationcoef: lms.grades.ScaledNum.zero(),
+            aggregationcoef2: lms.grades.ScaledNum.zero(),
+            sortorder: 0i64,
+            display: .Real,
+            decimals: 2u8,
+            hidden: 0i64,
+            weightoverride: false,
+        },
+        s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:sum_tot", "ok", "$e"),
+    }
+    let sum_c1 = s.ui.store.create_grade_item(
+        s.ui.courses,
+        lms.grades.NewGradeItem {
+            course_id: c1_id,
+            category_id: .Some(sum_cat.id),
+            itemname: "Lab 1",
+            itemtype: .Manual,
+            itemmodule: "",
+            iteminstance: 0i64,
+            itemnumber: 0i64,
+            idnumber: "lab1",
+            calculation: "",
+            gradetype: .Value,
+            grademax: lms.grades.ScaledNum { micros5: 40i64 * REF_GRADE_SCALE },
+            grademin: lms.grades.ScaledNum.zero(),
+            scale_id: .None,
+            outcome_id: .None,
+            gradepass: lms.grades.ScaledNum.zero(),
+            multfactor: lms.grades.ScaledNum { micros5: REF_GRADE_SCALE },
+            plusfactor: lms.grades.ScaledNum.zero(),
+            aggregationcoef: lms.grades.ScaledNum.zero(),
+            aggregationcoef2: lms.grades.ScaledNum.zero(),
+            sortorder: 1i64,
+            display: .Real,
+            decimals: 2u8,
+            hidden: 0i64,
+            weightoverride: false,
+        },
+        s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:sum_c1", "ok", "$e"),
+    }
+    let sum_c2 = s.ui.store.create_grade_item(
+        s.ui.courses,
+        lms.grades.NewGradeItem {
+            course_id: c1_id,
+            category_id: .Some(sum_cat.id),
+            itemname: "Lab 2",
+            itemtype: .Manual,
+            itemmodule: "",
+            iteminstance: 0i64,
+            itemnumber: 0i64,
+            idnumber: "lab2",
+            calculation: "",
+            gradetype: .Value,
+            grademax: lms.grades.ScaledNum { micros5: 60i64 * REF_GRADE_SCALE },
+            grademin: lms.grades.ScaledNum.zero(),
+            scale_id: .None,
+            outcome_id: .None,
+            gradepass: lms.grades.ScaledNum.zero(),
+            multfactor: lms.grades.ScaledNum { micros5: REF_GRADE_SCALE },
+            plusfactor: lms.grades.ScaledNum.zero(),
+            aggregationcoef: lms.grades.ScaledNum.zero(),
+            aggregationcoef2: lms.grades.ScaledNum.zero(),
+            sortorder: 2i64,
+            display: .Real,
+            decimals: 2u8,
+            hidden: 0i64,
+            weightoverride: false,
+        },
+        s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:sum_c2", "ok", "$e"),
+    }
+    let _ = s.ui.store.update_raw_grade(
+        s.ui.courses, s.ui.users, sum_c1.id, s2,
+        .Some(lms.grades.ScaledNum { micros5: 32i64 * REF_GRADE_SCALE }), .None, owner_id, s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:sum_c1_g", "ok", "$e"),
+    }
+    let _ = s.ui.store.update_raw_grade(
+        s.ui.courses, s.ui.users, sum_c2.id, s2,
+        .Some(lms.grades.ScaledNum { micros5: 45i64 * REF_GRADE_SCALE }), .None, owner_id, s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:sum_c2_g", "ok", "$e"),
+    }
+    s.ui.store.regrade_course(s.ui.courses, c1_id, owner_id, s.vtime) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:sum_regrade", "ok", "$e"),
+    }
+    s.oracle.tracked_item_ids.push(sum_tot_item.id)
+    s.oracle.tracked_item_ids.push(sum_c1.id)
+    s.oracle.tracked_item_ids.push(sum_c2.id)
+    s.oracle.ref_cat_checks.push(RefCatCheck {
+        cat_id: sum_cat.id,
+        total_item_id: sum_tot_item.id,
+        user_id: s2,
+        agg: .Sum,
+        only_graded: true,
+        keephigh: 0i64,
+        droplow: 0i64,
+    })
+    let scale_exp_m = grades_dst_ref_scale_clamp(149_999i64, 100_000i64, 300_000i64) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "ref:scale", "ok", "$e"),
+    }
+    s.oracle.scale_probe_item_id = scale_item.id
+    s.oracle.scale_probe_user_id = s2
+    s.oracle.scale_probe_expected_m = scale_exp_m
+    s.oracle.empty_probe_cat_id = empty_cat.id
+    s.oracle.empty_probe_total_item_id = empty_tot_item.id
+    s.oracle.empty_probe_user_id = s1
+    s.oracle.empty_probe_expect_none = true
+    s.oracle.tracked_item_ids.push(scale_item.id)
+    s.oracle.tracked_item_ids.push(empty_tot_item.id)
+    s.oracle.tracked_item_ids.push(empty_ch.id)
+    s.oracle.ref_cat_checks.push(RefCatCheck {
+        cat_id: empty_cat.id,
+        total_item_id: empty_tot_item.id,
+        user_id: s1,
+        agg: .Mean,
+        only_graded: true,
+        keephigh: 0i64,
+        droplow: 0i64,
+    })
+    s.oracle.expected_min_history = s.ui.store.history_len()
+
+    s.ui.select_item(.Some(scale_item.id))
+    s.ui.set_subject_user(s2)
+    grades_dst_sync_and_step(mut s)
+    let inp2 = grades_dst_step_input(lms.ui.grades.KEY_ROOT, "ScaleAndEmptyProbe", lms.ui_model.role_name(s.ui.role))
+    let (ok2, snap2, div2, exp2, obs2) = grades_dst_finish_step(
+        mut s, grades_dst_role_actor(s.ui.role), "scale_empty_vs_zero_and_rounding_edge", lms.ui.grades.KEY_ROOT, "api",
+        inp2, "empty_vs_zero_and_rounding_edge", fb2, "scale_1_49999_to_2_and_empty_none", fl2,
+    )
+    last_snap = snap2
+    if !ok2 { return grades_dst_fail_trace(mut s, last_snap, div2, exp2, obs2) }
+
+    // -------------------------------------------------------------------------
+    // Step 3: Main course category + manual edit interleaved with UI regrade
+    // -------------------------------------------------------------------------
+    grades_dst_advance(mut s, 9i64)
+    let fb3 = grades_dst_current_focus_key(s)
+    let fl3 = grades_checks_all_true()
+
+    let main_cat = s.ui.store.create_category(
+        s.ui.courses,
+        lms.grades.NewGradeCategory.basic(c1_id, "Course Total", .Mean),
+        s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:main_cat", "ok", "$e"),
+    }
+    let course_tot_item = s.ui.store.create_grade_item(
+        s.ui.courses,
+        lms.grades.NewGradeItem {
+            course_id: c1_id,
+            category_id: .None,
+            itemname: "Course Total",
+            itemtype: .Course,
+            itemmodule: "",
+            iteminstance: main_cat.id,
+            itemnumber: 0i64,
+            idnumber: "course_tot",
+            calculation: "",
+            gradetype: .Value,
+            grademax: lms.grades.ScaledNum { micros5: 100i64 * REF_GRADE_SCALE },
+            grademin: lms.grades.ScaledNum.zero(),
+            scale_id: .None,
+            outcome_id: .None,
+            gradepass: lms.grades.ScaledNum { micros5: 50i64 * REF_GRADE_SCALE },
+            multfactor: lms.grades.ScaledNum { micros5: REF_GRADE_SCALE },
+            plusfactor: lms.grades.ScaledNum.zero(),
+            aggregationcoef: lms.grades.ScaledNum.zero(),
+            aggregationcoef2: lms.grades.ScaledNum.zero(),
+            sortorder: 0i64,
+            display: .RealPercentage,
+            decimals: 2u8,
+            hidden: 0i64,
+            weightoverride: false,
+        },
+        s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:course_tot", "ok", "$e"),
+    }
+    let m1_item = s.ui.store.create_grade_item(
+        s.ui.courses,
+        lms.grades.NewGradeItem {
+            course_id: c1_id,
+            category_id: .Some(main_cat.id),
+            itemname: "Homework 1",
+            itemtype: .Manual,
+            itemmodule: "",
+            iteminstance: 0i64,
+            itemnumber: 0i64,
+            idnumber: "a",
+            calculation: "",
+            gradetype: .Value,
+            grademax: lms.grades.ScaledNum { micros5: 100i64 * REF_GRADE_SCALE },
+            grademin: lms.grades.ScaledNum.zero(),
+            scale_id: .None,
+            outcome_id: .None,
+            gradepass: lms.grades.ScaledNum { micros5: 50i64 * REF_GRADE_SCALE },
+            multfactor: lms.grades.ScaledNum { micros5: REF_GRADE_SCALE },
+            plusfactor: lms.grades.ScaledNum.zero(),
+            aggregationcoef: lms.grades.ScaledNum.zero(),
+            aggregationcoef2: lms.grades.ScaledNum.zero(),
+            sortorder: 1i64,
+            display: .Real,
+            decimals: 2u8,
+            hidden: 0i64,
+            weightoverride: false,
+        },
+        s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:m1", "ok", "$e"),
+    }
+    let m2_item = s.ui.store.create_grade_item(
+        s.ui.courses,
+        lms.grades.NewGradeItem {
+            course_id: c1_id,
+            category_id: .Some(main_cat.id),
+            itemname: "Homework 2",
+            itemtype: .Manual,
+            itemmodule: "",
+            iteminstance: 0i64,
+            itemnumber: 0i64,
+            idnumber: "b",
+            calculation: "",
+            gradetype: .Value,
+            grademax: lms.grades.ScaledNum { micros5: 100i64 * REF_GRADE_SCALE },
+            grademin: lms.grades.ScaledNum.zero(),
+            scale_id: .None,
+            outcome_id: .None,
+            gradepass: lms.grades.ScaledNum { micros5: 50i64 * REF_GRADE_SCALE },
+            multfactor: lms.grades.ScaledNum { micros5: REF_GRADE_SCALE },
+            plusfactor: lms.grades.ScaledNum.zero(),
+            aggregationcoef: lms.grades.ScaledNum.zero(),
+            aggregationcoef2: lms.grades.ScaledNum.zero(),
+            sortorder: 2i64,
+            display: .Real,
+            decimals: 2u8,
+            hidden: 0i64,
+            weightoverride: false,
+        },
+        s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:m2", "ok", "$e"),
+    }
+
+    s.oracle.primary_course_total_item_id = course_tot_item.id
+    s.oracle.tracked_item_ids.push(course_tot_item.id)
+    s.oracle.tracked_item_ids.push(m1_item.id)
+    s.oracle.tracked_item_ids.push(m2_item.id)
+    s.oracle.ref_cat_checks.push(RefCatCheck {
+        cat_id: main_cat.id,
+        total_item_id: course_tot_item.id,
+        user_id: s1,
+        agg: .Mean,
+        only_graded: true,
+        keephigh: 0i64,
+        droplow: 0i64,
+    })
+    s.oracle.ref_cat_checks.push(RefCatCheck {
+        cat_id: main_cat.id,
+        total_item_id: course_tot_item.id,
+        user_id: s2,
+        agg: .Mean,
+        only_graded: true,
+        keephigh: 0i64,
+        droplow: 0i64,
+    })
+
+    // Save s1 m1 via UI Activate, then m2 via API, then trigger UI Regrade pointer click!
+    s.ui.select_item(.Some(m1_item.id))
+    s.ui.set_subject_user(s1)
+    s.ui.pending_grade_value = .Some(lms.grades.ScaledNum { micros5: s1_m1_val })
+    s.ui.pending_feedback = "good work"
+    grades_dst_sync_and_step(mut s)
+    grades_dst_activate_control(mut s, lms.ui.grades.KEY_GRADE_SAVE)
+    if s.ui.grade_save_count != 1u64 {
+        fl3.role_ui_ok = false
+    }
+    let _ = s.ui.store.update_raw_grade(
+        s.ui.courses, s.ui.users, m2_item.id, s1,
+        .Some(lms.grades.ScaledNum { micros5: s1_m2_val }), .Some("solid"), owner_id, s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:m2_s1", "ok", "$e"),
+    }
+    let _ = s.ui.store.update_raw_grade(
+        s.ui.courses, s.ui.users, m1_item.id, s2,
+        .Some(lms.grades.ScaledNum { micros5: s2_m1_val }), .Some("baseline"), owner_id, s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:m1_s2", "ok", "$e"),
+    }
+    grades_dst_sync_and_step(mut s)
+    if !grades_dst_click_control(mut s, lms.ui.grades.KEY_REGRADE) {
+        fl3.role_ui_ok = false
+    }
+    s.oracle.expected_min_history = s.ui.store.history_len()
+
+    let inp3 = grades_dst_step_input(lms.ui.grades.KEY_REGRADE, "GradeSaveAndRegrade", lms.ui_model.role_name(s.ui.role))
+    let (ok3, snap3, div3, exp3, obs3) = grades_dst_finish_step(
+        mut s, grades_dst_role_actor(s.ui.role), "ui_manual_grade_and_regrade_during_edit", lms.ui.grades.KEY_REGRADE, "pointer",
+        inp3, "regrade_during_manual_edit", fb3, "regrade_matches_reference_total", fl3,
+    )
+    last_snap = snap3
+    if !ok3 { return grades_dst_fail_trace(mut s, last_snap, div3, exp3, obs3) }
+
+    // -------------------------------------------------------------------------
+    // Step 4: Overridable Mod item -> override preserved on raw update & regrade
+    // -------------------------------------------------------------------------
+    grades_dst_advance(mut s, 8i64)
+    let fb4 = grades_dst_current_focus_key(s)
+    let fl4 = grades_checks_all_true()
+
+    let mod1_item = s.ui.store.create_grade_item(
+        s.ui.courses,
+        lms.grades.NewGradeItem {
+            course_id: c1_id,
+            category_id: .Some(main_cat.id),
+            itemname: "Assignment 1",
+            itemtype: .Mod,
+            itemmodule: "assign",
+            iteminstance: 11i64,
+            itemnumber: 0i64,
+            idnumber: "mod1",
+            calculation: "",
+            gradetype: .Value,
+            grademax: lms.grades.ScaledNum { micros5: 100i64 * REF_GRADE_SCALE },
+            grademin: lms.grades.ScaledNum.zero(),
+            scale_id: .None,
+            outcome_id: .None,
+            gradepass: lms.grades.ScaledNum { micros5: 50i64 * REF_GRADE_SCALE },
+            multfactor: lms.grades.ScaledNum { micros5: REF_GRADE_SCALE },
+            plusfactor: lms.grades.ScaledNum.zero(),
+            aggregationcoef: lms.grades.ScaledNum.zero(),
+            aggregationcoef2: lms.grades.ScaledNum.zero(),
+            sortorder: 3i64,
+            display: .Real,
+            decimals: 2u8,
+            hidden: 0i64,
+            weightoverride: false,
+        },
+        s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:mod1", "ok", "$e"),
+    }
+    s.oracle.tracked_item_ids.push(mod1_item.id)
+    let _ = s.ui.store.update_raw_grade(
+        s.ui.courses, s.ui.users, mod1_item.id, s1,
+        .Some(lms.grades.ScaledNum { micros5: 55i64 * REF_GRADE_SCALE }), .Some("initial"), owner_id, s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:mod1_raw", "ok", "$e"),
+    }
+    s.ui.select_item(.Some(mod1_item.id))
+    s.ui.set_subject_user(s1)
+    s.ui.pending_override_value = .Some(lms.grades.ScaledNum { micros5: s1_ov_val })
+    s.ui.pending_feedback = "manual override"
+    grades_dst_sync_and_step(mut s)
+    grades_dst_activate_control(mut s, lms.ui.grades.KEY_GRADE_OVERRIDE)
+    grades_dst_track_override(mut s, mod1_item.id, s1)
+
+    // Subsequent rawgrade update + regrade MUST preserve overridden finalgrade!
+    let updated_raw = s.ui.store.update_raw_grade(
+        s.ui.courses, s.ui.users, mod1_item.id, s1,
+        .Some(lms.grades.ScaledNum { micros5: 42i64 * REF_GRADE_SCALE }), .None, owner_id, s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:mod1_raw2", "ok", "$e"),
+    }
+    if updated_raw.rawgrade != .Some(lms.grades.ScaledNum { micros5: 42i64 * REF_GRADE_SCALE }) ||
+        updated_raw.finalgrade != .Some(lms.grades.ScaledNum { micros5: s1_ov_val }) {
+        fl4.override_ok = false
+    }
+    s.ui.store.regrade_course(s.ui.courses, c1_id, owner_id, s.vtime) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:mod1_regrade", "ok", "$e"),
+    }
+    grades_dst_sync_and_step(mut s)
+    s.oracle.expected_min_history = s.ui.store.history_len()
+
+    let inp4 = grades_dst_step_input(lms.ui.grades.KEY_GRADE_OVERRIDE, "OverridePreservedOnRegrade", lms.ui_model.role_name(s.ui.role))
+    let (ok4, snap4, div4, exp4, obs4) = grades_dst_finish_step(
+        mut s, grades_dst_role_actor(s.ui.role), "override_item_and_regrade_preservation", lms.ui.grades.KEY_GRADE_OVERRIDE, "keyboard",
+        inp4, "override_preserved_on_regrade", fb4, "raw_updated_final_override_preserved", fl4,
+    )
+    last_snap = snap4
+    if !ok4 { return grades_dst_fail_trace(mut s, last_snap, div4, exp4, obs4) }
+
+    // -------------------------------------------------------------------------
+    // Step 5: Lock grade via UI & verify mutation blocked + expired locktime reset
+    // -------------------------------------------------------------------------
+    grades_dst_advance(mut s, 6i64)
+    let fb5 = grades_dst_current_focus_key(s)
+    let fl5 = grades_checks_all_true()
+
+    s.ui.select_item(.Some(m1_item.id))
+    s.ui.set_subject_user(s1)
+    s.ui.pending_locktime = 0i64
+    grades_dst_sync_and_step(mut s)
+    grades_dst_activate_control(mut s, lms.ui.grades.KEY_GRADE_LOCK)
+    grades_dst_track_locked(mut s, m1_item.id, s1)
+
+    let l_raw_r: Result<lms.grades.GradeGrade, lms.grades.GradeError> = try {
+        s.ui.store.update_raw_grade(s.ui.courses, s.ui.users, m1_item.id, s1, .Some(lms.grades.ScaledNum.zero()), .None, owner_id, s.vtime)?
+    }
+    let l_fin_r: Result<lms.grades.GradeGrade, lms.grades.GradeError> = try {
+        s.ui.store.update_final_grade(s.ui.courses, s.ui.users, m1_item.id, s1, .Some(lms.grades.ScaledNum.zero()), .None, owner_id, s.vtime)?
+    }
+    let l_del_r: Result<bool, lms.grades.GradeError> = try {
+        s.ui.store.delete_grade(s.ui.courses, m1_item.id, s1, owner_id, s.vtime)?
+    }
+    if l_raw_r != .Err(.GradeLocked) || l_fin_r != .Err(.GradeLocked) || l_del_r != .Err(.GradeLocked) {
+        fl5.locked_ok = false
+    }
+    if lms.ui.grades.control_visible(s.scene, lms.ui.grades.KEY_GRADE_SAVE) {
+        fl5.role_ui_ok = false
+    }
+    // Verify set_item_lock(Unlocked) clears expired locktime
+    let _ = s.ui.store.set_item_lock(s.ui.courses, m2_item.id, .Locked, s.vtime - 10i64, s.vtime) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:m2_lock", "ok", "$e"),
+    }
+    let unlocked_m2 = s.ui.store.set_item_lock(s.ui.courses, m2_item.id, .Unlocked, s.vtime - 10i64, s.vtime) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:m2_unlock", "ok", "$e"),
+    }
+    if unlocked_m2.locked || unlocked_m2.locktime != 0i64 {
+        fl5.locked_ok = false
+    }
+    s.oracle.expected_min_history = s.ui.store.history_len()
+
+    let inp5 = grades_dst_step_input(lms.ui.grades.KEY_GRADE_LOCK, "LockMutationBlocked", lms.ui_model.role_name(s.ui.role))
+    let (ok5, snap5, div5, exp5, obs5) = grades_dst_finish_step(
+        mut s, grades_dst_role_actor(s.ui.role), "lock_grade_and_item_mutation_blocked", lms.ui.grades.KEY_GRADE_LOCK, "keyboard",
+        inp5, "locked_grade_mutation_blocked", fb5, "locked_grade_immutable_and_locktime_cleared", fl5,
+    )
+    last_snap = snap5
+    if !ok5 { return grades_dst_fail_trace(mut s, last_snap, div5, exp5, obs5) }
+
+    // -------------------------------------------------------------------------
+    // Step 6: mathslib formula cycle rejected & div0 produces .None safely
+    // -------------------------------------------------------------------------
+    grades_dst_advance(mut s, 7i64)
+    let fb6 = grades_dst_current_focus_key(s)
+    let fl6 = grades_checks_all_true()
+
+    // Self cycle rejected
+    let cyc_r: Result<(), lms.grades.GradeError> = try {
+        lms.grades.validate_item_formula(s.ui.store, c1_id, m1_item.id, "= [[a]] + 1")?
+    }
+    if cyc_r != .Err(.FormulaCycle) {
+        fl6.total_ok = false
+    }
+    let f_div_item = s.ui.store.create_grade_item(
+        s.ui.courses,
+        lms.grades.NewGradeItem {
+            course_id: c1_id,
+            category_id: .None,
+            itemname: "Div0 Calc",
+            itemtype: .Manual,
+            itemmodule: "",
+            iteminstance: 0i64,
+            itemnumber: 0i64,
+            idnumber: "f_div",
+            calculation: "= [[a]] / 0",
+            gradetype: .Value,
+            grademax: lms.grades.ScaledNum { micros5: 200i64 * REF_GRADE_SCALE },
+            grademin: lms.grades.ScaledNum.zero(),
+            scale_id: .None,
+            outcome_id: .None,
+            gradepass: lms.grades.ScaledNum.zero(),
+            multfactor: lms.grades.ScaledNum { micros5: REF_GRADE_SCALE },
+            plusfactor: lms.grades.ScaledNum.zero(),
+            aggregationcoef: lms.grades.ScaledNum.zero(),
+            aggregationcoef2: lms.grades.ScaledNum.zero(),
+            sortorder: 10i64,
+            display: .Real,
+            decimals: 2u8,
+            hidden: 0i64,
+            weightoverride: false,
+        },
+        s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:f_div", "ok", "$e"),
+    }
+    let f_ok_item = s.ui.store.create_grade_item(
+        s.ui.courses,
+        lms.grades.NewGradeItem {
+            course_id: c1_id,
+            category_id: .None,
+            itemname: "Bonus Calc",
+            itemtype: .Manual,
+            itemmodule: "",
+            iteminstance: 0i64,
+            itemnumber: 0i64,
+            idnumber: "f_ok",
+            calculation: "",
+            gradetype: .Value,
+            grademax: lms.grades.ScaledNum { micros5: 200i64 * REF_GRADE_SCALE },
+            grademin: lms.grades.ScaledNum.zero(),
+            scale_id: .None,
+            outcome_id: .None,
+            gradepass: lms.grades.ScaledNum.zero(),
+            multfactor: lms.grades.ScaledNum { micros5: REF_GRADE_SCALE },
+            plusfactor: lms.grades.ScaledNum.zero(),
+            aggregationcoef: lms.grades.ScaledNum.zero(),
+            aggregationcoef2: lms.grades.ScaledNum.zero(),
+            sortorder: 11i64,
+            display: .Real,
+            decimals: 2u8,
+            hidden: 0i64,
+            weightoverride: false,
+        },
+        s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:f_ok", "ok", "$e"),
+    }
+    let set_cyc_r: Result<lms.grades.GradeItem, lms.grades.GradeError> = try {
+        s.ui.store.set_item_calculation(s.ui.courses, m1_item.id, "= [[a]] + 1", s.vtime)?
+    }
+    if set_cyc_r != .Err(.FormulaCycle) {
+        fl6.total_ok = false
+    }
+    let f_ok_set = s.ui.store.set_item_calculation(s.ui.courses, f_ok_item.id, "= if([[a]] >= 50, [[a]] + 5, [[a]])", s.vtime) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:f_ok_calc", "ok", "$e"),
+    }
+    if f_ok_set.calculation != "= if([[a]] >= 50, [[a]] + 5, [[a]])" {
+        fl6.total_ok = false
+    }
+    s.oracle.tracked_item_ids.push(f_div_item.id)
+    s.oracle.tracked_item_ids.push(f_ok_item.id)
+    s.ui.store.regrade_course(s.ui.courses, c1_id, owner_id, s.vtime) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:formula_regrade", "ok", "$e"),
+    }
+    // div0 -> None; f_ok -> s1_m1_val + 5 (since s1_m1_val >= 60)
+    if s.ui.store.get_grade(f_div_item.id, s1) is .Some(dg) {
+        if dg.finalgrade.is_some() {
+            fl6.total_ok = false
+        }
+    }
+    let exp_f_ok = s1_m1_val + 5i64 * REF_GRADE_SCALE
+    match s.ui.store.get_grade(f_ok_item.id, s1) {
+        .Some(og) => {
+            if og.finalgrade != .Some(lms.grades.ScaledNum { micros5: exp_f_ok }) {
+                fl6.total_ok = false
+            }
+        }
+        .None => {
+            fl6.total_ok = false
+        }
+    }
+    s.oracle.expected_min_history = s.ui.store.history_len()
+
+    let inp6 = grades_dst_step_input(lms.ui.grades.KEY_REGRADE, "FormulaCycleAndDivZero", lms.ui_model.role_name(s.ui.role))
+    let (ok6, snap6, div6, exp6, obs6) = grades_dst_finish_step(
+        mut s, grades_dst_role_actor(s.ui.role), "formula_cycle_and_divzero_rejected", lms.ui.grades.KEY_REGRADE, "api",
+        inp6, "formula_cycle_or_divzero_rejected", fb6, "cycle_rejected_div0_none_siblings_ok", fl6,
+    )
+    last_snap = snap6
+    if !ok6 { return grades_dst_fail_trace(mut s, last_snap, div6, exp6, obs6) }
+
+    // -------------------------------------------------------------------------
+    // Step 7: gradepenalty_duedate + rating atomic lock refusal & self-rating denial
+    // -------------------------------------------------------------------------
+    grades_dst_advance(mut s, 8i64)
+    let fb7 = grades_dst_current_focus_key(s)
+    let fl7 = grades_checks_all_true()
+
+    let mod_ctx_id = 9001i64
+    let _ = s.ui.store.add_duedate_penalty_rule(lms.auth.SYSTEM_CONTEXT_ID, 1i64, 3600i64, lms.grades.ScaledNum { micros5: 5i64 * REF_GRADE_SCALE }, s.vtime) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:pen_sys", "ok", "$e"),
+    }
+    let _ = s.ui.store.add_duedate_penalty_rule(c1_ctx, 1i64, 3600i64, lms.grades.ScaledNum { micros5: 10i64 * REF_GRADE_SCALE }, s.vtime) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:pen_crs", "ok", "$e"),
+    }
+    let _ = s.ui.store.add_duedate_penalty_rule(mod_ctx_id, 1i64, 3600i64, lms.grades.ScaledNum { micros5: 20i64 * REF_GRADE_SCALE }, s.vtime) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:pen_mod", "ok", "$e"),
+    }
+    let mod2_item = s.ui.store.create_grade_item(
+        s.ui.courses,
+        lms.grades.NewGradeItem {
+            course_id: c1_id,
+            category_id: .None,
+            itemname: "Late Assign",
+            itemtype: .Mod,
+            itemmodule: "assign",
+            iteminstance: 12i64,
+            itemnumber: 0i64,
+            idnumber: "mod2",
+            calculation: "",
+            gradetype: .Value,
+            grademax: lms.grades.ScaledNum { micros5: 100i64 * REF_GRADE_SCALE },
+            grademin: lms.grades.ScaledNum.zero(),
+            scale_id: .None,
+            outcome_id: .None,
+            gradepass: lms.grades.ScaledNum.zero(),
+            multfactor: lms.grades.ScaledNum { micros5: REF_GRADE_SCALE },
+            plusfactor: lms.grades.ScaledNum.zero(),
+            aggregationcoef: lms.grades.ScaledNum.zero(),
+            aggregationcoef2: lms.grades.ScaledNum.zero(),
+            sortorder: 12i64,
+            display: .Real,
+            decimals: 2u8,
+            hidden: 0i64,
+            weightoverride: false,
+        },
+        s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:mod2", "ok", "$e"),
+    }
+    s.oracle.tracked_item_ids.push(mod2_item.id)
+    let _ = s.ui.store.update_raw_grade(
+        s.ui.courses, s.ui.users, mod2_item.id, s2,
+        .Some(lms.grades.ScaledNum { micros5: 80i64 * REF_GRADE_SCALE }), .Some("late"), owner_id, s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:mod2_g", "ok", "$e"),
+    }
+    let pen_g = s.ui.store.apply_duedate_penalty(
+        s.ui.courses, mod2_item.id, s2, mod_ctx_id, c1_ctx, s.vtime + 1800i64, s.vtime, owner_id, s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:pen_apply", "ok", "$e"),
+    }
+    // Module rule (20% of 100 = 20) wins over course (10%) and system (5%): 80 - 20 = 60
+    if pen_g.deductedmark.micros5 != 20i64 * REF_GRADE_SCALE ||
+        pen_g.finalgrade != .Some(lms.grades.ScaledNum { micros5: 60i64 * REF_GRADE_SCALE }) {
+        fl7.total_ok = false
+    }
+    // Verify clear_duedate_penalty restores finalgrade=80 and deductedmark=0, then re-apply penalty.
+    let pen_cleared = s.ui.store.clear_duedate_penalty(s.ui.courses, mod2_item.id, s2, owner_id, s.vtime) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:pen_clear", "ok", "$e"),
+    }
+    if pen_cleared.deductedmark.micros5 != 0i64 ||
+        pen_cleared.finalgrade != .Some(lms.grades.ScaledNum { micros5: 80i64 * REF_GRADE_SCALE }) {
+        fl7.total_ok = false
+    }
+    let pen_re = s.ui.store.apply_duedate_penalty(
+        s.ui.courses, mod2_item.id, s2, mod_ctx_id, c1_ctx, s.vtime + 1800i64, s.vtime, owner_id, s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:pen_reapply", "ok", "$e"),
+    }
+    if pen_re.deductedmark.micros5 != 20i64 * REF_GRADE_SCALE ||
+        pen_re.finalgrade != .Some(lms.grades.ScaledNum { micros5: 60i64 * REF_GRADE_SCALE }) {
+        fl7.total_ok = false
+    }
+
+    // Self-rating denied
+    let self_rate_r: Result<lms.grades.RatingRecord, lms.grades.GradeError> = try {
+        s.ui.store.add_rating(
+            s.ui.courses, s.ui.users, s.ui.rbac,
+            lms.grades.NewRatingInput {
+                context_id: c1_ctx,
+                component: "mod_forum",
+                ratingarea: "post",
+                item_id: 501i64,
+                scale_id: .None,
+                rating: lms.grades.ScaledNum { micros5: 70i64 * REF_GRADE_SCALE },
+                target_user_id: s1,
+                rater_id: s1,
+                agg: .Average,
+                linked_grade_item_id: .None,
+            },
+            s.vtime,
+        )?
+    }
+    if self_rate_r != .Err(.SelfRatingForbidden) {
+        fl7.role_ui_ok = false
+    }
+    // Atomic refusal: rating pushing into locked (m1_item, s1) must fail AND leave rating count at 0!
+    let rc_before = s.ui.store.rating_count_for_item(c1_ctx, "mod_forum", "post", 502i64)
+    let lock_rate_r: Result<lms.grades.RatingRecord, lms.grades.GradeError> = try {
+        s.ui.store.add_rating(
+            s.ui.courses, s.ui.users, s.ui.rbac,
+            lms.grades.NewRatingInput {
+                context_id: c1_ctx,
+                component: "mod_forum",
+                ratingarea: "post",
+                item_id: 502i64,
+                scale_id: .None,
+                rating: lms.grades.ScaledNum { micros5: 90i64 * REF_GRADE_SCALE },
+                target_user_id: s1,
+                rater_id: owner_id,
+                agg: .Average,
+                linked_grade_item_id: .Some(m1_item.id),
+            },
+            s.vtime,
+        )?
+    }
+    let rc_after = s.ui.store.rating_count_for_item(c1_ctx, "mod_forum", "post", 502i64)
+    if lock_rate_r != .Err(.GradeLocked) || rc_after != rc_before {
+        fl7.locked_ok = false
+    }
+    // Verify valid rating + compute_rating_aggregate (.Average and .None).
+    let _ = s.ui.store.add_rating(
+        s.ui.courses, s.ui.users, s.ui.rbac,
+        lms.grades.NewRatingInput {
+            context_id: c1_ctx,
+            component: "mod_forum",
+            ratingarea: "post",
+            item_id: 503i64,
+            scale_id: .None,
+            rating: lms.grades.ScaledNum { micros5: 84i64 * REF_GRADE_SCALE },
+            target_user_id: s2,
+            rater_id: owner_id,
+            agg: .Average,
+            linked_grade_item_id: .None,
+        },
+        s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:rate_503", "ok", "$e"),
+    }
+    let avg_r: Result<Option<lms.grades.ScaledNum>, lms.grades.GradeError> = try {
+        s.ui.store.compute_rating_aggregate(c1_ctx, "mod_forum", "post", 503i64, .Average)?
+    }
+    let none_r: Result<Option<lms.grades.ScaledNum>, lms.grades.GradeError> = try {
+        s.ui.store.compute_rating_aggregate(c1_ctx, "mod_forum", "post", 503i64, lms.grades.RatingAggregate.r#None)?
+    }
+    if avg_r != .Ok(.Some(lms.grades.ScaledNum { micros5: 84i64 * REF_GRADE_SCALE })) || none_r != .Ok(.None) {
+        fl7.total_ok = false
+    }
+    s.oracle.expected_min_history = s.ui.store.history_len()
+
+    let inp7 = grades_dst_step_input(lms.ui.grades.KEY_PENALTY_APPLY, "PenaltyAndRatingLockProbe", lms.ui_model.role_name(s.ui.role))
+    let (ok7, snap7, div7, exp7, obs7) = grades_dst_finish_step(
+        mut s, grades_dst_role_actor(s.ui.role), "duedate_penalty_and_rating_push_blocked", lms.ui.grades.KEY_PENALTY_APPLY, "api",
+        inp7, "penalty_or_rubric_push_blocked", fb7, "module_penalty_applied_rating_push_atomic_refused", fl7,
+    )
+    last_snap = snap7
+    if !ok7 { return grades_dst_fail_trace(mut s, last_snap, div7, exp7, obs7) }
+
+    // -------------------------------------------------------------------------
+    // Step 8: Rubric (lockzeropoints true/false) + guide + locked push blocked
+    // -------------------------------------------------------------------------
+    grades_dst_advance(mut s, 9i64)
+    let fb8 = grades_dst_current_focus_key(s)
+    let fl8 = grades_checks_all_true()
+
+    let area = s.ui.store.create_grading_area(c1_ctx, "mod_assign", "submissions", .Rubric, .Some(m2_item.id)) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:area", "ok", "$e"),
+    }
+    let crit1 = lms.grades.RubricCriterion {
+        id: 1i64,
+        sortorder: 1i64,
+        description: "Accuracy",
+        levels: [
+            lms.grades.RubricLevel { id: 10i64, score: lms.grades.ScaledNum { micros5: 2i64 * REF_GRADE_SCALE }, definition: "Low" },
+            lms.grades.RubricLevel { id: 11i64, score: lms.grades.ScaledNum { micros5: 10i64 * REF_GRADE_SCALE }, definition: "High" },
+        ],
+    }
+    let def_lock0 = s.ui.store.create_grading_definition(
+        area.id, .Rubric, "W9 Rubric LockZero", "desc",
+        lms.grades.GradingFormOptions { lockzeropoints: true, allow_grade_decimals: true },
+        [crit1.clone()], [], [], s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:def_lock0", "ok", "$e"),
+    }
+    let _ = s.ui.store.publish_grading_definition(def_lock0.id, s.vtime) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:pub_lock0", "ok", "$e"),
+    }
+    // Check lockzeropoints=false branch too
+    let def_nolock = s.ui.store.create_grading_definition(
+        area.id, .Rubric, "W9 Rubric FreeMin", "desc",
+        lms.grades.GradingFormOptions { lockzeropoints: false, allow_grade_decimals: true },
+        [crit1], [], [], s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:def_nolock", "ok", "$e"),
+    }
+    let sc_nolock_r: Result<lms.grades.ScaledNum, lms.grades.GradeError> = try {
+        lms.grades.score_rubric_fillings(
+            def_nolock,
+            [lms.grades.RubricFilling { criterion_id: 1i64, level_id: 10i64, remark: "low" }],
+            lms.grades.ScaledNum.zero(),
+            lms.grades.ScaledNum { micros5: 100i64 * REF_GRADE_SCALE },
+        )?
+    }
+    match sc_nolock_r {
+        .Ok(sn) => {
+            // minscore=2, maxscore=10, curscore=2 -> 0
+            s.oracle.rubric_ref_checks.push(RubricRefCheck {
+                item_id: 0i64,
+                user_id: 0i64,
+                curscore_m: 2i64 * REF_GRADE_SCALE,
+                minscore_m: 2i64 * REF_GRADE_SCALE,
+                maxscore_m: 10i64 * REF_GRADE_SCALE,
+                mingrade_m: 0i64,
+                maxgrade_m: 100i64 * REF_GRADE_SCALE,
+                lockzeropoints: false,
+                actual_m: sn.micros5,
+            })
+        }
+        .Err(_) => {
+            fl8.hist_rubric_ok = false
+        }
+    }
+    let inst_s2 = s.ui.store.create_grading_instance(
+        def_lock0.id, owner_id, m2_item.id, s2,
+        [lms.grades.RubricFilling { criterion_id: 1i64, level_id: 11i64, remark: "great" }],
+        [], "rubric feedback", s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:inst_s2", "ok", "$e"),
+    }
+    s.ui.select_item(.Some(m2_item.id))
+    s.ui.set_subject_user(s2)
+    s.ui.set_pending_rubric(inst_s2, "W9 Rubric")
+    grades_dst_sync_and_step(mut s)
+    grades_dst_activate_control(mut s, lms.ui.grades.KEY_RUBRIC_APPLY)
+    let rub_actual_m = match s.ui.store.get_grade(m2_item.id, s2) {
+        .Some(rg) => match rg.finalgrade {
+            .Some(fv) => fv.micros5,
+            .None => -1i64,
+        },
+        .None => -1i64,
+    }
+    s.oracle.rubric_ref_checks.push(RubricRefCheck {
+        item_id: m2_item.id,
+        user_id: s2,
+        curscore_m: 10i64 * REF_GRADE_SCALE,
+        minscore_m: 2i64 * REF_GRADE_SCALE,
+        maxscore_m: 10i64 * REF_GRADE_SCALE,
+        mingrade_m: 0i64,
+        maxgrade_m: 100i64 * REF_GRADE_SCALE,
+        lockzeropoints: true,
+        actual_m: rub_actual_m,
+    })
+    // Locked target (m1_item, s1) refuses rubric push!
+    let area_locked = s.ui.store.create_grading_area(c1_ctx, "mod_assign", "locked_submissions", .Rubric, .Some(m1_item.id)) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:area_locked", "ok", "$e"),
+    }
+    let def_locked = s.ui.store.create_grading_definition(
+        area_locked.id, .Rubric, "W9 Rubric Locked Target", "desc",
+        lms.grades.GradingFormOptions { lockzeropoints: true, allow_grade_decimals: true },
+        [lms.grades.RubricCriterion {
+            id: 1i64,
+            sortorder: 1i64,
+            description: "Accuracy",
+            levels: [
+                lms.grades.RubricLevel { id: 10i64, score: lms.grades.ScaledNum { micros5: 2i64 * REF_GRADE_SCALE }, definition: "Low" },
+                lms.grades.RubricLevel { id: 11i64, score: lms.grades.ScaledNum { micros5: 10i64 * REF_GRADE_SCALE }, definition: "High" },
+            ],
+        }], [], [], s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:def_locked", "ok", "$e"),
+    }
+    let _ = s.ui.store.publish_grading_definition(def_locked.id, s.vtime) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:pub_locked", "ok", "$e"),
+    }
+    let locked_inst = s.ui.store.create_grading_instance(
+        def_locked.id, owner_id, m1_item.id, s1,
+        [lms.grades.RubricFilling { criterion_id: 1i64, level_id: 10i64, remark: "blocked" }],
+        [], "blocked", s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:locked_inst", "ok", "$e"),
+    }
+    let lrub_r: Result<(lms.grades.GradingInstance, Option<lms.grades.GradeGrade>), lms.grades.GradeError> = try {
+        s.ui.store.complete_grading_instance(s.ui.courses, s.ui.users, locked_inst.id, owner_id, s.vtime)?
+    }
+    if lrub_r != .Err(.GradeLocked) {
+        fl8.locked_ok = false
+    }
+    s.oracle.expected_min_history = s.ui.store.history_len()
+
+    let inp8 = grades_dst_step_input(lms.ui.grades.KEY_RUBRIC_APPLY, "RubricApplyAndLockBlock", lms.ui_model.role_name(s.ui.role))
+    let (ok8, snap8, div8, exp8, obs8) = grades_dst_finish_step(
+        mut s, grades_dst_role_actor(s.ui.role), "rubric_lockzeropoints_and_guide_apply", lms.ui.grades.KEY_RUBRIC_APPLY, "keyboard",
+        inp8, "penalty_or_rubric_push_blocked", fb8, "rubric_scored_and_locked_target_blocked", fl8,
+    )
+    last_snap = snap8
+    if !ok8 { return grades_dst_fail_trace(mut s, last_snap, div8, exp8, obs8) }
+
+    // -------------------------------------------------------------------------
+    // Step 9: gradeimport_direct (0 upstream tests) skip locked + idempotent repeat
+    // -------------------------------------------------------------------------
+    grades_dst_advance(mut s, 6i64)
+    let fb9 = grades_dst_current_focus_key(s)
+    let fl9 = grades_checks_all_true()
+
+    let imp_code = "imp_w9_${s.fixture.base_id}"
+    let raw_tsv = "item_id\tuser_id\tfinalgrade\tfeedback\n${m1_item.id}\t$s1\t10.00\tshould skip locked\n${m1_item.id}\t$s2\t77.50\timported ok\n"
+    let staged_n = s.ui.store.stage_import_direct(s.ui.courses, imp_code, c1_id, owner_id, raw_tsv, s.vtime) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:imp_stage", "ok", "$e"),
+    }
+    if staged_n != 2u64 {
+        s.oracle.direct_import_ok = false
+        fl9.io_reports_ok = false
+    }
+    s.ui.import_preview_ready = true
+    s.ui.pending_import_code = imp_code.clone()
+    s.ui.pending_import_mode = .OverrideExisting
+    grades_dst_sync_and_step(mut s)
+    grades_dst_activate_control(mut s, lms.ui.grades.KEY_IMPORT_COMMIT)
+    match s.ui.last_import_result {
+        .Some(ir) => {
+            if ir.already_committed || ir.applied != 1u64 || ir.skipped_locked != 1u64 {
+                s.oracle.direct_import_ok = false
+                fl9.io_reports_ok = false
+            }
+        }
+        .None => {
+            s.oracle.direct_import_ok = false
+            fl9.io_reports_ok = false
+        }
+    }
+    // Idempotent repeat with same importcode -> already_committed == true, no extra history!
+    let h_before_rep = s.ui.store.history_len()
+    let rep_r = s.ui.store.commit_import(s.ui.courses, s.ui.users, imp_code, .OverrideExisting, owner_id, s.vtime) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:imp_rep", "ok", "$e"),
+    }
+    if !rep_r.already_committed || s.ui.store.history_len() != h_before_rep {
+        s.oracle.direct_import_ok = false
+        fl9.io_reports_ok = false
+    }
+    // Singleview bulk update: skips locked (m1_item, s1) and applies unlocked (mod2_item, s1).
+    let (sv_applied, sv_skipped) = s.ui.store.apply_singleview_updates(
+        s.ui.courses,
+        s.ui.users,
+        [
+            lms.grades.ImportRowInput {
+                item_id: m1_item.id,
+                user_id: s1,
+                finalgrade: .Some(lms.grades.ScaledNum { micros5: 5i64 * REF_GRADE_SCALE }),
+                feedback: "sv locked",
+            },
+            lms.grades.ImportRowInput {
+                item_id: mod2_item.id,
+                user_id: s1,
+                finalgrade: .Some(lms.grades.ScaledNum { micros5: 72i64 * REF_GRADE_SCALE }),
+                feedback: "sv ok",
+            },
+        ],
+        owner_id,
+        s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:singleview", "ok", "$e"),
+    }
+    if sv_applied != 1u64 || sv_skipped != 1u64 {
+        s.oracle.direct_import_ok = false
+        fl9.io_reports_ok = false
+    }
+    s.oracle.expected_min_history = s.ui.store.history_len()
+
+    let inp9 = grades_dst_step_input(lms.ui.grades.KEY_IMPORT_COMMIT, "DirectImportIdempotent", lms.ui_model.role_name(s.ui.role))
+    let (ok9, snap9, div9, exp9, obs9) = grades_dst_finish_step(
+        mut s, grades_dst_role_actor(s.ui.role), "gradeimport_direct_skip_locked_and_idempotent", lms.ui.grades.KEY_IMPORT_COMMIT, "keyboard",
+        inp9, "locked_grade_mutation_blocked", fb9, "direct_import_locked_skipped_repeat_noop", fl9,
+    )
+    last_snap = snap9
+    if !ok9 { return grades_dst_fail_trace(mut s, last_snap, div9, exp9, obs9) }
+
+    // -------------------------------------------------------------------------
+    // Step 10: gradeexport negative number unquoted + formula escaped + exported meta
+    // -------------------------------------------------------------------------
+    grades_dst_advance(mut s, 8i64)
+    let fb10 = grades_dst_current_focus_key(s)
+    let fl10 = grades_checks_all_true()
+
+    let neg_item = s.ui.store.create_grade_item(
+        s.ui.courses,
+        lms.grades.NewGradeItem {
+            course_id: c1_id,
+            category_id: .None,
+            itemname: "Adjustment",
+            itemtype: .Manual,
+            itemmodule: "",
+            iteminstance: 0i64,
+            itemnumber: 0i64,
+            idnumber: "neg1",
+            calculation: "",
+            gradetype: .Value,
+            grademax: lms.grades.ScaledNum { micros5: 100i64 * REF_GRADE_SCALE },
+            grademin: lms.grades.ScaledNum { micros5: -10i64 * REF_GRADE_SCALE },
+            scale_id: .None,
+            outcome_id: .None,
+            gradepass: lms.grades.ScaledNum.zero(),
+            multfactor: lms.grades.ScaledNum { micros5: REF_GRADE_SCALE },
+            plusfactor: lms.grades.ScaledNum.zero(),
+            aggregationcoef: lms.grades.ScaledNum.zero(),
+            aggregationcoef2: lms.grades.ScaledNum.zero(),
+            sortorder: 15i64,
+            display: .Real,
+            decimals: 2u8,
+            hidden: 0i64,
+            weightoverride: false,
+        },
+        s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:neg_item", "ok", "$e"),
+    }
+    s.oracle.tracked_item_ids.push(neg_item.id)
+    let neg_before = s.ui.store.update_raw_grade(
+        s.ui.courses, s.ui.users, neg_item.id, s2,
+        .Some(lms.grades.ScaledNum { micros5: -5i64 * REF_GRADE_SCALE }), .Some("=SUM(A1)"), owner_id, s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:neg_g", "ok", "$e"),
+    }
+    // Hidden grade on m2/s1 for export suppression check
+    let _ = s.ui.store.update_raw_grade(
+        s.ui.courses, s.ui.users, m2_item.id, s1,
+        .Some(lms.grades.ScaledNum { micros5: 33i64 * REF_GRADE_SCALE }), .Some("secret"), owner_id, s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:hid_g", "ok", "$e"),
+    }
+    let _ = s.ui.store.set_grade_hidden(s.ui.courses, m2_item.id, s1, s.vtime + 100i64, owner_id, s.vtime) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:hid_set", "ok", "$e"),
+    }
+    s.ui.store.regrade_course(s.ui.courses, c1_id, owner_id, s.vtime) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:step10_regrade", "ok", "$e"),
+    }
+
+    let exp_txt = s.ui.store.export_grades(
+        s.ui.courses, s.ui.users, s.ui.rbac,
+        lms.grades.ExportRequest { course_id: c1_id, context_id: c1_ctx, actor_id: owner_id, format: .Txt, action: .View, include_hidden: false },
+        s.vtime + 1i64,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:exp_txt", "ok", "$e"),
+    }
+    let _ = s.ui.store.export_grades(
+        s.ui.courses, s.ui.users, s.ui.rbac,
+        lms.grades.ExportRequest { course_id: c1_id, context_id: c1_ctx, actor_id: owner_id, format: .Xml, action: .Publish, include_hidden: false },
+        s.vtime + 1i64,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:exp_xml", "ok", "$e"),
+    }
+    let _ = s.ui.store.export_grades(
+        s.ui.courses, s.ui.users, s.ui.rbac,
+        lms.grades.ExportRequest { course_id: c1_id, context_id: c1_ctx, actor_id: owner_id, format: .Ods, action: .View, include_hidden: false },
+        s.vtime + 1i64,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:exp_ods", "ok", "$e"),
+    }
+    let _ = s.ui.store.export_grades(
+        s.ui.courses, s.ui.users, s.ui.rbac,
+        lms.grades.ExportRequest { course_id: c1_id, context_id: c1_ctx, actor_id: owner_id, format: .Xls, action: .View, include_hidden: false },
+        s.vtime + 1i64,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:exp_xls", "ok", "$e"),
+    }
+
+    s.oracle.csv_export_payload = exp_txt.payload.clone()
+    s.oracle.csv_expect_neg_literal = "-5.00"
+    s.oracle.csv_expect_escaped_formula = "'=SUM(A1)"
+    if exp_txt.suppressed_hidden == 0u64 || exp_txt.payload.contains("secret") {
+        s.oracle.export_meta_ok = false
+        fl10.io_reports_ok = false
+    }
+    if s.ui.store.get_grade(neg_item.id, s2) is .Some(neg_after) {
+        if neg_after.exported != s.vtime + 1i64 ||
+            neg_after.finalgrade != neg_before.finalgrade ||
+            neg_after.timemodified != neg_before.timemodified {
+            s.oracle.export_meta_ok = false
+            fl10.io_reports_ok = false
+        }
+    } else {
+        s.oracle.export_meta_ok = false
+        fl10.io_reports_ok = false
+    }
+    s.oracle.expected_min_history = s.ui.store.history_len()
+
+    let inp10 = grades_dst_step_input(lms.ui.grades.KEY_EXPORT_RUN, "ExportCsvSafetyAndMeta", lms.ui_model.role_name(s.ui.role))
+    let (ok10, snap10, div10, exp10, obs10) = grades_dst_finish_step(
+        mut s, grades_dst_role_actor(s.ui.role), "gradeexport_negative_and_formula_neutralization", lms.ui.grades.KEY_EXPORT_RUN, "api",
+        inp10, "unauthorized_or_hidden_leak_blocked", fb10, "csv_neg_clean_formula_escaped_hidden_suppressed", fl10,
+    )
+    last_snap = snap10
+    if !ok10 { return grades_dst_fail_trace(mut s, last_snap, div10, exp10, obs10) }
+
+    // -------------------------------------------------------------------------
+    // Step 11: All 7 gradereport plugins (Outcomes MDL-88881 + Summary no event)
+    // -------------------------------------------------------------------------
+    grades_dst_advance(mut s, 6i64)
+    let fb11 = grades_dst_current_focus_key(s)
+    let fl11 = grades_checks_all_true()
+
+    let oc = s.ui.store.create_outcome(
+        s.ui.courses, c1_id, "OC1", "Critical Thinking", .None, "MDL-88881 scaleless outcome", owner_id, s.vtime,
+    ) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:outcome", "ok", "$e"),
+    }
+    let _ = s.ui.store.add_outcome_to_module(s.ui.courses, oc.id, c1_id, 42i64, s.vtime) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:outcome_mod", "ok", "$e"),
+    }
+    // Verify add/list/remove MDL-88881 outcome on a separate cm_id=43 while keeping cm_id=42 attached.
+    let _ = s.ui.store.add_outcome_to_module(s.ui.courses, oc.id, c1_id, 43i64, s.vtime) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:outcome_mod43", "ok", "$e"),
+    }
+    let cm43_before = s.ui.store.get_outcomes_in_module(43i64)
+    if cm43_before.len() != 1u64 || cm43_before[0].id != oc.id {
+        s.oracle.reports_ok = false
+        fl11.io_reports_ok = false
+    }
+    if !s.ui.store.remove_outcome_from_module(oc.id, 43i64) ||
+        !s.ui.store.get_outcomes_in_module(43i64).is_empty() {
+        s.oracle.reports_ok = false
+        fl11.io_reports_ok = false
+    }
+    // Exercise UI set_report_kind + live ReportSwitch activation alongside all 7 report reads.
+    grades_dst_sync_and_step(mut s)
+    s.ui.set_report_kind(.Outcomes)
+    if s.ui.pending_report_kind != .Outcomes {
+        fl11.role_ui_ok = false
+    }
+    grades_dst_activate_control(mut s, lms.ui.grades.KEY_REPORT_SWITCH)
+    if s.ui.active_report_kind != .Outcomes {
+        fl11.role_ui_ok = false
+    }
+    s.ui.set_report_kind(.Summary)
+    if s.ui.pending_report_kind != .Summary {
+        fl11.role_ui_ok = false
+    }
+    grades_dst_activate_control(mut s, lms.ui.grades.KEY_REPORT_SWITCH)
+    if s.ui.active_report_kind != .Summary {
+        fl11.role_ui_ok = false
+    }
+    grades_dst_sync_and_step(mut s)
+
+    let rep_kinds = [
+        lms.grades.ReportKind.Grader,
+        lms.grades.ReportKind.User,
+        lms.grades.ReportKind.Overview,
+        lms.grades.ReportKind.Singleview,
+        lms.grades.ReportKind.History,
+        lms.grades.ReportKind.Outcomes,
+        lms.grades.ReportKind.Summary,
+    ]
+    for rk in rep_kinds {
+        let rr = s.ui.store.view_report(
+            s.ui.courses, s.ui.users, s.ui.enrol, s.ui.rbac,
+            lms.grades.ReportRequest {
+                kind: rk,
+                course_id: c1_id,
+                context_id: c1_ctx,
+                actor_id: owner_id,
+                actor_role: .Teacher,
+                target_user_id: s1,
+            },
+            s.vtime,
+        ) catch {
+            e => return grades_dst_fail_trace(mut s, last_snap, "setup:rep", "ok", "$e"),
+        }
+        if rk == .Summary {
+            if rr.event_emitted || rr.summary_buckets.is_empty() {
+                s.oracle.reports_ok = false
+                fl11.io_reports_ok = false
+            }
+        } else {
+            if !rr.event_emitted {
+                s.oracle.reports_ok = false
+                fl11.io_reports_ok = false
+            }
+            if rk == .Outcomes {
+                if rr.outcomes.len() != 1u64 || rr.outcomes[0].scale_id.is_some() {
+                    s.oracle.reports_ok = false
+                    fl11.io_reports_ok = false
+                }
+            }
+        }
+    }
+
+    let inp11 = grades_dst_step_input(lms.ui.grades.KEY_REPORT_SWITCH, "AllSevenReportsProbe", lms.ui_model.role_name(s.ui.role))
+    let (ok11, snap11, div11, exp11, obs11) = grades_dst_finish_step(
+        mut s, grades_dst_role_actor(s.ui.role), "all_seven_reports_outcomes_mdl88881_and_summary", lms.ui.grades.KEY_REPORT_SWITCH, "api",
+        inp11, "unauthorized_or_hidden_leak_blocked", fb11, "all_7_reports_and_mdl88881_verified", fl11,
+    )
+    last_snap = snap11
+    if !ok11 { return grades_dst_fail_trace(mut s, last_snap, div11, exp11, obs11) }
+
+    // -------------------------------------------------------------------------
+    // Step 12: Student isolation, hidden_until, course.showgrades=false, unenrolled
+    // -------------------------------------------------------------------------
+    grades_dst_advance(mut s, 5i64)
+    let fb12 = grades_dst_current_focus_key(s)
+    let fl12 = grades_checks_all_true()
+
+    // Student1 tries to view student2 -> denied; hidden_until hides m2_item at vtime
+    s.ui.set_actor(.Student, s1)
+    s.ui.select_course(.Some(c1_id), c1_ctx)
+    s.ui.select_item(.Some(m2_item.id))
+    grades_dst_sync_and_step(mut s)
+    if s.ui.subject_user_id != s1 {
+        s.oracle.acl_hidden_ok = false
+        fl12.role_ui_ok = false
+    }
+    let st_spy_r: Result<lms.grades.ReportResult, lms.grades.GradeError> = try {
+        s.ui.store.view_report(
+            s.ui.courses, s.ui.users, s.ui.enrol, s.ui.rbac,
+            lms.grades.ReportRequest { kind: .User, course_id: c1_id, context_id: c1_ctx, actor_id: s1, actor_role: .Student, target_user_id: s2 },
+            s.vtime,
+        )?
+    }
+    if st_spy_r != .Err(.AccessDenied) {
+        s.oracle.acl_hidden_ok = false
+        fl12.role_ui_ok = false
+    }
+    if lms.ui.grades.control_visible(s.scene, lms.ui.grades.KEY_VIEW_OWN_GRADE) {
+        // hidden_until is in the future relative to current vtime
+        s.oracle.acl_hidden_ok = false
+        fl12.role_ui_ok = false
+    }
+    // c2 has showgrades == false -> GradesHidden + all 12 UI controls hidden
+    let c2_r: Result<lms.grades.ReportResult, lms.grades.GradeError> = try {
+        s.ui.store.view_report(
+            s.ui.courses, s.ui.users, s.ui.enrol, s.ui.rbac,
+            lms.grades.ReportRequest { kind: .User, course_id: c2_id, context_id: c2_ctx, actor_id: s1, actor_role: .Student, target_user_id: s1 },
+            s.vtime,
+        )?
+    }
+    if c2_r != .Err(.GradesHidden) {
+        s.oracle.acl_hidden_ok = false
+        fl12.role_ui_ok = false
+    }
+    s.ui.select_course(.Some(c2_id), c2_ctx)
+    grades_dst_sync_and_step(mut s)
+    for k in lms.ui.grades.all_action_keys() {
+        if lms.ui.grades.control_visible(s.scene, k) {
+            s.oracle.acl_hidden_ok = false
+            fl12.role_ui_ok = false
+        }
+    }
+    // Unenrolled student3 -> UserNotEnrolled
+    let s3_r: Result<lms.grades.ReportResult, lms.grades.GradeError> = try {
+        s.ui.store.view_report(
+            s.ui.courses, s.ui.users, s.ui.enrol, s.ui.rbac,
+            lms.grades.ReportRequest { kind: .User, course_id: c1_id, context_id: c1_ctx, actor_id: s3, actor_role: .Student, target_user_id: s3 },
+            s.vtime,
+        )?
+    }
+    if s3_r != .Err(.UserNotEnrolled) {
+        s.oracle.acl_hidden_ok = false
+        fl12.role_ui_ok = false
+    }
+    // DoubleActivateGuard probe: in_flight blocks & resets
+    s.ui.select_course(.Some(c1_id), c1_ctx)
+    s.ui.select_item(.Some(m1_item.id))
+    s.ui.set_in_flight(true)
+    grades_dst_sync_and_step(mut s)
+    for k in lms.ui.grades.all_action_keys() {
+        if lms.ui.grades.control_visible(s.scene, k) {
+            fl12.role_ui_ok = false
+        }
+    }
+    s.ui.set_in_flight(false)
+    grades_dst_sync_and_step(mut s)
+
+    let inp12 = grades_dst_step_input(lms.ui.grades.KEY_VIEW_OWN_GRADE, "StudentHiddenAndUnenrolled", lms.ui_model.role_name(s.ui.role))
+    let (ok12, snap12, div12, exp12, obs12) = grades_dst_finish_step(
+        mut s, grades_dst_role_actor(s.ui.role), "student_showgrades_hidden_until_and_unenrolled", lms.ui.grades.KEY_VIEW_OWN_GRADE, "api",
+        inp12, "unauthorized_or_hidden_leak_blocked", fb12, "student_isolation_and_hidden_enforced", fl12,
+    )
+    last_snap = snap12
+    if !ok12 { return grades_dst_fail_trace(mut s, last_snap, div12, exp12, obs12) }
+
+    // -------------------------------------------------------------------------
+    // Step 13: Non-owner teacher denied & course deletioninprogress blocked
+    // -------------------------------------------------------------------------
+    grades_dst_advance(mut s, 6i64)
+    let fb13 = grades_dst_current_focus_key(s)
+    let fl13 = grades_checks_all_true()
+
+    s.ui.set_actor(.Teacher, other_t_id)
+    s.ui.select_course(.Some(c1_id), c1_ctx)
+    grades_dst_sync_and_step(mut s)
+    for k in lms.ui.grades.all_action_keys() {
+        if lms.ui.grades.control_visible(s.scene, k) {
+            fl13.role_ui_ok = false
+        }
+    }
+    let ot_r: Result<lms.grades.ReportResult, lms.grades.GradeError> = try {
+        s.ui.store.view_report(
+            s.ui.courses, s.ui.users, s.ui.enrol, s.ui.rbac,
+            lms.grades.ReportRequest { kind: .Grader, course_id: c1_id, context_id: c1_ctx, actor_id: other_t_id, actor_role: .Teacher, target_user_id: s1 },
+            s.vtime,
+        )?
+    }
+    if ot_r != .Err(.AccessDenied) {
+        fl13.role_ui_ok = false
+    }
+
+    let _ = s.ui.courses.begin_delete_course(c3_id, .Admin, s.vtime) catch {
+        e => return grades_dst_fail_trace(mut s, last_snap, "setup:del_c3", "ok", "$e"),
+    }
+    let del_it_r: Result<lms.grades.GradeItem, lms.grades.GradeError> = try {
+        s.ui.store.create_grade_item(
+            s.ui.courses,
+            lms.grades.NewGradeItem.manual(c3_id, "After Delete", 100i64),
+            s.vtime,
+        )?
+    }
+    if del_it_r != .Err(.CourseDeletionInProgress) {
+        fl13.role_ui_ok = false
+    }
+    s.ui.set_actor(.Admin, admin_id)
+    s.ui.select_course(.Some(c3_id), c3_ctx)
+    grades_dst_sync_and_step(mut s)
+    for k in lms.ui.grades.all_action_keys() {
+        if lms.ui.grades.control_visible(s.scene, k) {
+            fl13.role_ui_ok = false
+        }
+    }
+
+    let inp13 = grades_dst_step_input(lms.ui.grades.KEY_ROOT, "NonOwnerAndDeletionProbe", lms.ui_model.role_name(s.ui.role))
+    let (ok13, snap13, div13, exp13, obs13) = grades_dst_finish_step(
+        mut s, grades_dst_role_actor(s.ui.role), "course_deletion_and_nonowner_teacher_probe", lms.ui.grades.KEY_ROOT, "api",
+        inp13, "unauthorized_or_hidden_leak_blocked", fb13, "nonowner_and_deletion_blocked", fl13,
+    )
+    last_snap = snap13
+    if !ok13 { return grades_dst_fail_trace(mut s, last_snap, div13, exp13, obs13) }
+
+    // -------------------------------------------------------------------------
+    // Steps 14..: Seed-driven randomized interleaved probes
+    // -------------------------------------------------------------------------
+    let extra_iters = 5u64 + rng.below(5u64)
+    for iter in 0u64..extra_iters {
+        let dt = 4i64 + rng.below(18u64).to_i64()
+        grades_dst_advance(mut s, dt)
+        let fb = grades_dst_current_focus_key(s)
+        let fl = grades_checks_all_true()
+        let op = rng.below(5u64)
+
+        s.ui.set_actor(.Teacher, owner_id)
+        s.ui.select_course(.Some(c1_id), c1_ctx)
+        s.ui.select_item(.Some(m2_item.id))
+        s.ui.set_subject_user(s2)
+        grades_dst_sync_and_step(mut s)
+
+        if op == 0u64 {
+            let new_val = (35i64 + rng.below(60u64).to_i64()) * REF_GRADE_SCALE
+            let _ = s.ui.store.update_raw_grade(
+                s.ui.courses, s.ui.users, m2_item.id, s1,
+                .Some(lms.grades.ScaledNum { micros5: new_val }), .Some("rand_$iter"), owner_id, s.vtime,
+            ) catch {
+                e => return grades_dst_fail_trace(mut s, last_snap, "rand:m2_edit", "ok", "$e"),
+            }
+            s.ui.store.regrade_course(s.ui.courses, c1_id, owner_id, s.vtime) catch {
+                e => return grades_dst_fail_trace(mut s, last_snap, "rand:regrade", "ok", "$e"),
+            }
+            s.oracle.expected_min_history = s.ui.store.history_len()
+            let inp = grades_dst_step_input(lms.ui.grades.KEY_REGRADE, "RandEditRegrade_$iter", lms.ui_model.role_name(s.ui.role))
+            let (ok, snap, div, exp_m, obs_m) = grades_dst_finish_step(
+                mut s, grades_dst_role_actor(s.ui.role), "rand_edit_and_regrade", lms.ui.grades.KEY_REGRADE, "api",
+                inp, "regrade_during_manual_edit", fb, "rand_regrade_matches_ref", fl,
+            )
+            last_snap = snap
+            if !ok { return grades_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m) }
+        } else if op == 1u64 {
+            grades_dst_activate_control(mut s, lms.ui.grades.KEY_REPORT_SWITCH)
+            let inp = grades_dst_step_input(lms.ui.grades.KEY_REPORT_SWITCH, "RandReportSwitch_$iter", lms.ui_model.role_name(s.ui.role))
+            let (ok, snap, div, exp_m, obs_m) = grades_dst_finish_step(
+                mut s, grades_dst_role_actor(s.ui.role), "rand_report_switch_ui", lms.ui.grades.KEY_REPORT_SWITCH, "keyboard",
+                inp, "none", fb, "rand_report_switched", fl,
+            )
+            last_snap = snap
+            if !ok { return grades_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m) }
+        } else if op == 2u64 {
+            let ov_v = (55i64 + rng.below(40u64).to_i64()) * REF_GRADE_SCALE
+            let _ = s.ui.store.override_final_grade(
+                s.ui.courses, s.ui.users, mod1_item.id, s2,
+                .Some(lms.grades.ScaledNum { micros5: ov_v }), .Some("ov_$iter"), owner_id, s.vtime,
+            ) catch {
+                e => return grades_dst_fail_trace(mut s, last_snap, "rand:ov", "ok", "$e"),
+            }
+            grades_dst_track_override(mut s, mod1_item.id, s2)
+            s.ui.store.regrade_course(s.ui.courses, c1_id, owner_id, s.vtime) catch {
+                e => return grades_dst_fail_trace(mut s, last_snap, "rand:ov_regrade", "ok", "$e"),
+            }
+            s.oracle.expected_min_history = s.ui.store.history_len()
+            let inp = grades_dst_step_input(lms.ui.grades.KEY_GRADE_OVERRIDE, "RandOverride_$iter", lms.ui_model.role_name(s.ui.role))
+            let (ok, snap, div, exp_m, obs_m) = grades_dst_finish_step(
+                mut s, grades_dst_role_actor(s.ui.role), "rand_override_and_regrade", lms.ui.grades.KEY_GRADE_OVERRIDE, "api",
+                inp, "override_preserved_on_regrade", fb, "rand_override_preserved", fl,
+            )
+            last_snap = snap
+            if !ok { return grades_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m) }
+        } else if op == 3u64 {
+            let fr: Result<Option<lms.grades.ScaledNum>, lms.grades.GradeError> = try {
+                lms.grades.eval_item_formula(s.ui.store, f_div_item.id, s1)?
+            }
+            if fr != .Err(.DivisionByZero) {
+                fl.total_ok = false
+            }
+            let inp = grades_dst_step_input(lms.ui.grades.KEY_ROOT, "RandDiv0Probe_$iter", lms.ui_model.role_name(s.ui.role))
+            let (ok, snap, div, exp_m, obs_m) = grades_dst_finish_step(
+                mut s, grades_dst_role_actor(s.ui.role), "rand_formula_divzero_probe", lms.ui.grades.KEY_ROOT, "api",
+                inp, "formula_cycle_or_divzero_rejected", fb, "rand_div0_safe", fl,
+            )
+            last_snap = snap
+            if !ok { return grades_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m) }
+        } else {
+            let ex = s.ui.store.export_grades(
+                s.ui.courses, s.ui.users, s.ui.rbac,
+                lms.grades.ExportRequest { course_id: c1_id, context_id: c1_ctx, actor_id: owner_id, format: .Txt, action: .View, include_hidden: false },
+                s.vtime,
+            ) catch {
+                e => return grades_dst_fail_trace(mut s, last_snap, "rand:export", "ok", "$e"),
+            }
+            s.oracle.csv_export_payload = ex.payload.clone()
+            let inp = grades_dst_step_input(lms.ui.grades.KEY_EXPORT_RUN, "RandExportCheck_$iter", lms.ui_model.role_name(s.ui.role))
+            let (ok, snap, div, exp_m, obs_m) = grades_dst_finish_step(
+                mut s, grades_dst_role_actor(s.ui.role), "rand_export_safety_check", lms.ui.grades.KEY_EXPORT_RUN, "api",
+                inp, "unauthorized_or_hidden_leak_blocked", fb, "rand_export_clean", fl,
+            )
+            last_snap = snap
+            if !ok { return grades_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m) }
+        }
+    }
+
+    // Post-run checks: all 7 mandatory fault markers hit and step budget respected.
+    let (all_faults, missing_fault) = grades_dst_has_all_mandatory_faults(s.faults_hit.view_of())
+    if !all_faults {
+        return grades_dst_fail_trace(mut s, last_snap, "post:mandatory_fault_missing", missing_fault, "missing")
+    }
+    if s.step == 0u64 || s.step > DST_W9_STEP_BUDGET {
+        return grades_dst_fail_trace(mut s, last_snap, "post:step_budget", "1..=$DST_W9_STEP_BUDGET", "${s.step}")
+    }
+
+    let ok_v = GradesDstVerdict {
+        status: "PASS",
+        first_divergence: "",
+        expected: "",
+        observed: "ok",
+    }
+    s.trace.push(grades_dst_write_summary(s, last_snap.state_digest, ok_v))
+    s.trace
+}
+
+/// Run the W9 Grades/Rubrics/UI DST simulation for `seed`, returning a canonical JSONL trace
+/// conforming to `docs/DST_PROTOCOL.md` and `docs/WAVE9_PLAN.md` (`w9-jsonl-1`).
+pub fn simulate_grades_jsonl(seed: i64) -> str {
+    simulate_grades_jsonl_with_rev(seed, DST_W9_REVISION)
+}
+
+/// Run the W9 Grades/Rubrics/UI DST simulation with an explicit revision tag.
+pub fn simulate_grades_jsonl_with_rev(seed: i64, revision: str) -> str {
+    simulate_grades_inner(seed, revision)
+}
+
+/// Run a multi-seed sweep (`start_seed .. start_seed + count`), executing each seed twice
+/// and verifying byte-identical JSONL determinism, PASS status, and unique digest count.
+pub fn sweep_grades_dst(start_seed: i64, count: u64) -> GradesSweepSummary {
+    let digests: Vec<str> = Vec.with_capacity<str>(count)
+    let seen_digests: Set<str> = Set.new()
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+    let deterministic = true
+    let first_error = ""
+
+    for offset in 0u64..count {
+        let seed = start_seed + offset.to_i64()
+        let first = simulate_grades_jsonl(seed)
+        let second = simulate_grades_jsonl(seed)
+        if first != second {
+            deterministic = false
+            failed += 1u64
+            if first_error.is_empty() {
+                first_error = "nondeterminism profile=grades-ui seed=$seed"
+            }
+        } else if !first.contains("\"status\":\"PASS\"") || first.contains("\"status\":\"FAIL\"") {
+            failed += 1u64
+            if first_error.is_empty() {
+                first_error = "failed profile=grades-ui seed=$seed"
+            }
+        } else {
+            passed += 1u64
+            let tag = grades_dst_blake3_tag(first)
+            let _ = seen_digests.insert(tag.clone())
+            digests.push(move tag)
+        }
+    }
+
+    GradesSweepSummary {
+        start_seed,
+        count,
+        passed,
+        failed,
+        unique_digests: seen_digests.len(),
+        deterministic,
+        digests: move digests,
+        first_error,
+    }
+}
+
+/// Public dispatcher for `main.blood` CLI integration:
+/// - `mode == "w9-sweep"`: runs 100 seeds (`seed .. seed + 100`) x 2 runs, checks byte-identical
+///   determinism and >= 90 unique digests, and emits TSV `seed\tdigest` + `PASS ...` (or `FAIL ...`).
+/// - `mode == "w9"`: emits canonical `w9-jsonl-1` JSONL trace for `seed`.
+/// - any other mode: fail-closed `FAIL unknown grades DST mode '...'`.
+pub fn dst_run_grades_mode(mode: str, seed: i64) -> str {
+    if mode == "w9-sweep" {
+        let sum = sweep_grades_dst(seed, DST_W9_SWEEP_COUNT)
+        let out = "seed\tdigest\n"
+        for i in 0u64..sum.digests.len() {
+            let s = seed + i.to_i64()
+            out.push("$s\t${sum.digests[i]}\n")
+        }
+        if !sum.deterministic || sum.failed > 0u64 {
+            out.push("FAIL ${sum.first_error}\n")
+        } else if sum.unique_digests < DST_W9_MIN_UNIQUE_DIGESTS {
+            out.push("FAIL unique_digests=${sum.unique_digests} < $DST_W9_MIN_UNIQUE_DIGESTS\n")
+        } else {
+            out.push("PASS profile=grades-ui passed=${sum.passed} unique=${sum.unique_digests} deterministic=true\n")
+        }
+        return out
+    }
+    if mode == "w9" {
+        return simulate_grades_jsonl(seed)
+    }
+    "FAIL unknown grades DST mode '$mode'\n"
+}

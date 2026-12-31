@@ -1,0 +1,1956 @@
+namespace lms.ui.grades
+
+pub const KEY_ROOT: str = "wf_w9_root"
+pub const KEY_GRADE_SAVE: str = "wf_w9_grade_save"
+pub const KEY_RUBRIC_APPLY: str = "wf_w9_rubric_apply"
+pub const KEY_GRADE_OVERRIDE: str = "wf_w9_grade_override"
+pub const KEY_OVERRIDE_CLEAR: str = "wf_w9_override_clear"
+pub const KEY_GRADE_LOCK: str = "wf_w9_grade_lock"
+pub const KEY_GRADE_UNLOCK: str = "wf_w9_grade_unlock"
+pub const KEY_PENALTY_APPLY: str = "wf_w9_penalty_apply"
+pub const KEY_REGRADE: str = "wf_w9_regrade"
+pub const KEY_IMPORT_COMMIT: str = "wf_w9_import_commit"
+pub const KEY_EXPORT_RUN: str = "wf_w9_export_run"
+pub const KEY_REPORT_SWITCH: str = "wf_w9_report_switch"
+pub const KEY_VIEW_OWN_GRADE: str = "wf_w9_view_own_grade"
+
+@derive(Copy, Eq, Show)
+pub enum GradesUiStateKind {
+    Ungraded,
+    GradingDraft,
+    Graded,
+    Overridden,
+    Locked,
+}
+
+@derive(Copy, Eq, Show)
+pub enum GradesUiMsg {
+    GradeSave,
+    RubricApply,
+    GradeOverride,
+    OverrideClear,
+    GradeLock,
+    GradeUnlock,
+    PenaltyApply,
+    Regrade,
+    ImportCommit,
+    ExportRun,
+    ReportSwitch,
+    ViewOwnGrade,
+    BeginGuardedAction,
+    CompleteGuardedAction,
+}
+
+@derive(Copy, Eq, Show)
+pub struct GradesUiPerms {
+    pub actor_valid: bool,
+    pub has_course: bool,
+    pub course_showgrades: bool,
+    pub is_enrolled_in_course: bool,
+    pub is_gradable_item: bool,
+    pub is_overridable_item: bool,
+    pub is_selected_grade_visible: bool,
+    pub can_grade: bool,
+    pub can_view_own_grade: bool,
+    pub item_locked: bool,
+    pub grade_locked: bool,
+    pub grade_overridden: bool,
+    pub has_rubric_ready: bool,
+    pub import_preview_ready: bool,
+    pub in_flight: bool,
+}
+
+pub struct GradesUiState {
+    pub active_course_id: Option<i64>,
+    pub course_ctx_id: i64,
+    pub course_owner_id: i64,
+    pub selected_item_id: Option<i64>,
+    pub role: lms.ui_model.Role,
+    pub actor_id: i64,
+    pub subject_user_id: i64,
+    pub status: GradesUiStateKind,
+    pub draft_active: bool,
+    pub locale: lms.ui_model.Locale,
+    pub motion: lms.ui_model.MotionPref,
+    pub now: i64,
+    pub in_flight: bool,
+    pub guard: lms.ui_model.DoubleActivateGuard,
+    // Pending inputs for actions
+    pub pending_grade_value: Option<lms.grades.ScaledNum>,
+    pub pending_override_value: Option<lms.grades.ScaledNum>,
+    pub pending_feedback: str,
+    pub pending_locktime: i64,
+    pub pending_module_ctx_id: i64,
+    pub pending_submission_time: i64,
+    pub pending_due_time: i64,
+    pub rubric_ready: bool,
+    pub pending_grading_instance_id: Option<i64>,
+    pub pending_rubric_label: str,
+    pub pending_rubric_user_id: i64,
+    pub pending_rubric_item_id: i64,
+    pub rubric_breakdown_user_id: i64,
+    pub rubric_breakdown_item_id: i64,
+    pub rubric_breakdown_text: str,
+    pub import_preview_ready: bool,
+    pub pending_import_code: str,
+    pub pending_import_mode: lms.grades.ImportCommitMode,
+    pub pending_export_format: lms.grades.ExportFormat,
+    pub pending_export_action: lms.grades.ExportAction,
+    pub pending_export_include_hidden: bool,
+    pub active_report_kind: lms.grades.ReportKind,
+    pub pending_report_kind: lms.grades.ReportKind,
+    // Observed results and counters
+    pub last_import_result: Option<lms.grades.ImportCommitResult>,
+    pub last_export_result: Option<lms.grades.ExportResult>,
+    pub last_report_result: Option<lms.grades.ReportResult>,
+    pub last_own_grade_summary: str,
+    pub focus_key: str,
+    pub last_error: str,
+    pub grade_save_count: u64,
+    pub rubric_apply_count: u64,
+    pub grade_override_count: u64,
+    pub override_clear_count: u64,
+    pub grade_lock_count: u64,
+    pub grade_unlock_count: u64,
+    pub penalty_apply_count: u64,
+    pub regrade_count: u64,
+    pub import_commit_count: u64,
+    pub export_run_count: u64,
+    pub report_switch_count: u64,
+    pub view_own_grade_count: u64,
+    pub double_activate_blocked_count: u64,
+    pub role_denied_count: u64,
+    pub blocked_count: u64,
+    // Real stores
+    pub store: lms.grades.GradeStore,
+    pub courses: lms.courses.CourseStore,
+    pub users: lms.auth.UserStore,
+    pub enrol: lms.enrol.EnrolStore,
+    pub rbac: lms.auth.RbacStore,
+}
+
+pub fn all_action_keys() -> Vec<str> {
+    [
+        KEY_GRADE_SAVE,
+        KEY_RUBRIC_APPLY,
+        KEY_GRADE_OVERRIDE,
+        KEY_OVERRIDE_CLEAR,
+        KEY_GRADE_LOCK,
+        KEY_GRADE_UNLOCK,
+        KEY_PENALTY_APPLY,
+        KEY_REGRADE,
+        KEY_IMPORT_COMMIT,
+        KEY_EXPORT_RUN,
+        KEY_REPORT_SWITCH,
+        KEY_VIEW_OWN_GRADE,
+    ]
+}
+
+pub fn state_kind_name(st: GradesUiStateKind) -> str {
+    match st {
+        .Ungraded => "Ungraded",
+        .GradingDraft => "GradingDraft",
+        .Graded => "Graded",
+        .Overridden => "Overridden",
+        .Locked => "Locked",
+    }
+}
+
+pub fn report_kind_name(kind: lms.grades.ReportKind) -> str {
+    match kind {
+        .Grader => "Grader",
+        .User => "User",
+        .Overview => "Overview",
+        .Singleview => "Singleview",
+        .History => "History",
+        .Outcomes => "Outcomes",
+        .Summary => "Summary",
+    }
+}
+
+priv fn is_student_report_kind(kind: lms.grades.ReportKind) -> bool {
+    match kind {
+        .User | .Overview => true,
+        _ => false,
+    }
+}
+
+pub fn next_report_kind_for(kind: lms.grades.ReportKind, can_grade: bool) -> lms.grades.ReportKind {
+    if can_grade {
+        match kind {
+            .Grader => .Singleview,
+            .Singleview => .History,
+            .History => .Outcomes,
+            .Outcomes => .Summary,
+            .Summary => .User,
+            .User => .Overview,
+            .Overview => .Grader,
+        }
+    } else {
+        match kind {
+            .User => .Overview,
+            _ => .User,
+        }
+    }
+}
+
+priv fn to_ui_motion_pref(pref: lms.ui_model.MotionPref) -> ui.MotionPref {
+    match pref {
+        .Full => .Full,
+        .Reduced => .Reduced,
+        .Instant => .Instant,
+    }
+}
+
+pub fn to_ui_direction(dir: lms.ui_model.Direction) -> ui.Direction {
+    match dir {
+        .Ltr => .LeftToRight,
+        .Rtl => .RightToLeft,
+    }
+}
+
+pub fn sync_motion_pref(mut w: ui.Scene<GradesUiMsg>, pref: lms.ui_model.MotionPref) {
+    w.prefer(to_ui_motion_pref(pref))
+}
+
+priv fn is_course_grader(role: lms.ui_model.Role, actor_id: i64, owner_id: i64) -> bool {
+    actor_id > 0i64 && (role == .Admin || (role == .Teacher && owner_id > 0i64 && actor_id == owner_id))
+}
+
+priv fn course_accessible(
+    courses: lms.courses.CourseStore,
+    course_id: i64,
+    actor_id: i64,
+    role: lms.ui_model.Role,
+) -> Option<(lms.courses.Course, bool)> {
+    if course_id == lms.grades.SITEID || course_id <= 0i64 {
+        return .None
+    }
+    let .Some(course) = courses.get_course(course_id) else {
+        return .None
+    }
+    if course.deletioninprogress {
+        return .None
+    }
+    let can_g = is_course_grader(role, actor_id, course.owner_id)
+    if !course.visible && !can_g {
+        return .None
+    }
+    .Some((move course, can_g))
+}
+
+priv fn selected_item_in_course(
+    store: lms.grades.GradeStore,
+    course_id: i64,
+    item_id_opt: Option<i64>,
+) -> Option<lms.grades.GradeItem> {
+    let .Some(iid) = item_id_opt else {
+        return .None
+    }
+    let .Some(item) = store.get_grade_item(iid) else {
+        return .None
+    }
+    if item.course_id != course_id {
+        return .None
+    }
+    .Some(move item)
+}
+
+priv fn derive_status_from_grade(
+    grade_opt: Option<lms.grades.GradeGrade>,
+    draft_active: bool,
+    now: i64,
+) -> GradesUiStateKind {
+    match grade_opt {
+        .Some(g) => {
+            if lms.grades.is_locked_at(g.locked, g.locktime, now) {
+                GradesUiStateKind.Locked
+            } else if g.overridden > 0i64 {
+                GradesUiStateKind.Overridden
+            } else if g.rawgrade.is_some() || g.finalgrade.is_some() {
+                GradesUiStateKind.Graded
+            } else if draft_active {
+                GradesUiStateKind.GradingDraft
+            } else {
+                GradesUiStateKind.Ungraded
+            }
+        }
+        .None => {
+            if draft_active {
+                GradesUiStateKind.GradingDraft
+            } else {
+                GradesUiStateKind.Ungraded
+            }
+        }
+    }
+}
+
+priv fn effective_subject_id(s: GradesUiState, can_grade: bool) -> i64 {
+    if can_grade && s.subject_user_id > 0i64 {
+        s.subject_user_id
+    } else {
+        s.actor_id
+    }
+}
+
+pub fn compute_perms(s: GradesUiState) -> GradesUiPerms {
+    let actor_valid = s.actor_id > 0i64
+    let .Some(cid) = s.active_course_id else {
+        return GradesUiPerms {
+            actor_valid,
+            has_course: false,
+            course_showgrades: false,
+            is_enrolled_in_course: false,
+            is_gradable_item: false,
+            is_overridable_item: false,
+            is_selected_grade_visible: false,
+            can_grade: false,
+            can_view_own_grade: false,
+            item_locked: false,
+            grade_locked: false,
+            grade_overridden: false,
+            has_rubric_ready: false,
+            import_preview_ready: false,
+            in_flight: s.in_flight,
+        }
+    }
+    let .Some((course, can_g)) = course_accessible(s.courses, cid, s.actor_id, s.role) else {
+        return GradesUiPerms {
+            actor_valid,
+            has_course: false,
+            course_showgrades: false,
+            is_enrolled_in_course: false,
+            is_gradable_item: false,
+            is_overridable_item: false,
+            is_selected_grade_visible: false,
+            can_grade: false,
+            can_view_own_grade: false,
+            item_locked: false,
+            grade_locked: false,
+            grade_overridden: false,
+            has_rubric_ready: false,
+            import_preview_ready: false,
+            in_flight: s.in_flight,
+        }
+    }
+    let showgrades = course.showgrades
+    let is_enrolled = actor_valid && s.enrol.is_enrolled(s.courses, s.users, cid, s.actor_id, true, s.now)
+    let subj = effective_subject_id(s, can_g)
+
+    let item_opt = selected_item_in_course(s.store, cid, s.selected_item_id)
+    let (is_gradable, is_overridable, item_locked, item_hidden) = match item_opt {
+        .Some(it) => (
+            lms.grades.is_gradable_type(it.gradetype),
+            lms.grades.is_overridable_item(it, s.store.config.override_cat_enabled),
+            lms.grades.is_locked_at(it.locked, it.locktime, s.now),
+            lms.grades.is_hidden_at(it.hidden, s.now),
+        ),
+        .None => (false, false, false, true),
+    }
+
+    let grade_opt: Option<lms.grades.GradeGrade> = match item_opt {
+        .Some(it) => {
+            if subj > 0i64 {
+                s.store.get_grade(it.id, subj)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+    let (grade_locked, grade_overridden, grade_hidden) = match grade_opt {
+        .Some(g) => (
+            lms.grades.is_locked_at(g.locked, g.locktime, s.now),
+            g.overridden > 0i64,
+            lms.grades.is_hidden_at(g.hidden, s.now),
+        ),
+        .None => (false, false, false),
+    }
+
+    let is_visible = item_opt.is_some() && !item_hidden && !grade_hidden
+    let can_view_own = actor_valid && s.role == .Student && is_enrolled && showgrades && is_visible
+    let has_rubric = s.rubric_ready && s.pending_grading_instance_id.is_some()
+    let import_ready = s.import_preview_ready && !s.pending_import_code.trim().is_empty()
+
+    GradesUiPerms {
+        actor_valid,
+        has_course: true,
+        course_showgrades: showgrades,
+        is_enrolled_in_course: is_enrolled,
+        is_gradable_item: is_gradable,
+        is_overridable_item: is_overridable,
+        is_selected_grade_visible: is_visible,
+        can_grade: can_g,
+        can_view_own_grade: can_view_own,
+        item_locked,
+        grade_locked,
+        grade_overridden,
+        has_rubric_ready: has_rubric,
+        import_preview_ready: import_ready,
+        in_flight: s.in_flight,
+    }
+}
+
+pub fn action_allowed(
+    status: GradesUiStateKind,
+    role: lms.ui_model.Role,
+    perms: GradesUiPerms,
+    action_key: str,
+) -> bool {
+    if !perms.has_course || !perms.actor_valid || perms.in_flight {
+        return false
+    }
+    let is_mgr = perms.can_grade && (role == .Admin || role == .Teacher)
+    if is_mgr {
+        if action_key == KEY_VIEW_OWN_GRADE {
+            return false
+        }
+        if action_key == KEY_REGRADE || action_key == KEY_EXPORT_RUN || action_key == KEY_REPORT_SWITCH {
+            return true
+        }
+        if action_key == KEY_IMPORT_COMMIT {
+            return perms.import_preview_ready
+        }
+        if perms.grade_locked || status == .Locked {
+            return action_key == KEY_GRADE_UNLOCK && !perms.item_locked
+        }
+        if perms.item_locked || !perms.is_gradable_item {
+            return action_key == KEY_GRADE_LOCK
+        }
+        if perms.grade_overridden || status == .Overridden {
+            return match action_key {
+                "wf_w9_grade_override" => perms.is_overridable_item,
+                "wf_w9_override_clear" | "wf_w9_grade_lock" => true,
+                _ => false,
+            }
+        }
+        return match action_key {
+            "wf_w9_grade_save" | "wf_w9_penalty_apply" | "wf_w9_grade_lock" => true,
+            "wf_w9_rubric_apply" => perms.has_rubric_ready,
+            "wf_w9_grade_override" => perms.is_overridable_item,
+            _ => false,
+        }
+    }
+    if role == .Student {
+        if !(perms.is_enrolled_in_course && perms.course_showgrades) {
+            return false
+        }
+        return match action_key {
+            "wf_w9_view_own_grade" => perms.is_selected_grade_visible,
+            "wf_w9_report_switch" => true,
+            _ => false,
+        }
+    }
+    false
+}
+
+pub fn required_actions(
+    status: GradesUiStateKind,
+    role: lms.ui_model.Role,
+    perms: GradesUiPerms,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in all_action_keys() {
+        if action_allowed(status, role, perms, k) {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+pub fn forbidden_actions(
+    status: GradesUiStateKind,
+    role: lms.ui_model.Role,
+    perms: GradesUiPerms,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in all_action_keys() {
+        if !action_allowed(status, role, perms, k) {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+priv fn default_focus_key(
+    status: GradesUiStateKind,
+    role: lms.ui_model.Role,
+    perms: GradesUiPerms,
+) -> str {
+    for k in all_action_keys() {
+        if action_allowed(status, role, perms, k) {
+            return k.clone()
+        }
+    }
+    KEY_ROOT
+}
+
+pub fn GradesUiState.with_stores(
+    role: lms.ui_model.Role,
+    actor_id: i64,
+    move store: lms.grades.GradeStore,
+    move courses: lms.courses.CourseStore,
+    move users: lms.auth.UserStore,
+    move enrol: lms.enrol.EnrolStore,
+    move rbac: lms.auth.RbacStore,
+    now: i64,
+) -> GradesUiState {
+    GradesUiState {
+        active_course_id: .None,
+        course_ctx_id: 0i64,
+        course_owner_id: 0i64,
+        selected_item_id: .None,
+        role,
+        actor_id,
+        subject_user_id: actor_id,
+        status: GradesUiStateKind.Ungraded,
+        draft_active: false,
+        locale: lms.ui_model.Locale.En,
+        motion: lms.ui_model.MotionPref.Full,
+        now,
+        in_flight: false,
+        guard: lms.ui_model.DoubleActivateGuard.new(),
+        pending_grade_value: .None,
+        pending_override_value: .None,
+        pending_feedback: "",
+        pending_locktime: 0i64,
+        pending_module_ctx_id: 0i64,
+        pending_submission_time: 0i64,
+        pending_due_time: 0i64,
+        rubric_ready: false,
+        pending_grading_instance_id: .None,
+        pending_rubric_label: "",
+        pending_rubric_user_id: 0i64,
+        pending_rubric_item_id: 0i64,
+        rubric_breakdown_user_id: 0i64,
+        rubric_breakdown_item_id: 0i64,
+        rubric_breakdown_text: "",
+        import_preview_ready: false,
+        pending_import_code: "",
+        pending_import_mode: lms.grades.ImportCommitMode.Standard,
+        pending_export_format: lms.grades.ExportFormat.Txt,
+        pending_export_action: lms.grades.ExportAction.View,
+        pending_export_include_hidden: false,
+        active_report_kind: lms.grades.ReportKind.Grader,
+        pending_report_kind: lms.grades.ReportKind.Grader,
+        last_import_result: .None,
+        last_export_result: .None,
+        last_report_result: .None,
+        last_own_grade_summary: "",
+        focus_key: KEY_ROOT,
+        last_error: "",
+        grade_save_count: 0u64,
+        rubric_apply_count: 0u64,
+        grade_override_count: 0u64,
+        override_clear_count: 0u64,
+        grade_lock_count: 0u64,
+        grade_unlock_count: 0u64,
+        penalty_apply_count: 0u64,
+        regrade_count: 0u64,
+        import_commit_count: 0u64,
+        export_run_count: 0u64,
+        report_switch_count: 0u64,
+        view_own_grade_count: 0u64,
+        double_activate_blocked_count: 0u64,
+        role_denied_count: 0u64,
+        blocked_count: 0u64,
+        store,
+        courses,
+        users,
+        enrol,
+        rbac,
+    }
+}
+
+pub fn GradesUiState.new(role: lms.ui_model.Role, actor_id: i64, now: i64) -> GradesUiState {
+    GradesUiState.with_stores(
+        role,
+        actor_id,
+        lms.grades.GradeStore.new(1i64),
+        lms.courses.CourseStore.new(1i64),
+        lms.auth.UserStore.new(1i64),
+        lms.enrol.EnrolStore.new(1i64, 1i64),
+        lms.auth.RbacStore.new(),
+        now,
+    )
+}
+
+pub fn GradesUiState.perms(s: GradesUiState) -> GradesUiPerms {
+    compute_perms(s)
+}
+
+priv fn clear_transient_state(mut s: GradesUiState) {
+    s.pending_grade_value = .None
+    s.pending_override_value = .None
+    s.pending_feedback = ""
+    s.rubric_ready = false
+    s.pending_grading_instance_id = .None
+    s.pending_rubric_label = ""
+    s.pending_rubric_user_id = 0i64
+    s.pending_rubric_item_id = 0i64
+    s.rubric_breakdown_user_id = 0i64
+    s.rubric_breakdown_item_id = 0i64
+    s.rubric_breakdown_text = ""
+    s.import_preview_ready = false
+    s.pending_import_code = ""
+    s.draft_active = false
+    s.last_report_result = .None
+    s.last_export_result = .None
+    s.last_import_result = .None
+    s.last_own_grade_summary = ""
+}
+
+pub fn GradesUiState.sync_from_store(mut s: GradesUiState) {
+    let .Some(cid) = s.active_course_id else {
+        s.course_owner_id = 0i64
+        s.subject_user_id = s.actor_id
+        s.status = GradesUiStateKind.Ungraded
+        s.last_report_result = .None
+        s.last_export_result = .None
+        s.last_import_result = .None
+        s.last_own_grade_summary = ""
+        s.focus_key = default_focus_key(s.status, s.role, compute_perms(s))
+        return
+    }
+    let .Some((course, can_g)) = course_accessible(s.courses, cid, s.actor_id, s.role) else {
+        s.course_owner_id = 0i64
+        s.subject_user_id = s.actor_id
+        s.status = GradesUiStateKind.Ungraded
+        s.last_report_result = .None
+        s.last_export_result = .None
+        s.last_import_result = .None
+        s.last_own_grade_summary = ""
+        s.focus_key = default_focus_key(s.status, s.role, compute_perms(s))
+        return
+    }
+    s.course_owner_id = course.owner_id
+    if !can_g {
+        s.subject_user_id = s.actor_id
+        if !is_student_report_kind(s.active_report_kind) {
+            s.active_report_kind = lms.grades.ReportKind.User
+        }
+        if !is_student_report_kind(s.pending_report_kind) {
+            s.pending_report_kind = lms.grades.ReportKind.User
+        }
+    }
+    let subj = effective_subject_id(s, can_g)
+    let item_opt = selected_item_in_course(s.store, cid, s.selected_item_id)
+    let grade_opt: Option<lms.grades.GradeGrade> = match item_opt {
+        .Some(it) => if subj > 0i64 { s.store.get_grade(it.id, subj) } else { .None },
+        .None => .None,
+    }
+    s.status = derive_status_from_grade(grade_opt, s.draft_active, s.now)
+    s.focus_key = default_focus_key(s.status, s.role, compute_perms(s))
+}
+
+pub fn GradesUiState.select_course(mut s: GradesUiState, course_id: Option<i64>, course_ctx_id: i64) {
+    s.active_course_id = course_id
+    s.course_ctx_id = course_ctx_id
+    s.selected_item_id = .None
+    s.subject_user_id = s.actor_id
+    clear_transient_state(mut s)
+    s.last_error = ""
+    s.sync_from_store()
+}
+
+pub fn GradesUiState.select_item(mut s: GradesUiState, item_id: Option<i64>) {
+    s.selected_item_id = item_id
+    s.last_error = ""
+    s.sync_from_store()
+}
+
+pub fn GradesUiState.set_actor(mut s: GradesUiState, role: lms.ui_model.Role, actor_id: i64) {
+    s.role = role
+    s.actor_id = actor_id
+    let can_g = match s.active_course_id {
+        .Some(cid) => match course_accessible(s.courses, cid, actor_id, role) {
+            .Some((_, cg)) => cg,
+            .None => false,
+        },
+        .None => false,
+    }
+    if !can_g || s.subject_user_id <= 0i64 {
+        s.subject_user_id = actor_id
+    }
+    clear_transient_state(mut s)
+    if !can_g {
+        s.active_report_kind = lms.grades.ReportKind.User
+        s.pending_report_kind = lms.grades.ReportKind.User
+    }
+    s.last_error = ""
+    s.sync_from_store()
+}
+
+pub fn GradesUiState.set_pending_rubric(
+    mut s: GradesUiState,
+    inst: lms.grades.GradingInstance,
+    label: str,
+) {
+    s.pending_grading_instance_id = .Some(inst.id)
+    s.pending_rubric_user_id = inst.target_user_id
+    s.pending_rubric_item_id = inst.item_id
+    s.pending_rubric_label = label.clone()
+    s.rubric_ready = true
+    s.focus_key = default_focus_key(s.status, s.role, compute_perms(s))
+}
+
+pub fn GradesUiState.set_subject_user(mut s: GradesUiState, user_id: i64) {
+    let can_g = match s.active_course_id {
+        .Some(cid) => match course_accessible(s.courses, cid, s.actor_id, s.role) {
+            .Some((_, cg)) => cg,
+            .None => false,
+        },
+        .None => false,
+    }
+    s.subject_user_id = if can_g && user_id > 0i64 { user_id } else { s.actor_id }
+    s.sync_from_store()
+}
+
+pub fn GradesUiState.set_in_flight(mut s: GradesUiState, value: bool) {
+    s.in_flight = value
+    if value {
+        let _ = s.guard.try_acquire("wf_w9_action")
+    } else {
+        s.guard.clear()
+    }
+    s.focus_key = default_focus_key(s.status, s.role, compute_perms(s))
+}
+
+pub fn GradesUiState.set_report_kind(mut s: GradesUiState, kind: lms.grades.ReportKind) {
+    s.pending_report_kind = kind
+}
+
+pub fn control_id(action_key: str) -> ui.Id {
+    let root = ui.key(KEY_ROOT)
+    let scroll = root.child("grades_scroll")
+    match action_key {
+        "wf_w9_root" => root,
+        "wf_w9_grade_save" => scroll.child("teacher_actions").child(KEY_GRADE_SAVE),
+        "wf_w9_rubric_apply" => scroll.child("teacher_actions").child(KEY_RUBRIC_APPLY),
+        "wf_w9_grade_override" => scroll.child("teacher_actions").child(KEY_GRADE_OVERRIDE),
+        "wf_w9_override_clear" => scroll.child("teacher_actions").child(KEY_OVERRIDE_CLEAR),
+        "wf_w9_penalty_apply" => scroll.child("teacher_actions").child(KEY_PENALTY_APPLY),
+        "wf_w9_grade_lock" => scroll.child("teacher_actions").child(KEY_GRADE_LOCK),
+        "wf_w9_grade_unlock" => scroll.child("teacher_actions").child(KEY_GRADE_UNLOCK),
+        "wf_w9_regrade" => scroll.child("tools_actions").child(KEY_REGRADE),
+        "wf_w9_import_commit" => scroll.child("tools_actions").child(KEY_IMPORT_COMMIT),
+        "wf_w9_export_run" => scroll.child("tools_actions").child(KEY_EXPORT_RUN),
+        "wf_w9_report_switch" => scroll.child("report_bar").child(KEY_REPORT_SWITCH),
+        "wf_w9_view_own_grade" => scroll.child("report_bar").child(KEY_VIEW_OWN_GRADE),
+        _ => ui.Id.none(),
+    }
+}
+
+pub fn control_key_path(action_key: str) -> str {
+    match action_key {
+        "wf_w9_root" => "wf_w9_root",
+        "wf_w9_grade_save" => "wf_w9_root/grades_scroll/teacher_actions/wf_w9_grade_save",
+        "wf_w9_rubric_apply" => "wf_w9_root/grades_scroll/teacher_actions/wf_w9_rubric_apply",
+        "wf_w9_grade_override" => "wf_w9_root/grades_scroll/teacher_actions/wf_w9_grade_override",
+        "wf_w9_override_clear" => "wf_w9_root/grades_scroll/teacher_actions/wf_w9_override_clear",
+        "wf_w9_penalty_apply" => "wf_w9_root/grades_scroll/teacher_actions/wf_w9_penalty_apply",
+        "wf_w9_grade_lock" => "wf_w9_root/grades_scroll/teacher_actions/wf_w9_grade_lock",
+        "wf_w9_grade_unlock" => "wf_w9_root/grades_scroll/teacher_actions/wf_w9_grade_unlock",
+        "wf_w9_regrade" => "wf_w9_root/grades_scroll/tools_actions/wf_w9_regrade",
+        "wf_w9_import_commit" => "wf_w9_root/grades_scroll/tools_actions/wf_w9_import_commit",
+        "wf_w9_export_run" => "wf_w9_root/grades_scroll/tools_actions/wf_w9_export_run",
+        "wf_w9_report_switch" => "wf_w9_root/grades_scroll/report_bar/wf_w9_report_switch",
+        "wf_w9_view_own_grade" => "wf_w9_root/grades_scroll/report_bar/wf_w9_view_own_grade",
+        _ => "",
+    }
+}
+
+pub fn control_key_from_id(id: ui.Id) -> str {
+    if id == ui.Id.none() {
+        return ""
+    }
+    if control_id(KEY_ROOT) == id {
+        return KEY_ROOT
+    }
+    for k in all_action_keys() {
+        if control_id(k) == id {
+            return k.clone()
+        }
+    }
+    ""
+}
+
+pub fn a11y_role_for(action_key: str) -> str {
+    match action_key {
+        "wf_w9_root" => "region",
+        "wf_w9_grade_save"
+        | "wf_w9_rubric_apply"
+        | "wf_w9_grade_override"
+        | "wf_w9_override_clear"
+        | "wf_w9_grade_lock"
+        | "wf_w9_grade_unlock"
+        | "wf_w9_penalty_apply"
+        | "wf_w9_regrade"
+        | "wf_w9_import_commit"
+        | "wf_w9_export_run"
+        | "wf_w9_report_switch"
+        | "wf_w9_view_own_grade" => "button",
+        _ => "",
+    }
+}
+
+pub fn a11y_name_for(action_key: str) -> str {
+    match action_key {
+        "wf_w9_root" => "Gradebook, rubrics and student grade view",
+        "wf_w9_grade_save" => "Save grade",
+        "wf_w9_rubric_apply" => "Apply rubric",
+        "wf_w9_grade_override" => "Override final grade",
+        "wf_w9_override_clear" => "Clear override",
+        "wf_w9_grade_lock" => "Lock grade",
+        "wf_w9_grade_unlock" => "Unlock grade",
+        "wf_w9_penalty_apply" => "Apply late penalty",
+        "wf_w9_regrade" => "Regrade course",
+        "wf_w9_import_commit" => "Commit grade import",
+        "wf_w9_export_run" => "Export grades",
+        "wf_w9_report_switch" => "Switch grade report",
+        "wf_w9_view_own_grade" => "View own grade",
+        _ => "",
+    }
+}
+
+pub fn localized_label(locale: lms.ui_model.Locale, action_key: str) -> str {
+    match locale {
+        .En => a11y_name_for(action_key),
+        .Ru => match action_key {
+            "wf_w9_root" => "Журнал оценок, рубрики и просмотр своей оценки",
+            "wf_w9_grade_save" => "Сохранить оценку",
+            "wf_w9_rubric_apply" => "Применить рубрику",
+            "wf_w9_grade_override" => "Переопределить оценку",
+            "wf_w9_override_clear" => "Снять переопределение",
+            "wf_w9_grade_lock" => "Заблокировать оценку",
+            "wf_w9_grade_unlock" => "Разблокировать оценку",
+            "wf_w9_penalty_apply" => "Применить штраф",
+            "wf_w9_regrade" => "Пересчитать курс",
+            "wf_w9_import_commit" => "Подтвердить импорт",
+            "wf_w9_export_run" => "Экспортировать оценки",
+            "wf_w9_report_switch" => "Переключить отчёт",
+            "wf_w9_view_own_grade" => "Посмотреть свою оценку",
+            _ => "",
+        },
+        .Ar => match action_key {
+            "wf_w9_root" => "دفتر الدرجات والنماذج وعرض الدرجة الذاتية",
+            "wf_w9_grade_save" => "حفظ الدرجة",
+            "wf_w9_rubric_apply" => "تطبيق معيار التقييم",
+            "wf_w9_grade_override" => "تجاوز الدرجة النهائية",
+            "wf_w9_override_clear" => "إلغاء التجاوز",
+            "wf_w9_grade_lock" => "قفل الدرجة",
+            "wf_w9_grade_unlock" => "فتح قفل الدرجة",
+            "wf_w9_penalty_apply" => "تطبيق خصم التأخير",
+            "wf_w9_regrade" => "إعادة حساب الدرجات",
+            "wf_w9_import_commit" => "تأكيد الاستيراد",
+            "wf_w9_export_run" => "تصدير الدرجات",
+            "wf_w9_report_switch" => "تبديل التقرير",
+            "wf_w9_view_own_grade" => "عرض درجتي",
+            _ => "",
+        },
+    }
+}
+
+pub fn control_visible(w: ui.Scene<GradesUiMsg>, action_key: str) -> bool {
+    let id = control_id(action_key)
+    if id == ui.Id.none() {
+        return false
+    }
+    w.rect_of(id).is_some()
+}
+
+pub fn control_enabled(w: ui.Scene<GradesUiMsg>, action_key: str) -> bool {
+    let id = control_id(action_key)
+    if id == ui.Id.none() {
+        return false
+    }
+    w.control(id).is_some()
+}
+
+priv fn grade_error_code(err: lms.grades.GradeError) -> str {
+    match err {
+        .NotFound => "not_found",
+        .AccessDenied => "access_denied",
+        .InvalidInput => "invalid_input",
+        .Overflow => "overflow",
+        .DivisionByZero => "division_by_zero",
+        .InvalidFormula => "invalid_formula",
+        .FormulaCycle => "formula_cycle",
+        .UnknownFormulaRef => "unknown_formula_ref",
+        .GradeLocked => "grade_locked",
+        .InvalidGradingDefinition => "invalid_grading_definition",
+        .ScaleInUse => "scale_in_use",
+        .NotOverridable => "not_overridable",
+        .SelfRatingForbidden => "self_rating_forbidden",
+        .SiteCourseForbidden => "site_course_forbidden",
+        .CourseDeletionInProgress => "course_deletion_in_progress",
+        .DuplicateIdnumber => "duplicate_idnumber",
+        .CycleDetected => "cycle_detected",
+        .AlreadyCommitted => "already_committed",
+        .InvalidScaleValue => "invalid_scale_value",
+        .NotGradableItem => "not_gradable_item",
+        .UserNotEnrolled => "user_not_enrolled",
+        .GradesHidden => "grades_hidden",
+        .CapabilityForbidden => "capability_forbidden",
+    }
+}
+
+priv fn record_grade_error(mut s: GradesUiState, err: lms.grades.GradeError) {
+    s.blocked_count += 1u64
+    s.last_error = grade_error_code(err)
+    match err {
+        .AccessDenied | .CapabilityForbidden | .UserNotEnrolled => {
+            s.role_denied_count += 1u64
+        }
+        _ => {}
+    }
+}
+
+priv fn fmt_opt_scaled(val: Option<lms.grades.ScaledNum>, decimals: u8) -> str {
+    match val {
+        .None => "-",
+        .Some(v) => {
+            let res: Result<str, lms.grades.GradeError> = try {
+                lms.grades.format_scaled(v, decimals)?
+            }
+            match res {
+                .Ok(s) => s,
+                .Err(err) => "err:${grade_error_code(err)}",
+            }
+        }
+    }
+}
+
+priv fn fmt_item_display(
+    store: lms.grades.GradeStore,
+    item: lms.grades.GradeItem,
+    val: Option<lms.grades.ScaledNum>,
+    display: lms.grades.DisplayType,
+    course_ctx_id: i64,
+) -> str {
+    let res: Result<str, lms.grades.GradeError> = try {
+        store.format_grade_value(item, val, display, course_ctx_id, .None)?
+    }
+    match res {
+        .Ok(s) => s,
+        .Err(err) => "err:${grade_error_code(err)}",
+    }
+}
+
+priv fn action_button(
+    mut v: ui.View<GradesUiMsg>,
+    locale: lms.ui_model.Locale,
+    key: str,
+    style: ui.StyleId,
+    msg: GradesUiMsg,
+) {
+    v.button_styled(key, localized_label(locale, key), style, msg)
+    v.describe_label(a11y_name_for(key))
+    v.on_click(msg)
+}
+
+pub fn draw(s: GradesUiState, mut v: ui.View<GradesUiMsg>) {
+    let dir = lms.ui_model.locale_direction(s.locale)
+    let ui_dir = to_ui_direction(dir)
+    let loc_code = lms.ui_model.locale_code(s.locale)
+
+    let bg = ui.Color.srgb(248u8, 250u8, 252u8, 1.0)
+    let panel_bg = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let row_bg = ui.Color.srgb(241u8, 245u8, 249u8, 1.0)
+    let fg = ui.Color.srgb(15u8, 23u8, 42u8, 1.0)
+    let muted = ui.Color.srgb(71u8, 85u8, 105u8, 1.0)
+    let err_color = ui.Color.srgb(185u8, 28u8, 28u8, 1.0)
+    let border = ui.Color.srgb(203u8, 213u8, 225u8, 1.0)
+    let btn_bg = ui.Color.srgb(226u8, 232u8, 240u8, 1.0)
+    let btn_hover = ui.Color.srgb(203u8, 213u8, 225u8, 1.0)
+    let btn_pressed = ui.Color.srgb(148u8, 163u8, 184u8, 1.0)
+    let primary_bg = ui.Color.srgb(37u8, 99u8, 235u8, 1.0)
+    let primary_hover = ui.Color.srgb(29u8, 78u8, 216u8, 1.0)
+    let primary_pressed = ui.Color.srgb(30u8, 64u8, 175u8, 1.0)
+    let primary_fg = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let danger_bg = ui.Color.srgb(220u8, 38u8, 38u8, 1.0)
+    let danger_hover = ui.Color.srgb(185u8, 28u8, 28u8, 1.0)
+    let danger_pressed = ui.Color.srgb(153u8, 27u8, 27u8, 1.0)
+
+    let root_style = v.style(ui.Style {
+        direction: ui_dir,
+        pad: ui.Insets { left: 12.0, top: 12.0, right: 12.0, bottom: 12.0, specified: true },
+        bg: .Some(bg),
+        color: .Some(fg),
+    })
+    let section_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0, specified: true },
+        radius: 6.0,
+        border_w: 1.0,
+        bg: .Some(panel_bg),
+        border: .Some(border),
+        color: .Some(fg),
+    })
+    let row_style = v.style(ui.Style {
+        pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0, specified: true },
+        radius: 4.0,
+        bg: .Some(row_bg),
+        color: .Some(fg),
+    })
+    let text_style = v.style(ui.Style { color: .Some(fg) })
+    let muted_style = v.style(ui.Style { color: .Some(muted) })
+    let error_style = v.style(ui.Style { color: .Some(err_color) })
+    let btn_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true },
+        radius: 4.0,
+        border_w: 1.0,
+        bg: .Some(btn_bg),
+        hover_bg: .Some(btn_hover),
+        pressed_bg: .Some(btn_pressed),
+        border: .Some(border),
+        color: .Some(fg),
+    })
+    let primary_btn_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true },
+        radius: 4.0,
+        border_w: 1.0,
+        bg: .Some(primary_bg),
+        hover_bg: .Some(primary_hover),
+        pressed_bg: .Some(primary_pressed),
+        border: .Some(border),
+        color: .Some(primary_fg),
+    })
+    let danger_btn_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true },
+        radius: 4.0,
+        border_w: 1.0,
+        bg: .Some(danger_bg),
+        hover_bg: .Some(danger_hover),
+        pressed_bg: .Some(danger_pressed),
+        border: .Some(border),
+        color: .Some(primary_fg),
+    })
+
+    let eff_perms = compute_perms(s)
+    let eff_course_id = 0i64
+    let eff_course_title = ""
+    let subj = effective_subject_id(s, eff_perms.can_grade)
+    let sel_item_opt: Option<lms.grades.GradeItem> = .None
+    let sel_grade_opt: Option<lms.grades.GradeGrade> = .None
+    let eff_status = GradesUiStateKind.Ungraded
+
+    if eff_perms.has_course {
+        if s.active_course_id is .Some(cid) {
+            eff_course_id = cid
+            if s.courses.get_course(cid) is .Some(c) {
+                eff_course_title = c.fullname.clone()
+            }
+            sel_item_opt = selected_item_in_course(s.store, cid, s.selected_item_id)
+            if sel_item_opt is .Some(it) {
+                if subj > 0i64 {
+                    sel_grade_opt = s.store.get_grade(it.id, subj)
+                }
+            }
+            eff_status = derive_status_from_grade(sel_grade_opt, s.draft_active, s.now)
+        }
+    }
+
+    let can_grade_save = action_allowed(eff_status, s.role, eff_perms, KEY_GRADE_SAVE)
+    let can_rubric_apply = action_allowed(eff_status, s.role, eff_perms, KEY_RUBRIC_APPLY)
+    let can_grade_override = action_allowed(eff_status, s.role, eff_perms, KEY_GRADE_OVERRIDE)
+    let can_override_clear = action_allowed(eff_status, s.role, eff_perms, KEY_OVERRIDE_CLEAR)
+    let can_penalty_apply = action_allowed(eff_status, s.role, eff_perms, KEY_PENALTY_APPLY)
+    let can_grade_lock = action_allowed(eff_status, s.role, eff_perms, KEY_GRADE_LOCK)
+    let can_grade_unlock = action_allowed(eff_status, s.role, eff_perms, KEY_GRADE_UNLOCK)
+    let can_regrade = action_allowed(eff_status, s.role, eff_perms, KEY_REGRADE)
+    let can_import_commit = action_allowed(eff_status, s.role, eff_perms, KEY_IMPORT_COMMIT)
+    let can_export_run = action_allowed(eff_status, s.role, eff_perms, KEY_EXPORT_RUN)
+    let can_report_switch = action_allowed(eff_status, s.role, eff_perms, KEY_REPORT_SWITCH)
+    let can_view_own_grade = action_allowed(eff_status, s.role, eff_perms, KEY_VIEW_OWN_GRADE)
+
+    v.col(KEY_ROOT, ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: root_style }) { mut v =>
+        v.describe_label(a11y_name_for(KEY_ROOT))
+        v.describe_locale(loc_code)
+
+        v.scroll("grades_scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+            v.col("status_section", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: section_style }) { mut v =>
+                let heading = if eff_perms.has_course {
+                    "Gradebook State: ${state_kind_name(eff_status)}"
+                } else {
+                    "Gradebook State: Unavailable"
+                }
+                v.text("grades_heading", heading, text_style)
+                v.describe_heading()
+                v.describe_live_polite()
+
+                let cid_txt = if eff_perms.has_course { "$eff_course_id ($eff_course_title)" } else { "none" }
+                let inflight_txt = if s.in_flight { "yes" } else { "no" }
+                let report_txt = if eff_perms.can_grade {
+                    report_kind_name(s.active_report_kind)
+                } else if is_student_report_kind(s.active_report_kind) {
+                    report_kind_name(s.active_report_kind)
+                } else {
+                    "User"
+                }
+                v.text(
+                    "grades_meta",
+                    "Role: ${lms.ui_model.role_name(s.role)} | Actor: ${s.actor_id} | Subject: $subj | Course: $cid_txt | Report: $report_txt | InFlight: $inflight_txt | Locale: $loc_code (${lms.ui_model.direction_name(dir)}) | Motion: ${lms.ui_model.motion_name(s.motion)} | Blocked: ${s.blocked_count}",
+                    muted_style,
+                )
+                if !s.last_error.is_empty() {
+                    v.text("grades_error", "Error: ${s.last_error}", error_style)
+                    v.describe_live_polite()
+                }
+            }
+
+            if !eff_perms.has_course {
+                v.col("empty_section", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: section_style }) { mut v =>
+                    let reason = match s.active_course_id {
+                        .None => "No course selected. Gradebook actions are unavailable.",
+                        .Some(cid) => {
+                            if cid == lms.grades.SITEID {
+                                "Site home course (SITEID=1) does not expose a course gradebook."
+                            } else {
+                                "Course is hidden, unavailable, or deletion is in progress."
+                            }
+                        }
+                    }
+                    v.text("empty_notice", reason, muted_style)
+                }
+            } else {
+                if can_grade_save || can_rubric_apply || can_grade_override || can_override_clear ||
+                    can_penalty_apply || can_grade_lock || can_grade_unlock {
+                    v.row("teacher_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: section_style }) { mut v =>
+                        if can_grade_save {
+                            action_button(mut v, s.locale, KEY_GRADE_SAVE, primary_btn_style, .GradeSave)
+                        }
+                        if can_rubric_apply {
+                            action_button(mut v, s.locale, KEY_RUBRIC_APPLY, primary_btn_style, .RubricApply)
+                        }
+                        if can_grade_override {
+                            action_button(mut v, s.locale, KEY_GRADE_OVERRIDE, btn_style, .GradeOverride)
+                        }
+                        if can_override_clear {
+                            action_button(mut v, s.locale, KEY_OVERRIDE_CLEAR, danger_btn_style, .OverrideClear)
+                        }
+                        if can_penalty_apply {
+                            action_button(mut v, s.locale, KEY_PENALTY_APPLY, btn_style, .PenaltyApply)
+                        }
+                        if can_grade_lock {
+                            action_button(mut v, s.locale, KEY_GRADE_LOCK, danger_btn_style, .GradeLock)
+                        }
+                        if can_grade_unlock {
+                            action_button(mut v, s.locale, KEY_GRADE_UNLOCK, btn_style, .GradeUnlock)
+                        }
+                    }
+                }
+
+                if can_regrade || can_import_commit || can_export_run {
+                    v.row("tools_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: section_style }) { mut v =>
+                        if can_regrade {
+                            action_button(mut v, s.locale, KEY_REGRADE, btn_style, .Regrade)
+                        }
+                        if can_import_commit {
+                            action_button(mut v, s.locale, KEY_IMPORT_COMMIT, primary_btn_style, .ImportCommit)
+                        }
+                        if can_export_run {
+                            action_button(mut v, s.locale, KEY_EXPORT_RUN, btn_style, .ExportRun)
+                        }
+                    }
+                }
+
+                if can_report_switch || can_view_own_grade {
+                    v.row("report_bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: section_style }) { mut v =>
+                        if can_report_switch {
+                            action_button(mut v, s.locale, KEY_REPORT_SWITCH, btn_style, .ReportSwitch)
+                        }
+                        if can_view_own_grade {
+                            action_button(mut v, s.locale, KEY_VIEW_OWN_GRADE, primary_btn_style, .ViewOwnGrade)
+                        }
+                    }
+                }
+
+                // Scenario 1: Teacher / Admin grading panel
+                if eff_perms.can_grade {
+                    v.col("teacher_grading_section", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: section_style }) { mut v =>
+                        v.text("teacher_grading_heading", "Teacher Grading Workspace", text_style)
+                        v.describe_heading()
+                        match sel_item_opt {
+                            .Some(it) => {
+                                let min_s = fmt_opt_scaled(.Some(it.grademin), it.decimals)
+                                let max_s = fmt_opt_scaled(.Some(it.grademax), it.decimals)
+                                let ov_flag = if eff_perms.is_overridable_item { "yes" } else { "no" }
+                                let lock_flag = if eff_perms.item_locked { "yes" } else { "no" }
+                                v.text(
+                                    "selected_item_info",
+                                    "Item #${it.id}: ${it.itemname} | Range: $min_s..$max_s | Overridable: $ov_flag | ItemLocked: $lock_flag",
+                                    muted_style,
+                                )
+                                match sel_grade_opt {
+                                    .Some(g) => {
+                                        let raw_s = fmt_opt_scaled(g.rawgrade, it.decimals)
+                                        let fin_s = fmt_opt_scaled(g.finalgrade, it.decimals)
+                                        let ded_s = fmt_opt_scaled(.Some(g.deductedmark), it.decimals)
+                                        let ov_s = if g.overridden > 0i64 { "yes" } else { "no" }
+                                        let gl_s = if eff_perms.grade_locked { "yes" } else { "no" }
+                                        v.text(
+                                            "selected_grade_info",
+                                            "Student: $subj | Raw: $raw_s | Final: $fin_s | Deducted: $ded_s | Status: ${state_kind_name(eff_status)} | Overridden: $ov_s | Locked: $gl_s | Feedback: ${g.feedback}",
+                                            muted_style,
+                                        )
+                                    }
+                                    .None => {
+                                        v.text("selected_grade_empty", "Student: $subj | No grade recorded yet.", muted_style)
+                                    }
+                                }
+                            }
+                            .None => {
+                                v.text("selected_item_empty", "No grade item selected.", muted_style)
+                            }
+                        }
+
+                        if eff_perms.has_rubric_ready {
+                            v.text(
+                                "rubric_ready_info",
+                                "Rubric/Guide ready: ${s.pending_rubric_label}",
+                                muted_style,
+                            )
+                        }
+                        if s.last_import_result is .Some(imp) {
+                            v.text(
+                                "import_result_info",
+                                "Import: applied=${imp.applied} skipped_locked=${imp.skipped_locked} skipped_overridden=${imp.skipped_overridden} skipped_invalid=${imp.skipped_invalid} dup=${imp.already_committed}",
+                                muted_style,
+                            )
+                        }
+                        if s.last_export_result is .Some(exp) {
+                            v.text(
+                                "export_result_info",
+                                "Export (${lms.grades.export_format_name(exp.format)}): rows=${exp.rows_exported} suppressed_hidden=${exp.suppressed_hidden}",
+                                muted_style,
+                            )
+                        }
+                    }
+
+                    // Course items / report summary for manager
+                    let items = s.store.list_course_items(eff_course_id)
+                    v.col("grade_rows_section", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: section_style }) { mut v =>
+                        v.text("grade_rows_heading", "Course Grade Items (${items.len()})", text_style)
+                        v.describe_heading()
+                        if items.is_empty() {
+                            v.text("grade_rows_empty", "No grade items configured.", muted_style)
+                        } else {
+                            for it in items {
+                                let g_txt = match s.store.get_grade(it.id, subj) {
+                                    .Some(g) => fmt_opt_scaled(g.finalgrade, it.decimals),
+                                    .None => "-",
+                                }
+                                v.row("item_row_${it.id}", ui.Box { w: .Fill, h: .Hug, style: row_style }) { mut v =>
+                                    v.text(
+                                        "item_txt_${it.id}",
+                                        "#${it.id} ${it.itemname} | final=$g_txt",
+                                        muted_style,
+                                    )
+                                }
+                            }
+                        }
+                        if s.last_report_result is .Some(rep) {
+                            v.text(
+                                "report_summary_info",
+                                "Report ${report_kind_name(rep.kind)}: rows=${rep.rows.len()} outcomes=${rep.outcomes.len()} history=${rep.history_rows.len()} summary=${rep.summary_buckets.len()} event=${rep.event_emitted}",
+                                muted_style,
+                            )
+                        }
+                    }
+                } else if s.role == .Student && eff_perms.is_enrolled_in_course && eff_perms.course_showgrades {
+                    // Scenario 2: Student own-grade view (STRICTLY isolated to actor_id & visible items/grades)
+                    let own_id = s.actor_id
+                    v.col("student_own_grade_section", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: section_style }) { mut v =>
+                        v.text("student_grade_heading", "My Grades (Student #$own_id)", text_style)
+                        v.describe_heading()
+                        if subj == own_id {
+                            match sel_item_opt {
+                                .Some(it) => {
+                                    let it_hidden = lms.grades.is_hidden_at(it.hidden, s.now)
+                                    let own_g = s.store.get_grade(it.id, own_id)
+                                    let g_hidden = match own_g {
+                                        .Some(g) => lms.grades.is_hidden_at(g.hidden, s.now),
+                                        .None => false,
+                                    }
+                                    if it_hidden || g_hidden {
+                                        v.text("student_grade_hidden", "This grade is currently hidden.", muted_style)
+                                    } else {
+                                        match own_g {
+                                            .Some(g) => {
+                                                let val_s = fmt_item_display(s.store, it, g.finalgrade, .Real, s.course_ctx_id)
+                                                let pct_s = fmt_item_display(s.store, it, g.finalgrade, .Percentage, s.course_ctx_id)
+                                                let let_s = fmt_item_display(s.store, it, g.finalgrade, .Letter, s.course_ctx_id)
+                                                v.text(
+                                                    "student_grade_visible",
+                                                    "Item: ${it.itemname} | Grade: $val_s | Pct: $pct_s | Letter: $let_s | Feedback: ${g.feedback}",
+                                                    muted_style,
+                                                )
+                                                if s.rubric_breakdown_user_id == own_id &&
+                                                    s.rubric_breakdown_item_id == it.id &&
+                                                    !s.rubric_breakdown_text.is_empty() {
+                                                    v.text(
+                                                        "student_rubric_breakdown",
+                                                        "Rubric breakdown: ${s.rubric_breakdown_text}",
+                                                        muted_style,
+                                                    )
+                                                }
+                                            }
+                                            .None => {
+                                                v.text("student_grade_empty", "No grade recorded yet.", muted_style)
+                                            }
+                                        }
+                                    }
+                                }
+                                .None => {
+                                    v.text("student_grade_empty", "No grade item selected.", muted_style)
+                                }
+                            }
+
+                            let items = s.store.list_course_items(eff_course_id)
+                            v.col("student_items_list", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                                for it in items {
+                                    if lms.grades.is_hidden_at(it.hidden, s.now) {
+                                        continue
+                                    }
+                                    let own_g = s.store.get_grade(it.id, own_id)
+                                    if own_g is .Some(g) {
+                                        if lms.grades.is_hidden_at(g.hidden, s.now) {
+                                            continue
+                                        }
+                                        let val_s = fmt_item_display(s.store, it, g.finalgrade, .Real, s.course_ctx_id)
+                                        let let_s = fmt_item_display(s.store, it, g.finalgrade, .Letter, s.course_ctx_id)
+                                        v.row("own_item_${it.id}", ui.Box { w: .Fill, h: .Hug, style: row_style }) { mut v =>
+                                            v.text(
+                                                "own_item_txt_${it.id}",
+                                                "${it.itemname}: $val_s ($let_s)",
+                                                muted_style,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if s.role == .Student {
+                    v.col("student_restricted_section", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: section_style }) { mut v =>
+                        v.text(
+                            "student_restricted_notice",
+                            "Grades are unavailable for your enrolment or hidden by course settings.",
+                            muted_style,
+                        )
+                    }
+                } else {
+                    v.col("restricted_section", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: section_style }) { mut v =>
+                        v.text("restricted_notice", "Gradebook access is restricted.", muted_style)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn finish_guarded(mut s: GradesUiState, key: str) {
+    s.guard.release(key)
+    s.in_flight = false
+}
+
+priv fn safe_regrade_after_mutation(
+    mut store: lms.grades.GradeStore,
+    courses: lms.courses.CourseStore,
+    course_id: i64,
+    actor_id: i64,
+    now: i64,
+) fails { lms.grades.GradeError } {
+    store.regrade_course(courses, course_id, actor_id, now)?
+}
+
+pub fn on(
+    mut s: GradesUiState,
+    move msg: GradesUiMsg,
+    move cmds: ui.Cmds<GradesUiMsg>,
+) -> ui.Cmds<GradesUiMsg> {
+    match msg {
+        .BeginGuardedAction => {
+            s.set_in_flight(true)
+            return cmds
+        }
+        .CompleteGuardedAction => {
+            s.set_in_flight(false)
+            return cmds
+        }
+        _ => {}
+    }
+
+    if s.in_flight {
+        s.blocked_count += 1u64
+        s.double_activate_blocked_count += 1u64
+        s.guard.record_blocked()
+        s.last_error = "in_flight"
+        return cmds
+    }
+
+    let prev_status = s.status
+    let prev_in_flight = s.in_flight
+    let eff_perms = compute_perms(s)
+    if !eff_perms.can_grade {
+        s.subject_user_id = s.actor_id
+    }
+    let subj = effective_subject_id(s, eff_perms.can_grade)
+    let eff_course_id = if eff_perms.has_course { s.active_course_id ?? 0i64 } else { 0i64 }
+    let sel_item_opt: Option<lms.grades.GradeItem> = if eff_perms.has_course {
+        selected_item_in_course(s.store, eff_course_id, s.selected_item_id)
+    } else {
+        .None
+    }
+    let sel_grade_opt: Option<lms.grades.GradeGrade> = match sel_item_opt {
+        .Some(it) => if subj > 0i64 { s.store.get_grade(it.id, subj) } else { .None },
+        .None => .None,
+    }
+    let eff_status = derive_status_from_grade(sel_grade_opt, s.draft_active, s.now)
+    s.status = eff_status
+
+    let guard_key = "wf_w9_action"
+
+    match msg {
+        .GradeSave => {
+            guard_key = KEY_GRADE_SAVE
+            if !action_allowed(eff_status, s.role, eff_perms, KEY_GRADE_SAVE) {
+                s.blocked_count += 1u64
+                if eff_perms.has_course { s.role_denied_count += 1u64 }
+                s.last_error = if eff_perms.has_course { "action_forbidden" } else { "site_or_course_unavailable" }
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let .Some(item) = sel_item_opt else {
+                record_grade_error(mut s, .NotFound)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            let fb_opt: Option<str> = if s.pending_feedback.is_empty() {
+                .None
+            } else {
+                .Some(s.pending_feedback.clone())
+            }
+            let mutated = false
+            let overridable = lms.grades.is_overridable_item(item, s.store.config.override_cat_enabled)
+            let res: Result<lms.grades.GradeGrade, lms.grades.GradeError> = try {
+                let saved = if overridable {
+                    s.store.override_final_grade(
+                        s.courses,
+                        s.users,
+                        item.id,
+                        subj,
+                        s.pending_grade_value,
+                        fb_opt,
+                        s.actor_id,
+                        s.now,
+                    )?
+                } else {
+                    s.store.update_raw_grade(
+                        s.courses,
+                        s.users,
+                        item.id,
+                        subj,
+                        s.pending_grade_value,
+                        fb_opt,
+                        s.actor_id,
+                        s.now,
+                    )?
+                }
+                mutated = true
+                safe_regrade_after_mutation(mut s.store, s.courses, eff_course_id, s.actor_id, s.now)?
+                saved
+            }
+            match res {
+                .Ok(_) => {
+                    s.grade_save_count += 1u64
+                    s.draft_active = false
+                    s.last_error = ""
+                    s.sync_from_store()
+                }
+                .Err(err) => {
+                    record_grade_error(mut s, err)
+                    if mutated {
+                        s.sync_from_store()
+                    }
+                }
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .RubricApply => {
+            guard_key = KEY_RUBRIC_APPLY
+            if !action_allowed(eff_status, s.role, eff_perms, KEY_RUBRIC_APPLY) {
+                s.blocked_count += 1u64
+                if eff_perms.has_course { s.role_denied_count += 1u64 }
+                s.last_error = if eff_perms.has_course { "action_forbidden" } else { "site_or_course_unavailable" }
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let .Some(item) = sel_item_opt else {
+                record_grade_error(mut s, .NotFound)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            let .Some(inst_id) = s.pending_grading_instance_id else {
+                record_grade_error(mut s, .NotFound)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            // Verify bound instance target matches active (subject, item) before completing.
+            if (s.pending_rubric_user_id != 0i64 && s.pending_rubric_user_id != subj) ||
+                (s.pending_rubric_item_id != 0i64 && s.pending_rubric_item_id != item.id) {
+                s.blocked_count += 1u64
+                s.last_error = "rubric_target_mismatch"
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            let res: Result<(lms.grades.GradingInstance, Option<lms.grades.GradeGrade>), lms.grades.GradeError> = try {
+                s.store.complete_grading_instance(
+                    s.courses,
+                    s.users,
+                    inst_id,
+                    s.actor_id,
+                    s.now,
+                )?
+            }
+            match res {
+                .Ok((completed, _)) => {
+                    s.rubric_apply_count += 1u64
+                    s.rubric_breakdown_user_id = completed.target_user_id
+                    s.rubric_breakdown_item_id = completed.item_id
+                    let score_txt = fmt_opt_scaled(completed.rawgrade, 2u8)
+                    let lbl = if s.pending_rubric_label.is_empty() { "Rubric" } else { s.pending_rubric_label.clone() }
+                    s.rubric_breakdown_text = "$lbl: $score_txt (${completed.feedback})"
+                    s.draft_active = false
+                    s.last_error = ""
+                    s.sync_from_store()
+                }
+                .Err(err) => {
+                    record_grade_error(mut s, err)
+                }
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .GradeOverride => {
+            guard_key = KEY_GRADE_OVERRIDE
+            if !action_allowed(eff_status, s.role, eff_perms, KEY_GRADE_OVERRIDE) {
+                s.blocked_count += 1u64
+                if eff_perms.has_course { s.role_denied_count += 1u64 }
+                s.last_error = if eff_perms.has_course { "action_forbidden" } else { "site_or_course_unavailable" }
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let .Some(item) = sel_item_opt else {
+                record_grade_error(mut s, .NotFound)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            let val_opt: Option<lms.grades.ScaledNum> = match s.pending_override_value {
+                .Some(v) => .Some(v),
+                .None => s.pending_grade_value,
+            }
+            let fb_opt: Option<str> = if s.pending_feedback.is_empty() {
+                .None
+            } else {
+                .Some(s.pending_feedback.clone())
+            }
+            let mutated = false
+            let res: Result<lms.grades.GradeGrade, lms.grades.GradeError> = try {
+                let g = s.store.override_final_grade(
+                    s.courses,
+                    s.users,
+                    item.id,
+                    subj,
+                    val_opt,
+                    fb_opt,
+                    s.actor_id,
+                    s.now,
+                )?
+                mutated = true
+                safe_regrade_after_mutation(mut s.store, s.courses, eff_course_id, s.actor_id, s.now)?
+                g
+            }
+            match res {
+                .Ok(_) => {
+                    s.grade_override_count += 1u64
+                    s.draft_active = false
+                    s.last_error = ""
+                    s.sync_from_store()
+                }
+                .Err(err) => {
+                    record_grade_error(mut s, err)
+                    if mutated {
+                        s.sync_from_store()
+                    }
+                }
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .OverrideClear => {
+            guard_key = KEY_OVERRIDE_CLEAR
+            if !action_allowed(eff_status, s.role, eff_perms, KEY_OVERRIDE_CLEAR) {
+                s.blocked_count += 1u64
+                if eff_perms.has_course { s.role_denied_count += 1u64 }
+                s.last_error = if eff_perms.has_course { "action_forbidden" } else { "site_or_course_unavailable" }
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let .Some(item) = sel_item_opt else {
+                record_grade_error(mut s, .NotFound)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            let mutated = false
+            let res: Result<lms.grades.GradeGrade, lms.grades.GradeError> = try {
+                let g = s.store.clear_override(
+                    s.courses,
+                    item.id,
+                    subj,
+                    s.actor_id,
+                    s.now,
+                )?
+                mutated = true
+                safe_regrade_after_mutation(mut s.store, s.courses, eff_course_id, s.actor_id, s.now)?
+                g
+            }
+            match res {
+                .Ok(_) => {
+                    s.override_clear_count += 1u64
+                    s.last_error = ""
+                    s.sync_from_store()
+                }
+                .Err(err) => {
+                    record_grade_error(mut s, err)
+                    if mutated {
+                        s.sync_from_store()
+                    }
+                }
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .GradeLock => {
+            guard_key = KEY_GRADE_LOCK
+            if !action_allowed(eff_status, s.role, eff_perms, KEY_GRADE_LOCK) {
+                s.blocked_count += 1u64
+                if eff_perms.has_course { s.role_denied_count += 1u64 }
+                s.last_error = if eff_perms.has_course { "action_forbidden" } else { "site_or_course_unavailable" }
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let .Some(item) = sel_item_opt else {
+                record_grade_error(mut s, .NotFound)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            let res: Result<lms.grades.GradeGrade, lms.grades.GradeError> = try {
+                s.store.set_grade_lock(
+                    s.courses,
+                    item.id,
+                    subj,
+                    .Locked,
+                    s.pending_locktime,
+                    s.actor_id,
+                    s.now,
+                )?
+            }
+            match res {
+                .Ok(_) => {
+                    s.grade_lock_count += 1u64
+                    s.last_error = ""
+                    s.sync_from_store()
+                }
+                .Err(err) => {
+                    record_grade_error(mut s, err)
+                }
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .GradeUnlock => {
+            guard_key = KEY_GRADE_UNLOCK
+            if !action_allowed(eff_status, s.role, eff_perms, KEY_GRADE_UNLOCK) {
+                s.blocked_count += 1u64
+                if eff_perms.has_course { s.role_denied_count += 1u64 }
+                s.last_error = if eff_perms.has_course { "action_forbidden" } else { "site_or_course_unavailable" }
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let .Some(item) = sel_item_opt else {
+                record_grade_error(mut s, .NotFound)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            let prev_locktime = match sel_grade_opt {
+                .Some(g) => g.locktime,
+                .None => 0i64,
+            }
+            let mutated = false
+            let res: Result<lms.grades.GradeGrade, lms.grades.GradeError> = try {
+                let g = s.store.set_grade_lock(
+                    s.courses,
+                    item.id,
+                    subj,
+                    .Unlocked,
+                    prev_locktime,
+                    s.actor_id,
+                    s.now,
+                )?
+                mutated = true
+                if item.needsupdate {
+                    safe_regrade_after_mutation(mut s.store, s.courses, eff_course_id, s.actor_id, s.now)?
+                }
+                g
+            }
+            match res {
+                .Ok(_) => {
+                    s.grade_unlock_count += 1u64
+                    s.last_error = ""
+                    s.sync_from_store()
+                }
+                .Err(err) => {
+                    record_grade_error(mut s, err)
+                    if mutated {
+                        s.sync_from_store()
+                    }
+                }
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .PenaltyApply => {
+            guard_key = KEY_PENALTY_APPLY
+            if !action_allowed(eff_status, s.role, eff_perms, KEY_PENALTY_APPLY) {
+                s.blocked_count += 1u64
+                if eff_perms.has_course { s.role_denied_count += 1u64 }
+                s.last_error = if eff_perms.has_course { "action_forbidden" } else { "site_or_course_unavailable" }
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let .Some(item) = sel_item_opt else {
+                record_grade_error(mut s, .NotFound)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            let mutated = false
+            let res: Result<lms.grades.GradeGrade, lms.grades.GradeError> = try {
+                let g = s.store.apply_duedate_penalty(
+                    s.courses,
+                    item.id,
+                    subj,
+                    s.pending_module_ctx_id,
+                    s.course_ctx_id,
+                    s.pending_submission_time,
+                    s.pending_due_time,
+                    s.actor_id,
+                    s.now,
+                )?
+                mutated = true
+                safe_regrade_after_mutation(mut s.store, s.courses, eff_course_id, s.actor_id, s.now)?
+                g
+            }
+            match res {
+                .Ok(_) => {
+                    s.penalty_apply_count += 1u64
+                    s.last_error = ""
+                    s.sync_from_store()
+                }
+                .Err(err) => {
+                    record_grade_error(mut s, err)
+                    if mutated {
+                        s.sync_from_store()
+                    }
+                }
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .Regrade => {
+            guard_key = KEY_REGRADE
+            if !action_allowed(eff_status, s.role, eff_perms, KEY_REGRADE) {
+                s.blocked_count += 1u64
+                if eff_perms.has_course { s.role_denied_count += 1u64 }
+                s.last_error = if eff_perms.has_course { "action_forbidden" } else { "site_or_course_unavailable" }
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let res: Result<bool, lms.grades.GradeError> = try {
+                s.store.regrade_course(s.courses, eff_course_id, s.actor_id, s.now)?
+                true
+            }
+            match res {
+                .Ok(_) => {
+                    s.regrade_count += 1u64
+                    s.last_error = ""
+                    s.sync_from_store()
+                }
+                .Err(err) => {
+                    record_grade_error(mut s, err)
+                }
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .ImportCommit => {
+            guard_key = KEY_IMPORT_COMMIT
+            if !action_allowed(eff_status, s.role, eff_perms, KEY_IMPORT_COMMIT) {
+                s.blocked_count += 1u64
+                if eff_perms.has_course { s.role_denied_count += 1u64 }
+                s.last_error = if eff_perms.has_course { "action_forbidden" } else { "site_or_course_unavailable" }
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let res: Result<lms.grades.ImportCommitResult, lms.grades.GradeError> = try {
+                s.store.commit_import(
+                    s.courses,
+                    s.users,
+                    s.pending_import_code,
+                    s.pending_import_mode,
+                    s.actor_id,
+                    s.now,
+                )?
+            }
+            match res {
+                .Ok(imp) => {
+                    s.last_import_result = .Some(imp)
+                    s.import_preview_ready = false
+                    s.import_commit_count += 1u64
+                    s.last_error = ""
+                    s.sync_from_store()
+                }
+                .Err(err) => {
+                    record_grade_error(mut s, err)
+                }
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .ExportRun => {
+            guard_key = KEY_EXPORT_RUN
+            if !action_allowed(eff_status, s.role, eff_perms, KEY_EXPORT_RUN) {
+                s.blocked_count += 1u64
+                if eff_perms.has_course { s.role_denied_count += 1u64 }
+                s.last_error = if eff_perms.has_course { "action_forbidden" } else { "site_or_course_unavailable" }
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let req = lms.grades.ExportRequest {
+                course_id: eff_course_id,
+                context_id: s.course_ctx_id,
+                actor_id: s.actor_id,
+                format: s.pending_export_format,
+                action: s.pending_export_action,
+                include_hidden: s.pending_export_include_hidden,
+            }
+            let res: Result<lms.grades.ExportResult, lms.grades.GradeError> = try {
+                s.store.export_grades(s.courses, s.users, s.rbac, req, s.now)?
+            }
+            match res {
+                .Ok(exp) => {
+                    s.last_export_result = .Some(move exp)
+                    s.export_run_count += 1u64
+                    s.last_error = ""
+                }
+                .Err(err) => {
+                    record_grade_error(mut s, err)
+                }
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .ReportSwitch => {
+            guard_key = KEY_REPORT_SWITCH
+            if !action_allowed(eff_status, s.role, eff_perms, KEY_REPORT_SWITCH) {
+                s.blocked_count += 1u64
+                if eff_perms.has_course { s.role_denied_count += 1u64 }
+                s.last_error = if eff_perms.has_course { "action_forbidden" } else { "site_or_course_unavailable" }
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let next_kind = if s.pending_report_kind != s.active_report_kind {
+                s.pending_report_kind
+            } else {
+                next_report_kind_for(s.active_report_kind, eff_perms.can_grade)
+            }
+            if !eff_perms.can_grade && !is_student_report_kind(next_kind) {
+                record_grade_error(mut s, .AccessDenied)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            let req = lms.grades.ReportRequest {
+                kind: next_kind,
+                course_id: eff_course_id,
+                context_id: s.course_ctx_id,
+                actor_id: s.actor_id,
+                actor_role: s.role,
+                target_user_id: if eff_perms.can_grade { subj } else { s.actor_id },
+            }
+            let res: Result<lms.grades.ReportResult, lms.grades.GradeError> = try {
+                s.store.view_report(s.courses, s.users, s.enrol, s.rbac, req, s.now)?
+            }
+            match res {
+                .Ok(rep) => {
+                    s.active_report_kind = next_kind
+                    s.pending_report_kind = next_kind
+                    s.last_report_result = .Some(move rep)
+                    s.report_switch_count += 1u64
+                    s.last_error = ""
+                }
+                .Err(err) => {
+                    record_grade_error(mut s, err)
+                }
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .ViewOwnGrade => {
+            guard_key = KEY_VIEW_OWN_GRADE
+            if !action_allowed(eff_status, s.role, eff_perms, KEY_VIEW_OWN_GRADE) {
+                s.blocked_count += 1u64
+                if eff_perms.has_course { s.role_denied_count += 1u64 }
+                s.last_error = if eff_perms.has_course { "view_own_grade_forbidden" } else { "site_or_course_unavailable" }
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let req = lms.grades.ReportRequest {
+                kind: .User,
+                course_id: eff_course_id,
+                context_id: s.course_ctx_id,
+                actor_id: s.actor_id,
+                actor_role: s.role,
+                target_user_id: s.actor_id,
+            }
+            let res: Result<lms.grades.ReportResult, lms.grades.GradeError> = try {
+                s.store.view_report(s.courses, s.users, s.enrol, s.rbac, req, s.now)?
+            }
+            match res {
+                .Ok(rep) => {
+                    s.active_report_kind = .User
+                    s.pending_report_kind = .User
+                    s.last_own_grade_summary = "own_rows=${rep.rows.len()}"
+                    s.last_report_result = .Some(move rep)
+                    s.view_own_grade_count += 1u64
+                    s.last_error = ""
+                }
+                .Err(err) => {
+                    record_grade_error(mut s, err)
+                }
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .BeginGuardedAction | .CompleteGuardedAction => {}
+    }
+
+    if s.status != prev_status || s.in_flight != prev_in_flight {
+        s.focus_key = default_focus_key(s.status, s.role, compute_perms(s))
+        let target = control_id(s.focus_key)
+        if target != ui.Id.none() {
+            cmds.focus(target)
+        }
+    }
+    cmds
+}

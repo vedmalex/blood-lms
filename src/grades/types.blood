@@ -1,0 +1,1306 @@
+namespace lms.grades
+
+pub const SITEID: i64 = 1i64
+pub const GRADE_PLUGIN_VERSION: str = "2026100500"
+pub const GRADE_SCALE: i64 = 100_000i64
+pub const MAX_ABS_GRADE_MICROS5: i64 = 9_999_999_999i64
+pub const DEFAULT_MAX_COEF: i64 = 10i64
+pub const MAX_FORMULA_DEPTH: u64 = 32u64
+pub const MAX_FORMULA_NODES: u64 = 256u64
+pub const MAX_POWER_EXPONENT: i64 = 20i64
+pub const HUNDRED_PCT_MICROS5: i64 = 10_000_000i64
+
+// 20 plugin capabilities (moodle-inventory.tsv)
+pub const CAP_EXPORT_ODS_PUBLISH: str = "gradeexport/ods:publish"
+pub const CAP_EXPORT_ODS_VIEW: str = "gradeexport/ods:view"
+pub const CAP_EXPORT_TXT_PUBLISH: str = "gradeexport/txt:publish"
+pub const CAP_EXPORT_TXT_VIEW: str = "gradeexport/txt:view"
+pub const CAP_EXPORT_XLS_PUBLISH: str = "gradeexport/xls:publish"
+pub const CAP_EXPORT_XLS_VIEW: str = "gradeexport/xls:view"
+pub const CAP_EXPORT_XML_PUBLISH: str = "gradeexport/xml:publish"
+pub const CAP_EXPORT_XML_VIEW: str = "gradeexport/xml:view"
+pub const CAP_IMPORT_CSV_VIEW: str = "gradeimport/csv:view"
+pub const CAP_IMPORT_DIRECT_VIEW: str = "gradeimport/direct:view"
+pub const CAP_IMPORT_XML_PUBLISH: str = "gradeimport/xml:publish"
+pub const CAP_IMPORT_XML_VIEW: str = "gradeimport/xml:view"
+pub const CAP_PENALTY_DUEDATE_MANAGE: str = "gradepenalty/duedate:manage"
+pub const CAP_REPORT_GRADER_VIEW: str = "gradereport/grader:view"
+pub const CAP_REPORT_HISTORY_VIEW: str = "gradereport/history:view"
+pub const CAP_REPORT_OUTCOMES_VIEW: str = "gradereport/outcomes:view"
+pub const CAP_REPORT_OVERVIEW_VIEW: str = "gradereport/overview:view"
+pub const CAP_REPORT_SINGLEVIEW_VIEW: str = "gradereport/singleview:view"
+pub const CAP_REPORT_SUMMARY_VIEW: str = "gradereport/summary:view"
+pub const CAP_REPORT_USER_VIEW: str = "gradereport/user:view"
+
+// 4 core capabilities for ratings (separate from the 20 plugin capabilities)
+pub const CAP_RATING_RATE: str = "moodle/rating:rate"
+pub const CAP_RATING_VIEW: str = "moodle/rating:view"
+pub const CAP_RATING_VIEWANY: str = "moodle/rating:viewany"
+pub const CAP_RATING_VIEWALL: str = "moodle/rating:viewall"
+
+pub fn plugin_capabilities() -> Vec<str> {
+    [
+        CAP_EXPORT_ODS_PUBLISH,
+        CAP_EXPORT_ODS_VIEW,
+        CAP_EXPORT_TXT_PUBLISH,
+        CAP_EXPORT_TXT_VIEW,
+        CAP_EXPORT_XLS_PUBLISH,
+        CAP_EXPORT_XLS_VIEW,
+        CAP_EXPORT_XML_PUBLISH,
+        CAP_EXPORT_XML_VIEW,
+        CAP_IMPORT_CSV_VIEW,
+        CAP_IMPORT_DIRECT_VIEW,
+        CAP_IMPORT_XML_PUBLISH,
+        CAP_IMPORT_XML_VIEW,
+        CAP_PENALTY_DUEDATE_MANAGE,
+        CAP_REPORT_GRADER_VIEW,
+        CAP_REPORT_HISTORY_VIEW,
+        CAP_REPORT_OUTCOMES_VIEW,
+        CAP_REPORT_OVERVIEW_VIEW,
+        CAP_REPORT_SINGLEVIEW_VIEW,
+        CAP_REPORT_SUMMARY_VIEW,
+        CAP_REPORT_USER_VIEW,
+    ]
+}
+
+pub fn core_rating_capabilities() -> Vec<str> {
+    [
+        CAP_RATING_RATE,
+        CAP_RATING_VIEW,
+        CAP_RATING_VIEWANY,
+        CAP_RATING_VIEWALL,
+    ]
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum GradeError {
+    NotFound,
+    AccessDenied,
+    InvalidInput,
+    Overflow,
+    DivisionByZero,
+    InvalidFormula,
+    FormulaCycle,
+    UnknownFormulaRef,
+    GradeLocked,
+    InvalidGradingDefinition,
+    ScaleInUse,
+    NotOverridable,
+    SelfRatingForbidden,
+    SiteCourseForbidden,
+    CourseDeletionInProgress,
+    DuplicateIdnumber,
+    CycleDetected,
+    AlreadyCommitted,
+    InvalidScaleValue,
+    NotGradableItem,
+    UserNotEnrolled,
+    GradesHidden,
+    CapabilityForbidden,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum GradeType {
+    r#None,
+    Value,
+    Scale,
+    Text,
+}
+
+pub fn grade_type_code(gt: GradeType) -> i64 {
+    match gt {
+        GradeType.r#None => 0i64,
+        .Value => 1i64,
+        .Scale => 2i64,
+        .Text => 3i64,
+    }
+}
+
+pub fn is_gradable_type(gt: GradeType) -> bool {
+    match gt {
+        .Value | .Scale => true,
+        GradeType.r#None | GradeType.Text => false,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ItemType {
+    Manual,
+    Mod,
+    Category,
+    Course,
+    Outcome,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AggregationType {
+    Mean,
+    Median,
+    Min,
+    Max,
+    Mode,
+    WeightedMean,
+    SimpleWeightedMean,
+    ExtraCreditMean,
+    Sum,
+}
+
+pub fn aggregation_code(agg: AggregationType) -> i64 {
+    match agg {
+        .Mean => 0i64,
+        .Median => 2i64,
+        .Min => 4i64,
+        .Max => 6i64,
+        .Mode => 8i64,
+        .WeightedMean => 10i64,
+        .SimpleWeightedMean => 11i64,
+        .ExtraCreditMean => 12i64,
+        .Sum => 13i64,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DisplayType {
+    Real,
+    Percentage,
+    Letter,
+    RealPercentage,
+    RealLetter,
+    LetterReal,
+    LetterPercentage,
+    PercentageLetter,
+    PercentageReal,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AggregationStatus {
+    Used,
+    NoValue,
+    Dropped,
+    Unknown,
+    Excluded,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum HistoryAction {
+    Insert,
+    Update,
+    Delete,
+}
+
+pub fn history_action_code(action: HistoryAction) -> i64 {
+    match action {
+        .Insert => 1i64,
+        .Update => 2i64,
+        .Delete => 3i64,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum RatingAggregate {
+    r#None,
+    Average,
+    Count,
+    Maximum,
+    Minimum,
+    Sum,
+}
+
+pub fn rating_aggregate_code(agg: RatingAggregate) -> i64 {
+    match agg {
+        RatingAggregate.r#None => 0i64,
+        .Average => 1i64,
+        .Count => 2i64,
+        .Maximum => 3i64,
+        .Minimum => 4i64,
+        .Sum => 5i64,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum GradingMethod {
+    Simple,
+    Rubric,
+    Guide,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum GradingDefinitionStatus {
+    Draft,
+    Ready,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum GradingStatus {
+    InProgress,
+    Incomplete,
+    Complete,
+    NeedsUpdate,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ExportFormat {
+    Ods,
+    Txt,
+    Xls,
+    Xml,
+}
+
+pub fn export_format_name(fmt: ExportFormat) -> str {
+    match fmt {
+        .Ods => "ods",
+        .Txt => "txt",
+        .Xls => "xls",
+        .Xml => "xml",
+    }
+}
+
+pub fn export_event_key(fmt: ExportFormat) -> lms.core.EventKey {
+    let source = match fmt {
+        .Ods => "public/grade/export/ods/classes/event/grade_exported.php",
+        .Txt => "public/grade/export/txt/classes/event/grade_exported.php",
+        .Xls => "public/grade/export/xls/classes/event/grade_exported.php",
+        .Xml => "public/grade/export/xml/classes/event/grade_exported.php",
+    }
+    lms.core.EventKey {
+        kind: "event-class",
+        name: "grade_exported",
+        source,
+    }
+}
+
+pub fn export_capability(fmt: ExportFormat, action: ExportAction) -> str {
+    match (fmt, action) {
+        (.Ods, .Publish) => CAP_EXPORT_ODS_PUBLISH,
+        (.Ods, .View) => CAP_EXPORT_ODS_VIEW,
+        (.Txt, .Publish) => CAP_EXPORT_TXT_PUBLISH,
+        (.Txt, .View) => CAP_EXPORT_TXT_VIEW,
+        (.Xls, .Publish) => CAP_EXPORT_XLS_PUBLISH,
+        (.Xls, .View) => CAP_EXPORT_XLS_VIEW,
+        (.Xml, .Publish) => CAP_EXPORT_XML_PUBLISH,
+        (.Xml, .View) => CAP_EXPORT_XML_VIEW,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ExportAction {
+    View,
+    Publish,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ImportFormat {
+    Csv,
+    Direct,
+    Xml,
+}
+
+pub fn import_format_name(fmt: ImportFormat) -> str {
+    match fmt {
+        .Csv => "csv",
+        .Direct => "direct",
+        .Xml => "xml",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ImportCommitMode {
+    Standard,
+    OverrideExisting,
+    OnlyFeedback,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ReportKind {
+    Grader,
+    User,
+    Overview,
+    Singleview,
+    History,
+    Outcomes,
+    Summary,
+}
+
+pub fn report_event_key(kind: ReportKind) -> Option<lms.core.EventKey> {
+    let source = match kind {
+        .Grader => "public/grade/report/grader/classes/event/grade_report_viewed.php",
+        .History => "public/grade/report/history/classes/event/grade_report_viewed.php",
+        .Outcomes => "public/grade/report/outcomes/classes/event/grade_report_viewed.php",
+        .Overview => "public/grade/report/overview/classes/event/grade_report_viewed.php",
+        .Singleview => "public/grade/report/singleview/classes/event/grade_report_viewed.php",
+        .User => "public/grade/report/user/classes/event/grade_report_viewed.php",
+        .Summary => return .None,
+    }
+    .Some(lms.core.EventKey {
+        kind: "event-class",
+        name: "grade_report_viewed",
+        source,
+    })
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum LockSetting {
+    Locked,
+    Unlocked,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ScaledNum {
+    pub micros5: i64,
+}
+
+pub fn ScaledNum.zero() -> ScaledNum {
+    ScaledNum { micros5: 0i64 }
+}
+
+pub fn ScaledNum.from_micros5(m: i64) -> ScaledNum {
+    ScaledNum { micros5: m }
+}
+
+pub fn ScaledNum.from_int(n: i64) -> ScaledNum fails { GradeError } {
+    let m = std.i64.checked_mul(n, GRADE_SCALE) catch {
+        std.Overflow => fail GradeError.Overflow
+    }
+    ScaledNum { micros5: m }
+}
+
+pub fn ScaledNum.add(a: ScaledNum, b: ScaledNum) -> ScaledNum fails { GradeError } {
+    let m = std.i64.checked_add(a.micros5, b.micros5) catch {
+        std.Overflow => fail GradeError.Overflow
+    }
+    ScaledNum { micros5: m }
+}
+
+pub fn ScaledNum.sub(a: ScaledNum, b: ScaledNum) -> ScaledNum fails { GradeError } {
+    let m = std.i64.checked_sub(a.micros5, b.micros5) catch {
+        std.Overflow => fail GradeError.Overflow
+    }
+    ScaledNum { micros5: m }
+}
+
+pub fn ScaledNum.neg(a: ScaledNum) -> ScaledNum fails { GradeError } {
+    let m = std.i64.checked_neg(a.micros5) catch {
+        std.Overflow => fail GradeError.Overflow
+    }
+    ScaledNum { micros5: m }
+}
+
+pub fn ScaledNum.abs(a: ScaledNum) -> ScaledNum fails { GradeError } {
+    if a.micros5 >= 0i64 {
+        a
+    } else {
+        ScaledNum.neg(a)?
+    }
+}
+
+/// Exact 128-bit `(hi: u64, lo: u64)` multiply-divide with PHP half-away-from-zero rounding.
+/// Never uses `i128`/`u128` or floating point, and safely handles `std.i64.MIN`.
+pub fn mul_div_round_half_away(a: i64, b: i64, den: i64) -> i64 fails { GradeError } {
+    if den == 0i64 {
+        fail GradeError.DivisionByZero
+    }
+    let neg_a = a < 0i64
+    let neg_b = b < 0i64
+    let neg_d = den < 0i64
+    let neg = (neg_a != neg_b) != neg_d
+
+    let ua = std.i64.unsigned_abs(a)
+    let ub = std.i64.unsigned_abs(b)
+    let ud = std.i64.unsigned_abs(den)
+
+    if ua == 0u64 || ub == 0u64 {
+        return 0i64
+    }
+
+    let prod: std.u64.Wide = std.u64.mul_wide(ua, ub)
+    if prod.hi >= ud {
+        fail GradeError.Overflow
+    }
+    let (q, rem) = std.u64.div_rem_wide(prod, ud) catch {
+        std.DivByZero => fail GradeError.DivisionByZero,
+        std.Overflow => fail GradeError.Overflow,
+    }
+
+    // Half-away-from-zero without overflow: 2 * rem >= ud iff rem >= ud - rem
+    let q_rounded = if rem >= ud - rem {
+        if q == std.u64.MAX {
+            fail GradeError.Overflow
+        }
+        q + 1u64
+    } else {
+        q
+    }
+
+    let max_pos: u64 = 9_223_372_036_854_775_807u64
+    let max_neg_mag: u64 = 9_223_372_036_854_775_808u64
+
+    if neg {
+        if q_rounded > max_neg_mag {
+            fail GradeError.Overflow
+        }
+        if q_rounded == max_neg_mag {
+            return std.i64.MIN
+        }
+        0i64 - q_rounded.to_i64()
+    } else {
+        if q_rounded > max_pos {
+            fail GradeError.Overflow
+        }
+        q_rounded.to_i64()
+    }
+}
+
+pub fn scaled_mul(a: ScaledNum, b: ScaledNum) -> ScaledNum fails { GradeError } {
+    ScaledNum { micros5: mul_div_round_half_away(a.micros5, b.micros5, GRADE_SCALE)? }
+}
+
+pub fn scaled_div(a: ScaledNum, b: ScaledNum) -> ScaledNum fails { GradeError } {
+    ScaledNum { micros5: mul_div_round_half_away(a.micros5, GRADE_SCALE, b.micros5)? }
+}
+
+pub fn pow10_u64(exp: u8) -> i64 fails { GradeError } {
+    match exp {
+        0u8 => 1i64,
+        1u8 => 10i64,
+        2u8 => 100i64,
+        3u8 => 1_000i64,
+        4u8 => 10_000i64,
+        5u8 => 100_000i64,
+        _ => fail GradeError.InvalidInput,
+    }
+}
+
+pub fn round_scaled_decimals(val: ScaledNum, decimals: u8) -> ScaledNum fails { GradeError } {
+    if decimals > 5u8 {
+        fail GradeError.InvalidInput
+    }
+    if decimals == 5u8 {
+        return val
+    }
+    let step = pow10_u64(5u8 - decimals)?
+    let rounded = mul_div_round_half_away(val.micros5, 1i64, step)?
+    let res = std.i64.checked_mul(rounded, step) catch {
+        std.Overflow => fail GradeError.Overflow
+    }
+    ScaledNum { micros5: res }
+}
+
+pub fn check_storable_grade_range(val: ScaledNum) -> ScaledNum fails { GradeError } {
+    if val.micros5 > MAX_ABS_GRADE_MICROS5 || val.micros5 < 0i64 - MAX_ABS_GRADE_MICROS5 {
+        fail GradeError.Overflow
+    }
+    val
+}
+
+pub fn parse_scaled(raw: str) -> ScaledNum fails { GradeError } {
+    let s = raw.trim()
+    if s.is_empty() {
+        fail GradeError.InvalidInput
+    }
+    let n = s.len()
+    let idx: u64 = 0u64
+    let neg = false
+    let first = s.byte(0u64)
+    if first == 45u8 {
+        neg = true
+        idx = 1u64
+    } else if first == 43u8 {
+        idx = 1u64
+    }
+    if idx >= n {
+        fail GradeError.InvalidInput
+    }
+
+    let seen_digit = false
+    let seen_dot = false
+    let int_part: u64 = 0u64
+    let frac_part: u64 = 0u64
+    let frac_digits: u64 = 0u64
+    let round_up = false
+    let round_decided = false
+
+    while idx < n {
+        let b = s.byte(idx)
+        if b == 46u8 {
+            if seen_dot {
+                fail GradeError.InvalidInput
+            }
+            seen_dot = true
+        } else if b >= 48u8 && b <= 57u8 {
+            seen_digit = true
+            let digit = (b - 48u8).to_u64()
+            if !seen_dot {
+                if int_part > (std.u64.MAX - digit) / 10u64 {
+                    fail GradeError.Overflow
+                }
+                int_part = int_part * 10u64 + digit
+            } else if frac_digits < 5u64 {
+                frac_part = frac_part * 10u64 + digit
+                frac_digits += 1u64
+            } else if !round_decided {
+                // 6th fractional digit: half-away-from-zero
+                if digit >= 5u64 {
+                    round_up = true
+                }
+                round_decided = true
+            }
+        } else {
+            fail GradeError.InvalidInput
+        }
+        idx += 1u64
+    }
+
+    if !seen_digit {
+        fail GradeError.InvalidInput
+    }
+
+    while frac_digits < 5u64 {
+        frac_part *= 10u64
+        frac_digits += 1u64
+    }
+
+    let scale_u: u64 = 100_000u64
+    if int_part > std.u64.MAX / scale_u {
+        fail GradeError.Overflow
+    }
+    let scaled_int = int_part * scale_u
+    if scaled_int > std.u64.MAX - frac_part {
+        fail GradeError.Overflow
+    }
+    let mag = scaled_int + frac_part
+    if round_up {
+        if mag == std.u64.MAX {
+            fail GradeError.Overflow
+        }
+        mag += 1u64
+    }
+
+    let max_pos: u64 = 9_223_372_036_854_775_807u64
+    let max_neg_mag: u64 = 9_223_372_036_854_775_808u64
+    if neg {
+        if mag > max_neg_mag {
+            fail GradeError.Overflow
+        }
+        if mag == max_neg_mag {
+            return ScaledNum { micros5: std.i64.MIN }
+        }
+        ScaledNum { micros5: 0i64 - mag.to_i64() }
+    } else {
+        if mag > max_pos {
+            fail GradeError.Overflow
+        }
+        ScaledNum { micros5: mag.to_i64() }
+    }
+}
+
+pub fn format_scaled(val: ScaledNum, decimals: u8 = 5u8) -> str fails { GradeError } {
+    if decimals > 5u8 {
+        fail GradeError.InvalidInput
+    }
+    let rounded = round_scaled_decimals(val, decimals)?
+    let neg = rounded.micros5 < 0i64
+    let mag = std.i64.unsigned_abs(rounded.micros5)
+    let scale_u: u64 = 100_000u64
+    let int_part = mag / scale_u
+    let frac_raw = mag % scale_u
+
+    let out = ""
+    if neg && mag > 0u64 {
+        out.push("-")
+    }
+    std.text.push_u64(mut out, int_part)
+    if decimals > 0u8 {
+        out.push(".")
+        let frac_div = pow10_u64(5u8 - decimals)?.to_u64()
+        let frac_show = frac_raw / frac_div
+        let d_idx: u8 = 0u8
+        let p = pow10_u64(decimals - 1u8)?.to_u64()
+        let rem = frac_show
+        while d_idx < decimals {
+            let dig = rem / p
+            rem %= p
+            std.text.push_u64(mut out, dig)
+            if p > 1u64 {
+                p /= 10u64
+            }
+            d_idx += 1u8
+        }
+    }
+    out
+}
+
+pub fn grade_floats_equal(a: Option<ScaledNum>, b: Option<ScaledNum>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => x.micros5 == y.micros5,
+        _ => false,
+    }
+}
+
+pub fn grade_floats_different(a: Option<ScaledNum>, b: Option<ScaledNum>) -> bool {
+    !grade_floats_equal(a, b)
+}
+
+/// Moodle `grade_grade.php:631`: hidden if `hidden == 1` or (`hidden > 1 && now < hidden`).
+pub fn is_hidden_at(hidden: i64, now: i64) -> bool {
+    hidden == 1i64 || (hidden > 1i64 && now < hidden)
+}
+
+/// Locked if `locked == true` or (`locktime > 0 && now >= locktime`).
+pub fn is_locked_at(locked: bool, locktime: i64, now: i64) -> bool {
+    locked || (locktime > 0i64 && now >= locktime)
+}
+
+// ============================================================================
+// Entity structs
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct Scale {
+    pub id: i64,
+    pub course_id: i64,
+    pub user_id: i64,
+    pub name: str,
+    pub items: Vec<str>,
+    pub description: str,
+    pub timemodified: i64,
+}
+
+@derive(Eq, Show)
+pub struct GradeOutcome {
+    pub id: i64,
+    pub course_id: i64,
+    pub shortname: str,
+    pub fullname: str,
+    pub scale_id: Option<i64>,
+    pub description: str,
+    pub user_id: i64,
+    pub timecreated: i64,
+    pub timemodified: i64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct GradeOutcomeModule {
+    pub id: i64,
+    pub outcome_id: i64,
+    pub course_id: i64,
+    pub cm_id: i64,
+    pub timecreated: i64,
+}
+
+@derive(Eq, Show)
+pub struct GradeCategory {
+    pub id: i64,
+    pub course_id: i64,
+    pub parent_id: Option<i64>,
+    pub depth: u64,
+    pub path: str,
+    pub fullname: str,
+    pub aggregation: AggregationType,
+    pub keephigh: i64,
+    pub droplow: i64,
+    pub aggregateonlygraded: bool,
+    pub aggregateoutcomes: bool,
+    pub hidden: i64,
+    pub timecreated: i64,
+    pub timemodified: i64,
+}
+
+@derive(Eq, Show)
+pub struct NewGradeCategory {
+    pub course_id: i64,
+    pub parent_id: Option<i64>,
+    pub fullname: str,
+    pub aggregation: AggregationType,
+    pub keephigh: i64,
+    pub droplow: i64,
+    pub aggregateonlygraded: bool,
+    pub aggregateoutcomes: bool,
+    pub hidden: i64,
+}
+
+pub fn NewGradeCategory.basic(course_id: i64, fullname: str, agg: AggregationType) -> NewGradeCategory {
+    NewGradeCategory {
+        course_id,
+        parent_id: .None,
+        fullname: fullname.clone(),
+        aggregation: agg,
+        keephigh: 0i64,
+        droplow: 0i64,
+        aggregateonlygraded: true,
+        aggregateoutcomes: false,
+        hidden: 0i64,
+    }
+}
+
+@derive(Eq, Show)
+pub struct GradeItem {
+    pub id: i64,
+    pub course_id: i64,
+    pub category_id: Option<i64>,
+    pub itemname: str,
+    pub itemtype: ItemType,
+    pub itemmodule: str,
+    pub iteminstance: i64,
+    pub itemnumber: i64,
+    pub idnumber: str,
+    pub calculation: str,
+    pub gradetype: GradeType,
+    pub grademax: ScaledNum,
+    pub grademin: ScaledNum,
+    pub scale_id: Option<i64>,
+    pub outcome_id: Option<i64>,
+    pub gradepass: ScaledNum,
+    pub multfactor: ScaledNum,
+    pub plusfactor: ScaledNum,
+    pub aggregationcoef: ScaledNum,
+    pub aggregationcoef2: ScaledNum,
+    pub sortorder: i64,
+    pub display: DisplayType,
+    pub decimals: u8,
+    pub hidden: i64,
+    pub locked: bool,
+    pub locktime: i64,
+    pub weightoverride: bool,
+    pub needsupdate: bool,
+    pub timecreated: i64,
+    pub timemodified: i64,
+}
+
+@derive(Eq, Show)
+pub struct NewGradeItem {
+    pub course_id: i64,
+    pub category_id: Option<i64>,
+    pub itemname: str,
+    pub itemtype: ItemType,
+    pub itemmodule: str,
+    pub iteminstance: i64,
+    pub itemnumber: i64,
+    pub idnumber: str,
+    pub calculation: str,
+    pub gradetype: GradeType,
+    pub grademax: ScaledNum,
+    pub grademin: ScaledNum,
+    pub scale_id: Option<i64>,
+    pub outcome_id: Option<i64>,
+    pub gradepass: ScaledNum,
+    pub multfactor: ScaledNum,
+    pub plusfactor: ScaledNum,
+    pub aggregationcoef: ScaledNum,
+    pub aggregationcoef2: ScaledNum,
+    pub sortorder: i64,
+    pub display: DisplayType,
+    pub decimals: u8,
+    pub hidden: i64,
+    pub weightoverride: bool,
+}
+
+pub fn NewGradeItem.manual(course_id: i64, itemname: str, grademax_int: i64) -> NewGradeItem {
+    NewGradeItem {
+        course_id,
+        category_id: .None,
+        itemname: itemname.clone(),
+        itemtype: ItemType.Manual,
+        itemmodule: "",
+        iteminstance: 0i64,
+        itemnumber: 0i64,
+        idnumber: "",
+        calculation: "",
+        gradetype: GradeType.Value,
+        grademax: ScaledNum { micros5: grademax_int * GRADE_SCALE },
+        grademin: ScaledNum.zero(),
+        scale_id: .None,
+        outcome_id: .None,
+        gradepass: ScaledNum.zero(),
+        multfactor: ScaledNum { micros5: GRADE_SCALE },
+        plusfactor: ScaledNum.zero(),
+        aggregationcoef: ScaledNum.zero(),
+        aggregationcoef2: ScaledNum.zero(),
+        sortorder: 0i64,
+        display: DisplayType.Real,
+        decimals: 2u8,
+        hidden: 0i64,
+        weightoverride: false,
+    }
+}
+
+@derive(Eq, Show)
+pub struct GradeGrade {
+    pub id: i64,
+    pub item_id: i64,
+    pub user_id: i64,
+    pub rawgrade: Option<ScaledNum>,
+    pub rawgrademax: ScaledNum,
+    pub rawgrademin: ScaledNum,
+    pub rawscale_id: Option<i64>,
+    pub usermodified: i64,
+    pub finalgrade: Option<ScaledNum>,
+    pub hidden: i64,
+    pub locked: bool,
+    pub locktime: i64,
+    pub exported: i64,
+    pub overridden: i64,
+    pub excluded: bool,
+    pub feedback: str,
+    pub information: str,
+    pub aggregationstatus: AggregationStatus,
+    pub aggregationweight: ScaledNum,
+    pub deductedmark: ScaledNum,
+    pub submission_time: i64,
+    pub due_time: i64,
+    pub timecreated: i64,
+    pub timemodified: i64,
+}
+
+@derive(Eq, Show)
+pub struct GradeHistoryEntry {
+    pub id: i64,
+    pub action: HistoryAction,
+    pub old_id: i64,
+    pub source: str,
+    pub timemodified: i64,
+    pub loggeduser: i64,
+    pub item_id: i64,
+    pub user_id: i64,
+    pub rawgrade: Option<ScaledNum>,
+    pub finalgrade: Option<ScaledNum>,
+    pub overridden: i64,
+    pub locked: bool,
+    pub locktime: i64,
+    pub excluded: bool,
+    pub feedback: str,
+}
+
+@derive(Eq, Show)
+pub struct GradeLetter {
+    pub id: i64,
+    pub context_id: i64,
+    pub lowerboundary: ScaledNum,
+    pub letter: str,
+}
+
+@derive(Eq, Show)
+pub struct GradeImportValue {
+    pub id: i64,
+    pub importcode: str,
+    pub course_id: i64,
+    pub item_id: i64,
+    pub user_id: i64,
+    pub finalgrade: Option<ScaledNum>,
+    pub feedback: str,
+    pub importer_id: i64,
+    pub format: ImportFormat,
+    pub timecreated: i64,
+}
+
+@derive(Eq, Show)
+pub struct ImportRowInput {
+    pub item_id: i64,
+    pub user_id: i64,
+    pub finalgrade: Option<ScaledNum>,
+    pub feedback: str,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ImportCommitResult {
+    pub already_committed: bool,
+    pub applied: u64,
+    pub skipped_locked: u64,
+    pub skipped_overridden: u64,
+    pub skipped_invalid: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct DueDatePenaltyRule {
+    pub id: i64,
+    pub context_id: i64,
+    pub sortorder: i64,
+    pub overdueby: i64,
+    pub penalty_pct: ScaledNum,
+    pub timemodified: i64,
+}
+
+@derive(Eq, Show)
+pub struct RatingRecord {
+    pub id: i64,
+    pub context_id: i64,
+    pub component: str,
+    pub ratingarea: str,
+    pub item_id: i64,
+    pub scale_id: Option<i64>,
+    pub rating: ScaledNum,
+    pub target_user_id: i64,
+    pub rater_id: i64,
+    pub linked_grade_item_id: Option<i64>,
+    pub timecreated: i64,
+    pub timemodified: i64,
+}
+
+@derive(Eq, Show)
+pub struct NewRatingInput {
+    pub context_id: i64,
+    pub component: str,
+    pub ratingarea: str,
+    pub item_id: i64,
+    pub scale_id: Option<i64>,
+    pub rating: ScaledNum,
+    pub target_user_id: i64,
+    pub rater_id: i64,
+    pub agg: RatingAggregate,
+    pub linked_grade_item_id: Option<i64>,
+}
+
+@derive(Eq, Show)
+pub struct GradingArea {
+    pub id: i64,
+    pub context_id: i64,
+    pub component: str,
+    pub areaname: str,
+    pub activemethod: GradingMethod,
+    pub linked_grade_item_id: Option<i64>,
+}
+
+@derive(Eq, Show)
+pub struct RubricLevel {
+    pub id: i64,
+    pub score: ScaledNum,
+    pub definition: str,
+}
+
+@derive(Eq, Show)
+pub struct RubricCriterion {
+    pub id: i64,
+    pub sortorder: i64,
+    pub description: str,
+    pub levels: Vec<RubricLevel>,
+}
+
+@derive(Eq, Show)
+pub struct RubricFilling {
+    pub criterion_id: i64,
+    pub level_id: i64,
+    pub remark: str,
+}
+
+@derive(Eq, Show)
+pub struct GuideCriterion {
+    pub id: i64,
+    pub sortorder: i64,
+    pub shortname: str,
+    pub description: str,
+    pub maxscore: ScaledNum,
+}
+
+@derive(Eq, Show)
+pub struct GuideFilling {
+    pub criterion_id: i64,
+    pub score: ScaledNum,
+    pub remark: str,
+}
+
+@derive(Eq, Show)
+pub struct GuideComment {
+    pub id: i64,
+    pub sortorder: i64,
+    pub description: str,
+}
+
+@derive(Eq, Show)
+pub struct GradingDefinition {
+    pub id: i64,
+    pub area_id: i64,
+    pub method: GradingMethod,
+    pub name: str,
+    pub description: str,
+    pub status: GradingDefinitionStatus,
+    pub lockzeropoints: bool,
+    pub allow_grade_decimals: bool,
+    pub rubric_criteria: Vec<RubricCriterion>,
+    pub guide_criteria: Vec<GuideCriterion>,
+    pub guide_comments: Vec<GuideComment>,
+    pub timecreated: i64,
+    pub timemodified: i64,
+}
+
+@derive(Eq, Show)
+pub struct GradingInstance {
+    pub id: i64,
+    pub definition_id: i64,
+    pub rater_id: i64,
+    pub item_id: i64,
+    pub target_user_id: i64,
+    pub status: GradingStatus,
+    pub rawgrade: Option<ScaledNum>,
+    pub rubric_fillings: Vec<RubricFilling>,
+    pub guide_fillings: Vec<GuideFilling>,
+    pub feedback: str,
+    pub timecreated: i64,
+    pub timemodified: i64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ItemUserKey {
+    pub item_id: i64,
+    pub user_id: i64,
+}
+
+@derive(Eq, Hash, Show)
+pub struct CourseIdnumKey {
+    pub course_id: i64,
+    pub idnumber: str,
+}
+
+@derive(Eq, Hash, Show)
+pub struct RatingUpsertKey {
+    pub context_id: i64,
+    pub component: str,
+    pub ratingarea: str,
+    pub item_id: i64,
+    pub rater_id: i64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct OutcomeModuleKey {
+    pub outcome_id: i64,
+    pub cm_id: i64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct GradeStoreConfig {
+    pub unlimited_grades: bool,
+    pub max_coef: i64,
+    pub override_cat_enabled: bool,
+    pub auto_update_max: bool,
+    pub aggregate_null_strict: bool,
+}
+
+pub fn GradeStoreConfig.default() -> GradeStoreConfig {
+    GradeStoreConfig {
+        unlimited_grades: false,
+        max_coef: DEFAULT_MAX_COEF,
+        override_cat_enabled: true,
+        auto_update_max: true,
+        aggregate_null_strict: false,
+    }
+}
+
+pub struct GradeStore {
+    pub config: GradeStoreConfig,
+    priv scales: Map<i64, Scale>,
+    priv outcomes: Map<i64, GradeOutcome>,
+    priv outcome_modules: Map<OutcomeModuleKey, GradeOutcomeModule>,
+    priv categories: Map<i64, GradeCategory>,
+    priv items: Map<i64, GradeItem>,
+    priv idnumber_index: Map<CourseIdnumKey, i64>,
+    priv grades: Map<i64, GradeGrade>,
+    priv item_user_index: Map<ItemUserKey, i64>,
+    priv history: Vec<GradeHistoryEntry>,
+    priv letters: Map<i64, Vec<GradeLetter>>,
+    priv settings: Map<str, str>,
+    priv import_values: Map<str, Vec<GradeImportValue>>,
+    priv committed_imports: Set<str>,
+    priv penalty_rules: Map<i64, DueDatePenaltyRule>,
+    priv ratings: Map<i64, RatingRecord>,
+    priv rating_upsert_index: Map<RatingUpsertKey, i64>,
+    priv grading_areas: Map<i64, GradingArea>,
+    priv grading_definitions: Map<i64, GradingDefinition>,
+    priv grading_instances: Map<i64, GradingInstance>,
+    priv events: lms.core.EventBus,
+    priv dispatched_event_keys: Vec<lms.core.EventKey>,
+    priv next_scale_id: i64,
+    priv next_outcome_id: i64,
+    priv next_outcome_module_id: i64,
+    priv next_category_id: i64,
+    priv next_item_id: i64,
+    priv next_grade_id: i64,
+    priv next_history_id: i64,
+    priv next_letter_id: i64,
+    priv next_import_id: i64,
+    priv next_penalty_rule_id: i64,
+    priv next_rating_id: i64,
+    priv next_area_id: i64,
+    priv next_definition_id: i64,
+    priv next_instance_id: i64,
+    priv next_event_seq: u64,
+}
+
+pub fn GradeStore.new(start_id: i64 = 1i64) -> GradeStore {
+    let init_id = if start_id > 0i64 { start_id } else { 1i64 }
+    GradeStore {
+        config: GradeStoreConfig.default(),
+        scales: Map.new(),
+        outcomes: Map.new(),
+        outcome_modules: Map.new(),
+        categories: Map.new(),
+        items: Map.new(),
+        idnumber_index: Map.new(),
+        grades: Map.new(),
+        item_user_index: Map.new(),
+        history: [],
+        letters: Map.new(),
+        settings: Map.new(),
+        import_values: Map.new(),
+        committed_imports: Set.new(),
+        penalty_rules: Map.new(),
+        ratings: Map.new(),
+        rating_upsert_index: Map.new(),
+        grading_areas: Map.new(),
+        grading_definitions: Map.new(),
+        grading_instances: Map.new(),
+        events: lms.core.EventBus.new(),
+        dispatched_event_keys: [],
+        next_scale_id: init_id,
+        next_outcome_id: init_id,
+        next_outcome_module_id: init_id,
+        next_category_id: init_id,
+        next_item_id: init_id,
+        next_grade_id: init_id,
+        next_history_id: init_id,
+        next_letter_id: init_id,
+        next_import_id: init_id,
+        next_penalty_rule_id: init_id,
+        next_rating_id: init_id,
+        next_area_id: init_id,
+        next_definition_id: init_id,
+        next_instance_id: init_id,
+        next_event_seq: 1u64,
+    }
+}
+
+pub fn GradeStore.subscribe_event(mut store: GradeStore, key: lms.core.EventKey, handler_id: str) {
+    store.events.register(key, handler_id)
+}
+
+pub fn GradeStore.event_delivery_count(store: GradeStore) -> u64 {
+    store.events.delivery_count()
+}
+
+pub fn GradeStore.dispatched_events(store: GradeStore) -> Vec<lms.core.EventKey> {
+    store.dispatched_event_keys.clone()
+}
+
+pub fn GradeStore.history_len(store: GradeStore) -> u64 {
+    store.history.len()
+}
+
+pub fn GradeStore.get_history(store: GradeStore) -> Vec<GradeHistoryEntry> {
+    store.history.clone()
+}
+
+pub fn GradeStore.set_setting(mut store: GradeStore, key: str, value: str) {
+    store.settings.insert(key.clone(), value.clone())
+}
+
+pub fn GradeStore.get_setting(store: GradeStore, key: str) -> Option<str> {
+    store.settings.lookup(key)
+}
+
+priv fn checked_add_i64(a: i64, b: i64) -> i64 fails { GradeError } {
+    std.i64.checked_add(a, b) catch {
+        std.Overflow => fail GradeError.Overflow
+    }
+}
+
+priv fn checked_sub_i64(a: i64, b: i64) -> i64 fails { GradeError } {
+    std.i64.checked_sub(a, b) catch {
+        std.Overflow => fail GradeError.Overflow
+    }
+}
+
+priv struct GradeTxSnapshot {
+    items: Map<i64, GradeItem>,
+    grades: Map<i64, GradeGrade>,
+    item_user_index: Map<ItemUserKey, i64>,
+    history: Vec<GradeHistoryEntry>,
+    committed_imports: Set<str>,
+    grading_instances: Map<i64, GradingInstance>,
+    next_grade_id: i64,
+    next_history_id: i64,
+}
+
+priv fn snapshot_tx(store: GradeStore) -> GradeTxSnapshot {
+    GradeTxSnapshot {
+        items: store.items.clone(),
+        grades: store.grades.clone(),
+        item_user_index: store.item_user_index.clone(),
+        history: store.history.clone(),
+        committed_imports: store.committed_imports.clone(),
+        grading_instances: store.grading_instances.clone(),
+        next_grade_id: store.next_grade_id,
+        next_history_id: store.next_history_id,
+    }
+}
+
+priv fn restore_tx(mut store: GradeStore, move snap: GradeTxSnapshot) {
+    store.items = snap.items
+    store.grades = snap.grades
+    store.item_user_index = snap.item_user_index
+    store.history = snap.history
+    store.committed_imports = snap.committed_imports
+    store.grading_instances = snap.grading_instances
+    store.next_grade_id = snap.next_grade_id
+    store.next_history_id = snap.next_history_id
+}
+
+priv fn saturating_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a > std.i64.MAX - b {
+        std.i64.MAX
+    } else if b < 0i64 && a < std.i64.MIN - b {
+        std.i64.MIN
+    } else {
+        a + b
+    }
+}
+
+priv fn emit_grade_event(mut store: GradeStore, key: lms.core.EventKey, payload: str) {
+    let seq = store.next_event_seq
+    store.next_event_seq += 1u64
+    let event_id = "${key.name}:$seq"
+    store.dispatched_event_keys.push(key.clone())
+    let _ = store.events.dispatch(event_id, key, payload)
+}
+
+priv fn require_non_site_course(
+    courses: lms.courses.CourseStore,
+    course_id: i64,
+) -> lms.courses.Course fails { GradeError } {
+    if course_id == SITEID {
+        fail GradeError.SiteCourseForbidden
+    }
+    let .Some(course) = courses.get_course(course_id) else {
+        fail GradeError.NotFound
+    }
+    if course.deletioninprogress {
+        fail GradeError.CourseDeletionInProgress
+    }
+    course
+}
+
+priv fn append_history(
+    mut store: GradeStore,
+    action: HistoryAction,
+    grade: GradeGrade,
+    source: str,
+    loggeduser: i64,
+    now: i64,
+) {
+    let hid = store.next_history_id
+    store.next_history_id = saturating_add_i64(store.next_history_id, 1i64)
+    store.history.push(GradeHistoryEntry {
+        id: hid,
+        action,
+        old_id: grade.id,
+        source: source.clone(),
+        timemodified: now,
+        loggeduser,
+        item_id: grade.item_id,
+        user_id: grade.user_id,
+        rawgrade: grade.rawgrade,
+        finalgrade: grade.finalgrade,
+        overridden: grade.overridden,
+        locked: grade.locked,
+        locktime: grade.locktime,
+        excluded: grade.excluded,
+        feedback: grade.feedback.clone(),
+    })
+}

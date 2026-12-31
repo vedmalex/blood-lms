@@ -1,0 +1,1376 @@
+namespace lms.grades
+
+/// Exact match to Moodle `grade_item.php:1694-1735` (`bounded_grade`).
+pub fn bounded_grade(
+    item: GradeItem,
+    value: Option<ScaledNum>,
+    config: GradeStoreConfig,
+    parent_agg_code: i64,
+) -> Option<ScaledNum> fails { GradeError } {
+    let .Some(v) = value else {
+        return .None
+    }
+    if item.grademin.micros5 > item.grademax.micros5 {
+        fail GradeError.InvalidInput
+    }
+    match item.gradetype {
+        .Scale => {
+            // Moodle: round($gradevalue + 0.00001) clamped to [grademin=1, grademax=N]
+            let adjusted = std.i64.checked_add(v.micros5, 1i64) catch {
+                std.Overflow => fail GradeError.Overflow
+            }
+            let rounded_int = mul_div_round_half_away(adjusted, 1i64, GRADE_SCALE)?
+            let rounded_m = std.i64.checked_mul(rounded_int, GRADE_SCALE) catch {
+                std.Overflow => fail GradeError.Overflow
+            }
+            let clamped = if rounded_m < item.grademin.micros5 {
+                item.grademin.micros5
+            } else if rounded_m > item.grademax.micros5 {
+                item.grademax.micros5
+            } else {
+                rounded_m
+            }
+            .Some(ScaledNum { micros5: clamped })
+        }
+        .Value => {
+            let max_cap = if config.unlimited_grades ||
+                ((item.itemtype == ItemType.Category || item.itemtype == ItemType.Course) && parent_agg_code >= 100i64) {
+                std.i64.checked_mul(item.grademax.micros5, config.max_coef) catch {
+                    std.Overflow => fail GradeError.Overflow
+                }
+            } else {
+                item.grademax.micros5
+            }
+            let clamped = if item.grademin.micros5 == item.grademax.micros5 {
+                item.grademin.micros5
+            } else if v.micros5 < item.grademin.micros5 {
+                item.grademin.micros5
+            } else if v.micros5 > max_cap {
+                max_cap
+            } else {
+                v.micros5
+            }
+            .Some(ScaledNum { micros5: clamped })
+        }
+        GradeType.r#None | GradeType.Text => .None,
+    }
+}
+
+/// Apply `max(grademin, raw - deductedmark)` BEFORE `multfactor`/`plusfactor`.
+priv fn compute_adjusted_final(
+    item: GradeItem,
+    raw: Option<ScaledNum>,
+    deductedmark: ScaledNum,
+    config: GradeStoreConfig,
+    parent_agg_code: i64,
+) -> Option<ScaledNum> fails { GradeError } {
+    let .Some(rv) = raw else {
+        return .None
+    }
+    let penalised = if deductedmark.micros5 > 0i64 {
+        let subbed = ScaledNum.sub(rv, deductedmark)?
+        if subbed.micros5 < item.grademin.micros5 {
+            item.grademin
+        } else {
+            subbed
+        }
+    } else {
+        rv
+    }
+    let adjusted = if item.gradetype == GradeType.Value {
+        let scaled = scaled_mul(penalised, item.multfactor)?
+        ScaledNum.add(scaled, item.plusfactor)?
+    } else {
+        penalised
+    }
+    bounded_grade(item, .Some(adjusted), config, parent_agg_code)?
+}
+
+priv fn parent_agg_code_for_item(store: GradeStore, item: GradeItem) -> i64 {
+    if item.category_id is .Some(cid) {
+        if store.categories.lookup(cid) is .Some(cat) {
+            return aggregation_code(cat.aggregation)
+        }
+    }
+    0i64
+}
+
+priv fn make_empty_grade(id: i64, item: GradeItem, user_id: i64, now: i64) -> GradeGrade {
+    GradeGrade {
+        id,
+        item_id: item.id,
+        user_id,
+        rawgrade: .None,
+        rawgrademax: item.grademax,
+        rawgrademin: item.grademin,
+        rawscale_id: item.scale_id,
+        usermodified: 0i64,
+        finalgrade: .None,
+        hidden: 0i64,
+        locked: false,
+        locktime: 0i64,
+        exported: 0i64,
+        overridden: 0i64,
+        excluded: false,
+        feedback: "",
+        information: "",
+        aggregationstatus: AggregationStatus.Unknown,
+        aggregationweight: ScaledNum.zero(),
+        deductedmark: ScaledNum.zero(),
+        submission_time: 0i64,
+        due_time: 0i64,
+        timecreated: now,
+        timemodified: now,
+    }
+}
+
+priv fn require_gradable_unlocked(
+    store: GradeStore,
+    courses: lms.courses.CourseStore,
+    item_id: i64,
+    user_id: i64,
+    now: i64,
+) -> (GradeItem, Option<GradeGrade>) fails { GradeError } {
+    let .Some(item) = store.items.lookup(item_id) else {
+        fail GradeError.NotFound
+    }
+    let _ = require_non_site_course(courses, item.course_id)?
+    if !is_gradable_type(item.gradetype) {
+        fail GradeError.NotGradableItem
+    }
+    if item.grademin.micros5 > item.grademax.micros5 {
+        fail GradeError.InvalidInput
+    }
+    if is_locked_at(item.locked, item.locktime, now) {
+        fail GradeError.GradeLocked
+    }
+    let existing = store.get_grade(item_id, user_id)
+    if existing is .Some(g) {
+        if is_locked_at(g.locked, g.locktime, now) {
+            fail GradeError.GradeLocked
+        }
+    }
+    (item, existing)
+}
+
+pub fn GradeStore.update_raw_grade(
+    mut store: GradeStore,
+    courses: lms.courses.CourseStore,
+    users: lms.auth.UserStore,
+    item_id: i64,
+    user_id: i64,
+    rawgrade: Option<ScaledNum>,
+    feedback: Option<str>,
+    actor_id: i64,
+    now: i64,
+) -> GradeGrade fails { GradeError } {
+    if users.get(user_id) is .None {
+        fail GradeError.NotFound
+    }
+    let (item, existing_opt) = require_gradable_unlocked(store, courses, item_id, user_id, now)?
+    if rawgrade is .Some(rv) {
+        let _ = check_storable_grade_range(rv)?
+    }
+    let p_agg = parent_agg_code_for_item(store, item)
+
+    let (gid, base, is_new) = match existing_opt {
+        .Some(g) => (g.id, g, false),
+        .None => {
+            let nid = store.next_grade_id
+            store.next_grade_id = saturating_add_i64(store.next_grade_id, 1i64)
+            (nid, make_empty_grade(nid, item, user_id, now), true)
+        }
+    }
+
+    let next_feedback = match feedback {
+        .Some(fb) => fb.clone(),
+        .None => base.feedback.clone(),
+    }
+
+    // If overridden > 0, refresh rawgrade (and feedback) while preserving manual finalgrade!
+    let next_final = if base.overridden > 0i64 {
+        base.finalgrade
+    } else {
+        compute_adjusted_final(item, rawgrade, base.deductedmark, store.config, p_agg)?
+    }
+
+    let updated = GradeGrade {
+        id: gid,
+        item_id,
+        user_id,
+        rawgrade,
+        rawgrademax: item.grademax,
+        rawgrademin: item.grademin,
+        rawscale_id: item.scale_id,
+        usermodified: actor_id,
+        finalgrade: next_final,
+        hidden: base.hidden,
+        locked: base.locked,
+        locktime: base.locktime,
+        exported: base.exported,
+        overridden: base.overridden,
+        excluded: base.excluded,
+        feedback: next_feedback,
+        information: base.information,
+        aggregationstatus: base.aggregationstatus,
+        aggregationweight: base.aggregationweight,
+        deductedmark: base.deductedmark,
+        submission_time: base.submission_time,
+        due_time: base.due_time,
+        timecreated: base.timecreated,
+        timemodified: now,
+    }
+    store.grades.insert(gid, updated.clone())
+    store.item_user_index.insert(ItemUserKey { item_id, user_id }, gid)
+    let action = if is_new { HistoryAction.Insert } else { HistoryAction.Update }
+    append_history(mut store, action, updated.clone(), "raw", actor_id, now)
+    updated
+}
+
+pub fn GradeStore.update_final_grade(
+    mut store: GradeStore,
+    courses: lms.courses.CourseStore,
+    users: lms.auth.UserStore,
+    item_id: i64,
+    user_id: i64,
+    finalgrade: Option<ScaledNum>,
+    feedback: Option<str>,
+    actor_id: i64,
+    now: i64,
+) -> GradeGrade fails { GradeError } {
+    if users.get(user_id) is .None {
+        fail GradeError.NotFound
+    }
+    let (item, existing_opt) = require_gradable_unlocked(store, courses, item_id, user_id, now)?
+    if finalgrade is .Some(fv) {
+        let _ = check_storable_grade_range(fv)?
+    }
+    let p_agg = parent_agg_code_for_item(store, item)
+    let bounded = bounded_grade(item, finalgrade, store.config, p_agg)?
+
+    let (gid, base, is_new) = match existing_opt {
+        .Some(g) => (g.id, g, false),
+        .None => {
+            let nid = store.next_grade_id
+            store.next_grade_id = saturating_add_i64(store.next_grade_id, 1i64)
+            (nid, make_empty_grade(nid, item, user_id, now), true)
+        }
+    }
+
+    let next_overridden = if is_overridable_item(item, store.config.override_cat_enabled) {
+        if now > 0i64 { now } else { 1i64 }
+    } else {
+        0i64
+    }
+
+    let next_feedback = match feedback {
+        .Some(fb) => fb.clone(),
+        .None => base.feedback.clone(),
+    }
+
+    let updated = GradeGrade {
+        id: gid,
+        item_id,
+        user_id,
+        rawgrade: base.rawgrade,
+        rawgrademax: item.grademax,
+        rawgrademin: item.grademin,
+        rawscale_id: item.scale_id,
+        usermodified: actor_id,
+        finalgrade: bounded,
+        hidden: base.hidden,
+        locked: base.locked,
+        locktime: base.locktime,
+        exported: base.exported,
+        overridden: next_overridden,
+        excluded: base.excluded,
+        feedback: next_feedback,
+        information: base.information,
+        aggregationstatus: base.aggregationstatus,
+        aggregationweight: base.aggregationweight,
+        deductedmark: base.deductedmark,
+        submission_time: base.submission_time,
+        due_time: base.due_time,
+        timecreated: base.timecreated,
+        timemodified: now,
+    }
+    store.grades.insert(gid, updated.clone())
+    store.item_user_index.insert(ItemUserKey { item_id, user_id }, gid)
+    let action = if is_new { HistoryAction.Insert } else { HistoryAction.Update }
+    let src = if next_overridden > 0i64 { "override" } else { "final" }
+    append_history(mut store, action, updated.clone(), src, actor_id, now)
+    updated
+}
+
+pub fn GradeStore.override_final_grade(
+    mut store: GradeStore,
+    courses: lms.courses.CourseStore,
+    users: lms.auth.UserStore,
+    item_id: i64,
+    user_id: i64,
+    finalgrade: Option<ScaledNum>,
+    feedback: Option<str>,
+    actor_id: i64,
+    now: i64,
+) -> GradeGrade fails { GradeError } {
+    let .Some(item) = store.items.lookup(item_id) else {
+        fail GradeError.NotFound
+    }
+    if !is_overridable_item(item, store.config.override_cat_enabled) {
+        fail GradeError.NotOverridable
+    }
+    store.update_final_grade(courses, users, item_id, user_id, finalgrade, feedback, actor_id, now)?
+}
+
+pub fn GradeStore.clear_override(
+    mut store: GradeStore,
+    courses: lms.courses.CourseStore,
+    item_id: i64,
+    user_id: i64,
+    actor_id: i64,
+    now: i64,
+) -> GradeGrade fails { GradeError } {
+    let (item, existing_opt) = require_gradable_unlocked(store, courses, item_id, user_id, now)?
+    let .Some(base) = existing_opt else {
+        fail GradeError.NotFound
+    }
+    let p_agg = parent_agg_code_for_item(store, item)
+    let cleared = GradeGrade {
+        id: base.id,
+        item_id: base.item_id,
+        user_id: base.user_id,
+        rawgrade: base.rawgrade,
+        rawgrademax: base.rawgrademax,
+        rawgrademin: base.rawgrademin,
+        rawscale_id: base.rawscale_id,
+        usermodified: actor_id,
+        finalgrade: compute_adjusted_final(item, base.rawgrade, base.deductedmark, store.config, p_agg)?,
+        hidden: base.hidden,
+        locked: base.locked,
+        locktime: base.locktime,
+        exported: base.exported,
+        overridden: 0i64,
+        excluded: base.excluded,
+        feedback: base.feedback,
+        information: base.information,
+        aggregationstatus: base.aggregationstatus,
+        aggregationweight: base.aggregationweight,
+        deductedmark: base.deductedmark,
+        submission_time: base.submission_time,
+        due_time: base.due_time,
+        timecreated: base.timecreated,
+        timemodified: now,
+    }
+    store.grades.insert(base.id, cleared.clone())
+    append_history(mut store, HistoryAction.Update, cleared.clone(), "override_clear", actor_id, now)
+    if item.itemtype == ItemType.Category || item.itemtype == ItemType.Course || !item.calculation.trim().is_empty() {
+        store.regrade_course(courses, item.course_id, actor_id, now)??
+        if store.get_grade(item_id, user_id) is .Some(regraded) {
+            return regraded
+        }
+    }
+    cleared
+}
+
+pub fn GradeStore.delete_grade(
+    mut store: GradeStore,
+    courses: lms.courses.CourseStore,
+    item_id: i64,
+    user_id: i64,
+    actor_id: i64,
+    now: i64,
+) -> bool fails { GradeError } {
+    let .Some(item) = store.items.lookup(item_id) else {
+        fail GradeError.NotFound
+    }
+    let _ = require_non_site_course(courses, item.course_id)?
+    if is_locked_at(item.locked, item.locktime, now) {
+        fail GradeError.GradeLocked
+    }
+    let key = ItemUserKey { item_id, user_id }
+    let .Some(gid) = store.item_user_index.lookup(key) else {
+        return false
+    }
+    let .Some(existing) = store.grades.lookup(gid) else {
+        return false
+    }
+    if is_locked_at(existing.locked, existing.locktime, now) {
+        fail GradeError.GradeLocked
+    }
+    append_history(mut store, HistoryAction.Delete, existing, "delete", actor_id, now)
+    let _ = store.item_user_index.remove(key)
+    let _ = store.grades.remove(gid)
+    true
+}
+
+pub fn GradeStore.set_grade_lock(
+    mut store: GradeStore,
+    courses: lms.courses.CourseStore,
+    item_id: i64,
+    user_id: i64,
+    state: LockSetting,
+    locktime: i64,
+    actor_id: i64,
+    now: i64,
+) -> GradeGrade fails { GradeError } {
+    let .Some(item) = store.items.lookup(item_id) else {
+        fail GradeError.NotFound
+    }
+    let _ = require_non_site_course(courses, item.course_id)?
+    let existing_opt = store.get_grade(item_id, user_id)
+    let (gid, base, is_new) = match existing_opt {
+        .Some(g) => (g.id, g, false),
+        .None => {
+            let nid = store.next_grade_id
+            store.next_grade_id = saturating_add_i64(store.next_grade_id, 1i64)
+            (nid, make_empty_grade(nid, item, user_id, now), true)
+        }
+    }
+    let (next_locked, next_locktime) = match state {
+        .Locked => (true, locktime),
+        .Unlocked => {
+            // Reset expired locktime so unlocking actually unlocks immediately.
+            let cleared_lt = if locktime > 0i64 && now < locktime {
+                locktime
+            } else {
+                0i64
+            }
+            (false, cleared_lt)
+        }
+    }
+    let updated = GradeGrade {
+        id: gid,
+        item_id,
+        user_id,
+        rawgrade: base.rawgrade,
+        rawgrademax: base.rawgrademax,
+        rawgrademin: base.rawgrademin,
+        rawscale_id: base.rawscale_id,
+        usermodified: actor_id,
+        finalgrade: base.finalgrade,
+        hidden: base.hidden,
+        locked: next_locked,
+        locktime: next_locktime,
+        exported: base.exported,
+        overridden: base.overridden,
+        excluded: base.excluded,
+        feedback: base.feedback,
+        information: base.information,
+        aggregationstatus: base.aggregationstatus,
+        aggregationweight: base.aggregationweight,
+        deductedmark: base.deductedmark,
+        submission_time: base.submission_time,
+        due_time: base.due_time,
+        timecreated: base.timecreated,
+        timemodified: now,
+    }
+    store.grades.insert(gid, updated.clone())
+    store.item_user_index.insert(ItemUserKey { item_id, user_id }, gid)
+    let action = if is_new { HistoryAction.Insert } else { HistoryAction.Update }
+    append_history(mut store, action, updated.clone(), "lock", actor_id, now)
+    updated
+}
+
+pub fn GradeStore.set_item_lock(
+    mut store: GradeStore,
+    courses: lms.courses.CourseStore,
+    item_id: i64,
+    state: LockSetting,
+    locktime: i64,
+    now: i64,
+) -> GradeItem fails { GradeError } {
+    let .Some(existing) = store.items.lookup(item_id) else {
+        fail GradeError.NotFound
+    }
+    let _ = require_non_site_course(courses, existing.course_id)?
+    let (next_locked, next_locktime) = match state {
+        .Locked => (true, locktime),
+        .Unlocked => {
+            let cleared_lt = if locktime > 0i64 && now < locktime {
+                locktime
+            } else {
+                0i64
+            }
+            (false, cleared_lt)
+        }
+    }
+    let updated = GradeItem {
+        id: existing.id,
+        course_id: existing.course_id,
+        category_id: existing.category_id,
+        itemname: existing.itemname,
+        itemtype: existing.itemtype,
+        itemmodule: existing.itemmodule,
+        iteminstance: existing.iteminstance,
+        itemnumber: existing.itemnumber,
+        idnumber: existing.idnumber,
+        calculation: existing.calculation,
+        gradetype: existing.gradetype,
+        grademax: existing.grademax,
+        grademin: existing.grademin,
+        scale_id: existing.scale_id,
+        outcome_id: existing.outcome_id,
+        gradepass: existing.gradepass,
+        multfactor: existing.multfactor,
+        plusfactor: existing.plusfactor,
+        aggregationcoef: existing.aggregationcoef,
+        aggregationcoef2: existing.aggregationcoef2,
+        sortorder: existing.sortorder,
+        display: existing.display,
+        decimals: existing.decimals,
+        hidden: existing.hidden,
+        locked: next_locked,
+        locktime: next_locktime,
+        weightoverride: existing.weightoverride,
+        needsupdate: existing.needsupdate,
+        timecreated: existing.timecreated,
+        timemodified: now,
+    }
+    store.items.insert(item_id, updated.clone())
+    updated
+}
+
+pub fn GradeStore.set_grade_hidden(
+    mut store: GradeStore,
+    courses: lms.courses.CourseStore,
+    item_id: i64,
+    user_id: i64,
+    hidden: i64,
+    actor_id: i64,
+    now: i64,
+) -> GradeGrade fails { GradeError } {
+    let .Some(item) = store.items.lookup(item_id) else {
+        fail GradeError.NotFound
+    }
+    let _ = require_non_site_course(courses, item.course_id)?
+    if hidden < 0i64 {
+        fail GradeError.InvalidInput
+    }
+    let .Some(base) = store.get_grade(item_id, user_id) else {
+        fail GradeError.NotFound
+    }
+    let updated = GradeGrade {
+        id: base.id,
+        item_id: base.item_id,
+        user_id: base.user_id,
+        rawgrade: base.rawgrade,
+        rawgrademax: base.rawgrademax,
+        rawgrademin: base.rawgrademin,
+        rawscale_id: base.rawscale_id,
+        usermodified: actor_id,
+        finalgrade: base.finalgrade,
+        hidden,
+        locked: base.locked,
+        locktime: base.locktime,
+        exported: base.exported,
+        overridden: base.overridden,
+        excluded: base.excluded,
+        feedback: base.feedback,
+        information: base.information,
+        aggregationstatus: base.aggregationstatus,
+        aggregationweight: base.aggregationweight,
+        deductedmark: base.deductedmark,
+        submission_time: base.submission_time,
+        due_time: base.due_time,
+        timecreated: base.timecreated,
+        timemodified: now,
+    }
+    store.grades.insert(base.id, updated.clone())
+    updated
+}
+
+// ============================================================================
+// Aggregation Engine (all 9 Moodle aggregations)
+// ============================================================================
+
+priv fn direct_category_children(store: GradeStore, cat_id: i64) -> Vec<GradeItem> {
+    let out: Vec<GradeItem> = []
+    let keys = store.items.keys_view().to_vec()
+    keys.sort()
+    for iid in keys {
+        if store.items.lookup(iid) is .Some(it) {
+            if it.category_id == .Some(cat_id) {
+                let is_self_total = (it.itemtype == ItemType.Category || it.itemtype == ItemType.Course) &&
+                    it.iteminstance == cat_id
+                if !is_self_total {
+                    out.push(move it)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Moodle `grade_category.php:1883+` (`can_apply_limit_rules`).
+pub fn can_apply_limit_rules(store: GradeStore, cat: GradeCategory) -> bool {
+    if cat.aggregation != AggregationType.Sum {
+        return true
+    }
+    let children = direct_category_children(store, cat.id)
+    let has_ref = false
+    let ref_min: i64 = 0i64
+    let ref_max: i64 = 0i64
+    for ch in children {
+        if !is_gradable_type(ch.gradetype) {
+            continue
+        }
+        if ch.aggregationcoef.micros5 > 0i64 {
+            continue
+        }
+        if ch.weightoverride {
+            return false
+        }
+        if !has_ref {
+            ref_min = ch.grademin.micros5
+            ref_max = ch.grademax.micros5
+            has_ref = true
+        } else if ch.grademin.micros5 != ref_min || ch.grademax.micros5 != ref_max {
+            return false
+        }
+    }
+    true
+}
+
+@derive(Copy, Eq, Show)
+priv struct AggCandidate {
+    item_id: i64,
+    norm: i64,
+    raw_val: i64,
+    grademin: i64,
+    grademax: i64,
+    coef: i64,
+    coef2: i64,
+    weightoverride: bool,
+    extra_credit: bool,
+    dropped: bool,
+}
+
+priv fn cmp_drop_asc(a: AggCandidate, b: AggCandidate) -> Ordering {
+    // Lowest normalized first; ties: larger grademax dropped first, then larger item_id.
+    if a.norm < b.norm {
+        Ordering.Less
+    } else if a.norm > b.norm {
+        Ordering.Greater
+    } else if a.grademax > b.grademax {
+        Ordering.Less
+    } else if a.grademax < b.grademax {
+        Ordering.Greater
+    } else if a.item_id > b.item_id {
+        Ordering.Less
+    } else if a.item_id < b.item_id {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn cmp_i64_asc(a: i64, b: i64) -> Ordering {
+    if a < b {
+        Ordering.Less
+    } else if a > b {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn collect_course_users(store: GradeStore, course_id: i64) -> Vec<i64> {
+    let course_items: Set<i64> = Set.new()
+    let i_keys = store.items.keys_view().to_vec()
+    for iid in i_keys {
+        if store.items.lookup(iid) is .Some(it) {
+            if it.course_id == course_id {
+                let _ = course_items.insert(iid)
+            }
+        }
+    }
+    let users: Set<i64> = Set.new()
+    let g_keys = store.grades.keys_view().to_vec()
+    for gid in g_keys {
+        if store.grades.lookup(gid) is .Some(g) {
+            if course_items.contains(g.item_id) {
+                let _ = users.insert(g.user_id)
+            }
+        }
+    }
+    let out = users.items_view().to_vec()
+    out.sort()
+    out
+}
+
+priv fn set_agg_meta(
+    mut store: GradeStore,
+    item_id: i64,
+    user_id: i64,
+    status: AggregationStatus,
+    weight: ScaledNum,
+) {
+    let key = ItemUserKey { item_id, user_id }
+    if store.item_user_index.lookup(key) is .Some(gid) {
+        if store.grades.lookup(gid) is .Some(g) {
+            let updated = GradeGrade {
+                id: g.id,
+                item_id: g.item_id,
+                user_id: g.user_id,
+                rawgrade: g.rawgrade,
+                rawgrademax: g.rawgrademax,
+                rawgrademin: g.rawgrademin,
+                rawscale_id: g.rawscale_id,
+                usermodified: g.usermodified,
+                finalgrade: g.finalgrade,
+                hidden: g.hidden,
+                locked: g.locked,
+                locktime: g.locktime,
+                exported: g.exported,
+                overridden: g.overridden,
+                excluded: g.excluded,
+                feedback: g.feedback,
+                information: g.information,
+                aggregationstatus: status,
+                aggregationweight: weight,
+                deductedmark: g.deductedmark,
+                submission_time: g.submission_time,
+                due_time: g.due_time,
+                timecreated: g.timecreated,
+                timemodified: g.timemodified,
+            }
+            store.grades.insert(gid, move updated)
+        }
+    }
+}
+
+priv fn store_computed_grade(
+    mut store: GradeStore,
+    item: GradeItem,
+    user_id: i64,
+    value: Option<ScaledNum>,
+    parent_agg_code: i64,
+    actor_id: i64,
+    now: i64,
+) fails { GradeError } {
+    // Locked item or locked/overridden grade preserved byte-for-byte!
+    if is_locked_at(item.locked, item.locktime, now) {
+        return
+    }
+    let key = ItemUserKey { item_id: item.id, user_id }
+    let existing_opt: Option<GradeGrade> = match store.item_user_index.lookup(key) {
+        .Some(gid) => store.grades.lookup(gid),
+        .None => Option.None,
+    }
+    if existing_opt is .Some(eg) {
+        if is_locked_at(eg.locked, eg.locktime, now) || eg.overridden > 0i64 {
+            return
+        }
+    }
+    let bounded = bounded_grade(item, value, store.config, parent_agg_code)?
+    let (gid, base, is_new) = match existing_opt {
+        .Some(g) => (g.id, g, false),
+        .None => {
+            if bounded is .None {
+                return
+            }
+            let nid = store.next_grade_id
+            store.next_grade_id = saturating_add_i64(store.next_grade_id, 1i64)
+            (nid, make_empty_grade(nid, item, user_id, now), true)
+        }
+    }
+    if !is_new && !grade_floats_different(base.finalgrade, bounded) {
+        return
+    }
+    let updated = GradeGrade {
+        id: gid,
+        item_id: item.id,
+        user_id,
+        rawgrade: base.rawgrade,
+        rawgrademax: item.grademax,
+        rawgrademin: item.grademin,
+        rawscale_id: item.scale_id,
+        usermodified: actor_id,
+        finalgrade: bounded,
+        hidden: base.hidden,
+        locked: base.locked,
+        locktime: base.locktime,
+        exported: base.exported,
+        overridden: base.overridden,
+        excluded: base.excluded,
+        feedback: base.feedback,
+        information: base.information,
+        aggregationstatus: base.aggregationstatus,
+        aggregationweight: base.aggregationweight,
+        deductedmark: base.deductedmark,
+        submission_time: base.submission_time,
+        due_time: base.due_time,
+        timecreated: base.timecreated,
+        timemodified: now,
+    }
+    store.grades.insert(gid, updated.clone())
+    store.item_user_index.insert(key, gid)
+    let action = if is_new { HistoryAction.Insert } else { HistoryAction.Update }
+    append_history(mut store, action, updated, "regrade", actor_id, now)
+}
+
+priv fn apply_auto_update_max(
+    mut store: GradeStore,
+    cat: GradeCategory,
+    cat_item: GradeItem,
+    children: [GradeItem],
+    now: i64,
+) -> GradeItem fails { GradeError } {
+    if is_locked_at(cat_item.locked, cat_item.locktime, now) {
+        return cat_item.clone()
+    }
+    if !store.config.auto_update_max || cat.aggregation != AggregationType.Sum {
+        return cat_item.clone()
+    }
+    if !cat_item.calculation.trim().is_empty() {
+        return cat_item.clone()
+    }
+    let sum_max: i64 = 0i64
+    let count: u64 = 0u64
+    for i in 0u64..children.len {
+        let ch = children[i]
+        if !is_gradable_type(ch.gradetype) {
+            continue
+        }
+        if ch.itemtype == ItemType.Outcome && !cat.aggregateoutcomes {
+            continue
+        }
+        if ch.aggregationcoef.micros5 > 0i64 {
+            continue
+        }
+        if ch.weightoverride && ch.aggregationcoef2.micros5 <= 0i64 {
+            continue
+        }
+        sum_max = std.i64.checked_add(sum_max, ch.grademax.micros5) catch {
+            std.Overflow => fail GradeError.Overflow
+        }
+        count += 1u64
+    }
+    let next_min = ScaledNum.zero()
+    let next_max = if count == 0u64 { ScaledNum.zero() } else { ScaledNum { micros5: sum_max } }
+    if cat_item.grademin.micros5 == next_min.micros5 && cat_item.grademax.micros5 == next_max.micros5 {
+        return cat_item.clone()
+    }
+    let updated = GradeItem {
+        id: cat_item.id,
+        course_id: cat_item.course_id,
+        category_id: cat_item.category_id,
+        itemname: cat_item.itemname.clone(),
+        itemtype: cat_item.itemtype,
+        itemmodule: cat_item.itemmodule.clone(),
+        iteminstance: cat_item.iteminstance,
+        itemnumber: cat_item.itemnumber,
+        idnumber: cat_item.idnumber.clone(),
+        calculation: cat_item.calculation.clone(),
+        gradetype: cat_item.gradetype,
+        grademax: next_max,
+        grademin: next_min,
+        scale_id: cat_item.scale_id,
+        outcome_id: cat_item.outcome_id,
+        gradepass: cat_item.gradepass,
+        multfactor: cat_item.multfactor,
+        plusfactor: cat_item.plusfactor,
+        aggregationcoef: cat_item.aggregationcoef,
+        aggregationcoef2: cat_item.aggregationcoef2,
+        sortorder: cat_item.sortorder,
+        display: cat_item.display,
+        decimals: cat_item.decimals,
+        hidden: cat_item.hidden,
+        locked: cat_item.locked,
+        locktime: cat_item.locktime,
+        weightoverride: cat_item.weightoverride,
+        needsupdate: false,
+        timecreated: cat_item.timecreated,
+        timemodified: now,
+    }
+    store.items.insert(cat_item.id, updated.clone())
+    updated
+}
+
+priv fn compute_category_agg(
+    mut store: GradeStore,
+    cat: GradeCategory,
+    cat_item: GradeItem,
+    children: [GradeItem],
+    user_id: i64,
+) -> Option<ScaledNum> fails { GradeError } {
+    let regular: Vec<AggCandidate> = []
+    let extras: Vec<AggCandidate> = []
+    let supports_extra = cat.aggregation == AggregationType.ExtraCreditMean ||
+        cat.aggregation == AggregationType.SimpleWeightedMean ||
+        cat.aggregation == AggregationType.Sum
+
+    for i in 0u64..children.len {
+        let ch = children[i]
+        if !is_gradable_type(ch.gradetype) {
+            continue
+        }
+        if ch.itemtype == ItemType.Outcome && !cat.aggregateoutcomes {
+            continue
+        }
+        let g_opt = store.get_grade(ch.id, user_id)
+        if g_opt is .Some(g) {
+            if g.excluded {
+                set_agg_meta(mut store, ch.id, user_id, AggregationStatus.Excluded, ScaledNum.zero())
+                continue
+            }
+        }
+        let val_opt: Option<ScaledNum> = match g_opt {
+            .Some(g) => g.finalgrade,
+            .None => Option.None,
+        }
+        let eff_val: i64 = match val_opt {
+            .Some(v) => v.micros5,
+            .None => {
+                if cat.aggregateonlygraded {
+                    set_agg_meta(mut store, ch.id, user_id, AggregationStatus.NoValue, ScaledNum.zero())
+                    continue
+                }
+                ch.grademin.micros5
+            }
+        }
+        let range = checked_sub_i64(ch.grademax.micros5, ch.grademin.micros5)?
+        let norm: i64 = if range > 0i64 {
+            let delta = checked_sub_i64(eff_val, ch.grademin.micros5)?
+            mul_div_round_half_away(delta, GRADE_SCALE, range)?
+        } else {
+            0i64
+        }
+        let is_ec = supports_extra && ch.aggregationcoef.micros5 > 0i64
+        let cand = AggCandidate {
+            item_id: ch.id,
+            norm,
+            raw_val: eff_val,
+            grademin: ch.grademin.micros5,
+            grademax: ch.grademax.micros5,
+            coef: ch.aggregationcoef.micros5,
+            coef2: ch.aggregationcoef2.micros5,
+            weightoverride: ch.weightoverride,
+            extra_credit: is_ec,
+            dropped: false,
+        }
+        if is_ec {
+            extras.push(cand)
+        } else {
+            regular.push(cand)
+        }
+    }
+
+    // Apply keephigh / droplow ONLY to non-extra-credit candidates.
+    let limits_ok = can_apply_limit_rules(store, cat)
+    if limits_ok && (cat.droplow > 0i64 || cat.keephigh > 0i64) && !regular.is_empty() {
+        regular.sort_by(cmp_drop_asc)
+        let n = regular.len()
+        let drop_count: u64 = if cat.droplow > 0i64 {
+            let d = cat.droplow.to_u64()
+            if d > n { n } else { d }
+        } else {
+            let keep = cat.keephigh.to_u64()
+            if keep >= n { 0u64 } else { n - keep }
+        }
+        let kept: Vec<AggCandidate> = []
+        for idx in 0u64..n {
+            let c = regular[idx]
+            if idx < drop_count {
+                set_agg_meta(mut store, c.item_id, user_id, AggregationStatus.Dropped, ScaledNum.zero())
+            } else {
+                kept.push(c)
+            }
+        }
+        regular = kept
+    }
+
+    if regular.is_empty() && extras.is_empty() {
+        return .None
+    }
+
+    let target_range = checked_sub_i64(cat_item.grademax.micros5, cat_item.grademin.micros5)?
+    let target_min = cat_item.grademin.micros5
+
+    match cat.aggregation {
+        .Mean => {
+            if regular.is_empty() {
+                return .None
+            }
+            let sum_n: i64 = 0i64
+            let w_each = mul_div_round_half_away(GRADE_SCALE, 1i64, regular.len().to_i64())?
+            for c in regular {
+                sum_n = checked_add_i64(sum_n, c.norm)?
+                set_agg_meta(mut store, c.item_id, user_id, AggregationStatus.Used, ScaledNum { micros5: w_each })
+            }
+            let mean_n = mul_div_round_half_away(sum_n, 1i64, regular.len().to_i64())?
+            let scaled_out = mul_div_round_half_away(mean_n, target_range, GRADE_SCALE)?
+            .Some(ScaledNum { micros5: checked_add_i64(target_min, scaled_out)? })
+        }
+        .Median => {
+            if regular.is_empty() {
+                return .None
+            }
+            let norms: Vec<i64> = []
+            for c in regular {
+                norms.push(c.norm)
+                set_agg_meta(mut store, c.item_id, user_id, AggregationStatus.Used, ScaledNum.zero())
+            }
+            norms.sort_by(cmp_i64_asc)
+            let m = norms.len()
+            let med_n = if m % 2u64 == 1u64 {
+                norms[m / 2u64]
+            } else {
+                let pair_sum = checked_add_i64(norms[m / 2u64 - 1u64], norms[m / 2u64])?
+                mul_div_round_half_away(pair_sum, 1i64, 2i64)?
+            }
+            let scaled_out = mul_div_round_half_away(med_n, target_range, GRADE_SCALE)?
+            .Some(ScaledNum { micros5: checked_add_i64(target_min, scaled_out)? })
+        }
+        .Min => {
+            if regular.is_empty() {
+                return .None
+            }
+            let best = regular[0].norm
+            for c in regular {
+                if c.norm < best { best = c.norm }
+                set_agg_meta(mut store, c.item_id, user_id, AggregationStatus.Used, ScaledNum.zero())
+            }
+            let scaled_out = mul_div_round_half_away(best, target_range, GRADE_SCALE)?
+            .Some(ScaledNum { micros5: checked_add_i64(target_min, scaled_out)? })
+        }
+        .Max => {
+            if regular.is_empty() {
+                return .None
+            }
+            let best = regular[0].norm
+            for c in regular {
+                if c.norm > best { best = c.norm }
+                set_agg_meta(mut store, c.item_id, user_id, AggregationStatus.Used, ScaledNum.zero())
+            }
+            let scaled_out = mul_div_round_half_away(best, target_range, GRADE_SCALE)?
+            .Some(ScaledNum { micros5: checked_add_i64(target_min, scaled_out)? })
+        }
+        .Mode => {
+            if regular.is_empty() {
+                return .None
+            }
+            let freq: Map<i64, u64> = Map.new()
+            for c in regular {
+                let prev = freq.lookup(c.norm) ?? 0u64
+                freq.insert(c.norm, prev + 1u64)
+                set_agg_meta(mut store, c.item_id, user_id, AggregationStatus.Used, ScaledNum.zero())
+            }
+            // Tie-breaking: highest numeric value wins!
+            let best_val: i64 = regular[0].norm
+            let best_cnt: u64 = 0u64
+            let fkeys = freq.keys_view().to_vec()
+            for nv in fkeys {
+                let cnt = freq.lookup(nv) ?? 0u64
+                if cnt > best_cnt || (cnt == best_cnt && nv > best_val) {
+                    best_cnt = cnt
+                    best_val = nv
+                }
+            }
+            let scaled_out = mul_div_round_half_away(best_val, target_range, GRADE_SCALE)?
+            .Some(ScaledNum { micros5: checked_add_i64(target_min, scaled_out)? })
+        }
+        .WeightedMean => {
+            if regular.is_empty() {
+                return .None
+            }
+            let weight_sum: i64 = 0i64
+            let num_sum: i64 = 0i64
+            for c in regular {
+                if c.coef <= 0i64 {
+                    set_agg_meta(mut store, c.item_id, user_id, AggregationStatus.Used, ScaledNum.zero())
+                    continue
+                }
+                weight_sum = checked_add_i64(weight_sum, c.coef)?
+                let term = mul_div_round_half_away(c.norm, c.coef, GRADE_SCALE)?
+                num_sum = checked_add_i64(num_sum, term)?
+            }
+            if weight_sum == 0i64 {
+                return .None
+            }
+            for c in regular {
+                if c.coef > 0i64 {
+                    let w = mul_div_round_half_away(c.coef, GRADE_SCALE, weight_sum)?
+                    set_agg_meta(mut store, c.item_id, user_id, AggregationStatus.Used, ScaledNum { micros5: w })
+                }
+            }
+            let mean_n = mul_div_round_half_away(num_sum, GRADE_SCALE, weight_sum)?
+            let scaled_out = mul_div_round_half_away(mean_n, target_range, GRADE_SCALE)?
+            .Some(ScaledNum { micros5: checked_add_i64(target_min, scaled_out)? })
+        }
+        .SimpleWeightedMean => {
+            let max_sum: i64 = 0i64
+            let num_sum: i64 = 0i64
+            for c in regular {
+                let r = checked_sub_i64(c.grademax, c.grademin)?
+                if r <= 0i64 {
+                    continue
+                }
+                max_sum = checked_add_i64(max_sum, r)?
+                let contrib = mul_div_round_half_away(c.norm, r, GRADE_SCALE)?
+                num_sum = checked_add_i64(num_sum, contrib)?
+            }
+            let ec_sum: i64 = 0i64
+            for c in extras {
+                let r = checked_sub_i64(c.grademax, c.grademin)?
+                if r > 0i64 {
+                    let contrib = mul_div_round_half_away(c.norm, r, GRADE_SCALE)?
+                    ec_sum = checked_add_i64(ec_sum, contrib)?
+                }
+                set_agg_meta(mut store, c.item_id, user_id, AggregationStatus.Used, ScaledNum.zero())
+            }
+            if max_sum == 0i64 {
+                if extras.is_empty() {
+                    return .None
+                }
+                let ec_norm = if target_range > 0i64 {
+                    mul_div_round_half_away(ec_sum, GRADE_SCALE, target_range)?
+                } else {
+                    0i64
+                }
+                let scaled_out = mul_div_round_half_away(ec_norm, target_range, GRADE_SCALE)?
+                return .Some(ScaledNum { micros5: checked_add_i64(target_min, scaled_out)? })
+            }
+            for c in regular {
+                let r = checked_sub_i64(c.grademax, c.grademin)?
+                if r > 0i64 {
+                    let w = mul_div_round_half_away(r, GRADE_SCALE, max_sum)?
+                    set_agg_meta(mut store, c.item_id, user_id, AggregationStatus.Used, ScaledNum { micros5: w })
+                }
+            }
+            let combined_num = checked_add_i64(num_sum, ec_sum)?
+            let total_norm = mul_div_round_half_away(combined_num, GRADE_SCALE, max_sum)?
+            let scaled_out = mul_div_round_half_away(total_norm, target_range, GRADE_SCALE)?
+            .Some(ScaledNum { micros5: checked_add_i64(target_min, scaled_out)? })
+        }
+        .ExtraCreditMean => {
+            let ec_norm: i64 = 0i64
+            for c in extras {
+                let contrib = mul_div_round_half_away(c.norm, c.coef, GRADE_SCALE)?
+                ec_norm = checked_add_i64(ec_norm, contrib)?
+                set_agg_meta(mut store, c.item_id, user_id, AggregationStatus.Used, ScaledNum.zero())
+            }
+            if regular.is_empty() {
+                if extras.is_empty() {
+                    return .None
+                }
+                let scaled_out = mul_div_round_half_away(ec_norm, target_range, GRADE_SCALE)?
+                return .Some(ScaledNum { micros5: checked_add_i64(target_min, scaled_out)? })
+            }
+            let sum_n: i64 = 0i64
+            let w_each = mul_div_round_half_away(GRADE_SCALE, 1i64, regular.len().to_i64())?
+            for c in regular {
+                sum_n = checked_add_i64(sum_n, c.norm)?
+                set_agg_meta(mut store, c.item_id, user_id, AggregationStatus.Used, ScaledNum { micros5: w_each })
+            }
+            let mean_n = mul_div_round_half_away(sum_n, 1i64, regular.len().to_i64())?
+            let combined_n = checked_add_i64(mean_n, ec_norm)?
+            let scaled_out = mul_div_round_half_away(combined_n, target_range, GRADE_SCALE)?
+            .Some(ScaledNum { micros5: checked_add_i64(target_min, scaled_out)? })
+        }
+        .Sum => {
+            let sum_val: i64 = 0i64
+            let total_w: i64 = 0i64
+            for c in regular {
+                if c.weightoverride && c.coef2 <= 0i64 {
+                    set_agg_meta(mut store, c.item_id, user_id, AggregationStatus.Used, ScaledNum.zero())
+                    continue
+                }
+                let contrib = if c.weightoverride && c.coef2 > 0i64 {
+                    mul_div_round_half_away(c.norm, c.coef2, GRADE_SCALE)?
+                } else {
+                    c.raw_val
+                }
+                let w = if c.weightoverride && c.coef2 > 0i64 { c.coef2 } else { c.grademax }
+                total_w = std.i64.checked_add(total_w, w) catch { std.Overflow => fail GradeError.Overflow }
+                sum_val = std.i64.checked_add(sum_val, contrib) catch { std.Overflow => fail GradeError.Overflow }
+            }
+            for c in extras {
+                sum_val = std.i64.checked_add(sum_val, c.raw_val) catch { std.Overflow => fail GradeError.Overflow }
+                set_agg_meta(mut store, c.item_id, user_id, AggregationStatus.Used, ScaledNum.zero())
+            }
+            if total_w > 0i64 {
+                for c in regular {
+                    if c.weightoverride && c.coef2 <= 0i64 {
+                        continue
+                    }
+                    let w_raw = if c.weightoverride && c.coef2 > 0i64 { c.coef2 } else { c.grademax }
+                    let w = mul_div_round_half_away(w_raw, GRADE_SCALE, total_w)?
+                    set_agg_meta(mut store, c.item_id, user_id, AggregationStatus.Used, ScaledNum { micros5: w })
+                }
+            }
+            .Some(ScaledNum { micros5: sum_val })
+        }
+    }
+}
+
+priv fn dfs_regrade_order(
+    store: GradeStore,
+    course_id: i64,
+    item_id: i64,
+    mut state: Map<i64, u8>,
+    mut order: Vec<i64>,
+) fails { GradeError } {
+    let st = state.lookup(item_id) ?? 0u8
+    if st == 1u8 {
+        fail GradeError.FormulaCycle
+    }
+    if st == 2u8 {
+        return
+    }
+    state.insert(item_id, 1u8)
+
+    if store.items.lookup(item_id) is .Some(it) {
+        if !it.calculation.trim().is_empty() {
+            let parsed = parse_formula(it.calculation)?
+            for r in parsed.refs {
+                let .Some(ref_id) = store.idnumber_index.lookup(CourseIdnumKey { course_id, idnumber: r.clone() }) else {
+                    fail GradeError.UnknownFormulaRef
+                }
+                if ref_id == item_id {
+                    fail GradeError.FormulaCycle
+                }
+                dfs_regrade_order(store, course_id, ref_id, mut state, mut order)?
+            }
+        } else if it.itemtype == ItemType.Category || it.itemtype == ItemType.Course {
+            if store.categories.lookup(it.iteminstance) is .Some(cat) {
+                let children = direct_category_children(store, cat.id)
+                for ch in children {
+                    dfs_regrade_order(store, course_id, ch.id, mut state, mut order)?
+                }
+            }
+        }
+    }
+
+    state.insert(item_id, 2u8)
+    order.push(item_id)
+}
+
+pub fn GradeStore.regrade_course(
+    mut store: GradeStore,
+    courses: lms.courses.CourseStore,
+    course_id: i64,
+    actor_id: i64,
+    now: i64,
+) fails { GradeError } {
+    let _ = require_non_site_course(courses, course_id)?
+    validate_course_formulas(store, course_id)?
+
+    let users = collect_course_users(store, course_id)
+    let items = store.list_course_items(course_id)
+    let visit_state: Map<i64, u8> = Map.new()
+    let topo_order: Vec<i64> = []
+    for it in items {
+        dfs_regrade_order(store, course_id, it.id, mut visit_state, mut topo_order)?
+    }
+
+    // Recompute items in true dependency post-order: formula dependencies AND category children first.
+    for iid in topo_order {
+        let .Some(it) = store.items.lookup(iid) else {
+            continue
+        }
+        if !it.calculation.trim().is_empty() && is_gradable_type(it.gradetype) {
+            let p_agg = parent_agg_code_for_item(store, it)
+            for uid in users {
+                let calc_res: Option<ScaledNum> = eval_item_formula(store, it.id, uid) catch {
+                    GradeError.DivisionByZero => .None,
+                    e => fail e,
+                }
+                store_computed_grade(mut store, it, uid, calc_res, p_agg, actor_id, now)?
+            }
+        } else if it.itemtype == ItemType.Category || it.itemtype == ItemType.Course {
+            if store.categories.lookup(it.iteminstance) is .Some(cat) {
+                let children = direct_category_children(store, cat.id)
+                let cat_item = apply_auto_update_max(mut store, cat, it, children.view_of(), now)?
+                let agg_code = aggregation_code(cat.aggregation)
+                for uid in users {
+                    let res = compute_category_agg(mut store, cat, cat_item, children.view_of(), uid)?
+                    store_computed_grade(mut store, cat_item, uid, res, agg_code, actor_id, now)?
+                }
+            }
+        }
+    }
+}
+
+pub fn GradeStore.regrade_item(
+    mut store: GradeStore,
+    courses: lms.courses.CourseStore,
+    item_id: i64,
+    actor_id: i64,
+    now: i64,
+) fails { GradeError } {
+    let .Some(item) = store.items.lookup(item_id) else {
+        fail GradeError.NotFound
+    }
+    store.regrade_course(courses, item.course_id, actor_id, now)?
+}
+
+// ============================================================================
+// Formatting (all DisplayTypes + percentage clamping for Letter)
+// ============================================================================
+
+pub fn GradeStore.format_grade_value(
+    store: GradeStore,
+    item: GradeItem,
+    value: Option<ScaledNum>,
+    display: DisplayType,
+    course_ctx_id: i64,
+    cat_ctx_id: Option<i64>,
+) -> str fails { GradeError } {
+    let .Some(v) = value else {
+        return "-"
+    }
+    let real_str = match item.gradetype {
+        .Scale => {
+            if item.scale_id is .Some(sid) {
+                if store.scales.lookup(sid) is .Some(sc) {
+                    let idx_i = mul_div_round_half_away(checked_add_i64(v.micros5, 1i64)?, 1i64, GRADE_SCALE)?
+                    let max_i = sc.items.len().to_i64()
+                    let clamped = if idx_i < 1i64 { 1i64 } else if idx_i > max_i { max_i } else { idx_i }
+                    sc.items[(clamped - 1i64).to_u64()].clone()
+                } else {
+                    format_scaled(v, 0u8)?
+                }
+            } else {
+                format_scaled(v, 0u8)?
+            }
+        }
+        _ => format_scaled(v, item.decimals)?,
+    }
+
+    let range = checked_sub_i64(item.grademax.micros5, item.grademin.micros5)?
+    let pct_opt: Option<ScaledNum> = if range == 0i64 {
+        .None
+    } else {
+        let delta = checked_sub_i64(v.micros5, item.grademin.micros5)?
+        .Some(ScaledNum {
+            micros5: mul_div_round_half_away(delta, HUNDRED_PCT_MICROS5, range)?,
+        })
+    }
+    let pct_str = match pct_opt {
+        .None => "",
+        .Some(p) => {
+            let s = format_scaled(p, item.decimals)?
+            "$s %"
+        }
+    }
+    let letter_str = match pct_opt {
+        .None => "",
+        .Some(p) => {
+            let letters = store.get_effective_grade_letters(course_ctx_id, cat_ctx_id)
+            percentage_to_letter(p, letters.view_of())
+        }
+    }
+
+    match display {
+        .Real => real_str,
+        .Percentage => pct_str,
+        .Letter => letter_str,
+        .RealPercentage => if pct_str.is_empty() { real_str } else { "$real_str ($pct_str)" },
+        .RealLetter => if letter_str.is_empty() { real_str } else { "$real_str ($letter_str)" },
+        .LetterReal => if letter_str.is_empty() { real_str } else { "$letter_str ($real_str)" },
+        .LetterPercentage => if letter_str.is_empty() { "" } else { "$letter_str ($pct_str)" },
+        .PercentageLetter => if pct_str.is_empty() { "" } else { "$pct_str ($letter_str)" },
+        .PercentageReal => if pct_str.is_empty() { real_str } else { "$pct_str ($real_str)" },
+    }
+}

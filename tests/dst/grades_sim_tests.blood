@@ -1,0 +1,511 @@
+namespace lms
+
+priv fn grades_test_assert_keys_in_order(json_line: str, keys: [str]) fails { std.NotFound } {
+    let prev: u64 = 0u64
+    for i in 0u64..keys.len() {
+        let pos = json_line.find(keys[i])?
+        if i > 0u64 {
+            assert pos > prev
+        }
+        prev = pos
+    }
+}
+
+priv fn grades_test_assert_valid_jsonl(trace: str, seed: i64) fails { std.json.Bad, std.NotFound } {
+    let lines = trace.trim().split("\n")
+    assert lines.len() >= 18u64
+
+    // Validate header fields and strict alphabetical key ordering.
+    let header = lines[0]
+    let hc = std.json.Cursor.new(std.bytes.of_str(header).view_of())
+    assert hc.field("record")?.as_str()? == "header"
+    assert hc.field("format_version")?.as_str()? == "w9-jsonl-1"
+    assert hc.field("blood_version")?.as_str()? == "0.0.28"
+    assert hc.field("moodle_version")?.as_str()? == "2026100502.02"
+    assert hc.field("profile")?.as_str()? == "grades-ui"
+    assert hc.field("scenario")?.as_str()? == "w9-grades-ui-dst"
+    assert hc.field("seed")?.as_i64()? == seed
+    assert hc.field("actor_budget")?.as_u64()? == DST_W9_ACTOR_BUDGET
+    assert hc.field("step_budget")?.as_u64()? == DST_W9_STEP_BUDGET
+    assert hc.field("fonts")?.as_str()? == DST_W9_FONTS
+    let sc_val = hc.field("scale")?.as_f64()?
+    assert sc_val == 1.0 || sc_val == 2.0
+    assert hc.field("viewport_w")?.as_u64()? >= 800u64
+    assert hc.field("viewport_h")?.as_u64()? >= 600u64
+    assert header.contains("\"fixture_hash\":\"blake3:")
+
+    let header_keys = [
+        "\"actor_budget\":",
+        "\"blood_version\":",
+        "\"fixture_hash\":",
+        "\"fonts\":",
+        "\"format_version\":",
+        "\"locale\":",
+        "\"moodle_version\":",
+        "\"motion\":",
+        "\"profile\":",
+        "\"record\":",
+        "\"revision\":",
+        "\"scale\":",
+        "\"scenario\":",
+        "\"seed\":",
+        "\"step_budget\":",
+        "\"theme\":",
+        "\"viewport_h\":",
+        "\"viewport_w\":",
+    ]
+    grades_test_assert_keys_in_order(header, header_keys)?
+
+    // Validate every JSONL line parses cleanly and contains no memory addresses or wall-clock timestamps.
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        assert !line.is_empty()
+        assert !line.contains("0x")
+        assert !line.contains("T00:")
+        assert !line.contains("Z\"")
+        let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+        let rec = cur.field("record")?.as_str()?
+        assert rec == "header" || rec == "step" || rec == "summary"
+    }
+
+    // Validate step key ordering (top-level + nested input/invariants/state) and all 7 invariants on every step.
+    let step_keys = [
+        "\"a11y_name\":",
+        "\"a11y_role\":",
+        "\"action\":",
+        "\"action_enabled\":",
+        "\"action_visible\":",
+        "\"actor\":",
+        "\"delivery_order\":",
+        "\"fault\":",
+        "\"focus_after\":",
+        "\"focus_before\":",
+        "\"input\":",
+        "\"input_kind\":",
+        "\"invariants\":",
+        "\"key_path\":",
+        "\"observed\":",
+        "\"record\":",
+        "\"state\":",
+        "\"step\":",
+        "\"vtime\":",
+    ]
+    let input_keys = ["\"key\":", "\"msg\":", "\"role\":"]
+    let inv_keys = [
+        "\"empty_and_rounding_exact\":",
+        "\"history_and_rubric_consistent\":",
+        "\"import_export_safe_and_consistent\":",
+        "\"locked_grades_immutable\":",
+        "\"overrides_preserved_on_regrade\":",
+        "\"role_hidden_and_ui_actions_enforced\":",
+        "\"total_matches_reference\":",
+    ]
+    let state_keys = [
+        "\"course_total\":",
+        "\"graded_count\":",
+        "\"history_count\":",
+        "\"locked_count\":",
+        "\"overridden_count\":",
+        "\"status\":",
+    ]
+    for si in 1u64..(lines.len() - 1u64) {
+        let sline = lines[si]
+        grades_test_assert_keys_in_order(sline, step_keys)?
+        grades_test_assert_keys_in_order(sline, input_keys)?
+        grades_test_assert_keys_in_order(sline, inv_keys)?
+        grades_test_assert_keys_in_order(sline, state_keys)?
+        assert sline.contains("\"empty_and_rounding_exact\":true")
+        assert sline.contains("\"history_and_rubric_consistent\":true")
+        assert sline.contains("\"import_export_safe_and_consistent\":true")
+        assert sline.contains("\"locked_grades_immutable\":true")
+        assert sline.contains("\"overrides_preserved_on_regrade\":true")
+        assert sline.contains("\"role_hidden_and_ui_actions_enforced\":true")
+        assert sline.contains("\"total_matches_reference\":true")
+        let st_cur = std.json.Cursor.new(std.bytes.of_str(sline).view_of())
+        let st_actor = st_cur.field("actor")?.as_u64()?
+        let st_role = st_cur.field("input")?.field("role")?.as_str()?
+        if st_role == "admin" {
+            assert st_actor == 0u64
+        } else if st_role == "teacher" {
+            assert st_actor == 1u64
+        } else if st_role == "student" {
+            assert st_actor == 2u64
+        } else if st_role == "guest" {
+            assert st_actor == 3u64
+        } else {
+            assert false
+        }
+    }
+
+    // Validate summary fields, sorted keys, replay_cmd, and all 7 mandatory fault markers.
+    let summary = lines[lines.len() - 1u64]
+    let sc = std.json.Cursor.new(std.bytes.of_str(summary).view_of())
+    assert sc.field("record")?.as_str()? == "summary"
+    assert sc.field("status")?.as_str()? == "PASS"
+    assert sc.field("first_divergence")?.as_str()? == ""
+    assert sc.field("expected")?.as_str()? == ""
+    assert sc.field("observed")?.as_str()? == "ok"
+    assert sc.field("seed")?.as_i64()? == seed
+    assert sc.field("steps")?.as_u64()? == lines.len() - 2u64
+    assert sc.field("vtime")?.as_i64()? > 0i64
+    assert sc.field("replay_cmd")?.as_str()? == "DST_MODE=w9 DST_SEED=$seed ./scripts/dst"
+    assert summary.contains("\"state_digest\":\"blake3:")
+
+    let summary_keys = [
+        "\"expected\":",
+        "\"faults_hit\":",
+        "\"first_divergence\":",
+        "\"observed\":",
+        "\"record\":",
+        "\"replay_cmd\":",
+        "\"seed\":",
+        "\"state_digest\":",
+        "\"status\":",
+        "\"steps\":",
+        "\"vtime\":",
+    ]
+    grades_test_assert_keys_in_order(summary, summary_keys)?
+
+    let required_faults = [
+        "empty_vs_zero_and_rounding_edge",
+        "formula_cycle_or_divzero_rejected",
+        "locked_grade_mutation_blocked",
+        "override_preserved_on_regrade",
+        "penalty_or_rubric_push_blocked",
+        "regrade_during_manual_edit",
+        "unauthorized_or_hidden_leak_blocked",
+    ]
+    grades_test_assert_keys_in_order(summary, [
+        "\"empty_vs_zero_and_rounding_edge\"",
+        "\"formula_cycle_or_divzero_rejected\"",
+        "\"locked_grade_mutation_blocked\"",
+        "\"override_preserved_on_regrade\"",
+        "\"penalty_or_rubric_push_blocked\"",
+        "\"regrade_during_manual_edit\"",
+        "\"unauthorized_or_hidden_leak_blocked\"",
+    ])?
+    for marker in required_faults {
+        assert summary.contains("\"$marker\"")
+        assert trace.contains("\"fault\":\"$marker\"")
+    }
+}
+
+test "w9 grades dst determinism, all 7 fault markers, all 7 invariants, sorted jsonl and protocol" {
+    let first = simulate_grades_jsonl(42i64)
+    let second = simulate_grades_jsonl(42i64)
+    assert first == second
+    assert first != simulate_grades_jsonl(43i64)
+
+    grades_test_assert_valid_jsonl(first, 42i64)?
+
+    // Verify core W9 grades/rubrics/IO/report/UI DST actions are present.
+    assert first.contains("\"action\":\"siteid_and_empty_blocked\"")
+    assert first.contains("\"action\":\"scale_empty_vs_zero_and_rounding_edge\"")
+    assert first.contains("\"action\":\"ui_manual_grade_and_regrade_during_edit\"")
+    assert first.contains("\"action\":\"override_item_and_regrade_preservation\"")
+    assert first.contains("\"action\":\"lock_grade_and_item_mutation_blocked\"")
+    assert first.contains("\"action\":\"formula_cycle_and_divzero_rejected\"")
+    assert first.contains("\"action\":\"duedate_penalty_and_rating_push_blocked\"")
+    assert first.contains("\"action\":\"rubric_lockzeropoints_and_guide_apply\"")
+    assert first.contains("\"action\":\"gradeimport_direct_skip_locked_and_idempotent\"")
+    assert first.contains("\"action\":\"gradeexport_negative_and_formula_neutralization\"")
+    assert first.contains("\"action\":\"all_seven_reports_outcomes_mdl88881_and_summary\"")
+    assert first.contains("\"action\":\"student_showgrades_hidden_until_and_unenrolled\"")
+    assert first.contains("\"action\":\"course_deletion_and_nonowner_teacher_probe\"")
+
+    // Public dispatcher matches simulate_grades_jsonl byte-for-byte; unknown mode fails closed.
+    assert dst_run_grades_mode("w9", 42i64) == first
+    assert dst_run_grades_mode("unknown-mode", 42i64).starts_with("FAIL ")
+}
+
+test "w9 grades dst seeded property holds deterministically across seeds" (seed: u64) {
+    let sim_seed = (seed % 1000u64).to_i64() + 1i64
+    let first = simulate_grades_jsonl(sim_seed)
+    let second = simulate_grades_jsonl(sim_seed)
+    assert first == second
+    grades_test_assert_valid_jsonl(first, sim_seed)?
+}
+
+test "w9 grades dst 100-seed sweep is deterministic with at least 90 unique digests" {
+    let sum = sweep_grades_dst(1i64, 100u64)
+    assert sum.deterministic
+    assert sum.failed == 0u64
+    assert sum.passed == 100u64
+    assert sum.digests.len() == 100u64
+    assert sum.unique_digests >= 90u64
+    assert sum.unique_digests == 100u64
+    assert sum.digests[0] != sum.digests[1]
+
+    // Verify public w9-sweep dispatcher TSV output format and PASS trailer.
+    let tsv = dst_run_grades_mode("w9-sweep", 1i64)
+    let tsv_lines = tsv.trim().split("\n")
+    assert tsv_lines.len() == 102u64
+    assert tsv_lines[0] == "seed\tdigest"
+    assert tsv.contains("1\tblake3:")
+    assert tsv.contains("100\tblake3:")
+    assert tsv_lines[101] == "PASS profile=grades-ui passed=100 unique=100 deterministic=true"
+    assert !tsv.contains("FAIL ")
+}
+
+test "w9 grades dst invariant checker detects real corruption across all 7 invariants" {
+    let (s, _) = grades_dst_init_state(42i64, DST_W9_REVISION)?
+    let ok_flags = grades_checks_all_true()
+
+    // Baseline clean state passes all 7 invariants.
+    let (inv0, _, div0, _, _) = grades_dst_check_invariants(mut s, lms.ui.grades.KEY_ROOT, ok_flags)
+    assert inv0.empty_and_rounding_exact &&
+        inv0.history_and_rubric_consistent &&
+        inv0.import_export_safe_and_consistent &&
+        inv0.locked_grades_immutable &&
+        inv0.overrides_preserved_on_regrade &&
+        inv0.role_hidden_and_ui_actions_enforced &&
+        inv0.total_matches_reference
+    assert div0 == ""
+
+    // Populate real course category, total item, manual item, mod item, scale item, and grades.
+    let cid = s.oracle.course1_id
+    let c_ctx = s.oracle.course1_ctx_id
+    let owner = s.oracle.owner_id
+    let s1 = s.oracle.student1_id
+    let main_cat = s.ui.store.create_category(
+        s.ui.courses,
+        lms.grades.NewGradeCategory.basic(cid, "Teeth Cat", .Mean),
+        s.vtime,
+    )?
+    let tot_item = s.ui.store.create_grade_item(
+        s.ui.courses,
+        lms.grades.NewGradeItem {
+            course_id: cid,
+            category_id: .None,
+            itemname: "Teeth Total",
+            itemtype: .Course,
+            itemmodule: "",
+            iteminstance: main_cat.id,
+            itemnumber: 0i64,
+            idnumber: "teeth_tot",
+            calculation: "",
+            gradetype: .Value,
+            grademax: lms.grades.ScaledNum { micros5: 100i64 * REF_GRADE_SCALE },
+            grademin: lms.grades.ScaledNum.zero(),
+            scale_id: .None,
+            outcome_id: .None,
+            gradepass: lms.grades.ScaledNum.zero(),
+            multfactor: lms.grades.ScaledNum { micros5: REF_GRADE_SCALE },
+            plusfactor: lms.grades.ScaledNum.zero(),
+            aggregationcoef: lms.grades.ScaledNum.zero(),
+            aggregationcoef2: lms.grades.ScaledNum.zero(),
+            sortorder: 0i64,
+            display: .Real,
+            decimals: 2u8,
+            hidden: 0i64,
+            weightoverride: false,
+        },
+        s.vtime,
+    )?
+    let m1 = s.ui.store.create_grade_item(
+        s.ui.courses,
+        lms.grades.NewGradeItem {
+            course_id: cid,
+            category_id: .Some(main_cat.id),
+            itemname: "Teeth Manual",
+            itemtype: .Manual,
+            itemmodule: "",
+            iteminstance: 0i64,
+            itemnumber: 0i64,
+            idnumber: "tm1",
+            calculation: "",
+            gradetype: .Value,
+            grademax: lms.grades.ScaledNum { micros5: 100i64 * REF_GRADE_SCALE },
+            grademin: lms.grades.ScaledNum.zero(),
+            scale_id: .None,
+            outcome_id: .None,
+            gradepass: lms.grades.ScaledNum.zero(),
+            multfactor: lms.grades.ScaledNum { micros5: REF_GRADE_SCALE },
+            plusfactor: lms.grades.ScaledNum.zero(),
+            aggregationcoef: lms.grades.ScaledNum.zero(),
+            aggregationcoef2: lms.grades.ScaledNum.zero(),
+            sortorder: 1i64,
+            display: .Real,
+            decimals: 2u8,
+            hidden: 0i64,
+            weightoverride: false,
+        },
+        s.vtime,
+    )?
+    let mod1 = s.ui.store.create_grade_item(
+        s.ui.courses,
+        lms.grades.NewGradeItem {
+            course_id: cid,
+            category_id: .Some(main_cat.id),
+            itemname: "Teeth Mod",
+            itemtype: .Mod,
+            itemmodule: "assign",
+            iteminstance: 77i64,
+            itemnumber: 0i64,
+            idnumber: "tmod1",
+            calculation: "",
+            gradetype: .Value,
+            grademax: lms.grades.ScaledNum { micros5: 100i64 * REF_GRADE_SCALE },
+            grademin: lms.grades.ScaledNum.zero(),
+            scale_id: .None,
+            outcome_id: .None,
+            gradepass: lms.grades.ScaledNum.zero(),
+            multfactor: lms.grades.ScaledNum { micros5: REF_GRADE_SCALE },
+            plusfactor: lms.grades.ScaledNum.zero(),
+            aggregationcoef: lms.grades.ScaledNum.zero(),
+            aggregationcoef2: lms.grades.ScaledNum.zero(),
+            sortorder: 2i64,
+            display: .Real,
+            decimals: 2u8,
+            hidden: 0i64,
+            weightoverride: false,
+        },
+        s.vtime,
+    )?
+    let _ = s.ui.store.update_raw_grade(
+        s.ui.courses, s.ui.users, m1.id, s1,
+        .Some(lms.grades.ScaledNum { micros5: 80i64 * REF_GRADE_SCALE }), .Some("orig"), owner, s.vtime,
+    )?
+    let _ = s.ui.store.override_final_grade(
+        s.ui.courses, s.ui.users, mod1.id, s1,
+        .Some(lms.grades.ScaledNum { micros5: 90i64 * REF_GRADE_SCALE }), .Some("ov"), owner, s.vtime,
+    )?
+    s.ui.store.regrade_course(s.ui.courses, cid, owner, s.vtime)?
+    s.oracle.ref_cat_checks.push(RefCatCheck {
+        cat_id: main_cat.id,
+        total_item_id: tot_item.id,
+        user_id: s1,
+        agg: .Mean,
+        only_graded: true,
+        keephigh: 0i64,
+        droplow: 0i64,
+    })
+    s.ui.select_course(.Some(cid), c_ctx)
+    s.ui.select_item(.Some(m1.id))
+    s.ui.set_actor(.Teacher, owner)
+    s.ui.set_subject_user(s1)
+    grades_dst_sync_and_step(mut s)
+
+    // 1. Corrupt locked grade snapshot vs real grade state -> locked_grades_immutable MUST fail.
+    let _ = s.ui.store.set_grade_lock(s.ui.courses, m1.id, s1, .Locked, 0i64, owner, s.vtime)?
+    grades_dst_track_locked(mut s, m1.id, s1)
+    // Now actually unlock and mutate m1 in the real store behind the snapshot's back!
+    let _ = s.ui.store.set_grade_lock(s.ui.courses, m1.id, s1, .Unlocked, 0i64, owner, s.vtime)?
+    let _ = s.ui.store.update_raw_grade(
+        s.ui.courses, s.ui.users, m1.id, s1,
+        .Some(lms.grades.ScaledNum { micros5: 10i64 * REF_GRADE_SCALE }), .Some("tampered"), owner, s.vtime,
+    )?
+    let (inv_lk, _, div_lk, _, _) = grades_dst_check_invariants(mut s, lms.ui.grades.KEY_ROOT, ok_flags)
+    assert !inv_lk.locked_grades_immutable
+    assert div_lk == "invariant:locked_grades_immutable"
+    let _ = s.oracle.locked_snapshots.remove(lms.grades.ItemUserKey { item_id: m1.id, user_id: s1 })
+    // Restore m1 and regrade so remaining teeth tests isolate one invariant at a time.
+    let _ = s.ui.store.update_raw_grade(
+        s.ui.courses, s.ui.users, m1.id, s1,
+        .Some(lms.grades.ScaledNum { micros5: 80i64 * REF_GRADE_SCALE }), .Some("orig"), owner, s.vtime,
+    )?
+    s.ui.store.regrade_course(s.ui.courses, cid, owner, s.vtime)?
+
+    // 2. Corrupt overridden grade in real store -> overrides_preserved_on_regrade MUST fail.
+    grades_dst_track_override(mut s, mod1.id, s1)
+    let _ = s.ui.store.clear_override(s.ui.courses, mod1.id, s1, owner, s.vtime)?
+    let (inv_ov, _, div_ov, _, _) = grades_dst_check_invariants(mut s, lms.ui.grades.KEY_ROOT, ok_flags)
+    assert !inv_ov.overrides_preserved_on_regrade
+    assert div_ov == "invariant:overrides_preserved_on_regrade"
+    let _ = s.oracle.override_snapshots.remove(lms.grades.ItemUserKey { item_id: mod1.id, user_id: s1 })
+    let _ = s.ui.store.override_final_grade(
+        s.ui.courses, s.ui.users, mod1.id, s1,
+        .Some(lms.grades.ScaledNum { micros5: 90i64 * REF_GRADE_SCALE }), .Some("ov"), owner, s.vtime,
+    )?
+    s.ui.store.regrade_course(s.ui.courses, cid, owner, s.vtime)?
+
+    // 3. Stale total vs modified child grade (no regrade!) -> total_matches_reference MUST fail.
+    let _ = s.ui.store.update_raw_grade(
+        s.ui.courses, s.ui.users, m1.id, s1,
+        .Some(lms.grades.ScaledNum { micros5: 20i64 * REF_GRADE_SCALE }), .None, owner, s.vtime,
+    )?
+    let (inv_tot, _, div_tot, _, _) = grades_dst_check_invariants(mut s, lms.ui.grades.KEY_ROOT, ok_flags)
+    assert !inv_tot.total_matches_reference
+    assert div_tot == "invariant:total_matches_reference"
+    // Regrade restores total_matches_reference!
+    s.ui.store.regrade_course(s.ui.courses, cid, owner, s.vtime)?
+
+    // 4. Corrupt real scale/grade value in s.ui.store (without touching oracle expectations) -> empty_and_rounding_exact MUST fail.
+    s.oracle.scale_probe_item_id = m1.id
+    s.oracle.scale_probe_user_id = s1
+    s.oracle.scale_probe_expected_m = 20i64 * REF_GRADE_SCALE
+    let (inv_er_ok, _, _, _, _) = grades_dst_check_invariants(mut s, lms.ui.grades.KEY_ROOT, ok_flags)
+    assert inv_er_ok.empty_and_rounding_exact
+    let _ = s.ui.store.update_raw_grade(
+        s.ui.courses, s.ui.users, m1.id, s1,
+        .Some(lms.grades.ScaledNum { micros5: 55i64 * REF_GRADE_SCALE }), .None, owner, s.vtime,
+    )?
+    s.ui.store.regrade_course(s.ui.courses, cid, owner, s.vtime)?
+    let (inv_er, _, div_er, _, _) = grades_dst_check_invariants(mut s, lms.ui.grades.KEY_ROOT, ok_flags)
+    assert !inv_er.empty_and_rounding_exact
+    assert div_er == "invariant:empty_and_rounding_exact"
+    s.oracle.scale_probe_item_id = 0i64
+
+    // 5. Corrupt real rubric-linked grade in s.ui.store -> history_and_rubric_consistent MUST fail.
+    let area_t = s.ui.store.create_grading_area(c_ctx, "mod_assign", "teeth_rub", .Rubric, .Some(m1.id))?
+    let def_t = s.ui.store.create_grading_definition(
+        area_t.id, .Rubric, "Teeth Rubric", "desc",
+        lms.grades.GradingFormOptions { lockzeropoints: true, allow_grade_decimals: true },
+        [lms.grades.RubricCriterion {
+            id: 1i64,
+            sortorder: 1i64,
+            description: "Quality",
+            levels: [
+                lms.grades.RubricLevel { id: 10i64, score: lms.grades.ScaledNum { micros5: 2i64 * REF_GRADE_SCALE }, definition: "Low" },
+                lms.grades.RubricLevel { id: 11i64, score: lms.grades.ScaledNum { micros5: 10i64 * REF_GRADE_SCALE }, definition: "High" },
+            ],
+        }], [], [], s.vtime,
+    )?
+    let _ = s.ui.store.publish_grading_definition(def_t.id, s.vtime)?
+    let inst_t = s.ui.store.create_grading_instance(
+        def_t.id, owner, m1.id, s1,
+        [lms.grades.RubricFilling { criterion_id: 1i64, level_id: 11i64, remark: "full" }],
+        [], "rub ok", s.vtime,
+    )?
+    let _ = s.ui.store.complete_grading_instance(s.ui.courses, s.ui.users, inst_t.id, owner, s.vtime)?
+    s.oracle.rubric_ref_checks.push(RubricRefCheck {
+        item_id: m1.id,
+        user_id: s1,
+        curscore_m: 10i64 * REF_GRADE_SCALE,
+        minscore_m: 2i64 * REF_GRADE_SCALE,
+        maxscore_m: 10i64 * REF_GRADE_SCALE,
+        mingrade_m: 0i64,
+        maxgrade_m: 100i64 * REF_GRADE_SCALE,
+        lockzeropoints: true,
+        actual_m: 0i64,
+    })
+    let (inv_hr_ok, _, _, _, _) = grades_dst_check_invariants(mut s, lms.ui.grades.KEY_ROOT, ok_flags)
+    assert inv_hr_ok.history_and_rubric_consistent
+    // Tamper with the real stored rubric grade in s.ui.store (100 -> 17)!
+    let _ = s.ui.store.update_raw_grade(
+        s.ui.courses, s.ui.users, m1.id, s1,
+        .Some(lms.grades.ScaledNum { micros5: 17i64 * REF_GRADE_SCALE }), .Some("tampered"), owner, s.vtime,
+    )?
+    s.ui.store.regrade_course(s.ui.courses, cid, owner, s.vtime)?
+    let (inv_hr, _, div_hr, _, _) = grades_dst_check_invariants(mut s, lms.ui.grades.KEY_ROOT, ok_flags)
+    assert !inv_hr.history_and_rubric_consistent
+    assert div_hr == "invariant:history_and_rubric_consistent"
+    s.oracle.rubric_ref_checks = []
+
+    // 6. Corrupt CSV export payload (quoted negative number / unescaped formula) -> import_export_safe_and_consistent MUST fail.
+    assert !grades_dst_validate_csv_safety("1,2,Adj,'-5.00,ok\n", "-5.00", "'=SUM(A1)")
+    assert !grades_dst_validate_csv_safety("1,2,Adj,-5.00,=SUM(A1)\n", "-5.00", "'=SUM(A1)")
+    s.oracle.csv_export_payload = "1,2,Adj,-5.00,=SUM(A1)\n"
+    s.oracle.csv_expect_neg_literal = "-5.00"
+    s.oracle.csv_expect_escaped_formula = "'=SUM(A1)"
+    let (inv_io, _, div_io, _, _) = grades_dst_check_invariants(mut s, lms.ui.grades.KEY_ROOT, ok_flags)
+    assert !inv_io.import_export_safe_and_consistent
+    assert div_io == "invariant:import_export_safe_and_consistent"
+    s.oracle.csv_export_payload = ""
+
+    // 7. Desync UI role without re-rendering scene -> role_hidden_and_ui_actions_enforced MUST fail.
+    s.ui.role = .Guest
+    let (inv_role, _, div_role, _, _) = grades_dst_check_invariants(mut s, lms.ui.grades.KEY_ROOT, ok_flags)
+    assert !inv_role.role_hidden_and_ui_actions_enforced
+    assert div_role == "invariant:role_hidden_and_ui_actions_enforced"
+}

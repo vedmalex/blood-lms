@@ -1,17 +1,17 @@
 ---
 workflow: wave-coding
 version: "1.0.0"
-state: IMPLEMENT
-gate_verdict: { authority: critic, verdict: PASS, by: "Gemini Helium (High)", gate: PLAN_GATE, at: "2026-12-31T01:28:00+03:00" }
-revise_count: 1
-updated_at: "2026-12-31T01:35:00+03:00"
+state: ARCHIVED
+gate_verdict: { authority: critic, verdict: PASS, by: "Gemini Helium (High)", gate: DA_GATE, at: "2026-12-31T09:42:00+03:00" }
+revise_count: 2
+updated_at: "2026-12-31T09:45:00+03:00"
 ---
 
 # W9. Журнал оценок (`grades`), шкалы, категории, формулы (`mathslib`), штрафы (`gradepenalty`), рейтинги (`rating`), рубрики (`grading`/`gradingform`), импорт/экспорт/отчёты и Grades/UI DST
 
 ## Header
 
-- **Status** — `IMPLEMENT` (`PLAN_GATE PASS` от `Gemini Helium (High)`, `revise_count: 1`, 0 CRITICAL/HIGH/MEDIUM, информационное LOW по маршрутизации `GRADE_SAVE` для `is_overridable_item` сразу закрыто в `07-grades-and-rubrics.md`). Базовая ревизия: `cb7914e` (Blood `0.0.28`, W1–W8 завершены и заархивированы, `173/173` тестов GREEN, 9 эталонов DST W1–W8 в `scripts/check`).
+- **Status** — `ARCHIVED` (`PLAN_GATE PASS`, `DA_GATE PASS` от `Gemini Helium (High)`, `revise_count: 2`, 0 CRITICAL/HIGH/MEDIUM, 2 `LOW` advisory зафиксированы в `DEVLOG.md` как follow-up на W12). Базовая ревизия: `0917f63` (Blood `0.0.28`, W1–W9 завершены и заархивированы, `201/201` тестов GREEN, 10 эталонов DST W1–W9 в `scripts/check`).
 - **Scope** — волна W9 (in-memory/contract слой + декларативный UI-воркфлоу + нативный `pkg/ui` + Grades/UI DST) на **Blood `0.0.28`** по [CORE_PLAN.md](CORE_PLAN.md), [SPEC.md](SPEC.md), [DST_PROTOCOL.md](DST_PROTOCOL.md), [blood-ui](../skills/blood-ui/SKILL.md), [blood-ui-testing](../skills/blood-ui-testing/SKILL.md) и [ui-workflow-qa](../skills/ui-workflow-qa/SKILL.md).
 - **Связанные эталонные исходники Moodle `5.3.2+` (`2026100502.02`, `e1db652ad257c0343e3fbb2c16c70629f91a551c`):**
   - `public/lib/grade/constants.php`, `public/lib/gradelib.php` (`grade_floatval`, `grade_floats_equal`, `grade_floats_different`, `grade_get_letters`),
@@ -163,7 +163,7 @@ updated_at: "2026-12-31T01:35:00+03:00"
 
 ## Out of scope (явный перенос; `docs/migration/coverage.tsv` остаётся `blocked`)
 
-- **29 external services W9** (`core_grades_*`, `core_grading_*`, `core_rating_*`, `gradereport_*`, `gradingform_*`) — **W12** (по контракту внешних функций).
+- **29 external services W9** (`core_grades_*`, `core_grading_*`, `core_rating_*`, `gradereport_*`, `gradingform_*`) — **W12** (по контракту внешних функций), включая проверку service-layer ACL для 8 низкоуровневых capabilities (`gradeimport/csv:view`, `gradeimport/direct:view`, `gradeimport/xml:view`, `gradeimport/xml:publish`, `gradepenalty/duedate:manage`, `moodle/rating:view`, `moodle/rating:viewany`, `moodle/rating:viewall`) и `apply_singleview_updates` (`gradereport/singleview:view`, на уровне `view_report` уже проверяется в W9).
 - **Схемный DDL и живые SQL-прогоны 7 плагинных таблиц W9** (`gradepenalty_duedate_rule`, `gradingform_guide_*`, `gradingform_rubric_*`) и таблиц ядра (`grade_*`, `scale`, `rating`, `grading_*`), **20 плагинных + 4 core capabilities в реальной БД Moodle**, **upstream PHPUnit/Behat тесты W9**, реальные бинарные контейнеры `.xlsx`/`.ods` (в W9 формируются детерминированные XML/SpreadsheetML/ODF-content сериализаторы), интеграция с конкретными учебными модулями (`assign`, `quiz`, `workshop`, `forum`) — **W13–W14 / W17–W18**.
 - Реальные устройства UI (Desktop/Web/iOS/Android) — за пределами headless `pkg/ui`.
 
@@ -182,3 +182,22 @@ updated_at: "2026-12-31T01:35:00+03:00"
 2. **Доменные и headless UI тесты (`tests/grades/**`, `tests/ui/grades_ui_tests.blood`):** RED → GREEN для всех требований W9-A и W9-B.
 3. **Нативный DST W9 (`tests/dst/grades_sim_tests.blood`):** 100 seeds (`1..100`) × 2 прогона с побайтным совпадением JSONL и ≥90 уникальными дайджестами, все 7 `faults_hit`, 7 инвариантов, реальный `RED → GREEN` и `blood test --replay <TOKEN>`.
 4. **Независимый `DA_GATE` (`Gemini Helium (High)`, отдельная сессия):** проверка реализации, тестов, `git diff`, локальных ссылок, DST и `RED → GREEN`; все замечания (включая `LOW`, Rule 2) закрываются до чистого `PASS` либо фиксируются как обоснованный follow-up.
+
+## План исправлений (`FIX_PLAN`, `revise_count: 2`)
+
+Устраняем все `3 HIGH`, `6 MEDIUM` и `5 LOW` замечания первого `DA_GATE` (`Gemini Helium (High)`):
+
+1. **`H1` (`src/grades/io_reports.blood`):** разделить `.Grader` и `.Singleview` в `view_report`; проверять `CAP_REPORT_SINGLEVIEW_VIEW` для `.Singleview` (+ двусторонние тесты).
+2. **`H2` (`src/grades/aggregation.blood`):** топологический порядок вычисления вычисляемых элементов и категорий в `regrade_course` (post-order по ссылкам формул и членству в категориях) + тесты обратной нумерации ID и категории с вычисляемым ребёнком.
+3. **`H3` (`src/grades/io_reports.blood`):** запретить смешивание `course_id` под одним `importcode` в `stage_import_rows`; сделать `commit_import` атомарным (предвалидация/промежуточная копия перед записью `grades`, `history`, `committed_imports`).
+4. **`M4` (`src/grades/penalties_ratings.blood`):** проверять `CAP_RATING_RATE` в `add_rating` и для чужих записей (сохранив отказ self-rating); предварительно вычислять и валидировать перспективный агрегат + `check_storable_grade_range` + `compute_adjusted_final` до записи в `store.ratings`.
+5. **`M5` (`src/grades/grading_forms.blood`):** отклонять дубликаты `criterion_id` через `Set<i64>` в `score_rubric_fillings` и `score_guide_fillings`; проверять `inst.item_id == gid` при `.Some(gid)` в `complete_grading_instance`; фиксировать `GradingStatus.Complete` только после успешных `update_raw_grade` и `regrade_course` (с откатом при ошибке).
+6. **`M6` (`src/grades/aggregation.blood`):** пропускать пересчёт `grademax`/`grademin` в `apply_auto_update_max`, если `is_locked_at(cat_item.locked, cat_item.locktime, now)`.
+7. **`M7` (`src/grades/aggregation.blood`, `src/grades/penalties_ratings.blood`):** заменить unchecked `i64` сложение/вычитание на `std.i64.checked_add`/`checked_sub` с возвратом `GradeError.Overflow`.
+8. **`M8` (`src/dst/grades_sim.blood`, `tests/dst/grades_sim_tests.blood`):** читать реальный `actual_m` из `s.ui.store.get_grade(m2_item.id, s2)` на стр. 2517 вместо хардкода `100`; переписать teeth #4 и #5 на реальную порчу `s.ui.store` / `store.history` / реального расчёта рубрики.
+9. **`M9` (`src/ui/grades_view.blood`):** очищать pending/rubric/import/draft/breakdown поля в `select_course` и `set_actor`; очищать `last_import_result` и `last_own_grade_summary` в ветке недоступного курса `sync_from_store`; проверять `inst.target_user_id == subj && inst.item_id == item.id` перед `.RubricApply`.
+10. **`L10` (`src/grades/scales_items.blood`):** отклонять cross-course `scale_id`/`outcome_id` в `create_grade_item`, вызывать `validate_item_formula` при непустом `calculation`, обновлять `depth`/`path` потомков в `update_category`.
+11. **`L11` (`src/grades/io_reports.blood`):** проверять `req.context_id == enrol.get_course_context(req.course_id)` в `view_report`; отклонять пустые (header-only) входы в `stage_import_direct` и корректно парсить закавыченные CSV-поля; сделать `apply_singleview_updates` атомарным и проверить ACL (оставшиеся низкоуровневые capabilities `import/*`, `gradepenalty/duedate:manage`, `moodle/rating:view*` явно документируются для сервисного слоя W12 либо проверяются где передан `rbac`).
+12. **`L12` (`src/dst/grades_sim.blood`):** добавить в живые `ref_cat_checks` проверку второй агрегации (например, `Sum` / `WeightedMean` в дополнение к `Mean`).
+13. **`L13` (`docs/WAVE9_PLAN.md`):** обновлены `Status` и базовая ревизия `0917f63`.
+14. **`L14` (`src/ui/grades_view.blood`):** вызывать `s.sync_from_store()` перед возвратом, если основная мутация удалась, а `safe_regrade_after_mutation` завершился ошибкой.

@@ -1,0 +1,456 @@
+namespace lms.grades
+
+// ============================================================================
+// gradepenalty_duedate
+// ============================================================================
+
+priv fn cmp_penalty_rule(a: DueDatePenaltyRule, b: DueDatePenaltyRule) -> Ordering {
+    if a.sortorder < b.sortorder {
+        Ordering.Less
+    } else if a.sortorder > b.sortorder {
+        Ordering.Greater
+    } else if a.id < b.id {
+        Ordering.Less
+    } else if a.id > b.id {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+pub fn GradeStore.add_duedate_penalty_rule(
+    mut store: GradeStore,
+    context_id: i64,
+    sortorder: i64,
+    overdueby: i64,
+    penalty_pct: ScaledNum,
+    now: i64,
+) -> DueDatePenaltyRule fails { GradeError } {
+    if context_id <= 0i64 || overdueby < 0i64 {
+        fail GradeError.InvalidInput
+    }
+    if penalty_pct.micros5 < 0i64 || penalty_pct.micros5 > HUNDRED_PCT_MICROS5 {
+        fail GradeError.InvalidInput
+    }
+    let id = store.next_penalty_rule_id
+    store.next_penalty_rule_id = saturating_add_i64(store.next_penalty_rule_id, 1i64)
+    let rule = DueDatePenaltyRule {
+        id,
+        context_id,
+        sortorder,
+        overdueby,
+        penalty_pct,
+        timemodified: now,
+    }
+    store.penalty_rules.insert(id, rule)
+    rule
+}
+
+priv fn rules_in_context(store: GradeStore, context_id: i64) -> Vec<DueDatePenaltyRule> {
+    let out: Vec<DueDatePenaltyRule> = []
+    if context_id <= 0i64 {
+        return out
+    }
+    let keys = store.penalty_rules.keys_view().to_vec()
+    for rid in keys {
+        if store.penalty_rules.lookup(rid) is .Some(r) {
+            if r.context_id == context_id {
+                out.push(r)
+            }
+        }
+    }
+    out.sort_by(cmp_penalty_rule)
+    out
+}
+
+/// Hierarchy: `module -> course -> system`.
+/// Picks first rule with `diff <= overdueby`; if `diff > last.overdueby`, picks the last rule.
+pub fn GradeStore.resolve_duedate_penalty_pct(
+    store: GradeStore,
+    module_ctx_id: i64,
+    course_ctx_id: i64,
+    system_ctx_id: i64,
+    diff: i64,
+) -> Option<ScaledNum> {
+    if diff <= 0i64 {
+        return .None
+    }
+    let ctxs = [module_ctx_id, course_ctx_id, system_ctx_id]
+    let rules: Vec<DueDatePenaltyRule> = []
+    for cid in ctxs {
+        let found = rules_in_context(store, cid)
+        if !found.is_empty() {
+            rules = found
+            break
+        }
+    }
+    if rules.is_empty() {
+        return .None
+    }
+    for r in rules {
+        if diff <= r.overdueby {
+            return .Some(r.penalty_pct)
+        }
+    }
+    .Some(rules[rules.len() - 1u64].penalty_pct)
+}
+
+pub fn GradeStore.apply_duedate_penalty(
+    mut store: GradeStore,
+    courses: lms.courses.CourseStore,
+    item_id: i64,
+    user_id: i64,
+    module_ctx_id: i64,
+    course_ctx_id: i64,
+    submission_time: i64,
+    due_time: i64,
+    actor_id: i64,
+    now: i64,
+) -> GradeGrade fails { GradeError } {
+    let (item, existing_opt) = require_gradable_unlocked(store, courses, item_id, user_id, now)?
+    let .Some(base) = existing_opt else {
+        fail GradeError.NotFound
+    }
+
+    // Skip penalty if overridden, no rawgrade, rawgrade <= grademin, or finalgrade <= grademin.
+    if base.overridden > 0i64 {
+        return base
+    }
+    let .Some(raw) = base.rawgrade else {
+        return base
+    }
+    if raw.micros5 <= item.grademin.micros5 {
+        return base
+    }
+    if base.finalgrade is .Some(fg) {
+        if fg.micros5 <= item.grademin.micros5 {
+            return base
+        }
+    }
+
+    let diff = checked_sub_i64(submission_time, due_time)?
+    if diff <= 0i64 {
+        return base
+    }
+    let .Some(pct) = store.resolve_duedate_penalty_pct(module_ctx_id, course_ctx_id, lms.auth.SYSTEM_CONTEXT_ID, diff) else {
+        return base
+    }
+
+    let raw_deduct = mul_div_round_half_away(item.grademax.micros5, pct.micros5, HUNDRED_PCT_MICROS5)?
+    let clamped_deduct = if raw_deduct < 0i64 {
+        0i64
+    } else if raw_deduct > item.grademax.micros5 {
+        item.grademax.micros5
+    } else {
+        raw_deduct
+    }
+    let deducted = ScaledNum { micros5: clamped_deduct }
+    let p_agg = parent_agg_code_for_item(store, item)
+    let next_final = compute_adjusted_final(item, .Some(raw), deducted, store.config, p_agg)?
+
+    let updated = GradeGrade {
+        id: base.id,
+        item_id: base.item_id,
+        user_id: base.user_id,
+        rawgrade: base.rawgrade,
+        rawgrademax: base.rawgrademax,
+        rawgrademin: base.rawgrademin,
+        rawscale_id: base.rawscale_id,
+        usermodified: actor_id,
+        finalgrade: next_final,
+        hidden: base.hidden,
+        locked: base.locked,
+        locktime: base.locktime,
+        exported: base.exported,
+        overridden: base.overridden,
+        excluded: base.excluded,
+        feedback: base.feedback,
+        information: base.information,
+        aggregationstatus: base.aggregationstatus,
+        aggregationweight: base.aggregationweight,
+        deductedmark: deducted,
+        submission_time,
+        due_time,
+        timecreated: base.timecreated,
+        timemodified: now,
+    }
+    store.grades.insert(base.id, updated.clone())
+    append_history(mut store, HistoryAction.Update, updated.clone(), "gradepenalty_duedate", actor_id, now)
+    updated
+}
+
+pub fn GradeStore.clear_duedate_penalty(
+    mut store: GradeStore,
+    courses: lms.courses.CourseStore,
+    item_id: i64,
+    user_id: i64,
+    actor_id: i64,
+    now: i64,
+) -> GradeGrade fails { GradeError } {
+    let (item, existing_opt) = require_gradable_unlocked(store, courses, item_id, user_id, now)?
+    let .Some(base) = existing_opt else {
+        fail GradeError.NotFound
+    }
+    let p_agg = parent_agg_code_for_item(store, item)
+    let next_final = if base.overridden > 0i64 {
+        base.finalgrade
+    } else {
+        compute_adjusted_final(item, base.rawgrade, ScaledNum.zero(), store.config, p_agg)?
+    }
+    let updated = GradeGrade {
+        id: base.id,
+        item_id: base.item_id,
+        user_id: base.user_id,
+        rawgrade: base.rawgrade,
+        rawgrademax: base.rawgrademax,
+        rawgrademin: base.rawgrademin,
+        rawscale_id: base.rawscale_id,
+        usermodified: actor_id,
+        finalgrade: next_final,
+        hidden: base.hidden,
+        locked: base.locked,
+        locktime: base.locktime,
+        exported: base.exported,
+        overridden: base.overridden,
+        excluded: base.excluded,
+        feedback: base.feedback,
+        information: base.information,
+        aggregationstatus: base.aggregationstatus,
+        aggregationweight: base.aggregationweight,
+        deductedmark: ScaledNum.zero(),
+        submission_time: 0i64,
+        due_time: 0i64,
+        timecreated: base.timecreated,
+        timemodified: now,
+    }
+    store.grades.insert(base.id, updated.clone())
+    append_history(mut store, HistoryAction.Update, updated.clone(), "gradepenalty_clear", actor_id, now)
+    updated
+}
+
+// ============================================================================
+// Ratings (`public/rating/lib.php`)
+// ============================================================================
+
+priv fn compute_rating_aggregate_from_vals(vals: [i64], agg: RatingAggregate) -> Option<ScaledNum> fails { GradeError } {
+    if agg == RatingAggregate.r#None || vals.len == 0u64 {
+        return .None
+    }
+    match agg {
+        RatingAggregate.r#None => .None,
+        .Count => .Some(ScaledNum.from_int(vals.len.to_i64())?),
+        .Sum => {
+            let acc: i64 = 0i64
+            for i in 0u64..vals.len {
+                acc = checked_add_i64(acc, vals[i])?
+            }
+            .Some(ScaledNum { micros5: acc })
+        }
+        .Average => {
+            let acc: i64 = 0i64
+            for i in 0u64..vals.len {
+                acc = checked_add_i64(acc, vals[i])?
+            }
+            .Some(ScaledNum { micros5: mul_div_round_half_away(acc, 1i64, vals.len.to_i64())? })
+        }
+        .Maximum => {
+            let m = vals[0]
+            for i in 0u64..vals.len {
+                if vals[i] > m { m = vals[i] }
+            }
+            .Some(ScaledNum { micros5: m })
+        }
+        .Minimum => {
+            let m = vals[0]
+            for i in 0u64..vals.len {
+                if vals[i] < m { m = vals[i] }
+            }
+            .Some(ScaledNum { micros5: m })
+        }
+    }
+}
+
+pub fn GradeStore.compute_rating_aggregate(
+    store: GradeStore,
+    context_id: i64,
+    component: str,
+    ratingarea: str,
+    item_id: i64,
+    agg: RatingAggregate,
+) -> Option<ScaledNum> fails { GradeError } {
+    if agg == RatingAggregate.r#None {
+        return .None
+    }
+    let vals: Vec<i64> = []
+    let keys = store.ratings.keys_view().to_vec()
+    keys.sort()
+    for rid in keys {
+        if store.ratings.lookup(rid) is .Some(r) {
+            if r.context_id == context_id &&
+                r.component == component &&
+                r.ratingarea == ratingarea &&
+                r.item_id == item_id {
+                vals.push(r.rating.micros5)
+            }
+        }
+    }
+    compute_rating_aggregate_from_vals(vals.view_of(), agg)?
+}
+
+pub fn GradeStore.add_rating(
+    mut store: GradeStore,
+    courses: lms.courses.CourseStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    input: NewRatingInput,
+    now: i64,
+) -> RatingRecord fails { GradeError } {
+    if input.context_id <= 0i64 || input.item_id <= 0i64 {
+        fail GradeError.InvalidInput
+    }
+    if !users.is_active(input.rater_id) {
+        fail GradeError.AccessDenied
+    }
+    if users.get(input.target_user_id) is .None {
+        fail GradeError.NotFound
+    }
+    if !rbac.has_capability(users, input.rater_id, CAP_RATING_RATE, input.context_id) {
+        if input.rater_id == input.target_user_id {
+            fail GradeError.SelfRatingForbidden
+        }
+        fail GradeError.CapabilityForbidden
+    }
+    let _ = check_storable_grade_range(input.rating)?
+
+    let upsert_key = RatingUpsertKey {
+        context_id: input.context_id,
+        component: input.component.clone(),
+        ratingarea: input.ratingarea.clone(),
+        item_id: input.item_id,
+        rater_id: input.rater_id,
+    }
+    let existing_opt_id = store.rating_upsert_index.lookup(upsert_key)
+
+    // Atomicity: verify linked grade item is unlocked AND prospective aggregate is valid
+    // BEFORE writing anything into store.ratings or store.rating_upsert_index!
+    let prospective_agg: Option<ScaledNum> = if input.linked_grade_item_id is .Some(gid) {
+        let (item, existing_grade_opt) = require_gradable_unlocked(store, courses, gid, input.target_user_id, now)?
+        if input.agg == RatingAggregate.r#None {
+            Option.None
+        } else {
+            let p_vals: Vec<i64> = []
+            let replaced = false
+            let r_keys = store.ratings.keys_view().to_vec()
+            r_keys.sort()
+            for rid in r_keys {
+                if store.ratings.lookup(rid) is .Some(r) {
+                    if r.context_id == input.context_id &&
+                        r.component == input.component &&
+                        r.ratingarea == input.ratingarea &&
+                        r.item_id == input.item_id {
+                        if existing_opt_id == .Some(rid) {
+                            p_vals.push(input.rating.micros5)
+                            replaced = true
+                        } else {
+                            p_vals.push(r.rating.micros5)
+                        }
+                    }
+                }
+            }
+            if !replaced {
+                p_vals.push(input.rating.micros5)
+            }
+            let agg_opt = compute_rating_aggregate_from_vals(p_vals.view_of(), input.agg)?
+            if agg_opt is .Some(av) {
+                let _ = check_storable_grade_range(av)?
+                let is_ov = match existing_grade_opt {
+                    .Some(g) => g.overridden > 0i64,
+                    .None => false,
+                }
+                if !is_ov {
+                    let ded = match existing_grade_opt {
+                        .Some(g) => g.deductedmark,
+                        .None => ScaledNum.zero(),
+                    }
+                    let p_agg = parent_agg_code_for_item(store, item)
+                    let _ = compute_adjusted_final(item, .Some(av), ded, store.config, p_agg)?
+                }
+            }
+            agg_opt
+        }
+    } else {
+        Option.None
+    }
+
+    let (rec_id, created_at) = match existing_opt_id {
+        .Some(existing_id) => match store.ratings.lookup(existing_id) {
+            .Some(ex) => (existing_id, ex.timecreated),
+            .None => {
+                let nid = store.next_rating_id
+                store.next_rating_id = saturating_add_i64(store.next_rating_id, 1i64)
+                (nid, now)
+            }
+        },
+        .None => {
+            let nid = store.next_rating_id
+            store.next_rating_id = saturating_add_i64(store.next_rating_id, 1i64)
+            (nid, now)
+        }
+    }
+
+    let rec = RatingRecord {
+        id: rec_id,
+        context_id: input.context_id,
+        component: input.component.clone(),
+        ratingarea: input.ratingarea.clone(),
+        item_id: input.item_id,
+        scale_id: input.scale_id,
+        rating: input.rating,
+        target_user_id: input.target_user_id,
+        rater_id: input.rater_id,
+        linked_grade_item_id: input.linked_grade_item_id,
+        timecreated: created_at,
+        timemodified: now,
+    }
+    store.ratings.insert(rec_id, rec.clone())
+    store.rating_upsert_index.insert(upsert_key, rec_id)
+
+    if input.linked_grade_item_id is .Some(gid) {
+        if prospective_agg is .Some(_) {
+            // Respects overridden > 0 (updates rawgrade, preserves manual finalgrade).
+            let _ = store.update_raw_grade(
+                courses,
+                users,
+                gid,
+                input.target_user_id,
+                prospective_agg,
+                .None,
+                input.rater_id,
+                now,
+            )?
+        }
+    }
+    rec
+}
+
+pub fn GradeStore.rating_count_for_item(
+    store: GradeStore,
+    context_id: i64,
+    component: str,
+    ratingarea: str,
+    item_id: i64,
+) -> u64 {
+    let count: u64 = 0u64
+    let keys = store.ratings.keys_view().to_vec()
+    for rid in keys {
+        if store.ratings.lookup(rid) is .Some(r) {
+            if r.context_id == context_id &&
+                r.component == component &&
+                r.ratingarea == ratingarea &&
+                r.item_id == item_id {
+                count += 1u64
+            }
+        }
+    }
+    count
+}

@@ -1,0 +1,414 @@
+namespace lms.grades
+
+pub fn GradeStore.create_grading_area(
+    mut store: GradeStore,
+    context_id: i64,
+    component: str,
+    areaname: str,
+    activemethod: GradingMethod,
+    linked_grade_item_id: Option<i64>,
+) -> GradingArea fails { GradeError } {
+    if context_id <= 0i64 || component.trim().is_empty() || areaname.trim().is_empty() {
+        fail GradeError.InvalidInput
+    }
+    let id = store.next_area_id
+    store.next_area_id = saturating_add_i64(store.next_area_id, 1i64)
+    let area = GradingArea {
+        id,
+        context_id,
+        component: component.trim(),
+        areaname: areaname.trim(),
+        activemethod,
+        linked_grade_item_id,
+    }
+    store.grading_areas.insert(id, area.clone())
+    area
+}
+
+priv fn rubric_min_max_scores(criteria: [RubricCriterion]) -> (i64, i64) fails { GradeError } {
+    if criteria.len == 0u64 {
+        fail GradeError.InvalidGradingDefinition
+    }
+    let total_min: i64 = 0i64
+    let total_max: i64 = 0i64
+    for i in 0u64..criteria.len {
+        let crit = criteria[i]
+        if crit.levels.is_empty() {
+            fail GradeError.InvalidGradingDefinition
+        }
+        let cmin = crit.levels[0].score.micros5
+        let cmax = crit.levels[0].score.micros5
+        for lv in crit.levels {
+            if lv.score.micros5 < cmin { cmin = lv.score.micros5 }
+            if lv.score.micros5 > cmax { cmax = lv.score.micros5 }
+        }
+        total_min = std.i64.checked_add(total_min, cmin) catch { std.Overflow => fail GradeError.Overflow }
+        total_max = std.i64.checked_add(total_max, cmax) catch { std.Overflow => fail GradeError.Overflow }
+    }
+    (total_min, total_max)
+}
+
+priv fn guide_max_score(criteria: [GuideCriterion]) -> i64 fails { GradeError } {
+    if criteria.len == 0u64 {
+        fail GradeError.InvalidGradingDefinition
+    }
+    let total_max: i64 = 0i64
+    for i in 0u64..criteria.len {
+        let c = criteria[i]
+        if c.maxscore.micros5 < 0i64 {
+            fail GradeError.InvalidGradingDefinition
+        }
+        total_max = std.i64.checked_add(total_max, c.maxscore.micros5) catch { std.Overflow => fail GradeError.Overflow }
+    }
+    total_max
+}
+
+pub fn validate_grading_definition(def: GradingDefinition) fails { GradeError } {
+    match def.method {
+        .Simple => {}
+        .Rubric => {
+            let (minscore, maxscore) = rubric_min_max_scores(def.rubric_criteria.view_of())?
+            if maxscore <= minscore {
+                fail GradeError.InvalidGradingDefinition
+            }
+            if def.lockzeropoints && maxscore <= 0i64 {
+                fail GradeError.InvalidGradingDefinition
+            }
+        }
+        .Guide => {
+            let maxscore = guide_max_score(def.guide_criteria.view_of())?
+            if maxscore <= 0i64 {
+                fail GradeError.InvalidGradingDefinition
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct GradingFormOptions {
+    pub lockzeropoints: bool,
+    pub allow_grade_decimals: bool,
+}
+
+pub fn GradeStore.create_grading_definition(
+    mut store: GradeStore,
+    area_id: i64,
+    method: GradingMethod,
+    name: str,
+    description: str,
+    options: GradingFormOptions,
+    rubric_criteria: Vec<RubricCriterion>,
+    guide_criteria: Vec<GuideCriterion>,
+    guide_comments: Vec<GuideComment>,
+    now: i64,
+) -> GradingDefinition fails { GradeError } {
+    if !store.grading_areas.contains(area_id) {
+        fail GradeError.NotFound
+    }
+    let clean_name = name.trim()
+    if clean_name.is_empty() {
+        fail GradeError.InvalidInput
+    }
+    let id = store.next_definition_id
+    store.next_definition_id = saturating_add_i64(store.next_definition_id, 1i64)
+    let def = GradingDefinition {
+        id,
+        area_id,
+        method,
+        name: clean_name,
+        description: description.clone(),
+        status: GradingDefinitionStatus.Draft,
+        lockzeropoints: options.lockzeropoints,
+        allow_grade_decimals: options.allow_grade_decimals,
+        rubric_criteria: rubric_criteria.clone(),
+        guide_criteria: guide_criteria.clone(),
+        guide_comments: guide_comments.clone(),
+        timecreated: now,
+        timemodified: now,
+    }
+    validate_grading_definition(def)?
+    store.grading_definitions.insert(id, def.clone())
+    def
+}
+
+pub fn GradeStore.publish_grading_definition(
+    mut store: GradeStore,
+    def_id: i64,
+    now: i64,
+) -> GradingDefinition fails { GradeError } {
+    let .Some(existing) = store.grading_definitions.lookup(def_id) else {
+        fail GradeError.NotFound
+    }
+    validate_grading_definition(existing)?
+    let updated = GradingDefinition {
+        id: existing.id,
+        area_id: existing.area_id,
+        method: existing.method,
+        name: existing.name,
+        description: existing.description,
+        status: GradingDefinitionStatus.Ready,
+        lockzeropoints: existing.lockzeropoints,
+        allow_grade_decimals: existing.allow_grade_decimals,
+        rubric_criteria: existing.rubric_criteria,
+        guide_criteria: existing.guide_criteria,
+        guide_comments: existing.guide_comments,
+        timecreated: existing.timecreated,
+        timemodified: now,
+    }
+    store.grading_definitions.insert(def_id, updated.clone())
+    updated
+}
+
+/// Exact Moodle `public/grade/grading/form/rubric/lib.php:905-934` formula (both branches).
+pub fn score_rubric_fillings(
+    def: GradingDefinition,
+    fillings: [RubricFilling],
+    mingrade: ScaledNum,
+    maxgrade: ScaledNum,
+) -> ScaledNum fails { GradeError } {
+    if def.method != GradingMethod.Rubric {
+        fail GradeError.InvalidGradingDefinition
+    }
+    let (minscore, maxscore) = rubric_min_max_scores(def.rubric_criteria.view_of())?
+    if maxscore <= minscore {
+        fail GradeError.InvalidGradingDefinition
+    }
+    if mingrade.micros5 > maxgrade.micros5 {
+        fail GradeError.InvalidInput
+    }
+
+    let curscore: i64 = 0i64
+    let seen_criteria: Set<i64> = Set.new()
+    for i in 0u64..fillings.len {
+        let f = fillings[i]
+        if !seen_criteria.insert(f.criterion_id) {
+            fail GradeError.InvalidInput
+        }
+        let found = false
+        for crit in def.rubric_criteria {
+            if crit.id == f.criterion_id {
+                for lv in crit.levels {
+                    if lv.id == f.level_id {
+                        curscore = std.i64.checked_add(curscore, lv.score.micros5) catch {
+                            std.Overflow => fail GradeError.Overflow
+                        }
+                        found = true
+                        break
+                    }
+                }
+                break
+            }
+        }
+        if !found {
+            fail GradeError.InvalidInput
+        }
+    }
+
+    let raw_m = if def.lockzeropoints {
+        if maxscore <= 0i64 {
+            fail GradeError.InvalidGradingDefinition
+        }
+        let scaled = mul_div_round_half_away(curscore, maxgrade.micros5, maxscore)?
+        if scaled < mingrade.micros5 { mingrade.micros5 } else { scaled }
+    } else {
+        let scaled = mul_div_round_half_away(
+            curscore - minscore,
+            maxgrade.micros5 - mingrade.micros5,
+            maxscore - minscore,
+        )?
+        std.i64.checked_add(scaled, mingrade.micros5) catch { std.Overflow => fail GradeError.Overflow }
+    }
+    let score = ScaledNum { micros5: raw_m }
+    if def.allow_grade_decimals {
+        score
+    } else {
+        round_scaled_decimals(score, 0u8)?
+    }
+}
+
+pub fn score_guide_fillings(
+    def: GradingDefinition,
+    fillings: [GuideFilling],
+    mingrade: ScaledNum,
+    maxgrade: ScaledNum,
+) -> ScaledNum fails { GradeError } {
+    if def.method != GradingMethod.Guide {
+        fail GradeError.InvalidGradingDefinition
+    }
+    let maxscore = guide_max_score(def.guide_criteria.view_of())?
+    if maxscore <= 0i64 {
+        fail GradeError.InvalidGradingDefinition
+    }
+    if mingrade.micros5 > maxgrade.micros5 {
+        fail GradeError.InvalidInput
+    }
+
+    let curscore: i64 = 0i64
+    let seen_criteria: Set<i64> = Set.new()
+    for i in 0u64..fillings.len {
+        let f = fillings[i]
+        if !seen_criteria.insert(f.criterion_id) {
+            fail GradeError.InvalidInput
+        }
+        let found = for crit in def.guide_criteria {
+            if crit.id == f.criterion_id {
+                if f.score.micros5 < 0i64 || f.score.micros5 > crit.maxscore.micros5 {
+                    fail GradeError.InvalidInput
+                }
+                curscore = std.i64.checked_add(curscore, f.score.micros5) catch {
+                    std.Overflow => fail GradeError.Overflow
+                }
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            fail GradeError.InvalidInput
+        }
+    }
+
+    let scaled = mul_div_round_half_away(curscore, maxgrade.micros5 - mingrade.micros5, maxscore)?
+    let raw_m = std.i64.checked_add(scaled, mingrade.micros5) catch {
+        std.Overflow => fail GradeError.Overflow
+    }
+    let score = ScaledNum { micros5: raw_m }
+    if def.allow_grade_decimals {
+        score
+    } else {
+        round_scaled_decimals(score, 0u8)?
+    }
+}
+
+pub fn GradeStore.create_grading_instance(
+    mut store: GradeStore,
+    definition_id: i64,
+    rater_id: i64,
+    item_id: i64,
+    target_user_id: i64,
+    rubric_fillings: Vec<RubricFilling>,
+    guide_fillings: Vec<GuideFilling>,
+    feedback: str,
+    now: i64,
+) -> GradingInstance fails { GradeError } {
+    let .Some(def) = store.grading_definitions.lookup(definition_id) else {
+        fail GradeError.NotFound
+    }
+    if def.status != GradingDefinitionStatus.Ready {
+        fail GradeError.InvalidGradingDefinition
+    }
+    let id = store.next_instance_id
+    store.next_instance_id = saturating_add_i64(store.next_instance_id, 1i64)
+    let inst = GradingInstance {
+        id,
+        definition_id,
+        rater_id,
+        item_id,
+        target_user_id,
+        status: GradingStatus.InProgress,
+        rawgrade: .None,
+        rubric_fillings: rubric_fillings.clone(),
+        guide_fillings: guide_fillings.clone(),
+        feedback: feedback.clone(),
+        timecreated: now,
+        timemodified: now,
+    }
+    store.grading_instances.insert(id, inst.clone())
+    inst
+}
+
+pub fn GradeStore.complete_grading_instance(
+    mut store: GradeStore,
+    courses: lms.courses.CourseStore,
+    users: lms.auth.UserStore,
+    instance_id: i64,
+    actor_id: i64,
+    now: i64,
+) -> (GradingInstance, Option<GradeGrade>) fails { GradeError } {
+    let .Some(inst) = store.grading_instances.lookup(instance_id) else {
+        fail GradeError.NotFound
+    }
+    let .Some(def) = store.grading_definitions.lookup(inst.definition_id) else {
+        fail GradeError.NotFound
+    }
+    if def.status != GradingDefinitionStatus.Ready {
+        fail GradeError.InvalidGradingDefinition
+    }
+    let .Some(area) = store.grading_areas.lookup(def.area_id) else {
+        fail GradeError.NotFound
+    }
+
+    // Atomicity: check linked grade item identity, lock, user existence, and formulas BEFORE mutating!
+    let linked_opt = area.linked_grade_item_id
+    let (mingrade, maxgrade, linked_course_id) = match linked_opt {
+        .Some(gid) => {
+            if inst.item_id != gid {
+                fail GradeError.InvalidInput
+            }
+            if users.get(inst.target_user_id) is .None {
+                fail GradeError.NotFound
+            }
+            let (item, _) = require_gradable_unlocked(store, courses, gid, inst.target_user_id, now)?
+            validate_course_formulas(store, item.course_id)?
+            (item.grademin, item.grademax, item.course_id)
+        }
+        .None => (ScaledNum.zero(), ScaledNum { micros5: 100i64 * GRADE_SCALE }, 0i64),
+    }
+
+    let computed_score = match def.method {
+        .Rubric => score_rubric_fillings(def, inst.rubric_fillings.view_of(), mingrade, maxgrade)?,
+        .Guide => score_guide_fillings(def, inst.guide_fillings.view_of(), mingrade, maxgrade)?,
+        .Simple => inst.rawgrade ?? mingrade,
+    }
+    if linked_opt is .Some(_) {
+        let _ = check_storable_grade_range(computed_score)?
+    }
+
+    let completed = GradingInstance {
+        id: inst.id,
+        definition_id: inst.definition_id,
+        rater_id: inst.rater_id,
+        item_id: inst.item_id,
+        target_user_id: inst.target_user_id,
+        status: GradingStatus.Complete,
+        rawgrade: .Some(computed_score),
+        rubric_fillings: inst.rubric_fillings,
+        guide_fillings: inst.guide_fillings,
+        feedback: inst.feedback,
+        timecreated: inst.timecreated,
+        timemodified: now,
+    }
+
+    let snap = snapshot_tx(store)
+    let grade_out: Option<GradeGrade> = match linked_opt {
+        .Some(gid) => {
+            let res: Result<Option<GradeGrade>, GradeError> = try {
+                // Respects overridden > 0 (updates rawgrade, keeps manual finalgrade).
+                let g = store.update_raw_grade(
+                    courses,
+                    users,
+                    gid,
+                    completed.target_user_id,
+                    .Some(computed_score),
+                    if completed.feedback.is_empty() { .None } else { .Some(completed.feedback.clone()) },
+                    actor_id,
+                    now,
+                )?
+                store.regrade_course(courses, linked_course_id, actor_id, now)?
+                let refreshed = store.get_grade(gid, completed.target_user_id) ?? g
+                Option.Some(refreshed)
+            }
+            match res {
+                .Ok(gopt) => gopt,
+                .Err(e) => {
+                    restore_tx(mut store, move snap)
+                    fail e
+                }
+            }
+        }
+        .None => Option.None,
+    }
+    // Commit instance Complete status ONLY after grade update and regrade succeed.
+    store.grading_instances.insert(instance_id, completed.clone())
+    (completed, grade_out)
+}

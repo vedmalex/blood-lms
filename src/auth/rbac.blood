@@ -391,6 +391,27 @@ pub fn RbacStore.user_role_ids(rbac: RbacStore, userid: i64) -> Vec<i64> {
     out
 }
 
+pub fn RbacStore.list_users_with_role_in_context(
+    rbac: RbacStore,
+    role_id: i64,
+    context_id: i64,
+) -> Vec<i64> {
+    if !rbac.roles.contains(role_id) || !rbac.contexts.contains(context_id) {
+        return []
+    }
+    let seen: Set<i64> = Set.new()
+    let items = rbac.assignments.items_view()
+    for i in 0u64..items.len {
+        let a = items[i]
+        if a.role_id == role_id && a.context_id == context_id {
+            let _ = seen.insert(a.userid)
+        }
+    }
+    let out = seen.items_view().to_vec()
+    out.sort()
+    out
+}
+
 pub fn RbacStore.has_capability(
     rbac: RbacStore,
     users: UserStore,

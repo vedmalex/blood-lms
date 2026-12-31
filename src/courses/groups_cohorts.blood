@@ -702,3 +702,106 @@ pub fn CourseStore.list_cohort_members(store: CourseStore, cohort_id: i64) -> Ve
     out.sort_by(compare_cohort_members_order)
     out
 }
+
+pub fn CourseStore.list_group_members(store: CourseStore, group_id: i64) -> Vec<GroupMember> {
+    let out: Vec<GroupMember> = []
+    let keys = store.group_members.keys_view().to_vec()
+    for gmid in keys {
+        if store.group_members.lookup(gmid) is .Some(gm) {
+            if gm.group_id == group_id {
+                out.push(gm)
+            }
+        }
+    }
+    out.sort_by(compare_group_members_order)
+    out
+}
+
+pub fn CourseStore.is_group_member(store: CourseStore, group_id: i64, user_id: i64) -> bool {
+    if group_id <= 0i64 || user_id <= 0i64 {
+        return false
+    }
+    if store.groups.lookup(group_id) is .None {
+        return false
+    }
+    let keys = store.group_members.keys_view().to_vec()
+    for gmid in keys {
+        if store.group_members.lookup(gmid) is .Some(gm) {
+            if gm.group_id == group_id && gm.user_id == user_id {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn CourseStore.list_user_group_ids_in_course(
+    store: CourseStore,
+    course_id: i64,
+    user_id: i64,
+) -> Vec<i64> {
+    if course_id <= 0i64 || user_id <= 0i64 {
+        return []
+    }
+    let group_ids: Set<i64> = Set.new()
+    let g_keys = store.groups.keys_view().to_vec()
+    for gid in g_keys {
+        if store.groups.lookup(gid) is .Some(g) {
+            if g.course_id == course_id {
+                let _ = group_ids.insert(gid)
+            }
+        }
+    }
+    let seen: Set<i64> = Set.new()
+    let gm_keys = store.group_members.keys_view().to_vec()
+    for gmid in gm_keys {
+        if store.group_members.lookup(gmid) is .Some(gm) {
+            if gm.user_id == user_id && group_ids.contains(gm.group_id) {
+                let _ = seen.insert(gm.group_id)
+            }
+        }
+    }
+    let out = seen.items_view().to_vec()
+    out.sort()
+    out
+}
+
+pub fn CourseStore.is_user_in_grouping(store: CourseStore, grouping_id: i64, user_id: i64) -> bool {
+    if grouping_id <= 0i64 || user_id <= 0i64 {
+        return false
+    }
+    let .Some(gr) = store.groupings.lookup(grouping_id) else {
+        return false
+    }
+    let gg_keys = store.grouping_groups.keys_view().to_vec()
+    for ggid in gg_keys {
+        if store.grouping_groups.lookup(ggid) is .Some(gg) {
+            if gg.grouping_id == grouping_id {
+                if store.groups.lookup(gg.group_id) is .Some(g) {
+                    if g.course_id == gr.course_id && store.is_group_member(gg.group_id, user_id) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn CourseStore.is_cohort_member(store: CourseStore, cohort_id: i64, user_id: i64) -> bool {
+    if cohort_id <= 0i64 || user_id <= 0i64 {
+        return false
+    }
+    if store.cohorts.lookup(cohort_id) is .None {
+        return false
+    }
+    let keys = store.cohort_members.keys_view().to_vec()
+    for cmid in keys {
+        if store.cohort_members.lookup(cmid) is .Some(cm) {
+            if cm.cohort_id == cohort_id && cm.user_id == user_id {
+                return true
+            }
+        }
+    }
+    false
+}

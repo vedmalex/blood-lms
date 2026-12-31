@@ -1,17 +1,17 @@
 ---
 workflow: wave-coding
 version: "1.0.0"
-state: IMPLEMENT
-gate_verdict: { authority: critic, verdict: PASS, by: "Gemini Helium (High)", gate: PLAN_GATE, at: "2026-12-31T10:00:29+03:00" }
-revise_count: 1
-updated_at: "2026-12-31T10:03:00+03:00"
+state: ARCHIVED
+gate_verdict: { authority: critic, verdict: PASS, by: "Gemini Helium (High)", gate: DA_GATE, at: "2026-12-31T10:37:04+03:00" }
+revise_count: 2
+updated_at: "2026-12-31T10:38:00+03:00"
 ---
 
 # W10. Условия доступа (`availability` / `availability_*`), завершение (`completion`), компетенции (`competency`), планы обучения (learning plans), значки (`badges`) и Availability/Completion/Badges/UI DST
 
 ## Header
 
-- **Status** — `IMPLEMENT` (`PLAN_GATE PASS` от `Gemini Helium (High)`, `revise_count: 1`, 0 CRITICAL/HIGH/MEDIUM; 2 non-blocking LOW-напоминания встроены ниже). Базовая ревизия: `134c29a` (Blood `0.0.28`, W1–W9 завершены и заархивированы, `201/201` тестов GREEN по последнему коммиту, 10 эталонов DST W1–W9 в `scripts/check`).
+- **Status** — `ARCHIVED` (`PLAN_GATE PASS`, `DA_GATE PASS` от `Gemini Helium (High)`, `DST: PASS`, `revise_count: 2`, 0 `CRITICAL`/`HIGH`/`MEDIUM`, 1 non-blocking oracle-only `LOW` зафиксирован в `DEVLOG.md` как follow-up). Базовая ревизия: `8992265` (пре-трековый коммит поверх `134c29a`; `230/230` тестов GREEN, 11 эталонов DST W1–W10 в `scripts/check`).
 - **Scope** — волна W10 (in-memory/contract слой `src/progress/` + декларативный UI-воркфлоу + нативный `pkg/ui` + Availability/Completion/Badges/UI DST `w10-jsonl-1`) на **Blood `0.0.28`** по [CORE_PLAN.md](CORE_PLAN.md), [SPEC.md](SPEC.md), [DST_PROTOCOL.md](DST_PROTOCOL.md), [blood-ui](../skills/blood-ui/SKILL.md), [blood-ui-testing](../skills/blood-ui-testing/SKILL.md) и [ui-workflow-qa](../skills/ui-workflow-qa/SKILL.md).
 - **Связанные эталонные исходники Moodle:**
   - Целевой эталон матрицы: `5.3.2+` (`2026100502.02`, `e1db652ad257c0343e3fbb2c16c70629f91a551c`).
@@ -225,3 +225,17 @@ updated_at: "2026-12-31T10:03:00+03:00"
 2. **Доменные и headless UI тесты (`tests/progress/**`, `tests/ui/progress_ui_tests.blood`):** RED → GREEN для всех требований W10-A и W10-B.
 3. **Нативный DST W10 (`tests/dst/progress_sim_tests.blood`):** 100 seeds (`1..100`) × 2 прогона с побайтным совпадением JSONL и ≥90 уникальными дайджестами, все 7 `faults_hit`, 7 инвариантов, реальный `RED → GREEN` и `blood test --replay <TOKEN>`.
 4. **Независимый `DA_GATE` (`Gemini Helium (High)`, отдельная сессия):** проверка реализации, тестов, `git diff`, локальных ссылок, DST и `RED → GREEN`; все замечания (включая `LOW`, Rule 2) закрываются до чистого `PASS` либо фиксируются как обоснованный follow-up.
+
+## План исправлений (`FIX_PLAN`, `revise_count: 2`)
+
+Закрываем все `3 MEDIUM` и `6 LOW` замечания первого независимого `DA_GATE` (`Gemini Helium (High)`, `DST: PASS`):
+
+1. **`M1` (`src/progress/availability.blood`, `src/dst/progress_sim.blood`):** проверять `g.course_id == ctx.course_id`, `gr.course_id == ctx.course_id` и `item.course_id == ctx.course_id` в `eval_condition_leaf` и `ref_eval_leaf`; при cross-course несоответствии возвращать `false` независимо от `not` (+ unit-тест).
+2. **`M2` (`src/progress/completion.blood`):** в `mark_viewed` сбрасывать `overrideby = .None`, когда автоматическое завершение по просмотру пересчитывает не-удерживаемый `Incomplete` override (+ RED → GREEN тест).
+3. **`M3` (`src/progress/badges.blood`):** валидировать существование получателя, `UserStatus.Active` и `CAP_BADGES_EARN` (и `!is_issued` / статус значка / непросроченность) **до** вставки строки в `store.badge_manual_awards` (либо откатывать вставку при ошибке `issue_badge`) (+ unit-тест отсутствия осиротевшей записи `badge_manual_awards`).
+4. **`L4` (`src/progress/badges.blood`):** использовать активный стек рекурсии (удалять `badge_id` из `visited` при откате, если значок не выдан) в `try_award_badge_inner`, чтобы каскад `A -> {B(A&&C), C(A)}` выдавал `B` сразу в том же проходе (+ тест).
+5. **`L5` (`src/progress/completion.blood`, `src/progress/competency.blood`, `src/progress/types.blood`):** не подставлять `SYSTEM_CONTEXT_ID` в качестве контекста курса в `run_completion_regular_task` (`Role` критерий) — fail-closed пропуск при `enrol.get_course_context(course_id) == .None` (+ тест).
+6. **`L6` (`src/progress/completion.blood`):** проверять `subject_user_id > 0` и существование пользователя в `override_activity_completion`; заменить `cc.timeenrolled + crit.enrolperiod` на checked/saturating `i64` сложение; явно задокументировать отличие `update_manual_completion` (отказ при любом `overrideby.is_some()`) от `is_override_held` для авто-пересчёта.
+7. **`L7` (`src/progress/badges.blood`):** заменить последовательные `.replace()` в `render_badge_award_message` на однопроходную подстановку плейсхолдеров (чтобы `%lastname%` в имени не раскрывался повторно); в `run_badges_cron_task` перепроверять `availability` активности для `Activity`-критерия.
+8. **`L8` (`src/ui/progress_view.blood`):** при `selected_cm_id == .None` отключать `wf_w10_explain_toggle` (даже при `can_ignore_restrictions`); убрать повторный `dispatch_badge_awarded_event` внутри `.BadgeAwardManual` (избежать двойного `badge_awarded` в `event_log`); не глотать `.Err(err)` от `dispatch_*` в `.ActivityOpen` и `.CourseSelfComplete`.
+9. **`L9` (`src/dst/progress_sim.blood`):** отсортировать ключи `cm_completions` и `badge_issued` в `progress_dst_compute_state_digest`; выровнять `ref_eval_leaf` для `Grade` с `availability.blood` (`rawgrademin`/`rawgrademax` с fallback на `item.grademin`/`grademax` и единое поведение на missing `item`).

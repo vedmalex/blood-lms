@@ -1,0 +1,2293 @@
+namespace lms.ui.progress
+
+pub const KEY_ROOT: str = "wf_w10_root"
+pub const KEY_ACTIVITY_OPEN: str = "wf_w10_activity_open"
+pub const KEY_EXPLAIN_TOGGLE: str = "wf_w10_explain_toggle"
+pub const KEY_MANUAL_TOGGLE: str = "wf_w10_manual_toggle"
+pub const KEY_COMPLETION_OVERRIDE: str = "wf_w10_completion_override"
+pub const KEY_COURSE_SELF_COMPLETE: str = "wf_w10_course_self_complete"
+pub const KEY_PLAN_REQUEST_REVIEW: str = "wf_w10_plan_request_review"
+pub const KEY_PLAN_APPROVE: str = "wf_w10_plan_approve"
+pub const KEY_PLAN_COMPLETE: str = "wf_w10_plan_complete"
+pub const KEY_PLAN_REOPEN: str = "wf_w10_plan_reopen"
+pub const KEY_BADGE_AWARD_MANUAL: str = "wf_w10_badge_award_manual"
+pub const KEY_BADGE_REVOKE: str = "wf_w10_badge_revoke"
+
+@derive(Copy, Eq, Show)
+pub enum ProgressUiStateKind {
+    Restricted,
+    InProgress,
+    Completed,
+    CompletedPass,
+    CompletedFail,
+    Overridden,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProgressUiMsg {
+    ActivityOpen,
+    ExplainToggle,
+    ManualToggle,
+    CompletionOverride,
+    CourseSelfComplete,
+    PlanRequestReview,
+    PlanApprove,
+    PlanComplete,
+    PlanReopen,
+    BadgeAwardManual,
+    BadgeRevoke,
+    BeginGuardedAction,
+    CompleteGuardedAction,
+}
+
+/// 1:1 mirror of `orthogonal_flags` in `docs/domain/workflows/08-availability-completion-badges.md`.
+@derive(Copy, Eq, Show)
+pub struct ProgressUiPerms {
+    pub actor_valid: bool,
+    pub has_course: bool,
+    pub enable_completion: bool,
+    pub is_enrolled_in_course: bool,
+    pub is_self_subject: bool,
+    pub can_manage: bool,
+    pub can_ignore_restrictions: bool,
+    pub can_toggle_manual: bool,
+    pub can_override_completion: bool,
+    pub can_request_plan_review: bool,
+    pub can_manage_plan: bool,
+    pub can_award_badge: bool,
+    pub can_revoke_badge: bool,
+    pub is_available: bool,
+    pub is_totally_hidden: bool,
+    pub bypassed: bool,
+    pub tracking_mode: lms.progress.CompletionTracking,
+    pub completion_passgrade: bool,
+    pub has_self_completion_crit: bool,
+    pub is_override_held: bool,
+    pub has_plan: bool,
+    pub plan_belongs_to_actor: bool,
+    pub plan_status: lms.progress.PlanStatus,
+    pub plan_is_template_based: bool,
+    pub has_badge: bool,
+    pub badge_status: lms.progress.BadgeStatus,
+    pub badge_is_issued_to_subject: bool,
+    pub in_flight: bool,
+}
+
+pub struct ProgressUiState {
+    // Real stores
+    pub store: lms.progress.ProgressStore,
+    pub bus: lms.core.EventBus,
+    pub users: lms.auth.UserStore,
+    pub rbac: lms.auth.RbacStore,
+    pub courses: lms.courses.CourseStore,
+    pub enrol: lms.enrol.EnrolStore,
+    pub grades: lms.grades.GradeStore,
+    // Selection & actor context
+    pub active_course_id: Option<i64>,
+    pub course_ctx_id: i64,
+    pub course_owner_id: i64,
+    pub selected_cm_id: Option<i64>,
+    pub selected_plan_id: Option<i64>,
+    pub selected_badge_id: Option<i64>,
+    pub role: lms.ui_model.Role,
+    pub actor_id: i64,
+    pub subject_user_id: i64,
+    pub status: ProgressUiStateKind,
+    pub locale: lms.ui_model.Locale,
+    pub motion: lms.ui_model.MotionPref,
+    pub now: i64,
+    pub in_flight: bool,
+    pub guard: lms.ui_model.DoubleActivateGuard,
+    // View & pending action inputs
+    pub explain_open: bool,
+    pub pending_override_state: lms.progress.CompletionState,
+    pub pending_manual_award_role_id: i64,
+    pub pending_revoke_reason: str,
+    // Observed buffers (inspected by W10-B tests & W10-C DST)
+    pub last_explanation: str,
+    pub last_badge_message: str,
+    pub last_badge_message_user_id: i64,
+    pub last_activity_opened: i64,
+    pub last_error: str,
+    pub last_rendered_summary: str,
+    pub focus_key: str,
+    // Counters
+    pub activity_open_count: u64,
+    pub explain_toggle_count: u64,
+    pub manual_toggle_count: u64,
+    pub completion_override_count: u64,
+    pub course_self_complete_count: u64,
+    pub plan_request_review_count: u64,
+    pub plan_approve_count: u64,
+    pub plan_complete_count: u64,
+    pub plan_reopen_count: u64,
+    pub badge_award_manual_count: u64,
+    pub badge_revoke_count: u64,
+    pub double_activate_blocked_count: u64,
+    pub role_denied_count: u64,
+    pub blocked_count: u64,
+}
+
+pub fn all_action_keys() -> Vec<str> {
+    [
+        KEY_ACTIVITY_OPEN,
+        KEY_EXPLAIN_TOGGLE,
+        KEY_MANUAL_TOGGLE,
+        KEY_COMPLETION_OVERRIDE,
+        KEY_COURSE_SELF_COMPLETE,
+        KEY_PLAN_REQUEST_REVIEW,
+        KEY_PLAN_APPROVE,
+        KEY_PLAN_COMPLETE,
+        KEY_PLAN_REOPEN,
+        KEY_BADGE_AWARD_MANUAL,
+        KEY_BADGE_REVOKE,
+    ]
+}
+
+pub fn state_kind_name(st: ProgressUiStateKind) -> str {
+    match st {
+        .Restricted => "Restricted",
+        .InProgress => "InProgress",
+        .Completed => "Completed",
+        .CompletedPass => "CompletedPass",
+        .CompletedFail => "CompletedFail",
+        .Overridden => "Overridden",
+    }
+}
+
+pub fn plan_status_name(st: lms.progress.PlanStatus) -> str {
+    match st {
+        .Draft => "Draft",
+        .WaitingForReview => "WaitingForReview",
+        .InReview => "InReview",
+        .Active => "Active",
+        .Complete => "Complete",
+    }
+}
+
+pub fn badge_status_name(st: lms.progress.BadgeStatus) -> str {
+    match st {
+        .Inactive => "Inactive",
+        .Active => "Active",
+        .InactiveLocked => "InactiveLocked",
+        .ActiveLocked => "ActiveLocked",
+        .Archived => "Archived",
+    }
+}
+
+pub fn tracking_mode_name(t: lms.progress.CompletionTracking) -> str {
+    match t {
+        .r#None => "None",
+        .Manual => "Manual",
+        .Automatic => "Automatic",
+    }
+}
+
+priv fn to_ui_motion_pref(pref: lms.ui_model.MotionPref) -> ui.MotionPref {
+    match pref {
+        .Full => .Full,
+        .Reduced => .Reduced,
+        .Instant => .Instant,
+    }
+}
+
+pub fn to_ui_direction(dir: lms.ui_model.Direction) -> ui.Direction {
+    match dir {
+        .Ltr => .LeftToRight,
+        .Rtl => .RightToLeft,
+    }
+}
+
+pub fn sync_motion_pref(mut w: ui.Scene<ProgressUiMsg>, pref: lms.ui_model.MotionPref) {
+    w.prefer(to_ui_motion_pref(pref))
+}
+
+priv fn is_course_manager(role: lms.ui_model.Role, actor_id: i64, owner_id: i64) -> bool {
+    actor_id > 0i64 && (role == .Admin || (role == .Teacher && owner_id > 0i64 && actor_id == owner_id))
+}
+
+priv fn course_accessible(
+    courses: lms.courses.CourseStore,
+    course_id: i64,
+    actor_id: i64,
+    role: lms.ui_model.Role,
+) -> Option<(lms.courses.Course, bool)> {
+    if course_id == lms.progress.SITEID || course_id <= 0i64 {
+        return .None
+    }
+    let .Some(course) = courses.get_course(course_id) else {
+        return .None
+    }
+    if course.deletioninprogress {
+        return .None
+    }
+    let can_m = is_course_manager(role, actor_id, course.owner_id)
+    if !course.visible && !can_m {
+        return .None
+    }
+    .Some((move course, can_m))
+}
+
+priv fn effective_subject_id(s: ProgressUiState, can_manage: bool) -> i64 {
+    if can_manage && s.subject_user_id > 0i64 {
+        s.subject_user_id
+    } else {
+        s.actor_id
+    }
+}
+
+priv fn selected_cm_in_course(
+    store: lms.progress.ProgressStore,
+    course_id: i64,
+    cm_id_opt: Option<i64>,
+) -> Option<lms.progress.CourseModuleDef> {
+    let .Some(cm_id) = cm_id_opt else {
+        return .None
+    }
+    let .Some(cm) = store.get_course_module(cm_id) else {
+        return .None
+    }
+    if cm.course_id != course_id || cm.deleting {
+        return .None
+    }
+    .Some(move cm)
+}
+
+priv fn selected_plan_visible(
+    store: lms.progress.ProgressStore,
+    plan_id_opt: Option<i64>,
+    actor_id: i64,
+    can_manage: bool,
+) -> Option<lms.progress.CompetencyPlan> {
+    let .Some(pid) = plan_id_opt else {
+        return .None
+    }
+    let .Some(plan) = store.plans.lookup(pid) else {
+        return .None
+    }
+    if !can_manage && plan.user_id != actor_id {
+        return .None
+    }
+    .Some(move plan)
+}
+
+priv fn selected_badge_in_course(
+    store: lms.progress.ProgressStore,
+    course_id: i64,
+    badge_id_opt: Option<i64>,
+) -> Option<lms.progress.BadgeDef> {
+    let .Some(bid) = badge_id_opt else {
+        return .None
+    }
+    let .Some(badge) = store.badges.lookup(bid) else {
+        return .None
+    }
+    if badge.badge_type == lms.progress.BadgeType.Course && badge.course_id != .Some(course_id) {
+        return .None
+    }
+    .Some(move badge)
+}
+
+priv fn course_has_self_completion_crit(store: lms.progress.ProgressStore, course_id: i64) -> bool {
+    let keys = store.course_criteria.keys_view().to_vec()
+    for cid in keys {
+        if store.course_criteria.lookup(cid) is .Some(crit) {
+            if crit.course_id == course_id && crit.criterion_type == lms.progress.CourseCriterionType.r#Self {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn eval_cm_avail_safe(
+    s: ProgressUiState,
+    cm_id: i64,
+    user_id: i64,
+) -> lms.progress.AvailableResult {
+    let is_guest = s.role == .Guest
+    let res: Result<lms.progress.AvailableResult, lms.progress.ProgressError> = try {
+        lms.progress.explain_availability(
+            s.store,
+            s.users,
+            s.rbac,
+            s.courses,
+            s.grades,
+            cm_id,
+            user_id,
+            s.now,
+            is_guest,
+        )?
+    }
+    match res {
+        .Ok(r) => r,
+        .Err(_) => lms.progress.AvailableResult {
+            available: false,
+            totally_hidden: true,
+            bypassed: false,
+            failed_reasons: [],
+        },
+    }
+}
+
+priv fn is_cm_grade_hidden(
+    grades: lms.grades.GradeStore,
+    cm: lms.progress.CourseModuleDef,
+    user_id: i64,
+    now: i64,
+) -> bool {
+    let .Some(gi_id) = cm.grade_item_id else {
+        return false
+    }
+    let .Some(item) = grades.get_grade_item(gi_id) else {
+        return false
+    }
+    if lms.grades.is_hidden_at(item.hidden, now) {
+        return true
+    }
+    if user_id > 0i64 {
+        if grades.get_grade(gi_id, user_id) is .Some(g) {
+            if lms.grades.is_hidden_at(g.hidden, now) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn derive_status_from_cm(
+    cm_opt: Option<lms.progress.CourseModuleDef>,
+    cmc_opt: Option<lms.progress.CourseModuleCompletion>,
+    is_available: bool,
+    bypassed: bool,
+) -> ProgressUiStateKind {
+    if cm_opt.is_none() {
+        return ProgressUiStateKind.Restricted
+    }
+    match cmc_opt {
+        .Some(rec) => {
+            if rec.overrideby.is_some() {
+                ProgressUiStateKind.Overridden
+            } else {
+                match rec.completionstate {
+                    .CompletePass => ProgressUiStateKind.CompletedPass,
+                    .CompleteFail => ProgressUiStateKind.CompletedFail,
+                    .Complete => ProgressUiStateKind.Completed,
+                    .Incomplete | .CompleteFailHidden => {
+                        if is_available || bypassed {
+                            ProgressUiStateKind.InProgress
+                        } else {
+                            ProgressUiStateKind.Restricted
+                        }
+                    }
+                }
+            }
+        }
+        .None => {
+            if is_available || bypassed {
+                ProgressUiStateKind.InProgress
+            } else {
+                ProgressUiStateKind.Restricted
+            }
+        }
+    }
+}
+
+priv fn empty_perms(actor_valid: bool, in_flight: bool) -> ProgressUiPerms {
+    ProgressUiPerms {
+        actor_valid,
+        has_course: false,
+        enable_completion: false,
+        is_enrolled_in_course: false,
+        is_self_subject: false,
+        can_manage: false,
+        can_ignore_restrictions: false,
+        can_toggle_manual: false,
+        can_override_completion: false,
+        can_request_plan_review: false,
+        can_manage_plan: false,
+        can_award_badge: false,
+        can_revoke_badge: false,
+        is_available: false,
+        is_totally_hidden: false,
+        bypassed: false,
+        tracking_mode: lms.progress.CompletionTracking.r#None,
+        completion_passgrade: false,
+        has_self_completion_crit: false,
+        is_override_held: false,
+        has_plan: false,
+        plan_belongs_to_actor: false,
+        plan_status: lms.progress.PlanStatus.Draft,
+        plan_is_template_based: false,
+        has_badge: false,
+        badge_status: lms.progress.BadgeStatus.Inactive,
+        badge_is_issued_to_subject: false,
+        in_flight,
+    }
+}
+
+pub fn compute_perms(s: ProgressUiState) -> ProgressUiPerms {
+    let actor_valid = s.actor_id > 0i64
+    let .Some(cid) = s.active_course_id else {
+        return empty_perms(actor_valid, s.in_flight)
+    }
+    let .Some((course, can_m)) = course_accessible(s.courses, cid, s.actor_id, s.role) else {
+        return empty_perms(actor_valid, s.in_flight)
+    }
+
+    let course_ctx = if s.course_ctx_id > 0i64 {
+        s.course_ctx_id
+    } else {
+        lms.progress.course_context_id_or_default(s.enrol, cid)
+    }
+    let enable_completion = course.enablecompletion
+    let is_enrolled = actor_valid && s.enrol.is_enrolled(s.courses, s.users, cid, s.actor_id, true, s.now)
+    let subj = effective_subject_id(s, can_m)
+    let is_self = actor_valid && s.actor_id == subj
+
+    let cm_opt = selected_cm_in_course(s.store, cid, s.selected_cm_id)
+    let cm_ctx = match cm_opt {
+        .Some(cm) => cm.context_id,
+        .None => course_ctx,
+    }
+
+    let can_ignore = actor_valid && cm_opt.is_some() && s.rbac.has_capability(s.users, s.actor_id, lms.progress.CAP_COURSE_IGNORE_AVAIL, cm_ctx)
+    let can_toggle = actor_valid && cm_opt.is_some() && s.rbac.has_capability(s.users, s.actor_id, lms.progress.CAP_COURSE_TOGGLE_COMPLETION, cm_ctx)
+    let can_override = actor_valid && cm_opt.is_some() && s.rbac.has_capability(s.users, s.actor_id, lms.progress.CAP_COURSE_OVERRIDE_COMPLETION, cm_ctx)
+
+    let (is_avail, is_hidden, bypassed, tracking_mode, passgrade, override_held) = match cm_opt {
+        .Some(cm) => {
+            let av = eval_cm_avail_safe(s, cm.id, s.actor_id)
+            let cmc: Option<lms.progress.CourseModuleCompletion> = if subj > 0i64 {
+                s.store.get_cm_completion(cm.id, subj)
+            } else {
+                .None
+            }
+            let ov_held = match cmc {
+                .Some(r) => r.overrideby.is_some(),
+                .None => false,
+            }
+            (
+                av.available && !av.bypassed,
+                av.totally_hidden,
+                av.bypassed,
+                cm.tracking,
+                cm.completion_passgrade,
+                ov_held,
+            )
+        }
+        .None => (false, true, false, lms.progress.CompletionTracking.r#None, false, false),
+    }
+
+    let has_self_crit = course_has_self_completion_crit(s.store, cid)
+
+    let can_req_review = actor_valid && s.rbac.has_capability(
+        s.users,
+        s.actor_id,
+        lms.progress.CAP_COMP_PLAN_REQUEST_REVIEW_OWN,
+        course_ctx,
+    )
+    let can_mgr_plan = can_m && (
+        s.rbac.has_capability(s.users, s.actor_id, lms.progress.CAP_COMP_PLAN_MANAGE, course_ctx) ||
+        s.rbac.has_capability(s.users, s.actor_id, lms.progress.CAP_COMP_PLAN_REVIEW, course_ctx)
+    )
+    let plan_opt = selected_plan_visible(s.store, s.selected_plan_id, s.actor_id, can_m)
+    let (has_plan, plan_own, plan_st, plan_tpl) = match plan_opt {
+        .Some(p) => (true, p.user_id == s.actor_id, p.status, p.is_based_on_template()),
+        .None => (false, false, lms.progress.PlanStatus.Draft, false),
+    }
+
+    let badge_opt = selected_badge_in_course(s.store, cid, s.selected_badge_id)
+    let (has_badge, badge_st, badge_issued, can_award, can_revoke) = match badge_opt {
+        .Some(b) => {
+            let issued = subj > 0i64 && s.store.is_badge_issued(b.id, subj)
+            let ca = actor_valid && s.rbac.has_capability(s.users, s.actor_id, lms.progress.CAP_BADGES_AWARD, b.context_id)
+            let cr = actor_valid && s.rbac.has_capability(s.users, s.actor_id, lms.progress.CAP_BADGES_REVOKE, b.context_id)
+            (true, b.status, issued, ca, cr)
+        }
+        .None => (false, lms.progress.BadgeStatus.Inactive, false, false, false),
+    }
+
+    ProgressUiPerms {
+        actor_valid,
+        has_course: true,
+        enable_completion,
+        is_enrolled_in_course: is_enrolled,
+        is_self_subject: is_self,
+        can_manage: can_m,
+        can_ignore_restrictions: can_ignore,
+        can_toggle_manual: can_toggle,
+        can_override_completion: can_override,
+        can_request_plan_review: can_req_review,
+        can_manage_plan: can_mgr_plan,
+        can_award_badge: can_award,
+        can_revoke_badge: can_revoke,
+        is_available: is_avail,
+        is_totally_hidden: is_hidden,
+        bypassed,
+        tracking_mode,
+        completion_passgrade: passgrade,
+        has_self_completion_crit: has_self_crit,
+        is_override_held: override_held,
+        has_plan,
+        plan_belongs_to_actor: plan_own,
+        plan_status: plan_st,
+        plan_is_template_based: plan_tpl,
+        has_badge,
+        badge_status: badge_st,
+        badge_is_issued_to_subject: badge_issued,
+        in_flight: s.in_flight,
+    }
+}
+
+/// Exact 1:1 guard check against `UI_ACTIONS` in `08-availability-completion-badges.md`.
+pub fn action_allowed(
+    perms: ProgressUiPerms,
+    role: lms.ui_model.Role,
+    action_key: str,
+) -> bool {
+    if !perms.has_course || !perms.actor_valid || perms.in_flight {
+        return false
+    }
+    let is_mgr = perms.can_manage && (role == .Admin || role == .Teacher)
+    if is_mgr {
+        return match action_key {
+            "wf_w10_activity_open" => perms.is_available || perms.bypassed || !perms.is_totally_hidden,
+            "wf_w10_explain_toggle" => !perms.is_totally_hidden || perms.can_ignore_restrictions,
+            "wf_w10_manual_toggle" => {
+                perms.enable_completion &&
+                    perms.is_self_subject &&
+                    perms.tracking_mode == .Manual &&
+                    (perms.is_available || perms.bypassed) &&
+                    perms.can_toggle_manual &&
+                    !perms.is_override_held
+            }
+            "wf_w10_completion_override" => perms.enable_completion && perms.can_override_completion,
+            "wf_w10_plan_approve" => {
+                let draft_family = match perms.plan_status {
+                    .Draft | .WaitingForReview | .InReview => true,
+                    .Active | .Complete => false,
+                }
+                perms.can_manage_plan && perms.has_plan && draft_family && !perms.plan_is_template_based
+            }
+            "wf_w10_plan_complete" => perms.can_manage_plan && perms.has_plan && perms.plan_status != .Complete,
+            "wf_w10_plan_reopen" => perms.can_manage_plan && perms.has_plan,
+            "wf_w10_badge_award_manual" => {
+                let active_family = perms.badge_status == .Active || perms.badge_status == .ActiveLocked
+                perms.can_award_badge && perms.has_badge && active_family && !perms.badge_is_issued_to_subject
+            }
+            "wf_w10_badge_revoke" => perms.can_revoke_badge && perms.has_badge && perms.badge_is_issued_to_subject,
+            _ => false,
+        }
+    }
+    if role == .Student {
+        return match action_key {
+            "wf_w10_activity_open" => perms.is_available || perms.bypassed || !perms.is_totally_hidden,
+            "wf_w10_explain_toggle" => !perms.is_totally_hidden || perms.can_ignore_restrictions,
+            "wf_w10_manual_toggle" => {
+                perms.enable_completion &&
+                    perms.is_self_subject &&
+                    perms.is_enrolled_in_course &&
+                    perms.tracking_mode == .Manual &&
+                    (perms.is_available || perms.bypassed) &&
+                    perms.can_toggle_manual &&
+                    !perms.is_override_held
+            }
+            "wf_w10_course_self_complete" => {
+                perms.enable_completion && perms.is_enrolled_in_course && perms.has_self_completion_crit
+            }
+            "wf_w10_plan_request_review" => {
+                perms.has_plan &&
+                    perms.plan_belongs_to_actor &&
+                    perms.can_request_plan_review &&
+                    perms.plan_status == .Draft &&
+                    !perms.plan_is_template_based
+            }
+            _ => false,
+        }
+    }
+    false
+}
+
+pub fn required_actions(perms: ProgressUiPerms, role: lms.ui_model.Role) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in all_action_keys() {
+        if action_allowed(perms, role, k) {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+pub fn forbidden_actions(perms: ProgressUiPerms, role: lms.ui_model.Role) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in all_action_keys() {
+        if !action_allowed(perms, role, k) {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+priv fn default_focus_key(perms: ProgressUiPerms, role: lms.ui_model.Role) -> str {
+    for k in all_action_keys() {
+        if action_allowed(perms, role, k) {
+            return k.clone()
+        }
+    }
+    KEY_ROOT
+}
+
+pub fn ProgressUiState.with_stores(
+    role: lms.ui_model.Role,
+    actor_id: i64,
+    move store: lms.progress.ProgressStore,
+    move bus: lms.core.EventBus,
+    move users: lms.auth.UserStore,
+    move rbac: lms.auth.RbacStore,
+    move courses: lms.courses.CourseStore,
+    move enrol: lms.enrol.EnrolStore,
+    move grades: lms.grades.GradeStore,
+    now: i64,
+) -> ProgressUiState {
+    ProgressUiState {
+        store,
+        bus,
+        users,
+        rbac,
+        courses,
+        enrol,
+        grades,
+        active_course_id: .None,
+        course_ctx_id: 0i64,
+        course_owner_id: 0i64,
+        selected_cm_id: .None,
+        selected_plan_id: .None,
+        selected_badge_id: .None,
+        role,
+        actor_id,
+        subject_user_id: actor_id,
+        status: ProgressUiStateKind.Restricted,
+        locale: lms.ui_model.Locale.En,
+        motion: lms.ui_model.MotionPref.Full,
+        now,
+        in_flight: false,
+        guard: lms.ui_model.DoubleActivateGuard.new(),
+        explain_open: false,
+        pending_override_state: lms.progress.CompletionState.Complete,
+        pending_manual_award_role_id: 3i64,
+        pending_revoke_reason: "revoked",
+        last_explanation: "",
+        last_badge_message: "",
+        last_badge_message_user_id: 0i64,
+        last_activity_opened: 0i64,
+        last_error: "",
+        last_rendered_summary: "",
+        focus_key: KEY_ROOT,
+        activity_open_count: 0u64,
+        explain_toggle_count: 0u64,
+        manual_toggle_count: 0u64,
+        completion_override_count: 0u64,
+        course_self_complete_count: 0u64,
+        plan_request_review_count: 0u64,
+        plan_approve_count: 0u64,
+        plan_complete_count: 0u64,
+        plan_reopen_count: 0u64,
+        badge_award_manual_count: 0u64,
+        badge_revoke_count: 0u64,
+        double_activate_blocked_count: 0u64,
+        role_denied_count: 0u64,
+        blocked_count: 0u64,
+    }
+}
+
+pub fn ProgressUiState.new(role: lms.ui_model.Role, actor_id: i64, now: i64) -> ProgressUiState {
+    ProgressUiState.with_stores(
+        role,
+        actor_id,
+        lms.progress.ProgressStore.new(1i64),
+        lms.core.EventBus.new(),
+        lms.auth.UserStore.new(1i64),
+        lms.auth.RbacStore.new(),
+        lms.courses.CourseStore.new(1i64),
+        lms.enrol.EnrolStore.new(1i64, 1i64),
+        lms.grades.GradeStore.new(1i64),
+        now,
+    )
+}
+
+pub fn ProgressUiState.perms(s: ProgressUiState) -> ProgressUiPerms {
+    compute_perms(s)
+}
+
+priv fn clear_transient_state(mut s: ProgressUiState) {
+    s.explain_open = false
+    s.last_explanation = ""
+    s.last_badge_message = ""
+    s.last_badge_message_user_id = 0i64
+    s.last_activity_opened = 0i64
+    s.last_error = ""
+    s.last_rendered_summary = ""
+}
+
+pub fn ProgressUiState.sync_from_store(mut s: ProgressUiState) {
+    let .Some(cid) = s.active_course_id else {
+        s.course_owner_id = 0i64
+        s.subject_user_id = s.actor_id
+        s.status = ProgressUiStateKind.Restricted
+        s.focus_key = KEY_ROOT
+        return
+    }
+    let .Some((course, can_m)) = course_accessible(s.courses, cid, s.actor_id, s.role) else {
+        s.course_owner_id = 0i64
+        s.subject_user_id = s.actor_id
+        s.status = ProgressUiStateKind.Restricted
+        clear_transient_state(mut s)
+        s.focus_key = KEY_ROOT
+        return
+    }
+    s.course_owner_id = course.owner_id
+    if !can_m {
+        s.subject_user_id = s.actor_id
+    }
+    let subj = effective_subject_id(s, can_m)
+    let cm_opt = selected_cm_in_course(s.store, cid, s.selected_cm_id)
+    let perms = compute_perms(s)
+    let cmc_opt: Option<lms.progress.CourseModuleCompletion> = match cm_opt {
+        .Some(cm) => if subj > 0i64 { s.store.get_cm_completion(cm.id, subj) } else { .None },
+        .None => .None,
+    }
+    s.status = derive_status_from_cm(cm_opt, cmc_opt, perms.is_available, perms.bypassed)
+    s.focus_key = default_focus_key(perms, s.role)
+}
+
+pub fn ProgressUiState.select_course(mut s: ProgressUiState, course_id: Option<i64>, course_ctx_id: i64) {
+    s.active_course_id = course_id
+    s.course_ctx_id = course_ctx_id
+    s.selected_cm_id = .None
+    s.selected_plan_id = .None
+    s.selected_badge_id = .None
+    s.subject_user_id = s.actor_id
+    clear_transient_state(mut s)
+    s.sync_from_store()
+}
+
+pub fn ProgressUiState.select_cm(mut s: ProgressUiState, cm_id: Option<i64>) {
+    s.selected_cm_id = cm_id
+    s.explain_open = false
+    s.last_explanation = ""
+    s.last_error = ""
+    s.sync_from_store()
+}
+
+pub fn ProgressUiState.select_plan(mut s: ProgressUiState, plan_id: Option<i64>) {
+    s.selected_plan_id = plan_id
+    s.last_error = ""
+    s.sync_from_store()
+}
+
+pub fn ProgressUiState.select_badge(mut s: ProgressUiState, badge_id: Option<i64>) {
+    s.selected_badge_id = badge_id
+    s.last_error = ""
+    s.sync_from_store()
+}
+
+pub fn ProgressUiState.set_actor(mut s: ProgressUiState, role: lms.ui_model.Role, actor_id: i64) {
+    s.role = role
+    s.actor_id = actor_id
+    let can_m = match s.active_course_id {
+        .Some(cid) => match course_accessible(s.courses, cid, actor_id, role) {
+            .Some((_, cm)) => cm,
+            .None => false,
+        },
+        .None => false,
+    }
+    if !can_m || s.subject_user_id <= 0i64 {
+        s.subject_user_id = actor_id
+    }
+    clear_transient_state(mut s)
+    s.sync_from_store()
+}
+
+pub fn ProgressUiState.set_subject_user(mut s: ProgressUiState, user_id: i64) {
+    let can_m = match s.active_course_id {
+        .Some(cid) => match course_accessible(s.courses, cid, s.actor_id, s.role) {
+            .Some((_, cm)) => cm,
+            .None => false,
+        },
+        .None => false,
+    }
+    s.subject_user_id = if can_m && user_id > 0i64 { user_id } else { s.actor_id }
+    s.last_badge_message = ""
+    s.last_badge_message_user_id = 0i64
+    s.sync_from_store()
+}
+
+pub fn ProgressUiState.set_in_flight(mut s: ProgressUiState, value: bool) {
+    s.in_flight = value
+    if value {
+        let _ = s.guard.try_acquire("wf_w10_action")
+    } else {
+        s.guard.clear()
+    }
+    s.focus_key = default_focus_key(compute_perms(s), s.role)
+}
+
+pub fn control_id(action_key: str) -> ui.Id {
+    let root = ui.key(KEY_ROOT)
+    let scroll = root.child("progress_scroll")
+    match action_key {
+        "wf_w10_root" => root,
+        "wf_w10_activity_open" => scroll.child("activity_actions").child(KEY_ACTIVITY_OPEN),
+        "wf_w10_explain_toggle" => scroll.child("activity_actions").child(KEY_EXPLAIN_TOGGLE),
+        "wf_w10_manual_toggle" => scroll.child("activity_actions").child(KEY_MANUAL_TOGGLE),
+        "wf_w10_completion_override" => scroll.child("activity_actions").child(KEY_COMPLETION_OVERRIDE),
+        "wf_w10_course_self_complete" => scroll.child("course_actions").child(KEY_COURSE_SELF_COMPLETE),
+        "wf_w10_plan_request_review" => scroll.child("plan_actions").child(KEY_PLAN_REQUEST_REVIEW),
+        "wf_w10_plan_approve" => scroll.child("plan_actions").child(KEY_PLAN_APPROVE),
+        "wf_w10_plan_complete" => scroll.child("plan_actions").child(KEY_PLAN_COMPLETE),
+        "wf_w10_plan_reopen" => scroll.child("plan_actions").child(KEY_PLAN_REOPEN),
+        "wf_w10_badge_award_manual" => scroll.child("badge_actions").child(KEY_BADGE_AWARD_MANUAL),
+        "wf_w10_badge_revoke" => scroll.child("badge_actions").child(KEY_BADGE_REVOKE),
+        _ => ui.Id.none(),
+    }
+}
+
+pub fn control_key_path(action_key: str) -> str {
+    match action_key {
+        "wf_w10_root" => "wf_w10_root",
+        "wf_w10_activity_open" => "wf_w10_root/progress_scroll/activity_actions/wf_w10_activity_open",
+        "wf_w10_explain_toggle" => "wf_w10_root/progress_scroll/activity_actions/wf_w10_explain_toggle",
+        "wf_w10_manual_toggle" => "wf_w10_root/progress_scroll/activity_actions/wf_w10_manual_toggle",
+        "wf_w10_completion_override" => "wf_w10_root/progress_scroll/activity_actions/wf_w10_completion_override",
+        "wf_w10_course_self_complete" => "wf_w10_root/progress_scroll/course_actions/wf_w10_course_self_complete",
+        "wf_w10_plan_request_review" => "wf_w10_root/progress_scroll/plan_actions/wf_w10_plan_request_review",
+        "wf_w10_plan_approve" => "wf_w10_root/progress_scroll/plan_actions/wf_w10_plan_approve",
+        "wf_w10_plan_complete" => "wf_w10_root/progress_scroll/plan_actions/wf_w10_plan_complete",
+        "wf_w10_plan_reopen" => "wf_w10_root/progress_scroll/plan_actions/wf_w10_plan_reopen",
+        "wf_w10_badge_award_manual" => "wf_w10_root/progress_scroll/badge_actions/wf_w10_badge_award_manual",
+        "wf_w10_badge_revoke" => "wf_w10_root/progress_scroll/badge_actions/wf_w10_badge_revoke",
+        _ => "",
+    }
+}
+
+pub fn control_key_from_id(id: ui.Id) -> str {
+    if id == ui.Id.none() {
+        return ""
+    }
+    if control_id(KEY_ROOT) == id {
+        return KEY_ROOT
+    }
+    for k in all_action_keys() {
+        if control_id(k) == id {
+            return k.clone()
+        }
+    }
+    ""
+}
+
+pub fn a11y_role_for(action_key: str) -> str {
+    match action_key {
+        "wf_w10_root" => "region",
+        "wf_w10_activity_open"
+        | "wf_w10_explain_toggle"
+        | "wf_w10_manual_toggle"
+        | "wf_w10_completion_override"
+        | "wf_w10_course_self_complete"
+        | "wf_w10_plan_request_review"
+        | "wf_w10_plan_approve"
+        | "wf_w10_plan_complete"
+        | "wf_w10_plan_reopen"
+        | "wf_w10_badge_award_manual"
+        | "wf_w10_badge_revoke" => "button",
+        _ => "",
+    }
+}
+
+pub fn a11y_name_for(action_key: str) -> str {
+    match action_key {
+        "wf_w10_root" => "Availability restrictions, completion, learning plans and badges",
+        "wf_w10_activity_open" => "Open activity",
+        "wf_w10_explain_toggle" => "Toggle restriction explanation",
+        "wf_w10_manual_toggle" => "Toggle own completion",
+        "wf_w10_completion_override" => "Override activity completion",
+        "wf_w10_course_self_complete" => "Complete course self-declaration",
+        "wf_w10_plan_request_review" => "Request learning plan review",
+        "wf_w10_plan_approve" => "Approve learning plan",
+        "wf_w10_plan_complete" => "Complete learning plan",
+        "wf_w10_plan_reopen" => "Reopen learning plan",
+        "wf_w10_badge_award_manual" => "Award badge manually",
+        "wf_w10_badge_revoke" => "Revoke badge",
+        _ => "",
+    }
+}
+
+pub fn localized_label(locale: lms.ui_model.Locale, action_key: str) -> str {
+    match locale {
+        .En => a11y_name_for(action_key),
+        .Ru => match action_key {
+            "wf_w10_root" => "Ограничения доступа, завершение, планы обучения и значки",
+            "wf_w10_activity_open" => "Открыть активность",
+            "wf_w10_explain_toggle" => "Объяснение ограничений",
+            "wf_w10_manual_toggle" => "Отметить своё завершение",
+            "wf_w10_completion_override" => "Переопределить завершение",
+            "wf_w10_course_self_complete" => "Самозавершение курса",
+            "wf_w10_plan_request_review" => "Запросить проверку плана",
+            "wf_w10_plan_approve" => "Утвердить план",
+            "wf_w10_plan_complete" => "Завершить план",
+            "wf_w10_plan_reopen" => "Открыть план заново",
+            "wf_w10_badge_award_manual" => "Выдать значок вручную",
+            "wf_w10_badge_revoke" => "Отозвать значок",
+            _ => "",
+        },
+        .Ar => match action_key {
+            "wf_w10_root" => "قيود الوصول والإكمال وخطط التعلم والشارات",
+            "wf_w10_activity_open" => "فتح النشاط",
+            "wf_w10_explain_toggle" => "شرح القيود",
+            "wf_w10_manual_toggle" => "تبديل الإكمال الشخصي",
+            "wf_w10_completion_override" => "تجاوز الإكمال",
+            "wf_w10_course_self_complete" => "إكمال المقرر ذاتياً",
+            "wf_w10_plan_request_review" => "طلب مراجعة الخطة",
+            "wf_w10_plan_approve" => "اعتماد الخطة",
+            "wf_w10_plan_complete" => "إنهاء الخطة",
+            "wf_w10_plan_reopen" => "إعادة فتح الخطة",
+            "wf_w10_badge_award_manual" => "منح الشارة يدوياً",
+            "wf_w10_badge_revoke" => "إلغاء الشارة",
+            _ => "",
+        },
+    }
+}
+
+pub fn control_visible(w: ui.Scene<ProgressUiMsg>, action_key: str) -> bool {
+    let id = control_id(action_key)
+    if id == ui.Id.none() {
+        return false
+    }
+    w.rect_of(id).is_some()
+}
+
+pub fn control_enabled(w: ui.Scene<ProgressUiMsg>, action_key: str) -> bool {
+    let id = control_id(action_key)
+    if id == ui.Id.none() {
+        return false
+    }
+    w.control(id).is_some()
+}
+
+priv fn progress_error_code(err: lms.progress.ProgressError) -> str {
+    match err {
+        .NotFound => "not_found",
+        .AccessDenied => "access_denied",
+        .InvalidInput => "invalid_input",
+        .CapabilityForbidden => "capability_forbidden",
+        .Overflow => "overflow",
+        .DuplicateId => "duplicate_id",
+        .SiteCourseForbidden => "site_course_forbidden",
+        .CourseDeletionInProgress => "course_deletion_in_progress",
+        .CompletionDisabled => "completion_disabled",
+        .AvailabilityBlocked => "availability_blocked",
+        .InvalidAvailabilityTree => "invalid_availability_tree",
+        .CycleDetected => "cycle_detected",
+        .InvalidTransition => "invalid_transition",
+        .PassGradeStateRequired => "pass_grade_state_required",
+        .OverrideHeld => "override_held",
+        .BadgeExpired => "badge_expired",
+        .BadgeNotActive => "badge_not_active",
+        .AlreadyIssued => "already_issued",
+        .TemplateHidden => "template_hidden",
+        .CriterionMismatch => "criterion_mismatch",
+    }
+}
+
+priv fn record_progress_error(mut s: ProgressUiState, err: lms.progress.ProgressError) {
+    s.blocked_count += 1u64
+    s.last_error = progress_error_code(err)
+    match err {
+        .AccessDenied | .CapabilityForbidden => {
+            s.role_denied_count += 1u64
+        }
+        _ => {}
+    }
+}
+
+/// Neutral explanation formatting: NEVER reveals hidden grades, hidden condition details,
+/// or raw `CompleteFailHidden(4)` to students.
+priv fn format_reason_for_role(reason: str, can_ignore: bool) -> str {
+    if reason == "requires_grade_hidden" {
+        return if can_ignore {
+            "Restricted (hidden grade item)"
+        } else {
+            "Completed / awaiting passing grade"
+        }
+    }
+    if reason.starts_with("requires_grade:") {
+        return if can_ignore {
+            "Restricted by grade condition ($reason)"
+        } else {
+            "Requires a qualifying grade"
+        }
+    }
+    if reason.starts_with("available_from:") {
+        return if can_ignore {
+            "Restricted by date ($reason)"
+        } else {
+            "Not yet available"
+        }
+    }
+    if reason.starts_with("available_until:") {
+        return if can_ignore {
+            "Restricted by end date ($reason)"
+        } else {
+            "No longer available"
+        }
+    }
+    if reason.starts_with("requires_activity_completion:") {
+        return if can_ignore {
+            "Requires activity completion ($reason)"
+        } else {
+            "Requires a prior activity to be completed"
+        }
+    }
+    match reason {
+        "requires_group" => "Requires group membership",
+        "requires_grouping" => "Requires grouping membership",
+        "requires_profile" | "requires_active_profile" => "Requires matching user profile",
+        "activity_completion_missing" => "Restricted",
+        "invalid_completion_condition" => "Restricted",
+        _ => if can_ignore { reason.clone() } else { "Restricted" },
+    }
+}
+
+pub fn format_explanation(
+    avail: lms.progress.AvailableResult,
+    can_ignore: bool,
+) -> str {
+    if avail.totally_hidden && !can_ignore {
+        return ""
+    }
+    if avail.available && !avail.bypassed {
+        return "Available"
+    }
+    if avail.failed_reasons.is_empty() {
+        return if can_ignore && avail.totally_hidden {
+            "Hidden from students (bypassed)"
+        } else {
+            "Restricted"
+        }
+    }
+    let parts: Vec<str> = []
+    if avail.bypassed && can_ignore {
+        let prefix = if avail.totally_hidden {
+            "[HIDDEN/BYPASSED]"
+        } else {
+            "[BYPASSED]"
+        }
+        parts.push(prefix)
+    }
+    for r in avail.failed_reasons {
+        parts.push(format_reason_for_role(r, can_ignore))
+    }
+    std.text.join(parts, "; ")
+}
+
+/// Safe student-facing completion label (never exposes fail/grade for hidden grade items).
+pub fn safe_completion_label(
+    grades: lms.grades.GradeStore,
+    cm: lms.progress.CourseModuleDef,
+    cmc_opt: Option<lms.progress.CourseModuleCompletion>,
+    user_id: i64,
+    now: i64,
+    can_manage: bool,
+) -> str {
+    let .Some(rec) = cmc_opt else {
+        return "Incomplete"
+    }
+    let hidden_grade = !can_manage && cm.completion_passgrade && is_cm_grade_hidden(grades, cm, user_id, now)
+    if hidden_grade {
+        return "Completed / awaiting passing grade"
+    }
+    if rec.overrideby.is_some() {
+        return "Overridden"
+    }
+    match rec.completionstate {
+        .Incomplete => "Incomplete",
+        .Complete => "Completed",
+        .CompletePass => "Completed (pass)",
+        .CompleteFail => "Completed (not passed)",
+        .CompleteFailHidden => "Completed / awaiting passing grade",
+    }
+}
+
+priv fn action_button(
+    mut v: ui.View<ProgressUiMsg>,
+    locale: lms.ui_model.Locale,
+    key: str,
+    style: ui.StyleId,
+    msg: ProgressUiMsg,
+) {
+    v.button_styled(key, localized_label(locale, key), style, msg)
+    v.describe_label(a11y_name_for(key))
+    v.on_click(msg)
+}
+
+pub fn draw(s: ProgressUiState, mut v: ui.View<ProgressUiMsg>) {
+    let dir = lms.ui_model.locale_direction(s.locale)
+    let ui_dir = to_ui_direction(dir)
+    let loc_code = lms.ui_model.locale_code(s.locale)
+
+    let bg = ui.Color.srgb(248u8, 250u8, 252u8, 1.0)
+    let panel_bg = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let row_bg = ui.Color.srgb(241u8, 245u8, 249u8, 1.0)
+    let fg = ui.Color.srgb(15u8, 23u8, 42u8, 1.0)
+    let muted = ui.Color.srgb(71u8, 85u8, 105u8, 1.0)
+    let err_color = ui.Color.srgb(185u8, 28u8, 28u8, 1.0)
+    let border = ui.Color.srgb(203u8, 213u8, 225u8, 1.0)
+    let btn_bg = ui.Color.srgb(226u8, 232u8, 240u8, 1.0)
+    let btn_hover = ui.Color.srgb(203u8, 213u8, 225u8, 1.0)
+    let btn_pressed = ui.Color.srgb(148u8, 163u8, 184u8, 1.0)
+    let primary_bg = ui.Color.srgb(37u8, 99u8, 235u8, 1.0)
+    let primary_hover = ui.Color.srgb(29u8, 78u8, 216u8, 1.0)
+    let primary_pressed = ui.Color.srgb(30u8, 64u8, 175u8, 1.0)
+    let primary_fg = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let danger_bg = ui.Color.srgb(220u8, 38u8, 38u8, 1.0)
+    let danger_hover = ui.Color.srgb(185u8, 28u8, 28u8, 1.0)
+    let danger_pressed = ui.Color.srgb(153u8, 27u8, 27u8, 1.0)
+
+    let root_style = v.style(ui.Style {
+        direction: ui_dir,
+        pad: ui.Insets { left: 12.0, top: 12.0, right: 12.0, bottom: 12.0, specified: true },
+        bg: .Some(bg),
+        color: .Some(fg),
+    })
+    let section_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0, specified: true },
+        radius: 6.0,
+        border_w: 1.0,
+        bg: .Some(panel_bg),
+        border: .Some(border),
+        color: .Some(fg),
+    })
+    let row_style = v.style(ui.Style {
+        pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0, specified: true },
+        radius: 4.0,
+        bg: .Some(row_bg),
+        color: .Some(fg),
+    })
+    let text_style = v.style(ui.Style { color: .Some(fg) })
+    let muted_style = v.style(ui.Style { color: .Some(muted) })
+    let error_style = v.style(ui.Style { color: .Some(err_color) })
+    let btn_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true },
+        radius: 4.0,
+        border_w: 1.0,
+        bg: .Some(btn_bg),
+        hover_bg: .Some(btn_hover),
+        pressed_bg: .Some(btn_pressed),
+        border: .Some(border),
+        color: .Some(fg),
+    })
+    let primary_btn_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true },
+        radius: 4.0,
+        border_w: 1.0,
+        bg: .Some(primary_bg),
+        hover_bg: .Some(primary_hover),
+        pressed_bg: .Some(primary_pressed),
+        border: .Some(border),
+        color: .Some(primary_fg),
+    })
+    let danger_btn_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true },
+        radius: 4.0,
+        border_w: 1.0,
+        bg: .Some(danger_bg),
+        hover_bg: .Some(danger_hover),
+        pressed_bg: .Some(danger_pressed),
+        border: .Some(border),
+        color: .Some(primary_fg),
+    })
+
+    let eff_perms = compute_perms(s)
+    let eff_course_id = 0i64
+    let eff_course_title = ""
+    let subj = effective_subject_id(s, eff_perms.can_manage)
+    let sel_cm_opt: Option<lms.progress.CourseModuleDef> = .None
+    let sel_cmc_opt: Option<lms.progress.CourseModuleCompletion> = .None
+    let sel_plan_opt: Option<lms.progress.CompetencyPlan> = .None
+    let sel_badge_opt: Option<lms.progress.BadgeDef> = .None
+    let eff_status = ProgressUiStateKind.Restricted
+
+    if eff_perms.has_course {
+        if s.active_course_id is .Some(cid) {
+            eff_course_id = cid
+            if s.courses.get_course(cid) is .Some(c) {
+                eff_course_title = c.fullname.clone()
+            }
+            sel_cm_opt = selected_cm_in_course(s.store, cid, s.selected_cm_id)
+            if sel_cm_opt is .Some(cm) {
+                if subj > 0i64 {
+                    sel_cmc_opt = s.store.get_cm_completion(cm.id, subj)
+                }
+            }
+            sel_plan_opt = selected_plan_visible(s.store, s.selected_plan_id, s.actor_id, eff_perms.can_manage)
+            sel_badge_opt = selected_badge_in_course(s.store, cid, s.selected_badge_id)
+            eff_status = derive_status_from_cm(sel_cm_opt, sel_cmc_opt, eff_perms.is_available, eff_perms.bypassed)
+        }
+    }
+
+    let can_activity_open = action_allowed(eff_perms, s.role, KEY_ACTIVITY_OPEN)
+    let can_explain_toggle = action_allowed(eff_perms, s.role, KEY_EXPLAIN_TOGGLE)
+    let can_manual_toggle = action_allowed(eff_perms, s.role, KEY_MANUAL_TOGGLE)
+    let can_completion_override = action_allowed(eff_perms, s.role, KEY_COMPLETION_OVERRIDE)
+    let can_course_self = action_allowed(eff_perms, s.role, KEY_COURSE_SELF_COMPLETE)
+    let can_plan_req = action_allowed(eff_perms, s.role, KEY_PLAN_REQUEST_REVIEW)
+    let can_plan_app = action_allowed(eff_perms, s.role, KEY_PLAN_APPROVE)
+    let can_plan_comp = action_allowed(eff_perms, s.role, KEY_PLAN_COMPLETE)
+    let can_plan_reopen = action_allowed(eff_perms, s.role, KEY_PLAN_REOPEN)
+    let can_badge_award = action_allowed(eff_perms, s.role, KEY_BADGE_AWARD_MANUAL)
+    let can_badge_revoke = action_allowed(eff_perms, s.role, KEY_BADGE_REVOKE)
+
+    let activity_suppressed = eff_perms.is_totally_hidden && !eff_perms.can_ignore_restrictions
+
+    v.col(KEY_ROOT, ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: root_style }) { mut v =>
+        v.describe_label(a11y_name_for(KEY_ROOT))
+        v.describe_locale(loc_code)
+
+        v.scroll("progress_scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+            v.col("status_section", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: section_style }) { mut v =>
+                let heading = if eff_perms.has_course {
+                    "Progress State: ${state_kind_name(eff_status)}"
+                } else {
+                    "Progress State: Unavailable"
+                }
+                v.text("progress_heading", heading, text_style)
+                v.describe_heading()
+                v.describe_live_polite()
+
+                let cid_txt = if eff_perms.has_course { "$eff_course_id ($eff_course_title)" } else { "none" }
+                let inflight_txt = if s.in_flight { "yes" } else { "no" }
+                v.text(
+                    "progress_meta",
+                    "Role: ${lms.ui_model.role_name(s.role)} | Actor: ${s.actor_id} | Subject: $subj | Course: $cid_txt | InFlight: $inflight_txt | Locale: $loc_code (${lms.ui_model.direction_name(dir)}) | Motion: ${lms.ui_model.motion_name(s.motion)} | Blocked: ${s.blocked_count}",
+                    muted_style,
+                )
+                if !s.last_error.is_empty() {
+                    v.text("progress_error", "Error: ${s.last_error}", error_style)
+                    v.describe_live_polite()
+                }
+            }
+
+            if !eff_perms.has_course {
+                v.col("empty_section", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: section_style }) { mut v =>
+                    let reason = match s.active_course_id {
+                        .None => "No course selected. Progress actions are unavailable.",
+                        .Some(cid) => {
+                            if cid == lms.progress.SITEID {
+                                "Site home course (SITEID=1) does not expose course progress."
+                            } else {
+                                "Course is hidden, unavailable, or deletion is in progress."
+                            }
+                        }
+                    }
+                    v.text("empty_notice", reason, muted_style)
+                }
+            } else {
+                // Action bars (strictly gated by `action_allowed`)
+                if can_activity_open || can_explain_toggle || can_manual_toggle || can_completion_override {
+                    v.row("activity_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: section_style }) { mut v =>
+                        if can_activity_open {
+                            action_button(mut v, s.locale, KEY_ACTIVITY_OPEN, primary_btn_style, .ActivityOpen)
+                        }
+                        if can_explain_toggle {
+                            action_button(mut v, s.locale, KEY_EXPLAIN_TOGGLE, btn_style, .ExplainToggle)
+                        }
+                        if can_manual_toggle {
+                            action_button(mut v, s.locale, KEY_MANUAL_TOGGLE, primary_btn_style, .ManualToggle)
+                        }
+                        if can_completion_override {
+                            action_button(mut v, s.locale, KEY_COMPLETION_OVERRIDE, danger_btn_style, .CompletionOverride)
+                        }
+                    }
+                }
+
+                if can_course_self {
+                    v.row("course_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: section_style }) { mut v =>
+                        action_button(mut v, s.locale, KEY_COURSE_SELF_COMPLETE, primary_btn_style, .CourseSelfComplete)
+                    }
+                }
+
+                if can_plan_req || can_plan_app || can_plan_comp || can_plan_reopen {
+                    v.row("plan_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: section_style }) { mut v =>
+                        if can_plan_req {
+                            action_button(mut v, s.locale, KEY_PLAN_REQUEST_REVIEW, primary_btn_style, .PlanRequestReview)
+                        }
+                        if can_plan_app {
+                            action_button(mut v, s.locale, KEY_PLAN_APPROVE, primary_btn_style, .PlanApprove)
+                        }
+                        if can_plan_comp {
+                            action_button(mut v, s.locale, KEY_PLAN_COMPLETE, btn_style, .PlanComplete)
+                        }
+                        if can_plan_reopen {
+                            action_button(mut v, s.locale, KEY_PLAN_REOPEN, danger_btn_style, .PlanReopen)
+                        }
+                    }
+                }
+
+                if can_badge_award || can_badge_revoke {
+                    v.row("badge_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: section_style }) { mut v =>
+                        if can_badge_award {
+                            action_button(mut v, s.locale, KEY_BADGE_AWARD_MANUAL, primary_btn_style, .BadgeAwardManual)
+                        }
+                        if can_badge_revoke {
+                            action_button(mut v, s.locale, KEY_BADGE_REVOKE, danger_btn_style, .BadgeRevoke)
+                        }
+                    }
+                }
+
+                // Activity section: suppressed when is_totally_hidden && !can_ignore_restrictions
+                if !activity_suppressed && (sel_cm_opt.is_some()) {
+                    let .Some(cm) = sel_cm_opt else {
+                        return
+                    }
+                    if eff_perms.can_manage || s.role == .Student {
+                        v.col("activity_section", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: section_style }) { mut v =>
+                            v.text("activity_heading", "Activity: ${cm.name}", text_style)
+                            v.describe_heading()
+                            let comp_lbl = safe_completion_label(s.grades, cm, sel_cmc_opt, subj, s.now, eff_perms.can_manage)
+                            let bypassed_lbl = if eff_perms.bypassed { " | Bypassed: yes" } else { "" }
+                            let hidden_lbl = if eff_perms.is_totally_hidden && eff_perms.can_ignore_restrictions { " | HiddenFromStudents: yes" } else { "" }
+                            v.text(
+                                "activity_details",
+                                "Tracking: ${tracking_mode_name(cm.tracking)} | Completion: $comp_lbl$bypassed_lbl$hidden_lbl",
+                                muted_style,
+                            )
+                            if s.explain_open && !s.last_explanation.is_empty() {
+                                v.text("activity_explanation", "Availability: ${s.last_explanation}", muted_style)
+                                v.describe_live_polite()
+                            }
+                        }
+                    }
+                }
+
+                // Strict cross-user isolation for plans & badges
+                if eff_perms.can_manage {
+                    v.col("plan_section", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: section_style }) { mut v =>
+                        v.text("plan_heading", "Learning Plan (Staff View)", text_style)
+                        v.describe_heading()
+                        match sel_plan_opt {
+                            .Some(p) => {
+                                let tpl_lbl = if p.is_based_on_template() { "yes" } else { "no" }
+                                v.text(
+                                    "plan_info",
+                                    "Plan #${p.id}: ${p.name} | User: ${p.user_id} | Status: ${plan_status_name(p.status)} | TemplateBased: $tpl_lbl",
+                                    muted_style,
+                                )
+                            }
+                            .None => {
+                                v.text("plan_empty", "No learning plan selected.", muted_style)
+                            }
+                        }
+                    }
+
+                    v.col("badge_section", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: section_style }) { mut v =>
+                        v.text("badge_heading", "Badges (Staff View)", text_style)
+                        v.describe_heading()
+                        match sel_badge_opt {
+                            .Some(b) => {
+                                let issued_lbl = if eff_perms.badge_is_issued_to_subject { "yes" } else { "no" }
+                                v.text(
+                                    "badge_info",
+                                    "Badge #${b.id}: ${b.name} | Status: ${badge_status_name(b.status)} | IssuedToSubject: $issued_lbl",
+                                    muted_style,
+                                )
+                            }
+                            .None => {
+                                v.text("badge_empty", "No badge selected.", muted_style)
+                            }
+                        }
+                        if !s.last_badge_message.is_empty() && s.last_badge_message_user_id == subj {
+                            v.text("badge_message", "Award notification: ${s.last_badge_message}", muted_style)
+                        }
+                    }
+                } else if s.role == .Student {
+                    // Student sees ONLY own plans & own badges/messages (subj == actor_id guaranteed)
+                    let own_id = s.actor_id
+                    v.col("student_plan_section", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: section_style }) { mut v =>
+                        v.text("student_plan_heading", "My Learning Plan", text_style)
+                        v.describe_heading()
+                        match sel_plan_opt {
+                            .Some(p) => {
+                                if p.user_id == own_id {
+                                    let tpl_lbl = if p.is_based_on_template() { "yes" } else { "no" }
+                                    v.text(
+                                        "student_plan_info",
+                                        "Plan #${p.id}: ${p.name} | Status: ${plan_status_name(p.status)} | TemplateBased: $tpl_lbl",
+                                        muted_style,
+                                    )
+                                } else {
+                                    v.text("student_plan_empty", "No personal learning plan available.", muted_style)
+                                }
+                            }
+                            .None => {
+                                v.text("student_plan_empty", "No personal learning plan selected.", muted_style)
+                            }
+                        }
+                    }
+
+                    v.col("student_badge_section", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: section_style }) { mut v =>
+                        v.text("student_badge_heading", "My Badges", text_style)
+                        v.describe_heading()
+                        let shown_msgs = 0u64
+                        for msg in s.store.badge_message_queue {
+                            if msg.user_id == own_id {
+                                shown_msgs += 1u64
+                                v.row("own_badge_msg_${msg.id}", ui.Box { w: .Fill, h: .Hug, style: row_style }) { mut v =>
+                                    v.text("own_badge_msg_txt_${msg.id}", msg.body_sanitized.clone(), muted_style)
+                                }
+                            }
+                        }
+                        if !s.last_badge_message.is_empty() && s.last_badge_message_user_id == own_id && shown_msgs == 0u64 {
+                            v.text("student_badge_message", s.last_badge_message.clone(), muted_style)
+                        } else if shown_msgs == 0u64 {
+                            v.text("student_badge_empty", "No badges awarded yet.", muted_style)
+                        }
+                    }
+                } else {
+                    v.col("restricted_section", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: section_style }) { mut v =>
+                        v.text("restricted_notice", "Progress access is restricted for this role.", muted_style)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn finish_guarded(mut s: ProgressUiState, key: str) {
+    s.guard.release(key)
+    s.in_flight = false
+}
+
+priv fn cache_latest_badge_message_for_user(mut s: ProgressUiState, user_id: i64) {
+    let found: str = ""
+    for msg in s.store.badge_message_queue {
+        if msg.user_id == user_id {
+            found = msg.body_sanitized.clone()
+        }
+    }
+    if !found.is_empty() {
+        s.last_badge_message = found
+        s.last_badge_message_user_id = user_id
+    }
+}
+
+priv fn refresh_summary(mut s: ProgressUiState) {
+    let perms = compute_perms(s)
+    let subj = effective_subject_id(s, perms.can_manage)
+    let expl = if s.explain_open && (!perms.is_totally_hidden || perms.can_ignore_restrictions) {
+        s.last_explanation.clone()
+    } else {
+        ""
+    }
+    let bmsg = if s.last_badge_message_user_id == subj && subj > 0i64 {
+        s.last_badge_message.clone()
+    } else {
+        ""
+    }
+    s.last_rendered_summary = "status=${state_kind_name(s.status)}|subj=$subj|open=${s.last_activity_opened}|expl=$expl|badge=$bmsg"
+}
+
+pub fn ProgressUiState.update(mut s: ProgressUiState, move msg: ProgressUiMsg) {
+    let _ = on(mut s, move msg, ui.Cmds.new<ProgressUiMsg>())
+}
+
+pub fn on(
+    mut s: ProgressUiState,
+    move msg: ProgressUiMsg,
+    move cmds: ui.Cmds<ProgressUiMsg>,
+) -> ui.Cmds<ProgressUiMsg> {
+    match msg {
+        .BeginGuardedAction => {
+            s.set_in_flight(true)
+            return cmds
+        }
+        .CompleteGuardedAction => {
+            s.set_in_flight(false)
+            return cmds
+        }
+        _ => {}
+    }
+
+    if s.in_flight {
+        s.blocked_count += 1u64
+        s.double_activate_blocked_count += 1u64
+        s.guard.record_blocked()
+        s.last_error = "in_flight"
+        return cmds
+    }
+
+    let prev_status = s.status
+    let prev_in_flight = s.in_flight
+    let eff_perms = compute_perms(s)
+    if !eff_perms.can_manage {
+        s.subject_user_id = s.actor_id
+    }
+    let subj = effective_subject_id(s, eff_perms.can_manage)
+    let eff_course_id = if eff_perms.has_course { s.active_course_id ?? 0i64 } else { 0i64 }
+    let sel_cm_opt: Option<lms.progress.CourseModuleDef> = if eff_perms.has_course {
+        selected_cm_in_course(s.store, eff_course_id, s.selected_cm_id)
+    } else {
+        .None
+    }
+    let guard_key = "wf_w10_action"
+
+    match msg {
+        .ActivityOpen => {
+            guard_key = KEY_ACTIVITY_OPEN
+            if !action_allowed(eff_perms, s.role, KEY_ACTIVITY_OPEN) {
+                s.blocked_count += 1u64
+                if eff_perms.has_course { s.role_denied_count += 1u64 }
+                s.last_error = if eff_perms.has_course { "action_forbidden" } else { "site_or_course_unavailable" }
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let .Some(cm) = sel_cm_opt else {
+                record_progress_error(mut s, .NotFound)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            let av_res: Result<lms.progress.AvailableResult, lms.progress.ProgressError> = try {
+                lms.progress.is_activity_accessible(
+                    s.store,
+                    s.users,
+                    s.rbac,
+                    s.courses,
+                    s.grades,
+                    cm.id,
+                    s.actor_id,
+                    s.now,
+                    s.role == .Guest,
+                )?
+            }
+            match av_res {
+                .Ok(avail) => {
+                    if avail.available || avail.bypassed {
+                        s.last_activity_opened = cm.id
+                        s.activity_open_count += 1u64
+                        s.last_error = ""
+                        if eff_perms.enable_completion && (eff_perms.is_enrolled_in_course || eff_perms.can_manage) {
+                            let mv_res: Result<lms.progress.CourseModuleCompletion, lms.progress.ProgressError> = try {
+                                s.store.mark_viewed(
+                                    s.users,
+                                    s.rbac,
+                                    s.courses,
+                                    s.enrol,
+                                    s.grades,
+                                    cm.id,
+                                    s.actor_id,
+                                    s.role,
+                                    s.now,
+                                    s.role == .Guest,
+                                )?
+                            }
+                            match mv_res {
+                                .Ok(cmc) => {
+                                    if cm.tracking == .Automatic && cm.require_view {
+                                        let seq = s.store.alloc_eval_seq()
+                                        let ev_id = lms.progress.make_event_id(
+                                            "course_module_completion_updated",
+                                            cm.context_id,
+                                            cm.id,
+                                            s.actor_id,
+                                            seq,
+                                        )
+                                        let disp_res: Result<lms.progress.ProgressDispatchOutcome, lms.progress.ProgressError> = try {
+                                            lms.progress.dispatch_cm_completion_event(
+                                                mut s.store,
+                                                mut s.bus,
+                                                s.users,
+                                                s.rbac,
+                                                s.courses,
+                                                s.grades,
+                                                ev_id,
+                                                cm.id,
+                                                s.actor_id,
+                                                cmc.completionstate,
+                                                s.now,
+                                            )?
+                                        }
+                                        match disp_res {
+                                            .Ok(_) => cache_latest_badge_message_for_user(mut s, s.actor_id),
+                                            .Err(err) => record_progress_error(mut s, err),
+                                        }
+                                    }
+                                }
+                                .Err(err) => {
+                                    record_progress_error(mut s, err)
+                                }
+                            }
+                        }
+                        s.sync_from_store()
+                    } else {
+                        s.last_explanation = format_explanation(avail, eff_perms.can_ignore_restrictions)
+                        s.explain_open = !s.last_explanation.is_empty()
+                        record_progress_error(mut s, .AvailabilityBlocked)
+                    }
+                }
+                .Err(err) => {
+                    record_progress_error(mut s, err)
+                }
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .ExplainToggle => {
+            guard_key = KEY_EXPLAIN_TOGGLE
+            if !action_allowed(eff_perms, s.role, KEY_EXPLAIN_TOGGLE) {
+                s.blocked_count += 1u64
+                if eff_perms.has_course { s.role_denied_count += 1u64 }
+                s.last_error = if eff_perms.has_course { "action_forbidden" } else { "site_or_course_unavailable" }
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let .Some(cm) = sel_cm_opt else {
+                record_progress_error(mut s, .NotFound)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            let av_res: Result<lms.progress.AvailableResult, lms.progress.ProgressError> = try {
+                lms.progress.explain_availability(
+                    s.store,
+                    s.users,
+                    s.rbac,
+                    s.courses,
+                    s.grades,
+                    cm.id,
+                    s.actor_id,
+                    s.now,
+                    s.role == .Guest,
+                )?
+            }
+            match av_res {
+                .Ok(avail) => {
+                    s.explain_open = !s.explain_open
+                    s.last_explanation = format_explanation(avail, eff_perms.can_ignore_restrictions)
+                    s.explain_toggle_count += 1u64
+                    s.last_error = ""
+                }
+                .Err(err) => {
+                    record_progress_error(mut s, err)
+                }
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .ManualToggle => {
+            guard_key = KEY_MANUAL_TOGGLE
+            if !action_allowed(eff_perms, s.role, KEY_MANUAL_TOGGLE) {
+                s.blocked_count += 1u64
+                if eff_perms.has_course { s.role_denied_count += 1u64 }
+                s.last_error = if eff_perms.has_course { "action_forbidden" } else { "site_or_course_unavailable" }
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let .Some(cm) = sel_cm_opt else {
+                record_progress_error(mut s, .NotFound)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            // Enforce self-only strictly (staff marking another user must use COMPLETION_OVERRIDE).
+            if s.actor_id != subj {
+                record_progress_error(mut s, .AccessDenied)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            let currently_done = match s.store.get_cm_completion(cm.id, s.actor_id) {
+                .Some(rec) => rec.completionstate == .Complete || rec.completionstate == .CompletePass,
+                .None => false,
+            }
+            let res: Result<lms.progress.CourseModuleCompletion, lms.progress.ProgressError> = try {
+                s.store.update_manual_completion(
+                    s.users,
+                    s.rbac,
+                    s.courses,
+                    s.enrol,
+                    s.grades,
+                    lms.progress.ManualToggleInput {
+                        cm_id: cm.id,
+                        actor_id: s.actor_id,
+                        subject_user_id: s.actor_id,
+                        actor_role: s.role,
+                        mark_complete: !currently_done,
+                        now: s.now,
+                        is_guest: s.role == .Guest,
+                    },
+                )?
+            }
+            match res {
+                .Ok(cmc) => {
+                    let seq = s.store.alloc_eval_seq()
+                    let ev_id = lms.progress.make_event_id(
+                        "course_module_completion_updated",
+                        cm.context_id,
+                        cm.id,
+                        s.actor_id,
+                        seq,
+                    )
+                    let disp_res: Result<lms.progress.ProgressDispatchOutcome, lms.progress.ProgressError> = try {
+                        lms.progress.dispatch_cm_completion_event(
+                            mut s.store,
+                            mut s.bus,
+                            s.users,
+                            s.rbac,
+                            s.courses,
+                            s.grades,
+                            ev_id,
+                            cm.id,
+                            s.actor_id,
+                            cmc.completionstate,
+                            s.now,
+                        )?
+                    }
+                    match disp_res {
+                        .Ok(_) => {
+                            s.last_error = ""
+                            cache_latest_badge_message_for_user(mut s, s.actor_id)
+                            let agg_res: Result<(lms.progress.CourseCompletion, bool), lms.progress.ProgressError> = try {
+                                s.store.aggregate_course_completion(eff_course_id, s.actor_id, s.now)?
+                            }
+                            match agg_res {
+                                .Ok((_, newly_completed)) => {
+                                    if newly_completed {
+                                        let cseq = s.store.alloc_eval_seq()
+                                        let cevid = lms.progress.make_event_id(
+                                            "course_completed",
+                                            eff_course_id,
+                                            eff_course_id,
+                                            s.actor_id,
+                                            cseq,
+                                        )
+                                        let cdisp: Result<lms.progress.ProgressDispatchOutcome, lms.progress.ProgressError> = try {
+                                            lms.progress.dispatch_course_completed_event(
+                                                mut s.store,
+                                                mut s.bus,
+                                                s.users,
+                                                s.rbac,
+                                                s.courses,
+                                                s.enrol,
+                                                cevid,
+                                                eff_course_id,
+                                                s.actor_id,
+                                                s.now,
+                                            )?
+                                        }
+                                        match cdisp {
+                                            .Ok(_) => cache_latest_badge_message_for_user(mut s, s.actor_id),
+                                            .Err(err) => record_progress_error(mut s, err),
+                                        }
+                                    }
+                                }
+                                .Err(err) => record_progress_error(mut s, err),
+                            }
+                            s.manual_toggle_count += 1u64
+                            s.sync_from_store()
+                        }
+                        .Err(err) => {
+                            record_progress_error(mut s, err)
+                            s.sync_from_store()
+                        }
+                    }
+                }
+                .Err(err) => {
+                    record_progress_error(mut s, err)
+                }
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .CompletionOverride => {
+            guard_key = KEY_COMPLETION_OVERRIDE
+            if !action_allowed(eff_perms, s.role, KEY_COMPLETION_OVERRIDE) {
+                s.blocked_count += 1u64
+                if eff_perms.has_course { s.role_denied_count += 1u64 }
+                s.last_error = if eff_perms.has_course { "action_forbidden" } else { "site_or_course_unavailable" }
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let .Some(cm) = sel_cm_opt else {
+                record_progress_error(mut s, .NotFound)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            let res: Result<lms.progress.CourseModuleCompletion, lms.progress.ProgressError> = try {
+                s.store.override_activity_completion(
+                    s.users,
+                    s.rbac,
+                    s.courses,
+                    s.grades,
+                    cm.id,
+                    subj,
+                    s.actor_id,
+                    s.role,
+                    s.pending_override_state,
+                    s.now,
+                )?
+            }
+            match res {
+                .Ok(cmc) => {
+                    let seq = s.store.alloc_eval_seq()
+                    let ev_id = lms.progress.make_event_id(
+                        "course_module_completion_updated",
+                        cm.context_id,
+                        cm.id,
+                        subj,
+                        seq,
+                    )
+                    let disp_res: Result<lms.progress.ProgressDispatchOutcome, lms.progress.ProgressError> = try {
+                        lms.progress.dispatch_cm_completion_event(
+                            mut s.store,
+                            mut s.bus,
+                            s.users,
+                            s.rbac,
+                            s.courses,
+                            s.grades,
+                            ev_id,
+                            cm.id,
+                            subj,
+                            cmc.completionstate,
+                            s.now,
+                        )?
+                    }
+                    match disp_res {
+                        .Ok(_) => {
+                            s.last_error = ""
+                            cache_latest_badge_message_for_user(mut s, subj)
+                            let agg_res: Result<(lms.progress.CourseCompletion, bool), lms.progress.ProgressError> = try {
+                                s.store.aggregate_course_completion(eff_course_id, subj, s.now)?
+                            }
+                            match agg_res {
+                                .Ok((_, newly_completed)) => {
+                                    if newly_completed {
+                                        let cseq = s.store.alloc_eval_seq()
+                                        let cevid = lms.progress.make_event_id(
+                                            "course_completed",
+                                            eff_course_id,
+                                            eff_course_id,
+                                            subj,
+                                            cseq,
+                                        )
+                                        let cdisp: Result<lms.progress.ProgressDispatchOutcome, lms.progress.ProgressError> = try {
+                                            lms.progress.dispatch_course_completed_event(
+                                                mut s.store,
+                                                mut s.bus,
+                                                s.users,
+                                                s.rbac,
+                                                s.courses,
+                                                s.enrol,
+                                                cevid,
+                                                eff_course_id,
+                                                subj,
+                                                s.now,
+                                            )?
+                                        }
+                                        match cdisp {
+                                            .Ok(_) => cache_latest_badge_message_for_user(mut s, subj),
+                                            .Err(err) => record_progress_error(mut s, err),
+                                        }
+                                    }
+                                }
+                                .Err(err) => record_progress_error(mut s, err),
+                            }
+                            s.completion_override_count += 1u64
+                            s.sync_from_store()
+                        }
+                        .Err(err) => {
+                            record_progress_error(mut s, err)
+                            s.sync_from_store()
+                        }
+                    }
+                }
+                .Err(err) => {
+                    record_progress_error(mut s, err)
+                }
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .CourseSelfComplete => {
+            guard_key = KEY_COURSE_SELF_COMPLETE
+            if !action_allowed(eff_perms, s.role, KEY_COURSE_SELF_COMPLETE) {
+                s.blocked_count += 1u64
+                if eff_perms.has_course { s.role_denied_count += 1u64 }
+                s.last_error = if eff_perms.has_course { "action_forbidden" } else { "site_or_course_unavailable" }
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let res: Result<(lms.progress.CourseCompletion, bool), lms.progress.ProgressError> = try {
+                s.store.mark_course_self_completed(
+                    s.courses,
+                    s.enrol,
+                    s.users,
+                    eff_course_id,
+                    s.actor_id,
+                    s.now,
+                )?
+            }
+            match res {
+                .Ok((_, newly_completed)) => {
+                    s.last_error = ""
+                    if newly_completed {
+                        let seq = s.store.alloc_eval_seq()
+                        let ev_id = lms.progress.make_event_id(
+                            "course_completed",
+                            eff_course_id,
+                            eff_course_id,
+                            s.actor_id,
+                            seq,
+                        )
+                        let disp_res: Result<lms.progress.ProgressDispatchOutcome, lms.progress.ProgressError> = try {
+                            lms.progress.dispatch_course_completed_event(
+                                mut s.store,
+                                mut s.bus,
+                                s.users,
+                                s.rbac,
+                                s.courses,
+                                s.enrol,
+                                ev_id,
+                                eff_course_id,
+                                s.actor_id,
+                                s.now,
+                            )?
+                        }
+                        match disp_res {
+                            .Ok(_) => cache_latest_badge_message_for_user(mut s, s.actor_id),
+                            .Err(err) => record_progress_error(mut s, err),
+                        }
+                    }
+                    s.course_self_complete_count += 1u64
+                    s.sync_from_store()
+                }
+                .Err(err) => {
+                    record_progress_error(mut s, err)
+                }
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .PlanRequestReview => {
+            guard_key = KEY_PLAN_REQUEST_REVIEW
+            if !action_allowed(eff_perms, s.role, KEY_PLAN_REQUEST_REVIEW) {
+                s.blocked_count += 1u64
+                if eff_perms.has_course { s.role_denied_count += 1u64 }
+                s.last_error = if eff_perms.has_course { "action_forbidden" } else { "site_or_course_unavailable" }
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let .Some(pid) = s.selected_plan_id else {
+                record_progress_error(mut s, .NotFound)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            let .Some(plan) = s.store.plans.lookup(pid) else {
+                record_progress_error(mut s, .NotFound)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            if plan.user_id != s.actor_id {
+                record_progress_error(mut s, .AccessDenied)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            let res: Result<lms.progress.CompetencyPlan, lms.progress.ProgressError> = try {
+                s.store.plan_request_review(pid, s.actor_id, s.now)?
+            }
+            match res {
+                .Ok(_) => {
+                    let seq = s.store.alloc_eval_seq()
+                    let ev_id = lms.progress.make_event_id(
+                        "competency_plan_review_requested",
+                        eff_course_id,
+                        pid,
+                        s.actor_id,
+                        seq,
+                    )
+                    lms.progress.record_event(
+                        mut s.store,
+                        ev_id,
+                        lms.progress.event_competency_plan_review_requested(),
+                        "plan:$pid",
+                        s.now,
+                    )
+                    s.plan_request_review_count += 1u64
+                    s.last_error = ""
+                    s.sync_from_store()
+                }
+                .Err(err) => {
+                    record_progress_error(mut s, err)
+                }
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .PlanApprove => {
+            guard_key = KEY_PLAN_APPROVE
+            if !action_allowed(eff_perms, s.role, KEY_PLAN_APPROVE) {
+                s.blocked_count += 1u64
+                if eff_perms.has_course { s.role_denied_count += 1u64 }
+                s.last_error = if eff_perms.has_course { "action_forbidden" } else { "site_or_course_unavailable" }
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let .Some(pid) = s.selected_plan_id else {
+                record_progress_error(mut s, .NotFound)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            let res: Result<lms.progress.CompetencyPlan, lms.progress.ProgressError> = try {
+                s.store.approve_plan(pid, s.now)?
+            }
+            match res {
+                .Ok(updated) => {
+                    let seq = s.store.alloc_eval_seq()
+                    let ev_id = lms.progress.make_event_id(
+                        "competency_plan_approved",
+                        eff_course_id,
+                        pid,
+                        updated.user_id,
+                        seq,
+                    )
+                    lms.progress.record_event(
+                        mut s.store,
+                        ev_id,
+                        lms.progress.event_competency_plan_approved(),
+                        "plan:$pid",
+                        s.now,
+                    )
+                    s.plan_approve_count += 1u64
+                    s.last_error = ""
+                    s.sync_from_store()
+                }
+                .Err(err) => {
+                    record_progress_error(mut s, err)
+                }
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .PlanComplete => {
+            guard_key = KEY_PLAN_COMPLETE
+            if !action_allowed(eff_perms, s.role, KEY_PLAN_COMPLETE) {
+                s.blocked_count += 1u64
+                if eff_perms.has_course { s.role_denied_count += 1u64 }
+                s.last_error = if eff_perms.has_course { "action_forbidden" } else { "site_or_course_unavailable" }
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let .Some(pid) = s.selected_plan_id else {
+                record_progress_error(mut s, .NotFound)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            let res: Result<lms.progress.CompetencyPlan, lms.progress.ProgressError> = try {
+                s.store.complete_plan(pid, s.now)?
+            }
+            match res {
+                .Ok(updated) => {
+                    let seq = s.store.alloc_eval_seq()
+                    let ev_id = lms.progress.make_event_id(
+                        "competency_plan_completed",
+                        eff_course_id,
+                        pid,
+                        updated.user_id,
+                        seq,
+                    )
+                    lms.progress.record_event(
+                        mut s.store,
+                        ev_id,
+                        lms.progress.event_competency_plan_completed(),
+                        "plan:$pid",
+                        s.now,
+                    )
+                    s.plan_complete_count += 1u64
+                    s.last_error = ""
+                    s.sync_from_store()
+                }
+                .Err(err) => {
+                    record_progress_error(mut s, err)
+                }
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .PlanReopen => {
+            guard_key = KEY_PLAN_REOPEN
+            if !action_allowed(eff_perms, s.role, KEY_PLAN_REOPEN) {
+                s.blocked_count += 1u64
+                if eff_perms.has_course { s.role_denied_count += 1u64 }
+                s.last_error = if eff_perms.has_course { "action_forbidden" } else { "site_or_course_unavailable" }
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let .Some(pid) = s.selected_plan_id else {
+                record_progress_error(mut s, .NotFound)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            let res: Result<lms.progress.CompetencyPlan, lms.progress.ProgressError> = try {
+                s.store.reopen_plan(pid, s.now)?
+            }
+            match res {
+                .Ok(updated) => {
+                    let seq = s.store.alloc_eval_seq()
+                    let ev_id = lms.progress.make_event_id(
+                        "competency_plan_reopened",
+                        eff_course_id,
+                        pid,
+                        updated.user_id,
+                        seq,
+                    )
+                    lms.progress.record_event(
+                        mut s.store,
+                        ev_id,
+                        lms.progress.event_competency_plan_reopened(),
+                        "plan:$pid",
+                        s.now,
+                    )
+                    s.plan_reopen_count += 1u64
+                    s.last_error = ""
+                    s.sync_from_store()
+                }
+                .Err(err) => {
+                    record_progress_error(mut s, err)
+                }
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .BadgeAwardManual => {
+            guard_key = KEY_BADGE_AWARD_MANUAL
+            if !action_allowed(eff_perms, s.role, KEY_BADGE_AWARD_MANUAL) {
+                s.blocked_count += 1u64
+                if eff_perms.has_course { s.role_denied_count += 1u64 }
+                s.last_error = if eff_perms.has_course { "action_forbidden" } else { "site_or_course_unavailable" }
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let .Some(bid) = s.selected_badge_id else {
+                record_progress_error(mut s, .NotFound)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            let res: Result<Option<lms.progress.BadgeIssued>, lms.progress.ProgressError> = try {
+                s.store.process_manual_award(
+                    s.users,
+                    s.rbac,
+                    lms.progress.ManualAwardInput {
+                        badge_id: bid,
+                        recipient_id: subj,
+                        issuer_id: s.actor_id,
+                        issuer_role_id: s.pending_manual_award_role_id,
+                        now: s.now,
+                    },
+                )?
+            }
+            match res {
+                .Ok(issued_opt) => {
+                    s.last_error = ""
+                    let _ = s.store.run_badges_message_task(s.now)
+                    cache_latest_badge_message_for_user(mut s, subj)
+                    if issued_opt is .Some(_) {
+                        // `process_manual_award` -> `issue_badge` already logged `badge_awarded`
+                        // in `store.event_log`; record that exact event_id on `bus` (no duplicate
+                        // event_log entry) and cascade dependent Badge criteria.
+                        let emitted_ev_id = if !s.store.event_log.is_empty() {
+                            s.store.event_log[s.store.event_log.len() - 1u64].event_id.clone()
+                        } else {
+                            lms.progress.make_event_id("badge_awarded", eff_course_id, bid, subj, 0u64)
+                        }
+                        let _ = s.bus.dispatch(emitted_ev_id, lms.progress.event_badge_awarded(), "badge:$bid:user:$subj")
+                        let casc_res: Result<Vec<lms.progress.BadgeIssued>, lms.progress.ProgressError> = try {
+                            s.store.observe_badge_profile_or_cohort(
+                                s.users,
+                                s.rbac,
+                                s.courses,
+                                lms.progress.BadgeCriterionType.Badge,
+                                subj,
+                                s.now,
+                            )?
+                        }
+                        match casc_res {
+                            .Ok(_) => {
+                                let _ = s.store.run_badges_message_task(s.now)
+                                cache_latest_badge_message_for_user(mut s, subj)
+                            }
+                            .Err(err) => record_progress_error(mut s, err),
+                        }
+                    }
+                    s.badge_award_manual_count += 1u64
+                    s.sync_from_store()
+                }
+                .Err(err) => {
+                    record_progress_error(mut s, err)
+                }
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .BadgeRevoke => {
+            guard_key = KEY_BADGE_REVOKE
+            if !action_allowed(eff_perms, s.role, KEY_BADGE_REVOKE) {
+                s.blocked_count += 1u64
+                if eff_perms.has_course { s.role_denied_count += 1u64 }
+                s.last_error = if eff_perms.has_course { "action_forbidden" } else { "site_or_course_unavailable" }
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let .Some(bid) = s.selected_badge_id else {
+                record_progress_error(mut s, .NotFound)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            let key = lms.progress.BadgeUserKey { badge_id: bid, user_id: subj }
+            let reason = if s.pending_revoke_reason.is_empty() {
+                "revoked"
+            } else {
+                s.pending_revoke_reason.clone()
+            }
+            let res: Result<bool, lms.progress.ProgressError> = try {
+                if s.store.badge_manual_awards.contains(key) {
+                    s.store.process_manual_revoke(s.users, s.rbac, bid, subj, s.actor_id, reason, s.now)?
+                } else {
+                    s.store.revoke_issued_badge(s.users, s.rbac, bid, subj, s.actor_id, reason, s.now)?
+                }
+                true
+            }
+            match res {
+                .Ok(_) => {
+                    if s.last_badge_message_user_id == subj {
+                        s.last_badge_message = ""
+                        s.last_badge_message_user_id = 0i64
+                    }
+                    s.badge_revoke_count += 1u64
+                    s.last_error = ""
+                    s.sync_from_store()
+                }
+                .Err(err) => {
+                    record_progress_error(mut s, err)
+                }
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .BeginGuardedAction | .CompleteGuardedAction => {}
+    }
+
+    refresh_summary(mut s)
+    if s.status != prev_status || s.in_flight != prev_in_flight {
+        s.focus_key = default_focus_key(compute_perms(s), s.role)
+        let target = control_id(s.focus_key)
+        if target != ui.Id.none() {
+            cmds.focus(target)
+        }
+    }
+    cmds
+}

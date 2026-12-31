@@ -1,0 +1,1050 @@
+namespace lms.progress
+
+// ============================================================================
+// Frameworks, competencies, course/module links
+// ============================================================================
+
+pub fn ProgressStore.create_framework(
+    mut store: ProgressStore,
+    shortname: str,
+    idnumber: str,
+    context_id: i64,
+    scale_config: ScaleConfig,
+    visible: bool,
+) -> CompetencyFramework fails { ProgressError } {
+    let sn = shortname.trim()
+    let idn = idnumber.trim()
+    if sn.is_empty() || idn.is_empty() || scale_config.values.is_empty() {
+        fail ProgressError.InvalidInput
+    }
+    let id = store.next_framework_id
+    store.next_framework_id = checked_inc_i64(id)?
+    let fw = CompetencyFramework {
+        id,
+        shortname: sn,
+        idnumber: idn,
+        context_id,
+        scale_config: scale_config.clone(),
+        visible,
+    }
+    store.frameworks.insert(id, fw.clone())
+    fw
+}
+
+priv fn has_comp_ancestor(
+    store: ProgressStore,
+    start_parent_id: i64,
+    target_id: i64,
+) -> bool {
+    let curr: Option<i64> = .Some(start_parent_id)
+    let visited: Set<i64> = Set.new()
+    while curr is .Some(cid) {
+        if cid == target_id {
+            return true
+        }
+        if visited.contains(cid) {
+            return true
+        }
+        let _ = visited.insert(cid)
+        curr = match store.competencies.lookup(cid) {
+            .Some(c) => c.parent_id,
+            .None => .None,
+        }
+    }
+    false
+}
+
+pub fn ProgressStore.create_competency(
+    mut store: ProgressStore,
+    framework_id: i64,
+    shortname: str,
+    idnumber: str,
+    parent_id: Option<i64>,
+    scale_config: Option<ScaleConfig>,
+    rule_outcome: RuleOutcome,
+) -> Competency fails { ProgressError } {
+    if !store.frameworks.contains(framework_id) {
+        fail ProgressError.NotFound
+    }
+    let sn = shortname.trim()
+    let idn = idnumber.trim()
+    if sn.is_empty() || idn.is_empty() {
+        fail ProgressError.InvalidInput
+    }
+    if parent_id is .Some(pid) {
+        let .Some(p) = store.competencies.lookup(pid) else {
+            fail ProgressError.NotFound
+        }
+        if p.framework_id != framework_id {
+            fail ProgressError.InvalidInput
+        }
+    }
+    let id = store.next_comp_id
+    store.next_comp_id = checked_inc_i64(id)?
+    let comp = Competency {
+        id,
+        framework_id,
+        shortname: sn,
+        idnumber: idn,
+        parent_id,
+        scale_config: scale_config.clone(),
+        rule_outcome,
+    }
+    store.competencies.insert(id, comp.clone())
+    comp
+}
+
+pub fn ProgressStore.reparent_competency(
+    mut store: ProgressStore,
+    comp_id: i64,
+    new_parent_id: Option<i64>,
+) -> Competency fails { ProgressError } {
+    let .Some(comp) = store.competencies.lookup(comp_id) else {
+        fail ProgressError.NotFound
+    }
+    if new_parent_id is .Some(pid) {
+        if pid == comp_id {
+            fail ProgressError.CycleDetected
+        }
+        let .Some(p) = store.competencies.lookup(pid) else {
+            fail ProgressError.NotFound
+        }
+        if p.framework_id != comp.framework_id {
+            fail ProgressError.InvalidInput
+        }
+        if has_comp_ancestor(store, pid, comp_id) {
+            fail ProgressError.CycleDetected
+        }
+    }
+    let updated = Competency {
+        id: comp.id,
+        framework_id: comp.framework_id,
+        shortname: comp.shortname,
+        idnumber: comp.idnumber,
+        parent_id: new_parent_id,
+        scale_config: comp.scale_config,
+        rule_outcome: comp.rule_outcome,
+    }
+    store.competencies.insert(comp_id, updated.clone())
+    updated
+}
+
+pub fn ProgressStore.add_related_competency(
+    mut store: ProgressStore,
+    comp_a: i64,
+    comp_b: i64,
+) fails { ProgressError } {
+    if comp_a == comp_b {
+        fail ProgressError.InvalidInput
+    }
+    if !store.competencies.contains(comp_a) || !store.competencies.contains(comp_b) {
+        fail ProgressError.NotFound
+    }
+    let lo = if comp_a < comp_b { comp_a } else { comp_b }
+    let hi = if comp_a < comp_b { comp_b } else { comp_a }
+    let _ = store.related_comps.insert(CompPairKey { comp_a: lo, comp_b: hi })
+}
+
+priv fn effective_scale_config(store: ProgressStore, competency_id: i64) -> Option<ScaleConfig> {
+    let .Some(comp) = store.competencies.lookup(competency_id) else {
+        return .None
+    }
+    if comp.scale_config is .Some(cfg) {
+        return .Some(move cfg)
+    }
+    match store.frameworks.lookup(comp.framework_id) {
+        .Some(fw) => .Some(fw.scale_config.clone()),
+        .None => .None,
+    }
+}
+
+pub fn ProgressStore.set_course_comp_setting(
+    mut store: ProgressStore,
+    course_id: i64,
+    pushratingstouserplans: bool,
+) {
+    store.course_comp_settings.insert(
+        course_id,
+        CourseCompetencySetting {
+            course_id,
+            pushratingstouserplans,
+        },
+    )
+}
+
+pub fn ProgressStore.link_course_competency(
+    mut store: ProgressStore,
+    courses: lms.courses.CourseStore,
+    course_id: i64,
+    competency_id: i64,
+    rule_outcome: RuleOutcome,
+    sortorder: i64,
+) -> CourseCompetencyLink fails { ProgressError } {
+    let _ = is_valid_non_site_course(courses, course_id)?
+    if !store.competencies.contains(competency_id) {
+        fail ProgressError.NotFound
+    }
+    let id = store.next_course_comp_id
+    store.next_course_comp_id = checked_inc_i64(id)?
+    let link = CourseCompetencyLink {
+        id,
+        course_id,
+        competency_id,
+        rule_outcome,
+        sortorder,
+    }
+    store.course_comps.insert(CourseCompKey { course_id, competency_id }, link)
+    link
+}
+
+pub fn ProgressStore.link_module_competency(
+    mut store: ProgressStore,
+    cm_id: i64,
+    competency_id: i64,
+    rule_outcome: RuleOutcome,
+    override_grade: bool,
+) -> ModuleCompetencyLink fails { ProgressError } {
+    let .Some(cm) = store.course_modules.lookup(cm_id) else {
+        fail ProgressError.NotFound
+    }
+    if !store.competencies.contains(competency_id) {
+        fail ProgressError.NotFound
+    }
+    let id = store.next_module_comp_id
+    store.next_module_comp_id = checked_inc_i64(id)?
+    let link = ModuleCompetencyLink {
+        id,
+        cm_id,
+        course_id: cm.course_id,
+        competency_id,
+        rule_outcome,
+        override_grade,
+    }
+    store.module_comps.insert(ModuleCompKey { cm_id, competency_id }, link)
+    link
+}
+
+// ============================================================================
+// Evidence (actions 0=Log, 2=Complete, 3=Override; 1 does not exist!)
+// ============================================================================
+
+pub struct EvidenceInput {
+    pub user_id: i64,
+    pub competency_id: i64,
+    pub context_id: i64,
+    pub course_id: Option<i64>,
+    pub action: EvidenceAction,
+    pub action_user_id: i64,
+    pub desc: str,
+    pub grade: Option<i64>,
+    pub override_existing_grade: bool,
+    pub now: i64,
+}
+
+priv fn ensure_user_comp(
+    mut store: ProgressStore,
+    user_id: i64,
+    competency_id: i64,
+    now: i64,
+) -> UserCompetency fails { ProgressError } {
+    let key = UserCompKey { user_id, competency_id }
+    if store.user_comps.lookup(key) is .Some(existing) {
+        return existing
+    }
+    let id = store.next_user_comp_id
+    store.next_user_comp_id = checked_inc_i64(id)?
+    let rec = UserCompetency {
+        id,
+        user_id,
+        competency_id,
+        status: UserCompetencyStatus.Idle,
+        reviewer_id: .None,
+        grade: .None,
+        proficiency: .None,
+        timemodified: now,
+    }
+    store.user_comps.insert(key, rec.clone())
+    rec
+}
+
+priv fn ensure_user_comp_course(
+    mut store: ProgressStore,
+    user_id: i64,
+    course_id: i64,
+    competency_id: i64,
+    now: i64,
+) -> UserCompetencyCourse fails { ProgressError } {
+    let key = UserCourseCompKey { user_id, course_id, competency_id }
+    if store.user_comp_courses.lookup(key) is .Some(existing) {
+        return existing
+    }
+    let id = store.next_user_comp_course_id
+    store.next_user_comp_course_id = checked_inc_i64(id)?
+    let rec = UserCompetencyCourse {
+        id,
+        user_id,
+        course_id,
+        competency_id,
+        grade: .None,
+        proficiency: .None,
+        timemodified: now,
+    }
+    store.user_comp_courses.insert(key, rec)
+    rec
+}
+
+/// Add competency evidence following the exact Moodle 5.3 input vs persisted contract:
+/// - `Log(0)`: input `grade` must be `.None`; stored `(None, None)`.
+/// - `Complete(2)`: input `grade` must be `.None`; stored default `(grade, proficiency)`.
+/// - `Override(3)`: input `Some(g)` sets `(Some(g), prof)`; `.None` clears `(None, None)`.
+/// Pushes rating into `user_comps` ONLY when `pushratingstouserplans == true` (in course context)
+/// or when added outside a course context.
+pub fn ProgressStore.add_competency_evidence(
+    mut store: ProgressStore,
+    input: EvidenceInput,
+) -> CompetencyEvidence fails { ProgressError } {
+    let .Some(scale_cfg) = effective_scale_config(store, input.competency_id) else {
+        fail ProgressError.NotFound
+    }
+    let (stored_grade, stored_prof): (Option<i64>, Option<bool>) = match input.action {
+        EvidenceAction.Log => {
+            if input.grade.is_some() {
+                fail ProgressError.InvalidInput
+            }
+            (.None, .None)
+        }
+        EvidenceAction.Complete => {
+            if input.grade.is_some() {
+                fail ProgressError.InvalidInput
+            }
+            let dg = scale_cfg.default_grade()
+            let prof: Option<bool> = match dg {
+                .Some(g) => scale_cfg.is_proficient(g),
+                .None => .None,
+            }
+            (dg, prof)
+        }
+        EvidenceAction.Override => {
+            match input.grade {
+                .Some(g) => {
+                    let .Some(prof) = scale_cfg.is_proficient(g) else {
+                        fail ProgressError.InvalidInput
+                    }
+                    (.Some(g), .Some(prof))
+                }
+                .None => (.None, .None),
+            }
+        }
+    }
+
+    let ev_id = store.next_evidence_id
+    store.next_evidence_id = checked_inc_i64(ev_id)?
+    let ev = CompetencyEvidence {
+        id: ev_id,
+        user_id: input.user_id,
+        competency_id: input.competency_id,
+        context_id: input.context_id,
+        action: input.action,
+        action_user_id: input.action_user_id,
+        desc: input.desc.clone(),
+        grade: stored_grade,
+        proficiency: stored_prof,
+        timecreated: input.now,
+    }
+    store.evidences.insert(ev_id, ev.clone())
+
+    let should_apply_rating = match input.action {
+        EvidenceAction.Log => false,
+        EvidenceAction.Complete | EvidenceAction.Override => true,
+    }
+    if should_apply_rating {
+        let should_push_to_plan = match input.course_id {
+            .Some(cid) => {
+                // Always update course-scoped user_comp_course if empty or override enabled.
+                let ucc = ensure_user_comp_course(mut store, input.user_id, cid, input.competency_id, input.now)?
+                let can_update_course = ucc.grade.is_none() || input.override_existing_grade || input.action == EvidenceAction.Override
+                if can_update_course {
+                    store.user_comp_courses.insert(
+                        UserCourseCompKey {
+                            user_id: input.user_id,
+                            course_id: cid,
+                            competency_id: input.competency_id,
+                        },
+                        UserCompetencyCourse {
+                            id: ucc.id,
+                            user_id: ucc.user_id,
+                            course_id: ucc.course_id,
+                            competency_id: ucc.competency_id,
+                            grade: stored_grade,
+                            proficiency: stored_prof,
+                            timemodified: input.now,
+                        },
+                    )
+                }
+                match store.course_comp_settings.lookup(cid) {
+                    .Some(s) => s.pushratingstouserplans,
+                    .None => false,
+                }
+            }
+            .None => true,
+        }
+
+        if should_push_to_plan {
+            let uc = ensure_user_comp(mut store, input.user_id, input.competency_id, input.now)?
+            let can_update_uc = uc.grade.is_none() || input.override_existing_grade || input.action == EvidenceAction.Override
+            if can_update_uc {
+                store.user_comps.insert(
+                    UserCompKey { user_id: input.user_id, competency_id: input.competency_id },
+                    UserCompetency {
+                        id: uc.id,
+                        user_id: uc.user_id,
+                        competency_id: uc.competency_id,
+                        status: uc.status,
+                        reviewer_id: uc.reviewer_id,
+                        grade: stored_grade,
+                        proficiency: stored_prof,
+                        timemodified: input.now,
+                    },
+                )
+            }
+        }
+    }
+    ev
+}
+
+// ============================================================================
+// User evidence & review request
+// ============================================================================
+
+pub fn ProgressStore.create_user_evidence(
+    mut store: ProgressStore,
+    user_id: i64,
+    name: str,
+    description: str,
+    url: str,
+    now: i64,
+) -> UserEvidence fails { ProgressError } {
+    let nm = name.trim()
+    if user_id <= 0i64 || nm.is_empty() {
+        fail ProgressError.InvalidInput
+    }
+    let id = store.next_user_evidence_id
+    store.next_user_evidence_id = checked_inc_i64(id)?
+    let rec = UserEvidence {
+        id,
+        user_id,
+        name: nm,
+        description_sanitized: lms.content.sanitize_markup(description),
+        url: url.trim(),
+        timecreated: now,
+    }
+    store.user_evidences.insert(id, rec.clone())
+    rec
+}
+
+pub fn ProgressStore.link_user_evidence_competency(
+    mut store: ProgressStore,
+    user_evidence_id: i64,
+    competency_id: i64,
+) fails { ProgressError } {
+    if !store.user_evidences.contains(user_evidence_id) || !store.competencies.contains(competency_id) {
+        fail ProgressError.NotFound
+    }
+    let _ = store.user_evidence_comps.insert(UserEvidenceCompKey {
+        user_evidence_id,
+        competency_id,
+    })
+}
+
+pub fn ProgressStore.request_review_of_user_evidence_linked_competencies(
+    mut store: ProgressStore,
+    user_evidence_id: i64,
+    now: i64,
+) -> u64 fails { ProgressError } {
+    let .Some(ue) = store.user_evidences.lookup(user_evidence_id) else {
+        fail ProgressError.NotFound
+    }
+    let count: u64 = 0u64
+    let links = store.user_evidence_comps.items_view().to_vec()
+    for link in links {
+        if link.user_evidence_id == user_evidence_id {
+            let uc = ensure_user_comp(mut store, ue.user_id, link.competency_id, now)?
+            if uc.status == UserCompetencyStatus.Idle {
+                store.user_comps.insert(
+                    UserCompKey { user_id: ue.user_id, competency_id: link.competency_id },
+                    UserCompetency {
+                        id: uc.id,
+                        user_id: uc.user_id,
+                        competency_id: uc.competency_id,
+                        status: UserCompetencyStatus.WaitingForReview,
+                        reviewer_id: uc.reviewer_id,
+                        grade: uc.grade,
+                        proficiency: uc.proficiency,
+                        timemodified: now,
+                    },
+                )
+                count += 1u64
+            }
+        }
+    }
+    count
+}
+
+// ============================================================================
+// Templates & cohort sync
+// ============================================================================
+
+pub struct NewTemplateInput {
+    pub shortname: str,
+    pub description: str,
+    pub context_id: i64,
+    pub visible: bool,
+    pub duedate: i64,
+    pub recreate_unlinked: bool,
+}
+
+pub fn ProgressStore.create_template(
+    mut store: ProgressStore,
+    input: NewTemplateInput,
+) -> CompetencyTemplate fails { ProgressError } {
+    let sn = input.shortname.trim()
+    if sn.is_empty() {
+        fail ProgressError.InvalidInput
+    }
+    let id = store.next_template_id
+    store.next_template_id = checked_inc_i64(id)?
+    let tpl = CompetencyTemplate {
+        id,
+        shortname: sn,
+        description_sanitized: lms.content.sanitize_markup(input.description),
+        context_id: input.context_id,
+        visible: input.visible,
+        duedate: input.duedate,
+        recreate_unlinked: input.recreate_unlinked,
+    }
+    store.templates.insert(id, tpl.clone())
+    tpl
+}
+
+pub fn ProgressStore.link_template_competency(
+    mut store: ProgressStore,
+    template_id: i64,
+    competency_id: i64,
+) fails { ProgressError } {
+    if !store.templates.contains(template_id) || !store.competencies.contains(competency_id) {
+        fail ProgressError.NotFound
+    }
+    let _ = store.template_comps.insert(TemplateCompKey { template_id, competency_id })
+}
+
+pub fn ProgressStore.link_template_cohort(
+    mut store: ProgressStore,
+    template_id: i64,
+    cohort_id: i64,
+) fails { ProgressError } {
+    if !store.templates.contains(template_id) {
+        fail ProgressError.NotFound
+    }
+    let _ = store.template_cohorts.insert(TemplateCohortKey { template_id, cohort_id })
+}
+
+/// Sync learning plans from a visible template to cohort members.
+/// Rejects hidden templates (`TemplateHidden`). Idempotent; respects `recreate_unlinked`.
+pub fn ProgressStore.create_plans_from_template_cohort(
+    mut store: ProgressStore,
+    courses: lms.courses.CourseStore,
+    template_id: i64,
+    cohort_id: i64,
+    now: i64,
+) -> Vec<CompetencyPlan> fails { ProgressError } {
+    let .Some(tpl) = store.templates.lookup(template_id) else {
+        fail ProgressError.NotFound
+    }
+    if !tpl.visible {
+        fail ProgressError.TemplateHidden
+    }
+    let _ = store.template_cohorts.insert(TemplateCohortKey { template_id, cohort_id })
+    let members = courses.list_cohort_members(cohort_id)
+    let created: Vec<CompetencyPlan> = []
+    let tpl_comp_items = store.template_comps.items_view().to_vec()
+    let p_keys = store.plans.keys_view().to_vec()
+
+    for m in members {
+        let already_exists = false
+        for pid in p_keys {
+            if store.plans.lookup(pid) is .Some(p) {
+                if p.user_id == m.user_id {
+                    let match_linked = p.template_id == .Some(template_id)
+                    let match_unlinked = p.orig_template_id == .Some(template_id) && !tpl.recreate_unlinked
+                    if match_linked || match_unlinked {
+                        already_exists = true
+                    }
+                }
+            }
+        }
+        if !already_exists {
+            let pid = store.next_plan_id
+            store.next_plan_id = checked_inc_i64(pid)?
+            let plan = CompetencyPlan {
+                id: pid,
+                user_id: m.user_id,
+                name: tpl.shortname.clone(),
+                status: PlanStatus.Active,
+                template_id: .Some(template_id),
+                orig_template_id: .Some(template_id),
+                reviewer_id: .None,
+                duedate: tpl.duedate,
+                timecreated: now,
+                timemodified: now,
+            }
+            store.plans.insert(pid, plan.clone())
+            for tc in tpl_comp_items {
+                if tc.template_id == template_id {
+                    let _ = store.plan_comps.insert(PlanCompKey {
+                        plan_id: pid,
+                        competency_id: tc.competency_id,
+                    })
+                }
+            }
+            created.push(move plan)
+        }
+    }
+    created
+}
+
+// ============================================================================
+// Learning Plan state machine (`!is_based_on_template()` on 5 transitions)
+// ============================================================================
+
+pub fn ProgressStore.create_plan(
+    mut store: ProgressStore,
+    user_id: i64,
+    name: str,
+    duedate: i64,
+    now: i64,
+) -> CompetencyPlan fails { ProgressError } {
+    let nm = name.trim()
+    if user_id <= 0i64 || nm.is_empty() {
+        fail ProgressError.InvalidInput
+    }
+    let id = store.next_plan_id
+    store.next_plan_id = checked_inc_i64(id)?
+    let plan = CompetencyPlan {
+        id,
+        user_id,
+        name: nm,
+        status: PlanStatus.Draft,
+        template_id: .None,
+        orig_template_id: .None,
+        reviewer_id: .None,
+        duedate,
+        timecreated: now,
+        timemodified: now,
+    }
+    store.plans.insert(id, plan.clone())
+    plan
+}
+
+pub fn ProgressStore.add_plan_competency(
+    mut store: ProgressStore,
+    plan_id: i64,
+    competency_id: i64,
+) fails { ProgressError } {
+    if !store.plans.contains(plan_id) || !store.competencies.contains(competency_id) {
+        fail ProgressError.NotFound
+    }
+    let _ = store.plan_comps.insert(PlanCompKey { plan_id, competency_id })
+}
+
+pub fn ProgressStore.plan_request_review(
+    mut store: ProgressStore,
+    plan_id: i64,
+    actor_id: i64,
+    now: i64,
+) -> CompetencyPlan fails { ProgressError } {
+    let .Some(plan) = store.plans.lookup(plan_id) else {
+        fail ProgressError.NotFound
+    }
+    if plan.is_based_on_template() || plan.status != PlanStatus.Draft {
+        fail ProgressError.InvalidTransition
+    }
+    if actor_id <= 0i64 {
+        fail ProgressError.AccessDenied
+    }
+    let updated = CompetencyPlan {
+        id: plan.id,
+        user_id: plan.user_id,
+        name: plan.name,
+        status: PlanStatus.WaitingForReview,
+        template_id: plan.template_id,
+        orig_template_id: plan.orig_template_id,
+        reviewer_id: plan.reviewer_id,
+        duedate: plan.duedate,
+        timecreated: plan.timecreated,
+        timemodified: now,
+    }
+    store.plans.insert(plan_id, updated.clone())
+    updated
+}
+
+pub fn ProgressStore.plan_cancel_review_request(
+    mut store: ProgressStore,
+    plan_id: i64,
+    now: i64,
+) -> CompetencyPlan fails { ProgressError } {
+    let .Some(plan) = store.plans.lookup(plan_id) else {
+        fail ProgressError.NotFound
+    }
+    if plan.status != PlanStatus.WaitingForReview {
+        fail ProgressError.InvalidTransition
+    }
+    let updated = CompetencyPlan {
+        id: plan.id,
+        user_id: plan.user_id,
+        name: plan.name,
+        status: PlanStatus.Draft,
+        template_id: plan.template_id,
+        orig_template_id: plan.orig_template_id,
+        reviewer_id: .None,
+        duedate: plan.duedate,
+        timecreated: plan.timecreated,
+        timemodified: now,
+    }
+    store.plans.insert(plan_id, updated.clone())
+    updated
+}
+
+pub fn ProgressStore.plan_start_review(
+    mut store: ProgressStore,
+    plan_id: i64,
+    reviewer_id: i64,
+    now: i64,
+) -> CompetencyPlan fails { ProgressError } {
+    let .Some(plan) = store.plans.lookup(plan_id) else {
+        fail ProgressError.NotFound
+    }
+    if plan.is_based_on_template() || plan.status != PlanStatus.WaitingForReview {
+        fail ProgressError.InvalidTransition
+    }
+    if reviewer_id <= 0i64 {
+        fail ProgressError.AccessDenied
+    }
+    let updated = CompetencyPlan {
+        id: plan.id,
+        user_id: plan.user_id,
+        name: plan.name,
+        status: PlanStatus.InReview,
+        template_id: plan.template_id,
+        orig_template_id: plan.orig_template_id,
+        reviewer_id: .Some(reviewer_id),
+        duedate: plan.duedate,
+        timecreated: plan.timecreated,
+        timemodified: now,
+    }
+    store.plans.insert(plan_id, updated.clone())
+    updated
+}
+
+pub fn ProgressStore.plan_stop_review(
+    mut store: ProgressStore,
+    plan_id: i64,
+    now: i64,
+) -> CompetencyPlan fails { ProgressError } {
+    let .Some(plan) = store.plans.lookup(plan_id) else {
+        fail ProgressError.NotFound
+    }
+    if plan.is_based_on_template() || plan.status != PlanStatus.InReview {
+        fail ProgressError.InvalidTransition
+    }
+    let updated = CompetencyPlan {
+        id: plan.id,
+        user_id: plan.user_id,
+        name: plan.name,
+        status: PlanStatus.Draft,
+        template_id: plan.template_id,
+        orig_template_id: plan.orig_template_id,
+        reviewer_id: .None,
+        duedate: plan.duedate,
+        timecreated: plan.timecreated,
+        timemodified: now,
+    }
+    store.plans.insert(plan_id, updated.clone())
+    updated
+}
+
+pub fn ProgressStore.approve_plan(
+    mut store: ProgressStore,
+    plan_id: i64,
+    now: i64,
+) -> CompetencyPlan fails { ProgressError } {
+    let .Some(plan) = store.plans.lookup(plan_id) else {
+        fail ProgressError.NotFound
+    }
+    if plan.is_based_on_template() {
+        fail ProgressError.InvalidTransition
+    }
+    match plan.status {
+        PlanStatus.Draft | PlanStatus.WaitingForReview | PlanStatus.InReview => {}
+        _ => fail ProgressError.InvalidTransition,
+    }
+    let updated = CompetencyPlan {
+        id: plan.id,
+        user_id: plan.user_id,
+        name: plan.name,
+        status: PlanStatus.Active,
+        template_id: plan.template_id,
+        orig_template_id: plan.orig_template_id,
+        reviewer_id: .None,
+        duedate: plan.duedate,
+        timecreated: plan.timecreated,
+        timemodified: now,
+    }
+    store.plans.insert(plan_id, updated.clone())
+    updated
+}
+
+pub fn ProgressStore.unapprove_plan(
+    mut store: ProgressStore,
+    plan_id: i64,
+    now: i64,
+) -> CompetencyPlan fails { ProgressError } {
+    let .Some(plan) = store.plans.lookup(plan_id) else {
+        fail ProgressError.NotFound
+    }
+    if plan.is_based_on_template() || plan.status != PlanStatus.Active {
+        fail ProgressError.InvalidTransition
+    }
+    let updated = CompetencyPlan {
+        id: plan.id,
+        user_id: plan.user_id,
+        name: plan.name,
+        status: PlanStatus.Draft,
+        template_id: plan.template_id,
+        orig_template_id: plan.orig_template_id,
+        reviewer_id: .None,
+        duedate: plan.duedate,
+        timecreated: plan.timecreated,
+        timemodified: now,
+    }
+    store.plans.insert(plan_id, updated.clone())
+    updated
+}
+
+pub fn ProgressStore.complete_plan(
+    mut store: ProgressStore,
+    plan_id: i64,
+    now: i64,
+) -> CompetencyPlan fails { ProgressError } {
+    let .Some(plan) = store.plans.lookup(plan_id) else {
+        fail ProgressError.NotFound
+    }
+    if plan.status == PlanStatus.Complete {
+        fail ProgressError.InvalidTransition
+    }
+    // Archive user_competency snapshots into competency_usercompplan.
+    let pc_items = store.plan_comps.items_view().to_vec()
+    for pc in pc_items {
+        if pc.plan_id == plan_id {
+            let uc_opt = store.user_comps.lookup(UserCompKey {
+                user_id: plan.user_id,
+                competency_id: pc.competency_id,
+            })
+            let (grade, proficiency): (Option<i64>, Option<bool>) = match uc_opt {
+                .Some(uc) => (uc.grade, uc.proficiency),
+                .None => (.None, .None),
+            }
+            let arch_id = store.next_user_comp_plan_id
+            store.next_user_comp_plan_id = checked_inc_i64(arch_id)?
+            store.user_comp_plans.insert(
+                UserPlanCompKey {
+                    user_id: plan.user_id,
+                    plan_id,
+                    competency_id: pc.competency_id,
+                },
+                UserCompetencyPlan {
+                    id: arch_id,
+                    user_id: plan.user_id,
+                    plan_id,
+                    competency_id: pc.competency_id,
+                    grade,
+                    proficiency,
+                    archived_at: now,
+                },
+            )
+        }
+    }
+    let updated = CompetencyPlan {
+        id: plan.id,
+        user_id: plan.user_id,
+        name: plan.name,
+        status: PlanStatus.Complete,
+        template_id: plan.template_id,
+        orig_template_id: plan.orig_template_id,
+        reviewer_id: plan.reviewer_id,
+        duedate: plan.duedate,
+        timecreated: plan.timecreated,
+        timemodified: now,
+    }
+    store.plans.insert(plan_id, updated.clone())
+    updated
+}
+
+pub fn ProgressStore.reopen_plan(
+    mut store: ProgressStore,
+    plan_id: i64,
+    now: i64,
+) -> CompetencyPlan fails { ProgressError } {
+    let .Some(plan) = store.plans.lookup(plan_id) else {
+        fail ProgressError.NotFound
+    }
+    if plan.status == PlanStatus.Complete {
+        let to_del: Vec<UserPlanCompKey> = []
+        let keys = store.user_comp_plans.keys_view().to_vec()
+        for k in keys {
+            if k.plan_id == plan_id {
+                to_del.push(k)
+            }
+        }
+        for k in to_del {
+            let _ = store.user_comp_plans.remove(k)
+        }
+    }
+    let next_duedate = if plan.duedate > 0i64 && plan.duedate <= now + DUEDATE_THRESHOLD {
+        0i64
+    } else {
+        plan.duedate
+    }
+    let updated = CompetencyPlan {
+        id: plan.id,
+        user_id: plan.user_id,
+        name: plan.name,
+        status: PlanStatus.Active,
+        template_id: plan.template_id,
+        orig_template_id: plan.orig_template_id,
+        reviewer_id: plan.reviewer_id,
+        duedate: next_duedate,
+        timecreated: plan.timecreated,
+        timemodified: now,
+    }
+    store.plans.insert(plan_id, updated.clone())
+    updated
+}
+
+pub fn ProgressStore.unlink_plan_from_template(
+    mut store: ProgressStore,
+    plan_id: i64,
+    now: i64,
+) -> CompetencyPlan fails { ProgressError } {
+    let .Some(plan) = store.plans.lookup(plan_id) else {
+        fail ProgressError.NotFound
+    }
+    let orig: Option<i64> = match plan.orig_template_id {
+        .Some(t) => .Some(t),
+        .None => plan.template_id,
+    }
+    let updated = CompetencyPlan {
+        id: plan.id,
+        user_id: plan.user_id,
+        name: plan.name,
+        status: plan.status,
+        template_id: .None,
+        orig_template_id: orig,
+        reviewer_id: plan.reviewer_id,
+        duedate: plan.duedate,
+        timecreated: plan.timecreated,
+        timemodified: now,
+    }
+    store.plans.insert(plan_id, updated.clone())
+    updated
+}
+
+// ============================================================================
+// Competency event observers (ONLY Complete / CompletePass trigger outcomes!)
+// ============================================================================
+
+pub fn ProgressStore.observe_competency_cm_completion(
+    mut store: ProgressStore,
+    cm_id: i64,
+    user_id: i64,
+    raw_state: CompletionState,
+    now: i64,
+) -> u64 fails { ProgressError } {
+    // Only successful completions trigger competency rules (never Incomplete, Fail, or raw 4).
+    if raw_state != CompletionState.Complete && raw_state != CompletionState.CompletePass {
+        return 0u64
+    }
+    let .Some(cm) = store.course_modules.lookup(cm_id) else {
+        return 0u64
+    }
+    let triggered: u64 = 0u64
+    let keys = store.module_comps.keys_view().to_vec()
+    for k in keys {
+        if k.cm_id == cm_id {
+            if store.module_comps.lookup(k) is .Some(mc) {
+                let action_opt: Option<EvidenceAction> = match mc.rule_outcome {
+                    RuleOutcome.Complete => .Some(EvidenceAction.Complete),
+                    RuleOutcome.Evidence => .Some(EvidenceAction.Log),
+                    RuleOutcome.Recommend | RuleOutcome.r#None => .None,
+                }
+                if action_opt is .Some(action) {
+                    let _ = store.add_competency_evidence(EvidenceInput {
+                        user_id,
+                        competency_id: mc.competency_id,
+                        context_id: cm.context_id,
+                        course_id: .Some(mc.course_id),
+                        action,
+                        action_user_id: 0i64,
+                        desc: "activity_completed:$cm_id",
+                        grade: .None,
+                        override_existing_grade: mc.override_grade,
+                        now,
+                    })?
+                    triggered += 1u64
+                }
+            }
+        }
+    }
+    triggered
+}
+
+pub fn ProgressStore.observe_competency_course_completed(
+    mut store: ProgressStore,
+    enrol: lms.enrol.EnrolStore,
+    course_id: i64,
+    user_id: i64,
+    now: i64,
+) -> u64 fails { ProgressError } {
+    // Fail closed: require a registered course context (never fall back to SYSTEM_CONTEXT_ID).
+    let .Some(ctx_id) = enrol.get_course_context(course_id) else {
+        return 0u64
+    }
+    let triggered: u64 = 0u64
+    let keys = store.course_comps.keys_view().to_vec()
+    for k in keys {
+        if k.course_id == course_id {
+            if store.course_comps.lookup(k) is .Some(cc) {
+                let action_opt: Option<EvidenceAction> = match cc.rule_outcome {
+                    RuleOutcome.Complete => .Some(EvidenceAction.Complete),
+                    RuleOutcome.Evidence => .Some(EvidenceAction.Log),
+                    RuleOutcome.Recommend | RuleOutcome.r#None => .None,
+                }
+                if action_opt is .Some(action) {
+                    let _ = store.add_competency_evidence(EvidenceInput {
+                        user_id,
+                        competency_id: cc.competency_id,
+                        context_id: ctx_id,
+                        course_id: .Some(course_id),
+                        action,
+                        action_user_id: 0i64,
+                        desc: "course_completed:$course_id",
+                        grade: .None,
+                        override_existing_grade: false,
+                        now,
+                    })?
+                    triggered += 1u64
+                }
+            }
+        }
+    }
+    triggered
+}

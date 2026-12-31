@@ -1,0 +1,1529 @@
+namespace lms.progress
+
+pub const SITEID: i64 = 1i64
+pub const PROGRESS_PLUGIN_VERSION: str = "2026100500"
+pub const OPTION_PREVIOUS: i64 = -1i64
+pub const MAX_AVAIL_DEPTH: u64 = 16u64
+pub const DUEDATE_THRESHOLD: i64 = 600i64
+pub const EVENT_KIND_CLASS: str = "event-class"
+
+// ============================================================================
+// 49 core W10 capabilities (moodle-inventory.tsv) + 1 cross-wave capability
+// ============================================================================
+
+// moodle/badges:* (13)
+pub const CAP_BADGES_AWARD: str = "moodle/badges:awardbadge"
+pub const CAP_BADGES_CONFIGURE_CRITERIA: str = "moodle/badges:configurecriteria"
+pub const CAP_BADGES_CONFIGURE_DETAILS: str = "moodle/badges:configuredetails"
+pub const CAP_BADGES_CONFIGURE_MESSAGES: str = "moodle/badges:configuremessages"
+pub const CAP_BADGES_CREATE: str = "moodle/badges:createbadge"
+pub const CAP_BADGES_DELETE: str = "moodle/badges:deletebadge"
+pub const CAP_BADGES_EARN: str = "moodle/badges:earnbadge"
+pub const CAP_BADGES_MANAGE_GLOBAL: str = "moodle/badges:manageglobalsettings"
+pub const CAP_BADGES_MANAGE_OWN: str = "moodle/badges:manageownbadges"
+pub const CAP_BADGES_REVOKE: str = "moodle/badges:revokebadge"
+pub const CAP_BADGES_VIEW_AWARDED: str = "moodle/badges:viewawarded"
+pub const CAP_BADGES_VIEW: str = "moodle/badges:viewbadges"
+pub const CAP_BADGES_VIEW_OTHER: str = "moodle/badges:viewotherbadges"
+
+// moodle/competency:* (32)
+pub const CAP_COMP_GRADE: str = "moodle/competency:competencygrade"
+pub const CAP_COMP_MANAGE: str = "moodle/competency:competencymanage"
+pub const CAP_COMP_VIEW: str = "moodle/competency:competencyview"
+pub const CAP_COMP_COURSE_CONFIGURE: str = "moodle/competency:coursecompetencyconfigure"
+pub const CAP_COMP_COURSE_GRADABLE: str = "moodle/competency:coursecompetencygradable"
+pub const CAP_COMP_COURSE_MANAGE: str = "moodle/competency:coursecompetencymanage"
+pub const CAP_COMP_COURSE_VIEW: str = "moodle/competency:coursecompetencyview"
+pub const CAP_COMP_EVIDENCE_DELETE: str = "moodle/competency:evidencedelete"
+pub const CAP_COMP_PLAN_COMMENT: str = "moodle/competency:plancomment"
+pub const CAP_COMP_PLAN_COMMENT_OWN: str = "moodle/competency:plancommentown"
+pub const CAP_COMP_PLAN_MANAGE: str = "moodle/competency:planmanage"
+pub const CAP_COMP_PLAN_MANAGE_DRAFT: str = "moodle/competency:planmanagedraft"
+pub const CAP_COMP_PLAN_MANAGE_OWN: str = "moodle/competency:planmanageown"
+pub const CAP_COMP_PLAN_MANAGE_OWN_DRAFT: str = "moodle/competency:planmanageowndraft"
+pub const CAP_COMP_PLAN_REQUEST_REVIEW: str = "moodle/competency:planrequestreview"
+pub const CAP_COMP_PLAN_REQUEST_REVIEW_OWN: str = "moodle/competency:planrequestreviewown"
+pub const CAP_COMP_PLAN_REVIEW: str = "moodle/competency:planreview"
+pub const CAP_COMP_PLAN_VIEW: str = "moodle/competency:planview"
+pub const CAP_COMP_PLAN_VIEW_DRAFT: str = "moodle/competency:planviewdraft"
+pub const CAP_COMP_PLAN_VIEW_OWN: str = "moodle/competency:planviewown"
+pub const CAP_COMP_PLAN_VIEW_OWN_DRAFT: str = "moodle/competency:planviewowndraft"
+pub const CAP_COMP_TEMPLATE_MANAGE: str = "moodle/competency:templatemanage"
+pub const CAP_COMP_TEMPLATE_VIEW: str = "moodle/competency:templateview"
+pub const CAP_COMP_UC_COMMENT: str = "moodle/competency:usercompetencycomment"
+pub const CAP_COMP_UC_COMMENT_OWN: str = "moodle/competency:usercompetencycommentown"
+pub const CAP_COMP_UC_REQUEST_REVIEW: str = "moodle/competency:usercompetencyrequestreview"
+pub const CAP_COMP_UC_REQUEST_REVIEW_OWN: str = "moodle/competency:usercompetencyrequestreviewown"
+pub const CAP_COMP_UC_REVIEW: str = "moodle/competency:usercompetencyreview"
+pub const CAP_COMP_UC_VIEW: str = "moodle/competency:usercompetencyview"
+pub const CAP_COMP_USER_EVIDENCE_MANAGE: str = "moodle/competency:userevidencemanage"
+pub const CAP_COMP_USER_EVIDENCE_MANAGE_OWN: str = "moodle/competency:userevidencemanageown"
+pub const CAP_COMP_USER_EVIDENCE_VIEW: str = "moodle/competency:userevidenceview"
+
+// moodle/course:* (4)
+pub const CAP_COURSE_IGNORE_AVAIL: str = "moodle/course:ignoreavailabilityrestrictions"
+pub const CAP_COURSE_IS_IN_COMPLETION_REPORTS: str = "moodle/course:isincompletionreports"
+pub const CAP_COURSE_OVERRIDE_COMPLETION: str = "moodle/course:overridecompletion"
+pub const CAP_COURSE_TOGGLE_COMPLETION: str = "moodle/course:togglecompletion"
+
+// cross-wave core capability for availability_group / availability_grouping (1)
+pub const CAP_SITE_ACCESS_ALL_GROUPS: str = "moodle/site:accessallgroups"
+
+pub fn progress_capabilities() -> Vec<str> {
+    [
+        // badges (13)
+        CAP_BADGES_AWARD,
+        CAP_BADGES_CONFIGURE_CRITERIA,
+        CAP_BADGES_CONFIGURE_DETAILS,
+        CAP_BADGES_CONFIGURE_MESSAGES,
+        CAP_BADGES_CREATE,
+        CAP_BADGES_DELETE,
+        CAP_BADGES_EARN,
+        CAP_BADGES_MANAGE_GLOBAL,
+        CAP_BADGES_MANAGE_OWN,
+        CAP_BADGES_REVOKE,
+        CAP_BADGES_VIEW_AWARDED,
+        CAP_BADGES_VIEW,
+        CAP_BADGES_VIEW_OTHER,
+        // competency (32)
+        CAP_COMP_GRADE,
+        CAP_COMP_MANAGE,
+        CAP_COMP_VIEW,
+        CAP_COMP_COURSE_CONFIGURE,
+        CAP_COMP_COURSE_GRADABLE,
+        CAP_COMP_COURSE_MANAGE,
+        CAP_COMP_COURSE_VIEW,
+        CAP_COMP_EVIDENCE_DELETE,
+        CAP_COMP_PLAN_COMMENT,
+        CAP_COMP_PLAN_COMMENT_OWN,
+        CAP_COMP_PLAN_MANAGE,
+        CAP_COMP_PLAN_MANAGE_DRAFT,
+        CAP_COMP_PLAN_MANAGE_OWN,
+        CAP_COMP_PLAN_MANAGE_OWN_DRAFT,
+        CAP_COMP_PLAN_REQUEST_REVIEW,
+        CAP_COMP_PLAN_REQUEST_REVIEW_OWN,
+        CAP_COMP_PLAN_REVIEW,
+        CAP_COMP_PLAN_VIEW,
+        CAP_COMP_PLAN_VIEW_DRAFT,
+        CAP_COMP_PLAN_VIEW_OWN,
+        CAP_COMP_PLAN_VIEW_OWN_DRAFT,
+        CAP_COMP_TEMPLATE_MANAGE,
+        CAP_COMP_TEMPLATE_VIEW,
+        CAP_COMP_UC_COMMENT,
+        CAP_COMP_UC_COMMENT_OWN,
+        CAP_COMP_UC_REQUEST_REVIEW,
+        CAP_COMP_UC_REQUEST_REVIEW_OWN,
+        CAP_COMP_UC_REVIEW,
+        CAP_COMP_UC_VIEW,
+        CAP_COMP_USER_EVIDENCE_MANAGE,
+        CAP_COMP_USER_EVIDENCE_MANAGE_OWN,
+        CAP_COMP_USER_EVIDENCE_VIEW,
+        // course (4)
+        CAP_COURSE_IGNORE_AVAIL,
+        CAP_COURSE_IS_IN_COMPLETION_REPORTS,
+        CAP_COURSE_OVERRIDE_COMPLETION,
+        CAP_COURSE_TOGGLE_COMPLETION,
+        // cross-wave (1)
+        CAP_SITE_ACCESS_ALL_GROUPS,
+    ]
+}
+
+pub fn register_progress_capabilities(mut rbac: lms.auth.RbacStore) fails { lms.auth.AuthError } {
+    let caps = progress_capabilities()
+    for cap in caps {
+        rbac.register_capability(cap)?
+    }
+}
+
+// ============================================================================
+// EventKey constructors & canonical event_id
+// ============================================================================
+
+priv fn make_event_key(name: str, source: str) -> lms.core.EventKey {
+    lms.core.EventKey {
+        kind: EVENT_KIND_CLASS,
+        name: name.clone(),
+        source: source.clone(),
+    }
+}
+
+pub fn event_course_module_completion_updated() -> lms.core.EventKey {
+    make_event_key(
+        "course_module_completion_updated",
+        "public/lib/classes/event/course_module_completion_updated.php",
+    )
+}
+
+pub fn event_course_completed() -> lms.core.EventKey {
+    make_event_key(
+        "course_completed",
+        "public/lib/classes/event/course_completed.php",
+    )
+}
+
+pub fn event_course_completion_updated() -> lms.core.EventKey {
+    make_event_key(
+        "course_completion_updated",
+        "public/lib/classes/event/course_completion_updated.php",
+    )
+}
+
+pub fn event_completion_defaults_updated() -> lms.core.EventKey {
+    make_event_key(
+        "completion_defaults_updated",
+        "public/lib/classes/event/completion_defaults_updated.php",
+    )
+}
+
+pub fn event_badge_awarded() -> lms.core.EventKey {
+    make_event_key("badge_awarded", "public/lib/classes/event/badge_awarded.php")
+}
+
+pub fn event_badge_revoked() -> lms.core.EventKey {
+    make_event_key("badge_revoked", "public/lib/classes/event/badge_revoked.php")
+}
+
+pub fn event_badge_enabled() -> lms.core.EventKey {
+    make_event_key("badge_enabled", "public/lib/classes/event/badge_enabled.php")
+}
+
+pub fn event_badge_disabled() -> lms.core.EventKey {
+    make_event_key("badge_disabled", "public/lib/classes/event/badge_disabled.php")
+}
+
+pub fn event_badge_archived() -> lms.core.EventKey {
+    make_event_key("badge_archived", "public/lib/classes/event/badge_archived.php")
+}
+
+pub fn event_competency_evidence_created() -> lms.core.EventKey {
+    make_event_key(
+        "competency_evidence_created",
+        "public/lib/classes/event/competency_evidence_created.php",
+    )
+}
+
+pub fn event_competency_plan_created() -> lms.core.EventKey {
+    make_event_key(
+        "competency_plan_created",
+        "public/lib/classes/event/competency_plan_created.php",
+    )
+}
+
+pub fn event_competency_plan_approved() -> lms.core.EventKey {
+    make_event_key(
+        "competency_plan_approved",
+        "public/lib/classes/event/competency_plan_approved.php",
+    )
+}
+
+pub fn event_competency_plan_unapproved() -> lms.core.EventKey {
+    make_event_key(
+        "competency_plan_unapproved",
+        "public/lib/classes/event/competency_plan_unapproved.php",
+    )
+}
+
+pub fn event_competency_plan_completed() -> lms.core.EventKey {
+    make_event_key(
+        "competency_plan_completed",
+        "public/lib/classes/event/competency_plan_completed.php",
+    )
+}
+
+pub fn event_competency_plan_reopened() -> lms.core.EventKey {
+    make_event_key(
+        "competency_plan_reopened",
+        "public/lib/classes/event/competency_plan_reopened.php",
+    )
+}
+
+pub fn event_competency_plan_review_requested() -> lms.core.EventKey {
+    make_event_key(
+        "competency_plan_review_requested",
+        "public/lib/classes/event/competency_plan_review_requested.php",
+    )
+}
+
+pub fn event_competency_plan_review_request_cancelled() -> lms.core.EventKey {
+    make_event_key(
+        "competency_plan_review_request_cancelled",
+        "public/lib/classes/event/competency_plan_review_request_cancelled.php",
+    )
+}
+
+pub fn event_competency_plan_review_started() -> lms.core.EventKey {
+    make_event_key(
+        "competency_plan_review_started",
+        "public/lib/classes/event/competency_plan_review_started.php",
+    )
+}
+
+pub fn event_competency_plan_review_stopped() -> lms.core.EventKey {
+    make_event_key(
+        "competency_plan_review_stopped",
+        "public/lib/classes/event/competency_plan_review_stopped.php",
+    )
+}
+
+pub fn event_competency_plan_unlinked() -> lms.core.EventKey {
+    make_event_key(
+        "competency_plan_unlinked",
+        "public/lib/classes/event/competency_plan_unlinked.php",
+    )
+}
+
+pub fn event_competency_user_competency_rated() -> lms.core.EventKey {
+    make_event_key(
+        "competency_user_competency_rated",
+        "public/lib/classes/event/competency_user_competency_rated.php",
+    )
+}
+
+pub fn event_competency_user_competency_rated_in_course() -> lms.core.EventKey {
+    make_event_key(
+        "competency_user_competency_rated_in_course",
+        "public/lib/classes/event/competency_user_competency_rated_in_course.php",
+    )
+}
+
+pub fn event_competency_user_competency_rated_in_plan() -> lms.core.EventKey {
+    make_event_key(
+        "competency_user_competency_rated_in_plan",
+        "public/lib/classes/event/competency_user_competency_rated_in_plan.php",
+    )
+}
+
+pub fn event_competency_user_competency_review_requested() -> lms.core.EventKey {
+    make_event_key(
+        "competency_user_competency_review_requested",
+        "public/lib/classes/event/competency_user_competency_review_requested.php",
+    )
+}
+
+pub fn event_competency_user_competency_review_started() -> lms.core.EventKey {
+    make_event_key(
+        "competency_user_competency_review_started",
+        "public/lib/classes/event/competency_user_competency_review_started.php",
+    )
+}
+
+pub fn event_competency_user_competency_review_stopped() -> lms.core.EventKey {
+    make_event_key(
+        "competency_user_competency_review_stopped",
+        "public/lib/classes/event/competency_user_competency_review_stopped.php",
+    )
+}
+
+pub fn event_user_updated() -> lms.core.EventKey {
+    make_event_key("user_updated", "public/lib/classes/event/user_updated.php")
+}
+
+pub fn event_cohort_member_added() -> lms.core.EventKey {
+    make_event_key(
+        "cohort_member_added",
+        "public/lib/classes/event/cohort_member_added.php",
+    )
+}
+
+pub fn make_event_id(
+    event_name: str,
+    scope_id: i64,
+    entity_id: i64,
+    user_id: i64,
+    eval_seq: u64,
+) -> str {
+    "$event_name:$scope_id:$entity_id:$user_id:$eval_seq"
+}
+
+// ============================================================================
+// Errors
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ProgressError {
+    NotFound,
+    AccessDenied,
+    InvalidInput,
+    CapabilityForbidden,
+    Overflow,
+    DuplicateId,
+    SiteCourseForbidden,
+    CourseDeletionInProgress,
+    CompletionDisabled,
+    AvailabilityBlocked,
+    InvalidAvailabilityTree,
+    CycleDetected,
+    InvalidTransition,
+    PassGradeStateRequired,
+    OverrideHeld,
+    BadgeExpired,
+    BadgeNotActive,
+    AlreadyIssued,
+    TemplateHidden,
+    CriterionMismatch,
+}
+
+// ============================================================================
+// Shared key & profile structs
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub struct CmUserKey {
+    pub cm_id: i64,
+    pub user_id: i64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct CourseUserKey {
+    pub course_id: i64,
+    pub user_id: i64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct CritUserKey {
+    pub criterion_id: i64,
+    pub user_id: i64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct UserFieldKey {
+    pub user_id: i64,
+    pub field_id: i64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct UserCompKey {
+    pub user_id: i64,
+    pub competency_id: i64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct UserCourseCompKey {
+    pub user_id: i64,
+    pub course_id: i64,
+    pub competency_id: i64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct UserPlanCompKey {
+    pub user_id: i64,
+    pub plan_id: i64,
+    pub competency_id: i64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct BadgeUserKey {
+    pub badge_id: i64,
+    pub user_id: i64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct CompPairKey {
+    pub comp_a: i64,
+    pub comp_b: i64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct TemplateCohortKey {
+    pub template_id: i64,
+    pub cohort_id: i64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct TemplateCompKey {
+    pub template_id: i64,
+    pub competency_id: i64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct PlanCompKey {
+    pub plan_id: i64,
+    pub competency_id: i64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct CourseCompKey {
+    pub course_id: i64,
+    pub competency_id: i64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ModuleCompKey {
+    pub cm_id: i64,
+    pub competency_id: i64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct UserEvidenceCompKey {
+    pub user_evidence_id: i64,
+    pub competency_id: i64,
+}
+
+@derive(Eq, Show)
+pub struct UserProfileExt {
+    pub user_id: i64,
+    pub city: str,
+    pub country: str,
+    pub idnumber: str,
+    pub institution: str,
+    pub department: str,
+    pub phone1: str,
+    pub phone2: str,
+    pub address: str,
+}
+
+pub fn UserProfileExt.empty(user_id: i64) -> UserProfileExt {
+    UserProfileExt {
+        user_id,
+        city: "",
+        country: "",
+        idnumber: "",
+        institution: "",
+        department: "",
+        phone1: "",
+        phone2: "",
+        address: "",
+    }
+}
+
+@derive(Eq, Show)
+pub struct CustomProfileFieldDef {
+    pub id: i64,
+    pub shortname: str,
+    pub name: str,
+    pub defaultdata: str,
+}
+
+@derive(Eq, Show)
+pub struct CustomProfileFieldData {
+    pub user_id: i64,
+    pub field_id: i64,
+    pub data: str,
+}
+
+// ============================================================================
+// Availability types
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AvailOp {
+    And,
+    Or,
+    NotAnd,
+    NotOr,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DateDirection {
+    From,
+    Until,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ProfileOp {
+    Contains,
+    DoesNotContain,
+    IsEqualTo,
+    StartsWith,
+    EndsWith,
+    IsEmpty,
+    IsNotEmpty,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum StdProfileField {
+    Firstname,
+    Lastname,
+    Email,
+    City,
+    Country,
+    Idnumber,
+    Institution,
+    Department,
+    Phone1,
+    Phone2,
+    Address,
+}
+
+@derive(Eq, Hash, Show)
+pub enum ProfileFieldRef {
+    Standard(StdProfileField),
+    Custom(str),
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CompletionTracking {
+    r#None,
+    Manual,
+    Automatic,
+}
+
+pub fn completion_tracking_code(t: CompletionTracking) -> i64 {
+    match t {
+        CompletionTracking.r#None => 0i64,
+        CompletionTracking.Manual => 1i64,
+        CompletionTracking.Automatic => 2i64,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CompletionState {
+    Incomplete,
+    Complete,
+    CompletePass,
+    CompleteFail,
+    CompleteFailHidden,
+}
+
+pub fn completion_state_code(s: CompletionState) -> i64 {
+    match s {
+        CompletionState.Incomplete => 0i64,
+        CompletionState.Complete => 1i64,
+        CompletionState.CompletePass => 2i64,
+        CompletionState.CompleteFail => 3i64,
+        CompletionState.CompleteFailHidden => 4i64,
+    }
+}
+
+pub fn completion_state_from_code(code: i64) -> Option<CompletionState> {
+    match code {
+        0i64 => .Some(CompletionState.Incomplete),
+        1i64 => .Some(CompletionState.Complete),
+        2i64 => .Some(CompletionState.CompletePass),
+        3i64 => .Some(CompletionState.CompleteFail),
+        4i64 => .Some(CompletionState.CompleteFailHidden),
+        _ => .None,
+    }
+}
+
+@derive(Eq, Show)
+pub enum AvailCondition {
+    Completion { cm_id: i64, expected: CompletionState },
+    Date { direction: DateDirection, timestamp: i64 },
+    Grade { item_id: i64, min: Option<lms.grades.ScaledNum>, max: Option<lms.grades.ScaledNum> },
+    Group { group_id: Option<i64> },
+    Grouping { grouping_id: i64, use_activity_grouping: bool },
+    Profile { field: ProfileFieldRef, op: ProfileOp, value: Option<str> },
+    UnknownCondition { plugin_type: str },
+}
+
+@derive(Eq, Show)
+pub struct AvailNode {
+    pub op: AvailOp,
+    pub show_all: bool,
+    pub showc: Vec<bool>,
+    pub children: Vec<AvailChild>,
+}
+
+@derive(Eq, Show)
+pub enum AvailChild {
+    Leaf(AvailCondition),
+    Group(AvailNode),
+}
+
+pub fn AvailNode.empty() -> AvailNode {
+    AvailNode {
+        op: AvailOp.And,
+        show_all: true,
+        showc: [],
+        children: [],
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AvailEvalMode {
+    Lax,
+    Strict,
+}
+
+@derive(Eq, Show)
+pub struct AvailableResult {
+    pub available: bool,
+    pub totally_hidden: bool,
+    pub bypassed: bool,
+    pub failed_reasons: Vec<str>,
+}
+
+// ============================================================================
+// Completion types
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CourseAggMethod {
+    All,
+    Any,
+}
+
+pub fn course_agg_method_code(m: CourseAggMethod) -> i64 {
+    match m {
+        CourseAggMethod.All => 1i64,
+        CourseAggMethod.Any => 2i64,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CourseCriterionType {
+    r#Self,
+    Date,
+    Unenrol,
+    Activity,
+    Duration,
+    Grade,
+    Role,
+    Course,
+}
+
+pub fn course_criterion_type_code(t: CourseCriterionType) -> i64 {
+    match t {
+        CourseCriterionType.r#Self => 1i64,
+        CourseCriterionType.Date => 2i64,
+        CourseCriterionType.Unenrol => 3i64,
+        CourseCriterionType.Activity => 4i64,
+        CourseCriterionType.Duration => 5i64,
+        CourseCriterionType.Grade => 6i64,
+        CourseCriterionType.Role => 7i64,
+        CourseCriterionType.Course => 8i64,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CriteriaClearMode {
+    CourseOnly,
+    IncludeReferencingCourses,
+}
+
+@derive(Eq, Show)
+pub struct CourseModuleDef {
+    pub id: i64,
+    pub course_id: i64,
+    pub context_id: i64,
+    pub name: str,
+    pub sortorder: i64,
+    pub grouping_id: i64,
+    pub tracking: CompletionTracking,
+    pub require_view: bool,
+    pub require_grade: bool,
+    pub completion_passgrade: bool,
+    pub grade_item_id: Option<i64>,
+    pub availability: Option<AvailNode>,
+    pub deleting: bool,
+}
+
+@derive(Eq, Show)
+pub struct NewCourseModule {
+    pub course_id: i64,
+    pub context_id: i64,
+    pub name: str,
+    pub sortorder: i64,
+    pub grouping_id: i64,
+    pub tracking: CompletionTracking,
+    pub require_view: bool,
+    pub require_grade: bool,
+    pub completion_passgrade: bool,
+    pub grade_item_id: Option<i64>,
+    pub availability: Option<AvailNode>,
+}
+
+pub fn NewCourseModule.basic(
+    course_id: i64,
+    context_id: i64,
+    name: str,
+    sortorder: i64,
+    tracking: CompletionTracking,
+) -> NewCourseModule {
+    NewCourseModule {
+        course_id,
+        context_id,
+        name: name.clone(),
+        sortorder,
+        grouping_id: 0i64,
+        tracking,
+        require_view: false,
+        require_grade: false,
+        completion_passgrade: false,
+        grade_item_id: .None,
+        availability: .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CourseModuleCompletion {
+    pub id: i64,
+    pub cm_id: i64,
+    pub user_id: i64,
+    pub completionstate: CompletionState,
+    pub viewed: bool,
+    pub overrideby: Option<i64>,
+    pub timemodified: i64,
+}
+
+@derive(Eq, Show)
+pub struct CourseCompletionCriterion {
+    pub id: i64,
+    pub course_id: i64,
+    pub criterion_type: CourseCriterionType,
+    pub module_instance: i64,
+    pub timeend: i64,
+    pub enrolperiod: i64,
+    pub gradepass: Option<lms.grades.ScaledNum>,
+    pub role_id: i64,
+    pub course_instance: i64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CourseCompletionCritCompl {
+    pub id: i64,
+    pub user_id: i64,
+    pub course_id: i64,
+    pub criterion_id: i64,
+    pub gradefinal: Option<lms.grades.ScaledNum>,
+    pub unenroled: i64,
+    pub timecompleted: i64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CourseCompletion {
+    pub id: i64,
+    pub user_id: i64,
+    pub course_id: i64,
+    pub timeenrolled: i64,
+    pub timestarted: i64,
+    pub timecompleted: i64,
+    pub reaggregate: i64,
+    pub completedself: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CourseCompletionSettings {
+    pub course_id: i64,
+    pub overall_method: CourseAggMethod,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct CourseCritMethodKey {
+    pub course_id: i64,
+    pub criterion_type: CourseCriterionType,
+}
+
+// ============================================================================
+// Competency & Learning Plan types
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PlanStatus {
+    Draft,
+    Active,
+    Complete,
+    WaitingForReview,
+    InReview,
+}
+
+pub fn plan_status_code(s: PlanStatus) -> i64 {
+    match s {
+        PlanStatus.Draft => 0i64,
+        PlanStatus.Active => 1i64,
+        PlanStatus.Complete => 2i64,
+        PlanStatus.WaitingForReview => 3i64,
+        PlanStatus.InReview => 4i64,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum UserCompetencyStatus {
+    Idle,
+    WaitingForReview,
+    InReview,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum RuleOutcome {
+    r#None,
+    Evidence,
+    Recommend,
+    Complete,
+}
+
+pub fn rule_outcome_code(r: RuleOutcome) -> i64 {
+    match r {
+        RuleOutcome.r#None => 0i64,
+        RuleOutcome.Evidence => 1i64,
+        RuleOutcome.Recommend => 2i64,
+        RuleOutcome.Complete => 3i64,
+    }
+}
+
+/// Moodle 5.3 evidence actions: Log=0, Complete=2, Override=3 (1 does NOT exist!).
+@derive(Copy, Eq, Hash, Show)
+pub enum EvidenceAction {
+    Log,
+    Complete,
+    Override,
+}
+
+pub fn evidence_action_code(a: EvidenceAction) -> i64 {
+    match a {
+        EvidenceAction.Log => 0i64,
+        EvidenceAction.Complete => 2i64,
+        EvidenceAction.Override => 3i64,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScaleValueConfig {
+    pub value: i64,
+    pub scaledefault: bool,
+    pub proficient: bool,
+}
+
+@derive(Eq, Show)
+pub struct ScaleConfig {
+    pub scale_id: i64,
+    pub values: Vec<ScaleValueConfig>,
+}
+
+pub fn ScaleConfig.default_grade(cfg: ScaleConfig) -> Option<i64> {
+    for v in cfg.values {
+        if v.scaledefault {
+            return .Some(v.value)
+        }
+    }
+    .None
+}
+
+pub fn ScaleConfig.is_proficient(cfg: ScaleConfig, grade: i64) -> Option<bool> {
+    for v in cfg.values {
+        if v.value == grade {
+            return .Some(v.proficient)
+        }
+    }
+    .None
+}
+
+@derive(Eq, Show)
+pub struct CompetencyFramework {
+    pub id: i64,
+    pub shortname: str,
+    pub idnumber: str,
+    pub context_id: i64,
+    pub scale_config: ScaleConfig,
+    pub visible: bool,
+}
+
+@derive(Eq, Show)
+pub struct Competency {
+    pub id: i64,
+    pub framework_id: i64,
+    pub shortname: str,
+    pub idnumber: str,
+    pub parent_id: Option<i64>,
+    pub scale_config: Option<ScaleConfig>,
+    pub rule_outcome: RuleOutcome,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CourseCompetencyLink {
+    pub id: i64,
+    pub course_id: i64,
+    pub competency_id: i64,
+    pub rule_outcome: RuleOutcome,
+    pub sortorder: i64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ModuleCompetencyLink {
+    pub id: i64,
+    pub cm_id: i64,
+    pub course_id: i64,
+    pub competency_id: i64,
+    pub rule_outcome: RuleOutcome,
+    pub override_grade: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CourseCompetencySetting {
+    pub course_id: i64,
+    pub pushratingstouserplans: bool,
+}
+
+@derive(Eq, Show)
+pub struct CompetencyEvidence {
+    pub id: i64,
+    pub user_id: i64,
+    pub competency_id: i64,
+    pub context_id: i64,
+    pub action: EvidenceAction,
+    pub action_user_id: i64,
+    pub desc: str,
+    pub grade: Option<i64>,
+    pub proficiency: Option<bool>,
+    pub timecreated: i64,
+}
+
+@derive(Eq, Show)
+pub struct UserCompetency {
+    pub id: i64,
+    pub user_id: i64,
+    pub competency_id: i64,
+    pub status: UserCompetencyStatus,
+    pub reviewer_id: Option<i64>,
+    pub grade: Option<i64>,
+    pub proficiency: Option<bool>,
+    pub timemodified: i64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct UserCompetencyCourse {
+    pub id: i64,
+    pub user_id: i64,
+    pub course_id: i64,
+    pub competency_id: i64,
+    pub grade: Option<i64>,
+    pub proficiency: Option<bool>,
+    pub timemodified: i64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct UserCompetencyPlan {
+    pub id: i64,
+    pub user_id: i64,
+    pub plan_id: i64,
+    pub competency_id: i64,
+    pub grade: Option<i64>,
+    pub proficiency: Option<bool>,
+    pub archived_at: i64,
+}
+
+@derive(Eq, Show)
+pub struct UserEvidence {
+    pub id: i64,
+    pub user_id: i64,
+    pub name: str,
+    pub description_sanitized: str,
+    pub url: str,
+    pub timecreated: i64,
+}
+
+@derive(Eq, Show)
+pub struct CompetencyTemplate {
+    pub id: i64,
+    pub shortname: str,
+    pub description_sanitized: str,
+    pub context_id: i64,
+    pub visible: bool,
+    pub duedate: i64,
+    pub recreate_unlinked: bool,
+}
+
+@derive(Eq, Show)
+pub struct CompetencyPlan {
+    pub id: i64,
+    pub user_id: i64,
+    pub name: str,
+    pub status: PlanStatus,
+    pub template_id: Option<i64>,
+    pub orig_template_id: Option<i64>,
+    pub reviewer_id: Option<i64>,
+    pub duedate: i64,
+    pub timecreated: i64,
+    pub timemodified: i64,
+}
+
+pub fn CompetencyPlan.is_based_on_template(plan: CompetencyPlan) -> bool {
+    plan.template_id.is_some()
+}
+
+// ============================================================================
+// Badges types
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BadgeType {
+    Site,
+    Course,
+}
+
+pub fn badge_type_code(t: BadgeType) -> i64 {
+    match t {
+        BadgeType.Site => 1i64,
+        BadgeType.Course => 2i64,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BadgeStatus {
+    Inactive,
+    Active,
+    InactiveLocked,
+    ActiveLocked,
+    Archived,
+}
+
+pub fn badge_status_code(s: BadgeStatus) -> i64 {
+    match s {
+        BadgeStatus.Inactive => 0i64,
+        BadgeStatus.Active => 1i64,
+        BadgeStatus.InactiveLocked => 2i64,
+        BadgeStatus.ActiveLocked => 3i64,
+        BadgeStatus.Archived => 4i64,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BadgeAggregation {
+    All,
+    Any,
+}
+
+pub fn badge_agg_code(a: BadgeAggregation) -> i64 {
+    match a {
+        BadgeAggregation.All => 1i64,
+        BadgeAggregation.Any => 2i64,
+    }
+}
+
+/// 9 implemented Moodle 5.3 criterion types + unimplemented Social(3) rejected on insert.
+@derive(Copy, Eq, Hash, Show)
+pub enum BadgeCriterionType {
+    Overall,
+    Activity,
+    Manual,
+    Social,
+    Course,
+    Courseset,
+    Profile,
+    Badge,
+    Cohort,
+    Competency,
+}
+
+pub fn badge_criterion_type_code(t: BadgeCriterionType) -> i64 {
+    match t {
+        BadgeCriterionType.Overall => 0i64,
+        BadgeCriterionType.Activity => 1i64,
+        BadgeCriterionType.Manual => 2i64,
+        BadgeCriterionType.Social => 3i64,
+        BadgeCriterionType.Course => 4i64,
+        BadgeCriterionType.Courseset => 5i64,
+        BadgeCriterionType.Profile => 6i64,
+        BadgeCriterionType.Badge => 7i64,
+        BadgeCriterionType.Cohort => 8i64,
+        BadgeCriterionType.Competency => 9i64,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ExpiryInput {
+    pub fixed_date: Option<i64>,
+    pub relative_period: Option<i64>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ExpiryKind {
+    Never,
+    Fixed(i64),
+    Relative(i64),
+}
+
+pub fn resolve_expiry(input: ExpiryInput) -> ExpiryKind {
+    if input.fixed_date is .Some(d) {
+        if d > 0i64 {
+            return ExpiryKind.Fixed(d)
+        }
+    }
+    if input.relative_period is .Some(p) {
+        if p > 0i64 {
+            return ExpiryKind.Relative(p)
+        }
+    }
+    ExpiryKind.Never
+}
+
+@derive(Eq, Show)
+pub struct BadgeDef {
+    pub id: i64,
+    pub name: str,
+    pub description_sanitized: str,
+    pub issuername: str,
+    pub badge_type: BadgeType,
+    pub course_id: Option<i64>,
+    pub context_id: i64,
+    pub status: BadgeStatus,
+    pub expiry: ExpiryKind,
+    pub message_template: str,
+    pub messagesubject: str,
+    pub timecreated: i64,
+    pub timemodified: i64,
+}
+
+@derive(Eq, Show)
+pub struct NewBadge {
+    pub name: str,
+    pub description: str,
+    pub issuername: str,
+    pub badge_type: BadgeType,
+    pub course_id: Option<i64>,
+    pub context_id: i64,
+    pub expiry: ExpiryInput,
+    pub message_template: str,
+    pub messagesubject: str,
+}
+
+@derive(Eq, Show)
+pub struct BadgeCriterion {
+    pub id: i64,
+    pub badge_id: i64,
+    pub criterion_type: BadgeCriterionType,
+    pub method: BadgeAggregation,
+    pub target_ids: Vec<i64>,
+    pub profile_fields: Vec<ProfileFieldRef>,
+    pub issuer_role_id: Option<i64>,
+    pub min_date: i64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct BadgeCriterionMet {
+    pub id: i64,
+    pub issued_id: Option<i64>,
+    pub criterion_id: i64,
+    pub user_id: i64,
+    pub datemet: i64,
+}
+
+@derive(Eq, Show)
+pub struct BadgeIssued {
+    pub id: i64,
+    pub badge_id: i64,
+    pub user_id: i64,
+    pub uniquehash: str,
+    pub dateissued: i64,
+    pub dateexpire: i64,
+    pub visible: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub struct BadgeManualAward {
+    pub id: i64,
+    pub badge_id: i64,
+    pub recipient_id: i64,
+    pub issuer_id: i64,
+    pub issuer_role_id: i64,
+    pub datemet: i64,
+}
+
+@derive(Eq, Show)
+pub struct BadgeRevocationEntry {
+    pub id: i64,
+    pub issued_id: i64,
+    pub badge_id: i64,
+    pub user_id: i64,
+    pub actor_id: i64,
+    pub is_manual_revoke: bool,
+    pub reason: str,
+    pub revoked_at: i64,
+}
+
+@derive(Eq, Show)
+pub struct BadgeMessage {
+    pub id: i64,
+    pub issued_id: i64,
+    pub badge_id: i64,
+    pub user_id: i64,
+    pub subject: str,
+    pub body_sanitized: str,
+    pub delivered: bool,
+    pub queued_at: i64,
+    pub delivered_at: i64,
+}
+
+@derive(Eq, Show)
+pub struct ProgressEventRecord {
+    pub event_id: str,
+    pub key: lms.core.EventKey,
+    pub payload: str,
+    pub vtime: i64,
+}
+
+// ============================================================================
+// ProgressStore
+// ============================================================================
+
+pub struct ProgressStore {
+    // Profiles (8 extra std fields + custom profile fields)
+    pub user_profiles: Map<i64, UserProfileExt>,
+    pub custom_fields: Map<i64, CustomProfileFieldDef>,
+    pub custom_field_by_shortname: Map<str, i64>,
+    pub custom_field_data: Map<UserFieldKey, CustomProfileFieldData>,
+
+    // Completion
+    pub course_modules: Map<i64, CourseModuleDef>,
+    pub cm_completions: Map<CmUserKey, CourseModuleCompletion>,
+    pub course_criteria: Map<i64, CourseCompletionCriterion>,
+    pub course_crit_completions: Map<CritUserKey, CourseCompletionCritCompl>,
+    pub course_completions: Map<CourseUserKey, CourseCompletion>,
+    pub course_completion_settings: Map<i64, CourseCompletionSettings>,
+    pub course_crit_methods: Map<CourseCritMethodKey, CourseAggMethod>,
+
+    // Competency & Learning Plans
+    pub frameworks: Map<i64, CompetencyFramework>,
+    pub competencies: Map<i64, Competency>,
+    pub related_comps: Set<CompPairKey>,
+    pub course_comps: Map<CourseCompKey, CourseCompetencyLink>,
+    pub module_comps: Map<ModuleCompKey, ModuleCompetencyLink>,
+    pub course_comp_settings: Map<i64, CourseCompetencySetting>,
+    pub evidences: Map<i64, CompetencyEvidence>,
+    pub user_comps: Map<UserCompKey, UserCompetency>,
+    pub user_comp_courses: Map<UserCourseCompKey, UserCompetencyCourse>,
+    pub user_comp_plans: Map<UserPlanCompKey, UserCompetencyPlan>,
+    pub user_evidences: Map<i64, UserEvidence>,
+    pub user_evidence_comps: Set<UserEvidenceCompKey>,
+    pub templates: Map<i64, CompetencyTemplate>,
+    pub template_cohorts: Set<TemplateCohortKey>,
+    pub template_comps: Set<TemplateCompKey>,
+    pub plans: Map<i64, CompetencyPlan>,
+    pub plan_comps: Set<PlanCompKey>,
+
+    // Badges
+    pub badges: Map<i64, BadgeDef>,
+    pub badge_criteria: Map<i64, BadgeCriterion>,
+    pub badge_criteria_met: Map<CritUserKey, BadgeCriterionMet>,
+    pub badge_issued: Map<BadgeUserKey, BadgeIssued>,
+    pub badge_manual_awards: Map<BadgeUserKey, BadgeManualAward>,
+    pub revocation_log: Vec<BadgeRevocationEntry>,
+    pub badge_message_queue: Vec<BadgeMessage>,
+    pub queued_issued_ids: Set<i64>,
+
+    // Audit / Events
+    pub event_log: Vec<ProgressEventRecord>,
+
+    // Monotonic deterministic IDs
+    pub next_eval_seq: u64,
+    pub next_custom_field_id: i64,
+    pub next_cm_id: i64,
+    pub next_cm_compl_id: i64,
+    pub next_course_crit_id: i64,
+    pub next_course_crit_compl_id: i64,
+    pub next_course_compl_id: i64,
+    pub next_framework_id: i64,
+    pub next_comp_id: i64,
+    pub next_course_comp_id: i64,
+    pub next_module_comp_id: i64,
+    pub next_evidence_id: i64,
+    pub next_user_comp_id: i64,
+    pub next_user_comp_course_id: i64,
+    pub next_user_comp_plan_id: i64,
+    pub next_user_evidence_id: i64,
+    pub next_template_id: i64,
+    pub next_plan_id: i64,
+    pub next_badge_id: i64,
+    pub next_badge_crit_id: i64,
+    pub next_badge_crit_met_id: i64,
+    pub next_issued_id: i64,
+    pub next_manual_award_id: i64,
+    pub next_revocation_id: i64,
+    pub next_message_id: i64,
+}
+
+pub fn ProgressStore.new(start_id: i64 = 1i64) -> ProgressStore {
+    let init = if start_id > 0i64 { start_id } else { 1i64 }
+    ProgressStore {
+        user_profiles: Map.new(),
+        custom_fields: Map.new(),
+        custom_field_by_shortname: Map.new(),
+        custom_field_data: Map.new(),
+        course_modules: Map.new(),
+        cm_completions: Map.new(),
+        course_criteria: Map.new(),
+        course_crit_completions: Map.new(),
+        course_completions: Map.new(),
+        course_completion_settings: Map.new(),
+        course_crit_methods: Map.new(),
+        frameworks: Map.new(),
+        competencies: Map.new(),
+        related_comps: Set.new(),
+        course_comps: Map.new(),
+        module_comps: Map.new(),
+        course_comp_settings: Map.new(),
+        evidences: Map.new(),
+        user_comps: Map.new(),
+        user_comp_courses: Map.new(),
+        user_comp_plans: Map.new(),
+        user_evidences: Map.new(),
+        user_evidence_comps: Set.new(),
+        templates: Map.new(),
+        template_cohorts: Set.new(),
+        template_comps: Set.new(),
+        plans: Map.new(),
+        plan_comps: Set.new(),
+        badges: Map.new(),
+        badge_criteria: Map.new(),
+        badge_criteria_met: Map.new(),
+        badge_issued: Map.new(),
+        badge_manual_awards: Map.new(),
+        revocation_log: [],
+        badge_message_queue: [],
+        queued_issued_ids: Set.new(),
+        event_log: [],
+        next_eval_seq: 1u64,
+        next_custom_field_id: init,
+        next_cm_id: init,
+        next_cm_compl_id: init,
+        next_course_crit_id: init,
+        next_course_crit_compl_id: init,
+        next_course_compl_id: init,
+        next_framework_id: init,
+        next_comp_id: init,
+        next_course_comp_id: init,
+        next_module_comp_id: init,
+        next_evidence_id: init,
+        next_user_comp_id: init,
+        next_user_comp_course_id: init,
+        next_user_comp_plan_id: init,
+        next_user_evidence_id: init,
+        next_template_id: init,
+        next_plan_id: init,
+        next_badge_id: init,
+        next_badge_crit_id: init,
+        next_badge_crit_met_id: init,
+        next_issued_id: init,
+        next_manual_award_id: init,
+        next_revocation_id: init,
+        next_message_id: init,
+    }
+}
+
+pub fn ProgressStore.alloc_eval_seq(mut store: ProgressStore) -> u64 {
+    let seq = store.next_eval_seq
+    store.next_eval_seq += 1u64
+    seq
+}
+
+pub fn ProgressStore.set_user_profile_ext(mut store: ProgressStore, profile: UserProfileExt) {
+    store.user_profiles.insert(profile.user_id, profile.clone())
+}
+
+pub fn ProgressStore.get_user_profile_ext(store: ProgressStore, user_id: i64) -> UserProfileExt {
+    store.user_profiles.lookup(user_id) ?? UserProfileExt.empty(user_id)
+}
+
+pub fn ProgressStore.create_custom_profile_field(
+    mut store: ProgressStore,
+    shortname: str,
+    name: str,
+    defaultdata: str,
+) -> CustomProfileFieldDef fails { ProgressError } {
+    let sn = shortname.trim()
+    let nm = name.trim()
+    if sn.is_empty() || nm.is_empty() {
+        fail ProgressError.InvalidInput
+    }
+    if store.custom_field_by_shortname.contains(sn) {
+        fail ProgressError.DuplicateId
+    }
+    let id = store.next_custom_field_id
+    store.next_custom_field_id = checked_inc_i64(id)?
+    let def = CustomProfileFieldDef {
+        id,
+        shortname: sn.clone(),
+        name: nm,
+        defaultdata: defaultdata.clone(),
+    }
+    store.custom_fields.insert(id, def.clone())
+    store.custom_field_by_shortname.insert(move sn, id)
+    def
+}
+
+pub fn ProgressStore.set_custom_profile_data(
+    mut store: ProgressStore,
+    user_id: i64,
+    shortname: str,
+    data: str,
+) fails { ProgressError } {
+    if user_id <= 0i64 {
+        fail ProgressError.InvalidInput
+    }
+    let .Some(field_id) = store.custom_field_by_shortname.lookup(shortname) else {
+        fail ProgressError.NotFound
+    }
+    store.custom_field_data.insert(
+        UserFieldKey { user_id, field_id },
+        CustomProfileFieldData {
+            user_id,
+            field_id,
+            data: data.clone(),
+        },
+    )
+}
+
+pub fn ProgressStore.get_custom_profile_value(
+    store: ProgressStore,
+    user_id: i64,
+    shortname: str,
+) -> Option<str> {
+    let .Some(field_id) = store.custom_field_by_shortname.lookup(shortname) else {
+        return .None
+    }
+    if store.custom_field_data.lookup(UserFieldKey { user_id, field_id }) is .Some(d) {
+        return .Some(d.data.clone())
+    }
+    match store.custom_fields.lookup(field_id) {
+        .Some(def) => .Some(def.defaultdata.clone()),
+        .None => .None,
+    }
+}
+
+pub fn checked_inc_i64(v: i64) -> i64 fails { ProgressError } {
+    std.i64.checked_add(v, 1i64) catch {
+        std.Overflow => fail ProgressError.Overflow
+    }
+}
+
+pub fn record_event(
+    mut store: ProgressStore,
+    event_id: str,
+    key: lms.core.EventKey,
+    payload: str,
+    vtime: i64,
+) {
+    store.event_log.push(ProgressEventRecord {
+        event_id: event_id.clone(),
+        key: key.clone(),
+        payload: payload.clone(),
+        vtime,
+    })
+}
+
+pub fn is_valid_non_site_course(
+    courses: lms.courses.CourseStore,
+    course_id: i64,
+) -> lms.courses.Course fails { ProgressError } {
+    if course_id == SITEID {
+        fail ProgressError.SiteCourseForbidden
+    }
+    let .Some(course) = courses.get_course(course_id) else {
+        fail ProgressError.NotFound
+    }
+    if course.deletioninprogress {
+        fail ProgressError.CourseDeletionInProgress
+    }
+    course
+}
+
+/// UI helper only: returns the registered course context or `SYSTEM_CONTEXT_ID` for display fallback.
+/// Do NOT use in authorization/criterion/observer paths — call `enrol.get_course_context(course_id)` and fail closed on `.None`.
+pub fn course_context_id_or_default(
+    enrol: lms.enrol.EnrolStore,
+    course_id: i64,
+) -> i64 {
+    enrol.get_course_context(course_id) ?? lms.auth.SYSTEM_CONTEXT_ID
+}
+
+pub fn deterministic_badge_hash(
+    issued_id: i64,
+    badge_id: i64,
+    user_id: i64,
+    issued_at: i64,
+) -> str {
+    let payload = "badge:$issued_id:$badge_id:$user_id:$issued_at"
+    let digest = std.hash.blake3(std.bytes.of_str(payload).view_of())
+    std.enc.hex_32(digest)
+}

@@ -1,0 +1,904 @@
+namespace lms.progress
+
+@derive(Copy, Eq, Show)
+pub struct LogicFlags {
+    pub and_op: bool,
+    pub inner_not: bool,
+}
+
+/// De Morgan logic flag normalization for availability tree nodes.
+pub fn get_logic_flags(op: AvailOp, outer_not: bool) -> LogicFlags {
+    let negative = match op {
+        AvailOp.NotAnd | AvailOp.NotOr => true,
+        AvailOp.And | AvailOp.Or => false,
+    }
+    let inner_not = if negative { !outer_not } else { outer_not }
+    let base_and = match op {
+        AvailOp.And | AvailOp.NotAnd => true,
+        AvailOp.Or | AvailOp.NotOr => false,
+    }
+    let and_op = if inner_not { !base_and } else { base_and }
+    LogicFlags { and_op, inner_not }
+}
+
+/// PHP `empty($v)` semantics for strings: `""` and `"0"` are empty.
+pub fn is_php_empty_str(s: str) -> bool {
+    s.is_empty() || s == "0"
+}
+
+/// Resolve `OPTION_PREVIOUS = -1` to the nearest preceding course module by `sortorder`,
+/// skipping modules with `deleting == true` or `tracking == CompletionTracking.None`.
+pub fn resolve_previous_cm(
+    store: ProgressStore,
+    course_id: i64,
+    current_cm_id: i64,
+) -> Option<i64> {
+    let .Some(curr) = store.course_modules.lookup(current_cm_id) else {
+        return .None
+    }
+    if curr.course_id != course_id {
+        return .None
+    }
+    let best_id: Option<i64> = .None
+    let best_sort: i64 = std.i64.MIN
+    let keys = store.course_modules.keys_view().to_vec()
+    keys.sort()
+    for cid in keys {
+        if cid != current_cm_id {
+            if store.course_modules.lookup(cid) is .Some(m) {
+                if m.course_id == course_id && !m.deleting && m.tracking != CompletionTracking.r#None {
+                    let strictly_before = m.sortorder < curr.sortorder ||
+                        (m.sortorder == curr.sortorder && m.id < curr.id)
+                    if strictly_before {
+                        let is_better = match best_id {
+                            .None => true,
+                            .Some(bid) => m.sortorder > best_sort || (m.sortorder == best_sort && m.id > bid),
+                        }
+                        if is_better {
+                            best_id = .Some(m.id)
+                            best_sort = m.sortorder
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best_id
+}
+
+/// Validate an availability tree structure (depth limit 16, `showc` length,
+/// condition-level constraints including rejecting `CompleteFailHidden(4)` and
+/// validating profile operator value presence).
+pub fn validate_availability_tree(
+    node: AvailNode,
+    mode: AvailEvalMode,
+) fails { ProgressError } {
+    validate_node_depth(node, 1u64, mode)?
+}
+
+priv fn validate_node_depth(
+    node: AvailNode,
+    depth: u64,
+    mode: AvailEvalMode,
+) fails { ProgressError } {
+    if depth > MAX_AVAIL_DEPTH {
+        fail ProgressError.InvalidAvailabilityTree
+    }
+    match node.op {
+        AvailOp.And | AvailOp.NotOr => {
+            if node.showc.len() != node.children.len() {
+                fail ProgressError.InvalidAvailabilityTree
+            }
+        }
+        AvailOp.Or | AvailOp.NotAnd => {}
+    }
+    for child in node.children {
+        match child {
+            AvailChild.Leaf(cond) => validate_condition(cond, mode)?,
+            AvailChild.Group(sub) => validate_node_depth(sub, depth + 1u64, mode)?,
+        }
+    }
+}
+
+priv fn validate_condition(cond: AvailCondition, mode: AvailEvalMode) fails { ProgressError } {
+    match cond {
+        AvailCondition.Completion { cm_id: _, expected } => {
+            if expected == CompletionState.CompleteFailHidden {
+                fail ProgressError.InvalidAvailabilityTree
+            }
+        }
+        AvailCondition.Date { direction: _, timestamp: _ } => {}
+        AvailCondition.Grade { item_id, min, max } => {
+            if item_id <= 0i64 {
+                fail ProgressError.InvalidAvailabilityTree
+            }
+            let hundred = 100i64 * lms.grades.GRADE_SCALE
+            if min is .Some(mn) {
+                if mn.micros5 < 0i64 || mn.micros5 > hundred {
+                    fail ProgressError.InvalidAvailabilityTree
+                }
+            }
+            if max is .Some(mx) {
+                if mx.micros5 < 0i64 || mx.micros5 > hundred {
+                    fail ProgressError.InvalidAvailabilityTree
+                }
+            }
+            // Note: min > max is intentionally ALLOWED per Moodle (evaluates to false).
+        }
+        AvailCondition.Group { group_id: _ } => {}
+        AvailCondition.Grouping { grouping_id, use_activity_grouping } => {
+            if !use_activity_grouping && grouping_id <= 0i64 {
+                fail ProgressError.InvalidAvailabilityTree
+            }
+        }
+        AvailCondition.Profile { field: _, op, value } => {
+            match op {
+                ProfileOp.IsEmpty | ProfileOp.IsNotEmpty => {
+                    if value.is_some() {
+                        fail ProgressError.InvalidAvailabilityTree
+                    }
+                }
+                ProfileOp.Contains | ProfileOp.IsEqualTo | ProfileOp.StartsWith | ProfileOp.EndsWith => {
+                    let .Some(v) = value else {
+                        fail ProgressError.InvalidAvailabilityTree
+                    }
+                    if v.is_empty() {
+                        fail ProgressError.InvalidAvailabilityTree
+                    }
+                }
+                ProfileOp.DoesNotContain => {
+                    if value.is_none() {
+                        fail ProgressError.InvalidAvailabilityTree
+                    }
+                    // Empty / "0" is intentionally allowed per PHP empty($v).
+                }
+            }
+        }
+        AvailCondition.UnknownCondition { plugin_type: _ } => {
+            if mode == AvailEvalMode.Strict {
+                fail ProgressError.InvalidAvailabilityTree
+            }
+        }
+    }
+}
+
+/// Resolve `OPTION_PREVIOUS = -1` throughout a tree before cycle checking.
+pub fn resolve_tree_previous_cm(
+    store: ProgressStore,
+    course_id: i64,
+    current_cm_id: i64,
+    node: AvailNode,
+) -> AvailNode {
+    let out_children: Vec<AvailChild> = []
+    for child in node.children {
+        match child {
+            AvailChild.Leaf(cond) => {
+                match cond {
+                    AvailCondition.Completion { cm_id, expected } => {
+                        let resolved_id = if cm_id == OPTION_PREVIOUS {
+                            resolve_previous_cm(store, course_id, current_cm_id) ?? 0i64
+                        } else {
+                            cm_id
+                        }
+                        out_children.push(AvailChild.Leaf(AvailCondition.Completion {
+                            cm_id: resolved_id,
+                            expected,
+                        }))
+                    }
+                    _ => out_children.push(AvailChild.Leaf(cond.clone())),
+                }
+            }
+            AvailChild.Group(sub) => {
+                let resolved_sub = resolve_tree_previous_cm(store, course_id, current_cm_id, sub)
+                out_children.push(AvailChild.Group(resolved_sub.clone()))
+            }
+        }
+    }
+    AvailNode {
+        op: node.op,
+        show_all: node.show_all,
+        showc: node.showc.clone(),
+        children: move out_children,
+    }
+}
+
+priv fn collect_completion_deps(
+    store: ProgressStore,
+    course_id: i64,
+    current_cm_id: i64,
+    node: AvailNode,
+    mut deps: Vec<i64>,
+) {
+    for child in node.children {
+        match child {
+            AvailChild.Leaf(cond) => {
+                if cond is AvailCondition.Completion { cm_id, expected: _ } {
+                    let target = if cm_id == OPTION_PREVIOUS {
+                        resolve_previous_cm(store, course_id, current_cm_id) ?? 0i64
+                    } else {
+                        cm_id
+                    }
+                    if target > 0i64 && !deps.contains(target) {
+                        deps.push(target)
+                    }
+                }
+            }
+            AvailChild.Group(sub) => {
+                collect_completion_deps(store, course_id, current_cm_id, sub, mut deps)
+            }
+        }
+    }
+}
+
+/// Detect self-references and transitive cycles in `availability_completion` dependencies.
+/// Resolves `OPTION_PREVIOUS = -1` prior to DFS traversal.
+pub fn check_availability_cycles(
+    store: ProgressStore,
+    course_id: i64,
+    root_cm_id: i64,
+    candidate_tree: AvailNode,
+) fails { ProgressError } {
+    let initial_deps: Vec<i64> = []
+    collect_completion_deps(store, course_id, root_cm_id, candidate_tree, mut initial_deps)
+    let visited: Set<i64> = Set.new()
+    for dep in initial_deps {
+        if dep == root_cm_id {
+            fail ProgressError.CycleDetected
+        }
+        if has_path_to(store, course_id, dep, root_cm_id, mut visited) {
+            fail ProgressError.CycleDetected
+        }
+    }
+}
+
+priv fn has_path_to(
+    store: ProgressStore,
+    course_id: i64,
+    from_cm_id: i64,
+    target_cm_id: i64,
+    mut visited: Set<i64>,
+) -> bool {
+    if from_cm_id == target_cm_id {
+        return true
+    }
+    if visited.contains(from_cm_id) {
+        return false
+    }
+    let _ = visited.insert(from_cm_id)
+    let .Some(cm) = store.course_modules.lookup(from_cm_id) else {
+        return false
+    }
+    let .Some(tree) = cm.availability else {
+        return false
+    }
+    let deps: Vec<i64> = []
+    collect_completion_deps(store, course_id, from_cm_id, tree, mut deps)
+    for dep in deps {
+        if has_path_to(store, course_id, dep, target_cm_id, mut visited) {
+            return true
+        }
+    }
+    false
+}
+
+/// Read-only context bundle for availability evaluation (avoids long/bool param lists).
+@derive(Copy, Eq, Show)
+pub struct AvailContext {
+    pub course_id: i64,
+    pub context_id: i64,
+    pub cm_id: i64,
+    pub activity_grouping_id: i64,
+    pub user_id: i64,
+    pub now: i64,
+    pub mode: AvailEvalMode,
+    pub is_guest: bool,
+}
+
+priv struct EvalLeafResult {
+    pub passed: bool,
+    pub skipped: bool,
+    pub reason: str,
+}
+
+/// Exact 128-bit cross-multiplication check without float or rounding.
+/// `pct_target` is in `[0, 100 * GRADE_SCALE]` (5 decimal places).
+/// Handles `final < rawmin` sign explicitly before calling `std.u64.mul_wide`.
+priv fn grade_cmp_exact(
+    final_micros: i64,
+    rawmin_micros: i64,
+    rawmax_micros: i64,
+    pct_micros: i64,
+    is_min_check: bool,
+) -> bool {
+    if rawmax_micros <= rawmin_micros {
+        return false
+    }
+    if final_micros < rawmin_micros {
+        // Negative percentage: always < any non-negative min/max.
+        // For min check (>=): false if pct >= 0.
+        // For max check (<): true if pct >= 0.
+        return !is_min_check
+    }
+    // Safe unsigned differences because final_micros >= rawmin_micros and rawmax_micros > rawmin_micros.
+    let diff_u: u64 = (final_micros - rawmin_micros).to_u64()
+    let den_u: u64 = (rawmax_micros - rawmin_micros).to_u64()
+    let pct_u: u64 = pct_micros.to_u64()
+    // Compare: diff_u * (100 * GRADE_SCALE)  vs  pct_u * den_u
+    // Both sides fit cleanly in 128-bit (std.u64.Wide)!
+    let hundred_scale: u64 = 100u64 * lms.grades.GRADE_SCALE.to_u64()
+    let lhs: std.u64.Wide = std.u64.mul_wide(diff_u, hundred_scale)
+    let rhs: std.u64.Wide = std.u64.mul_wide(pct_u, den_u)
+    if is_min_check {
+        // Inclusive: lhs >= rhs
+        lhs.hi > rhs.hi || (lhs.hi == rhs.hi && lhs.lo >= rhs.lo)
+    } else {
+        // Strict exclusive: lhs < rhs
+        lhs.hi < rhs.hi || (lhs.hi == rhs.hi && lhs.lo < rhs.lo)
+    }
+}
+
+priv fn cmp_completion_state_for_avail(
+    actual_normalized: CompletionState,
+    expected: CompletionState,
+) -> bool {
+    match expected {
+        CompletionState.Complete => {
+            actual_normalized == CompletionState.Complete ||
+                actual_normalized == CompletionState.CompletePass
+        }
+        CompletionState.Incomplete => {
+            actual_normalized == CompletionState.Incomplete ||
+                actual_normalized == CompletionState.CompleteFail
+        }
+        CompletionState.CompletePass => actual_normalized == CompletionState.CompletePass,
+        CompletionState.CompleteFail => actual_normalized == CompletionState.CompleteFail,
+        CompletionState.CompleteFailHidden => false,
+    }
+}
+
+/// Normalize any completion state strictly into `{0, 1, 2, 3}` (never returns `4`).
+/// Parity with Moodle `get_core_completion_state()`.
+pub fn normalize_core_completion_state(
+    raw: CompletionState,
+    require_pass_grade: bool,
+) -> CompletionState {
+    match raw {
+        CompletionState.CompleteFailHidden => {
+            if require_pass_grade {
+                CompletionState.Incomplete
+            } else {
+                CompletionState.Complete
+            }
+        }
+        _ => raw,
+    }
+}
+
+priv fn read_standard_profile_field(
+    store: ProgressStore,
+    users: lms.auth.UserStore,
+    user_id: i64,
+    field: StdProfileField,
+) -> str {
+    let ext = store.get_user_profile_ext(user_id)
+    match field {
+        StdProfileField.Firstname => {
+            match users.get(user_id) {
+                .Some(u) => u.firstname.clone(),
+                .None => "",
+            }
+        }
+        StdProfileField.Lastname => {
+            match users.get(user_id) {
+                .Some(u) => u.lastname.clone(),
+                .None => "",
+            }
+        }
+        StdProfileField.Email => {
+            match users.get(user_id) {
+                .Some(u) => u.email.clone(),
+                .None => "",
+            }
+        }
+        StdProfileField.City => ext.city,
+        StdProfileField.Country => ext.country,
+        StdProfileField.Idnumber => ext.idnumber,
+        StdProfileField.Institution => ext.institution,
+        StdProfileField.Department => ext.department,
+        StdProfileField.Phone1 => ext.phone1,
+        StdProfileField.Phone2 => ext.phone2,
+        StdProfileField.Address => ext.address,
+    }
+}
+
+priv fn eval_profile_op(actual: str, op: ProfileOp, expected: Option<str>) -> bool {
+    match op {
+        ProfileOp.IsEmpty => is_php_empty_str(actual),
+        ProfileOp.IsNotEmpty => !is_php_empty_str(actual),
+        ProfileOp.Contains => {
+            let .Some(v) = expected else { return false }
+            actual.contains(v)
+        }
+        ProfileOp.DoesNotContain => {
+            let .Some(v) = expected else { return false }
+            // Exact PHP empty($v) parity: "" or "0" returns true without substring check.
+            if is_php_empty_str(v) {
+                return true
+            }
+            !actual.contains(v)
+        }
+        ProfileOp.IsEqualTo => {
+            let .Some(v) = expected else { return false }
+            actual == v
+        }
+        ProfileOp.StartsWith => {
+            let .Some(v) = expected else { return false }
+            actual.starts_with(v)
+        }
+        ProfileOp.EndsWith => {
+            let .Some(v) = expected else { return false }
+            actual.ends_with(v)
+        }
+    }
+}
+
+priv fn eval_condition_leaf(
+    store: ProgressStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    grades: lms.grades.GradeStore,
+    ctx: AvailContext,
+    cond: AvailCondition,
+    inner_not: bool,
+) -> EvalLeafResult {
+    match cond {
+        AvailCondition.Completion { cm_id, expected } => {
+            if expected == CompletionState.CompleteFailHidden {
+                return EvalLeafResult {
+                    passed: false,
+                    skipped: false,
+                    reason: "invalid_completion_condition",
+                }
+            }
+            let target_id = if cm_id == OPTION_PREVIOUS {
+                resolve_previous_cm(store, ctx.course_id, ctx.cm_id) ?? 0i64
+            } else {
+                cm_id
+            }
+            if target_id <= 0i64 {
+                // Missing previous CM: always false regardless of `not`.
+                return EvalLeafResult {
+                    passed: false,
+                    skipped: false,
+                    reason: "activity_completion_missing",
+                }
+            }
+            let .Some(target_cm) = store.course_modules.lookup(target_id) else {
+                // Missing CM: always false regardless of `not`.
+                return EvalLeafResult {
+                    passed: false,
+                    skipped: false,
+                    reason: "activity_completion_missing",
+                }
+            }
+            if target_cm.deleting || target_cm.course_id != ctx.course_id {
+                // Deleting/cross-course CM: always false regardless of `not`.
+                return EvalLeafResult {
+                    passed: false,
+                    skipped: false,
+                    reason: "activity_completion_missing",
+                }
+            }
+            let raw_state = match store.cm_completions.lookup(CmUserKey {
+                cm_id: target_id,
+                user_id: ctx.user_id,
+            }) {
+                .Some(rec) => rec.completionstate,
+                .None => CompletionState.Incomplete,
+            }
+            // Defensive normalization in case corrupted raw 4 exists in storage.
+            let actual = normalize_core_completion_state(raw_state, target_cm.completion_passgrade)
+            let base = cmp_completion_state_for_avail(actual, expected)
+            let passed = if inner_not { !base } else { base }
+            let reason = if passed {
+                ""
+            } else {
+                "requires_activity_completion:$target_id"
+            }
+            EvalLeafResult { passed, skipped: false, reason }
+        }
+        AvailCondition.Date { direction, timestamp } => {
+            let base = match direction {
+                DateDirection.From => ctx.now >= timestamp,
+                DateDirection.Until => ctx.now < timestamp,
+            }
+            let passed = if inner_not { !base } else { base }
+            let reason = if passed {
+                ""
+            } else {
+                match direction {
+                    DateDirection.From => "available_from:$timestamp",
+                    DateDirection.Until => "available_until:$timestamp",
+                }
+            }
+            EvalLeafResult { passed, skipped: false, reason }
+        }
+        AvailCondition.Grade { item_id, min, max } => {
+            // Missing or cross-course grade item: hard false regardless of `not`.
+            let .Some(item) = grades.get_grade_item(item_id) else {
+                return EvalLeafResult {
+                    passed: false,
+                    skipped: false,
+                    reason: "requires_grade_missing",
+                }
+            }
+            if item.course_id != ctx.course_id {
+                return EvalLeafResult {
+                    passed: false,
+                    skipped: false,
+                    reason: "requires_grade_missing",
+                }
+            }
+            let grade_opt = grades.get_grade(item_id, ctx.user_id)
+            let is_hidden = lms.grades.is_hidden_at(item.hidden, ctx.now) || match grade_opt {
+                .Some(g) => lms.grades.is_hidden_at(g.hidden, ctx.now),
+                .None => false,
+            }
+            let base = match grade_opt {
+                .None => false,
+                .Some(g) => {
+                    match g.finalgrade {
+                        .None => false,
+                        .Some(fg) => {
+                            if g.rawgrademax.micros5 <= g.rawgrademin.micros5 {
+                                false
+                            } else {
+                                let ok_min = match min {
+                                    .Some(mn) => grade_cmp_exact(
+                                        fg.micros5,
+                                        g.rawgrademin.micros5,
+                                        g.rawgrademax.micros5,
+                                        mn.micros5,
+                                        true,
+                                    ),
+                                    .None => true,
+                                }
+                                let ok_max = match max {
+                                    .Some(mx) => grade_cmp_exact(
+                                        fg.micros5,
+                                        g.rawgrademin.micros5,
+                                        g.rawgrademax.micros5,
+                                        mx.micros5,
+                                        false,
+                                    ),
+                                    .None => true,
+                                }
+                                ok_min && ok_max
+                            }
+                        }
+                    }
+                }
+            }
+            let passed = if inner_not { !base } else { base }
+            // Never leak numeric grade/pct when hidden!
+            let reason = if passed {
+                ""
+            } else if is_hidden {
+                "requires_grade_hidden"
+            } else {
+                "requires_grade:$item_id"
+            }
+            EvalLeafResult { passed, skipped: false, reason }
+        }
+        AvailCondition.Group { group_id } => {
+            // Reject missing or cross-course group before accessallgroups bypass and regardless of `not`.
+            if group_id is .Some(gid) {
+                if gid > 0i64 {
+                    let .Some(g) = courses.get_group(gid) else {
+                        return EvalLeafResult {
+                            passed: false,
+                            skipped: false,
+                            reason: "requires_group",
+                        }
+                    }
+                    if g.course_id != ctx.course_id {
+                        return EvalLeafResult {
+                            passed: false,
+                            skipped: false,
+                            reason: "requires_group",
+                        }
+                    }
+                }
+            }
+            // `moodle/site:accessallgroups` bypasses even when `not == true`.
+            if rbac.has_capability(users, ctx.user_id, CAP_SITE_ACCESS_ALL_GROUPS, ctx.context_id) {
+                return EvalLeafResult { passed: true, skipped: false, reason: "" }
+            }
+            let base = match group_id {
+                .Some(gid) => {
+                    if gid <= 0i64 {
+                        !courses.list_user_group_ids_in_course(ctx.course_id, ctx.user_id).is_empty()
+                    } else {
+                        courses.is_group_member(gid, ctx.user_id)
+                    }
+                }
+                .None => {
+                    !courses.list_user_group_ids_in_course(ctx.course_id, ctx.user_id).is_empty()
+                }
+            }
+            let passed = if inner_not { !base } else { base }
+            let reason = if passed { "" } else { "requires_group" }
+            EvalLeafResult { passed, skipped: false, reason }
+        }
+        AvailCondition.Grouping { grouping_id, use_activity_grouping } => {
+            let target_grouping = if use_activity_grouping {
+                ctx.activity_grouping_id
+            } else {
+                grouping_id
+            }
+            // Reject missing or cross-course grouping before accessallgroups bypass and regardless of `not`.
+            if target_grouping > 0i64 {
+                let .Some(gr) = courses.get_grouping(target_grouping) else {
+                    return EvalLeafResult {
+                        passed: false,
+                        skipped: false,
+                        reason: "requires_grouping",
+                    }
+                }
+                if gr.course_id != ctx.course_id {
+                    return EvalLeafResult {
+                        passed: false,
+                        skipped: false,
+                        reason: "requires_grouping",
+                    }
+                }
+            }
+            // `moodle/site:accessallgroups` bypasses even when `not == true`.
+            if rbac.has_capability(users, ctx.user_id, CAP_SITE_ACCESS_ALL_GROUPS, ctx.context_id) {
+                return EvalLeafResult { passed: true, skipped: false, reason: "" }
+            }
+            let base = if target_grouping <= 0i64 {
+                false
+            } else {
+                courses.is_user_in_grouping(target_grouping, ctx.user_id)
+            }
+            let passed = if inner_not { !base } else { base }
+            let reason = if passed { "" } else { "requires_grouping" }
+            EvalLeafResult { passed, skipped: false, reason }
+        }
+        AvailCondition.Profile { field, op, value } => {
+            // Fail-closed delta: Guest, missing, or non-Active user ALWAYS returns hard false AFTER `not`.
+            if ctx.is_guest || !users.is_active(ctx.user_id) {
+                return EvalLeafResult {
+                    passed: false,
+                    skipped: false,
+                    reason: "requires_active_profile",
+                }
+            }
+            let actual_opt: Option<str> = match field {
+                ProfileFieldRef.Standard(sf) => {
+                    .Some(read_standard_profile_field(store, users, ctx.user_id, sf))
+                }
+                ProfileFieldRef.Custom(shortname) => {
+                    store.get_custom_profile_value(ctx.user_id, shortname)
+                }
+            }
+            let actual = actual_opt ?? ""
+            let base = eval_profile_op(actual, op, value)
+            let passed = if inner_not { !base } else { base }
+            let reason = if passed { "" } else { "requires_profile" }
+            EvalLeafResult { passed, skipped: false, reason }
+        }
+        AvailCondition.UnknownCondition { plugin_type: _ } => {
+            // Lax mode silently skips without `not` inversion (Strict rejected in validate).
+            EvalLeafResult { passed: true, skipped: true, reason: "" }
+        }
+    }
+}
+
+priv struct NodeEvalResult {
+    pub allowed: bool,
+    pub totally_hide: bool,
+    pub reasons: Vec<str>,
+}
+
+priv fn eval_node(
+    store: ProgressStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    grades: lms.grades.GradeStore,
+    ctx: AvailContext,
+    node: AvailNode,
+    outer_not: bool,
+) -> NodeEvalResult {
+    if node.children.is_empty() {
+        return NodeEvalResult { allowed: true, totally_hide: false, reasons: [] }
+    }
+    let flags = get_logic_flags(node.op, outer_not)
+    let is_and_syntax = match node.op {
+        AvailOp.And | AvailOp.NotOr => true,
+        AvailOp.Or | AvailOp.NotAnd => false,
+    }
+    let failed_reasons: Vec<str> = []
+    let any_failed = false
+    let any_passed = false
+    let any_evaluated = false
+    let totally_hide = false
+
+    for i in 0u64..node.children.len() {
+        let child = node.children[i]
+        let child_show = if is_and_syntax {
+            node.showc[i]
+        } else {
+            node.show_all
+        }
+        let child_res = match child {
+            AvailChild.Leaf(cond) => {
+                let lr = eval_condition_leaf(store, users, rbac, courses, grades, ctx, cond, flags.inner_not)
+                if lr.skipped {
+                    continue
+                }
+                let rlist: Vec<str> = if lr.reason.is_empty() { [] } else { [lr.reason] }
+                NodeEvalResult {
+                    allowed: lr.passed,
+                    totally_hide: false,
+                    reasons: move rlist,
+                }
+            }
+            AvailChild.Group(sub) => {
+                eval_node(store, users, rbac, courses, grades, ctx, sub, flags.inner_not)
+            }
+        }
+        any_evaluated = true
+        if child_res.allowed {
+            any_passed = true
+            if !flags.and_op {
+                // OR short-circuits on first passing child.
+                return NodeEvalResult { allowed: true, totally_hide: false, reasons: [] }
+            }
+        } else {
+            any_failed = true
+            // AND evaluates ALL children (no short-circuit) to collect all reasons and totally_hide flags.
+            if is_and_syntax && !child_show {
+                totally_hide = true
+            }
+            if child_res.totally_hide {
+                totally_hide = true
+            }
+            for r in child_res.reasons {
+                if !r.is_empty() {
+                    failed_reasons.push(r.clone())
+                }
+            }
+        }
+    }
+
+    if !any_evaluated {
+        return NodeEvalResult { allowed: true, totally_hide: false, reasons: [] }
+    }
+
+    let allowed = if flags.and_op {
+        !any_failed
+    } else {
+        any_passed
+    }
+    if allowed {
+        return NodeEvalResult { allowed: true, totally_hide: false, reasons: [] }
+    }
+    if !is_and_syntax && !node.show_all {
+        totally_hide = true
+    }
+    NodeEvalResult {
+        allowed: false,
+        totally_hide,
+        reasons: move failed_reasons,
+    }
+}
+
+/// Evaluate an availability tree for a user at `ctx.now`.
+/// Enforces `totally_hide` (strips reasons when hidden) and
+/// `moodle/course:ignoreavailabilityrestrictions` bypass.
+pub fn evaluate_availability(
+    store: ProgressStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    grades: lms.grades.GradeStore,
+    ctx: AvailContext,
+    tree_opt: Option<AvailNode>,
+) -> AvailableResult fails { ProgressError } {
+    let .Some(tree) = tree_opt else {
+        return AvailableResult {
+            available: true,
+            totally_hidden: false,
+            bypassed: false,
+            failed_reasons: [],
+        }
+    }
+    validate_availability_tree(tree, ctx.mode)?
+    let eval_res = eval_node(store, users, rbac, courses, grades, ctx, tree, false)
+    if eval_res.allowed {
+        return AvailableResult {
+            available: true,
+            totally_hidden: false,
+            bypassed: false,
+            failed_reasons: [],
+        }
+    }
+    let can_ignore = rbac.has_capability(users, ctx.user_id, CAP_COURSE_IGNORE_AVAIL, ctx.context_id)
+    if can_ignore {
+        return AvailableResult {
+            available: true,
+            totally_hidden: eval_res.totally_hide,
+            bypassed: true,
+            failed_reasons: eval_res.reasons,
+        }
+    }
+    if eval_res.totally_hide {
+        return AvailableResult {
+            available: false,
+            totally_hidden: true,
+            bypassed: false,
+            failed_reasons: [],
+        }
+    }
+    AvailableResult {
+        available: false,
+        totally_hidden: false,
+        bypassed: false,
+        failed_reasons: eval_res.reasons,
+    }
+}
+
+/// Explain why a course module is restricted (or return empty if totally hidden and non-staff).
+pub fn explain_availability(
+    store: ProgressStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    grades: lms.grades.GradeStore,
+    cm_id: i64,
+    user_id: i64,
+    now: i64,
+    is_guest: bool,
+) -> AvailableResult fails { ProgressError } {
+    let .Some(cm) = store.course_modules.lookup(cm_id) else {
+        fail ProgressError.NotFound
+    }
+    let ctx = AvailContext {
+        course_id: cm.course_id,
+        context_id: cm.context_id,
+        cm_id: cm.id,
+        activity_grouping_id: cm.grouping_id,
+        user_id,
+        now,
+        mode: AvailEvalMode.Lax,
+        is_guest,
+    }
+    evaluate_availability(store, users, rbac, courses, grades, ctx, cm.availability)?
+}
+
+/// Check whether a course module is accessible (valid non-site course, not deleting,
+/// and passes availability evaluation or bypass).
+pub fn is_activity_accessible(
+    store: ProgressStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    grades: lms.grades.GradeStore,
+    cm_id: i64,
+    user_id: i64,
+    now: i64,
+    is_guest: bool,
+) -> AvailableResult fails { ProgressError } {
+    let .Some(cm) = store.course_modules.lookup(cm_id) else {
+        fail ProgressError.NotFound
+    }
+    let _ = is_valid_non_site_course(courses, cm.course_id)?
+    if cm.deleting {
+        fail ProgressError.NotFound
+    }
+    explain_availability(store, users, rbac, courses, grades, cm_id, user_id, now, is_guest)?
+}

@@ -1,0 +1,1127 @@
+namespace lms.progress
+
+// ============================================================================
+// Badge creation, lifecycle & criterion validation
+// ============================================================================
+
+priv fn is_criterion_allowed_for_badge(badge_type: BadgeType, ct: BadgeCriterionType) -> bool {
+    if ct == BadgeCriterionType.Social {
+        return false
+    }
+    match badge_type {
+        BadgeType.Course => {
+            match ct {
+                BadgeCriterionType.Overall
+                | BadgeCriterionType.Manual
+                | BadgeCriterionType.Course
+                | BadgeCriterionType.Badge
+                | BadgeCriterionType.Activity
+                | BadgeCriterionType.Competency => true,
+                _ => false,
+            }
+        }
+        BadgeType.Site => {
+            match ct {
+                BadgeCriterionType.Overall
+                | BadgeCriterionType.Manual
+                | BadgeCriterionType.Courseset
+                | BadgeCriterionType.Badge
+                | BadgeCriterionType.Profile
+                | BadgeCriterionType.Cohort
+                | BadgeCriterionType.Competency => true,
+                _ => false,
+            }
+        }
+    }
+}
+
+pub fn ProgressStore.create_badge(
+    mut store: ProgressStore,
+    courses: lms.courses.CourseStore,
+    input: NewBadge,
+    now: i64,
+) -> BadgeDef fails { ProgressError } {
+    let name = input.name.trim()
+    if name.is_empty() {
+        fail ProgressError.InvalidInput
+    }
+    match input.badge_type {
+        BadgeType.Course => {
+            let .Some(cid) = input.course_id else {
+                fail ProgressError.InvalidInput
+            }
+            let _ = is_valid_non_site_course(courses, cid)?
+        }
+        BadgeType.Site => {
+            if input.course_id.is_some() {
+                fail ProgressError.InvalidInput
+            }
+        }
+    }
+    let id = store.next_badge_id
+    store.next_badge_id = checked_inc_i64(id)?
+    let badge = BadgeDef {
+        id,
+        name,
+        description_sanitized: lms.content.sanitize_markup(input.description),
+        issuername: input.issuername.trim(),
+        badge_type: input.badge_type,
+        course_id: input.course_id,
+        context_id: input.context_id,
+        status: BadgeStatus.Inactive,
+        expiry: resolve_expiry(input.expiry),
+        message_template: input.message_template.clone(),
+        messagesubject: input.messagesubject.trim(),
+        timecreated: now,
+        timemodified: now,
+    }
+    store.badges.insert(id, badge.clone())
+    badge
+}
+
+pub fn ProgressStore.set_badge_status(
+    mut store: ProgressStore,
+    badge_id: i64,
+    new_status: BadgeStatus,
+    now: i64,
+) -> BadgeDef fails { ProgressError } {
+    let .Some(badge) = store.badges.lookup(badge_id) else {
+        fail ProgressError.NotFound
+    }
+    if badge.status == BadgeStatus.Archived && new_status != BadgeStatus.Archived {
+        fail ProgressError.InvalidTransition
+    }
+    // Locked badges cannot revert to unlocked statuses.
+    if (badge.status == BadgeStatus.ActiveLocked || badge.status == BadgeStatus.InactiveLocked) &&
+        (new_status == BadgeStatus.Active || new_status == BadgeStatus.Inactive) {
+        fail ProgressError.InvalidTransition
+    }
+    let updated = BadgeDef {
+        id: badge.id,
+        name: badge.name,
+        description_sanitized: badge.description_sanitized,
+        issuername: badge.issuername,
+        badge_type: badge.badge_type,
+        course_id: badge.course_id,
+        context_id: badge.context_id,
+        status: new_status,
+        expiry: badge.expiry,
+        message_template: badge.message_template,
+        messagesubject: badge.messagesubject,
+        timecreated: badge.timecreated,
+        timemodified: now,
+    }
+    store.badges.insert(badge_id, updated.clone())
+    updated
+}
+
+pub fn ProgressStore.enable_badge(
+    mut store: ProgressStore,
+    badge_id: i64,
+    now: i64,
+) -> BadgeDef fails { ProgressError } {
+    let .Some(badge) = store.badges.lookup(badge_id) else {
+        fail ProgressError.NotFound
+    }
+    let target = match badge.status {
+        BadgeStatus.Inactive => BadgeStatus.Active,
+        BadgeStatus.InactiveLocked => BadgeStatus.ActiveLocked,
+        BadgeStatus.Active | BadgeStatus.ActiveLocked => return badge,
+        BadgeStatus.Archived => fail ProgressError.InvalidTransition,
+    }
+    store.set_badge_status(badge_id, target, now)?
+}
+
+pub fn ProgressStore.disable_badge(
+    mut store: ProgressStore,
+    badge_id: i64,
+    now: i64,
+) -> BadgeDef fails { ProgressError } {
+    let .Some(badge) = store.badges.lookup(badge_id) else {
+        fail ProgressError.NotFound
+    }
+    let target = match badge.status {
+        BadgeStatus.Active => BadgeStatus.Inactive,
+        BadgeStatus.ActiveLocked => BadgeStatus.InactiveLocked,
+        BadgeStatus.Inactive | BadgeStatus.InactiveLocked => return badge,
+        BadgeStatus.Archived => fail ProgressError.InvalidTransition,
+    }
+    store.set_badge_status(badge_id, target, now)?
+}
+
+pub fn ProgressStore.archive_badge(
+    mut store: ProgressStore,
+    badge_id: i64,
+    now: i64,
+) -> BadgeDef fails { ProgressError } {
+    store.set_badge_status(badge_id, BadgeStatus.Archived, now)?
+}
+
+priv fn badge_depends_on_cycle(
+    store: ProgressStore,
+    from_badge_id: i64,
+    target_badge_id: i64,
+    mut visited: Set<i64>,
+) -> bool {
+    if from_badge_id == target_badge_id {
+        return true
+    }
+    if visited.contains(from_badge_id) {
+        return false
+    }
+    let _ = visited.insert(from_badge_id)
+    let keys = store.badge_criteria.keys_view().to_vec()
+    for cid in keys {
+        if store.badge_criteria.lookup(cid) is .Some(crit) {
+            if crit.badge_id == from_badge_id && crit.criterion_type == BadgeCriterionType.Badge {
+                for tid in crit.target_ids {
+                    if badge_depends_on_cycle(store, tid, target_badge_id, mut visited) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+pub struct NewBadgeCriterion {
+    pub badge_id: i64,
+    pub criterion_type: BadgeCriterionType,
+    pub method: BadgeAggregation,
+    pub target_ids: Vec<i64>,
+    pub profile_fields: Vec<ProfileFieldRef>,
+    pub issuer_role_id: Option<i64>,
+    pub min_date: i64,
+}
+
+pub fn ProgressStore.add_badge_criterion(
+    mut store: ProgressStore,
+    input: NewBadgeCriterion,
+) -> BadgeCriterion fails { ProgressError } {
+    let .Some(badge) = store.badges.lookup(input.badge_id) else {
+        fail ProgressError.NotFound
+    }
+    if input.criterion_type == BadgeCriterionType.Social {
+        fail ProgressError.InvalidInput
+    }
+    if !is_criterion_allowed_for_badge(badge.badge_type, input.criterion_type) {
+        fail ProgressError.InvalidInput
+    }
+    if input.criterion_type == BadgeCriterionType.Badge {
+        for tid in input.target_ids {
+            if tid == input.badge_id {
+                fail ProgressError.CycleDetected
+            }
+            let visited: Set<i64> = Set.new()
+            if badge_depends_on_cycle(store, tid, input.badge_id, mut visited) {
+                fail ProgressError.CycleDetected
+            }
+        }
+    }
+    let id = store.next_badge_crit_id
+    store.next_badge_crit_id = checked_inc_i64(id)?
+    let crit = BadgeCriterion {
+        id,
+        badge_id: input.badge_id,
+        criterion_type: input.criterion_type,
+        method: input.method,
+        target_ids: input.target_ids.clone(),
+        profile_fields: input.profile_fields.clone(),
+        issuer_role_id: input.issuer_role_id,
+        min_date: input.min_date,
+    }
+    store.badge_criteria.insert(id, crit.clone())
+    crit
+}
+
+// ============================================================================
+// Expiry, message rendering (MDL-87859), and queries
+// ============================================================================
+
+pub fn is_badge_expired_at(badge: BadgeDef, now: i64) -> bool {
+    match badge.expiry {
+        ExpiryKind.Fixed(ts) => ts > 0i64 && now >= ts,
+        ExpiryKind.Never | ExpiryKind.Relative(_) => false,
+    }
+}
+
+pub fn compute_issued_expiry(badge: BadgeDef, issued_at: i64) -> i64 {
+    match badge.expiry {
+        ExpiryKind.Never => 0i64,
+        ExpiryKind.Fixed(ts) => if ts > 0i64 { ts } else { 0i64 },
+        ExpiryKind.Relative(period) => if period > 0i64 { issued_at + period } else { 0i64 },
+    }
+}
+
+pub fn is_issued_expired_at(issued: BadgeIssued, now: i64) -> bool {
+    issued.dateexpire > 0i64 && now >= issued.dateexpire
+}
+
+pub fn ProgressStore.is_badge_issued(
+    store: ProgressStore,
+    badge_id: i64,
+    user_id: i64,
+) -> bool {
+    store.badge_issued.contains(BadgeUserKey { badge_id, user_id })
+}
+
+pub fn ProgressStore.get_badge_issued(
+    store: ProgressStore,
+    badge_id: i64,
+    user_id: i64,
+) -> Option<BadgeIssued> {
+    store.badge_issued.lookup(BadgeUserKey { badge_id, user_id })
+}
+
+/// Single-pass template scanner so placeholders inside a substituted value
+/// (e.g. `%lastname%` inside `firstname`) are never re-substituted.
+priv fn substitute_badge_placeholders(
+    template: str,
+    badge: BadgeDef,
+    recipient: lms.auth.UserRecord,
+) -> str {
+    let out = ""
+    let n = template.len()
+    let i: u64 = 0u64
+    while i < n {
+        if template.byte(i) == 37u8 {
+            let tail = template[i..n]
+            if tail.starts_with("%firstname%") {
+                out.push(recipient.firstname)
+                i += 11u64
+                continue
+            } else if tail.starts_with("%lastname%") {
+                out.push(recipient.lastname)
+                i += 10u64
+                continue
+            } else if tail.starts_with("%badgename%") {
+                out.push(badge.name)
+                i += 11u64
+                continue
+            }
+        }
+        let dec = std.text.decode_char(template, i)
+        let next = i + dec.len
+        out.push(template[i..next])
+        i = next
+    }
+    out
+}
+
+/// `MDL-87859` (`badge_message_from_template`): substitutes `%firstname%`, `%lastname%`,
+/// `%badgename%` for the actual recipient ONLY in a single pass and sanitizes output via
+/// `lms.content.sanitize_markup`.
+pub fn render_badge_award_message(badge: BadgeDef, recipient: lms.auth.UserRecord) -> str {
+    let base = if badge.message_template.is_empty() {
+        "Congratulations %firstname% %lastname%! You earned %badgename%."
+    } else {
+        badge.message_template.clone()
+    }
+    let rendered = substitute_badge_placeholders(base, badge, recipient)
+    lms.content.sanitize_markup(rendered)
+}
+
+// ============================================================================
+// Criterion evaluation (with exact `award_criteria_activity` passgrade rule)
+// ============================================================================
+
+priv fn is_activity_completion_valid_for_badge(
+    cm: CourseModuleDef,
+    raw_state: CompletionState,
+) -> bool {
+    // Incomplete(0) and raw CompleteFailHidden(4) are ALWAYS rejected!
+    match raw_state {
+        CompletionState.Incomplete | CompletionState.CompleteFailHidden => false,
+        CompletionState.Complete | CompletionState.CompletePass => true,
+        CompletionState.CompleteFail => !cm.completion_passgrade,
+    }
+}
+
+priv fn evaluate_single_badge_criterion(
+    store: ProgressStore,
+    users: lms.auth.UserStore,
+    courses: lms.courses.CourseStore,
+    crit: BadgeCriterion,
+    user_id: i64,
+) -> bool {
+    match crit.criterion_type {
+        BadgeCriterionType.Overall => false,
+        BadgeCriterionType.Social => false,
+        BadgeCriterionType.Activity => {
+            if crit.target_ids.is_empty() {
+                return false
+            }
+            let all_ok = true
+            let any_ok = false
+            for cm_id in crit.target_ids {
+                let met = match (store.course_modules.lookup(cm_id), store.cm_completions.lookup(CmUserKey { cm_id, user_id })) {
+                    (.Some(cm), .Some(cmc)) => is_activity_completion_valid_for_badge(cm, cmc.completionstate),
+                    _ => false,
+                }
+                if met { any_ok = true } else { all_ok = false }
+            }
+            if crit.method == BadgeAggregation.All { all_ok } else { any_ok }
+        }
+        BadgeCriterionType.Manual => {
+            store.badge_manual_awards.contains(BadgeUserKey {
+                badge_id: crit.badge_id,
+                user_id,
+            })
+        }
+        BadgeCriterionType.Course | BadgeCriterionType.Courseset => {
+            if crit.target_ids.is_empty() {
+                return false
+            }
+            let all_ok = true
+            let any_ok = false
+            for course_id in crit.target_ids {
+                let met = match store.course_completions.lookup(CourseUserKey { course_id, user_id }) {
+                    .Some(cc) => cc.timecompleted > 0i64,
+                    .None => false,
+                }
+                if met { any_ok = true } else { all_ok = false }
+            }
+            if crit.method == BadgeAggregation.All { all_ok } else { any_ok }
+        }
+        BadgeCriterionType.Profile => {
+            if crit.profile_fields.is_empty() || !users.is_active(user_id) {
+                return false
+            }
+            let all_ok = true
+            let any_ok = false
+            for pf in crit.profile_fields {
+                let val: str = match pf {
+                    ProfileFieldRef.Standard(sf) => {
+                        read_standard_profile_field(store, users, user_id, sf)
+                    }
+                    ProfileFieldRef.Custom(sn) => {
+                        store.get_custom_profile_value(user_id, sn) ?? ""
+                    }
+                }
+                let met = !is_php_empty_str(val)
+                if met { any_ok = true } else { all_ok = false }
+            }
+            if crit.method == BadgeAggregation.All { all_ok } else { any_ok }
+        }
+        BadgeCriterionType.Badge => {
+            if crit.target_ids.is_empty() {
+                return false
+            }
+            let all_ok = true
+            let any_ok = false
+            for req_bid in crit.target_ids {
+                let met = store.badge_issued.contains(BadgeUserKey { badge_id: req_bid, user_id })
+                if met { any_ok = true } else { all_ok = false }
+            }
+            if crit.method == BadgeAggregation.All { all_ok } else { any_ok }
+        }
+        BadgeCriterionType.Cohort => {
+            if crit.target_ids.is_empty() {
+                return false
+            }
+            let all_ok = true
+            let any_ok = false
+            for coh_id in crit.target_ids {
+                let met = courses.is_cohort_member(coh_id, user_id)
+                if met { any_ok = true } else { all_ok = false }
+            }
+            if crit.method == BadgeAggregation.All { all_ok } else { any_ok }
+        }
+        BadgeCriterionType.Competency => {
+            if crit.target_ids.is_empty() {
+                return false
+            }
+            let all_ok = true
+            let any_ok = false
+            for comp_id in crit.target_ids {
+                let met = match store.user_comps.lookup(UserCompKey { user_id, competency_id: comp_id }) {
+                    .Some(uc) => uc.proficiency == .Some(true),
+                    .None => false,
+                }
+                if met { any_ok = true } else { all_ok = false }
+            }
+            if crit.method == BadgeAggregation.All { all_ok } else { any_ok }
+        }
+    }
+}
+
+pub fn ProgressStore.review_badge_criteria(
+    store: ProgressStore,
+    users: lms.auth.UserStore,
+    courses: lms.courses.CourseStore,
+    badge_id: i64,
+    user_id: i64,
+) -> (bool, Vec<i64>) {
+    let overall_method = BadgeAggregation.All
+    let sub_crits: Vec<BadgeCriterion> = []
+    let keys = store.badge_criteria.keys_view().to_vec()
+    keys.sort()
+    for cid in keys {
+        if store.badge_criteria.lookup(cid) is .Some(crit) {
+            if crit.badge_id == badge_id {
+                if crit.criterion_type == BadgeCriterionType.Overall {
+                    overall_method = crit.method
+                } else {
+                    sub_crits.push(move crit)
+                }
+            }
+        }
+    }
+    if sub_crits.is_empty() {
+        return (false, [])
+    }
+    let met_ids: Vec<i64> = []
+    let all_met = true
+    let any_met = false
+    for crit in sub_crits {
+        if evaluate_single_badge_criterion(store, users, courses, crit, user_id) {
+            any_met = true
+            met_ids.push(crit.id)
+        } else {
+            all_met = false
+        }
+    }
+    let satisfied = if overall_method == BadgeAggregation.All { all_met } else { any_met }
+    (satisfied, met_ids)
+}
+
+// ============================================================================
+// Issuance, cascade, manual award/revoke (MDL-83902), admin revoke
+// ============================================================================
+
+priv fn enqueue_badge_message(
+    mut store: ProgressStore,
+    badge: BadgeDef,
+    recipient: lms.auth.UserRecord,
+    issued_id: i64,
+    now: i64,
+) fails { ProgressError } {
+    // Deduplicate strictly by issued_id (prevents collision on same-vtime issue -> revoke -> re-issue!).
+    if store.queued_issued_ids.contains(issued_id) {
+        return
+    }
+    let _ = store.queued_issued_ids.insert(issued_id)
+    let mid = store.next_message_id
+    store.next_message_id = checked_inc_i64(mid)?
+    let body = render_badge_award_message(badge, recipient)
+    let subject = if badge.messagesubject.is_empty() {
+        "Badge awarded: ${badge.name}"
+    } else {
+        lms.content.sanitize_markup(badge.messagesubject)
+    }
+    store.badge_message_queue.push(BadgeMessage {
+        id: mid,
+        issued_id,
+        badge_id: badge.id,
+        user_id: recipient.id,
+        subject,
+        body_sanitized: body,
+        delivered: false,
+        queued_at: now,
+        delivered_at: 0i64,
+    })
+}
+
+/// Issue a badge if eligible and not already issued (idempotent).
+/// Allocates monotonic `issued_id` and deterministic BLAKE3-based `uniquehash`.
+/// Transitions `Active -> ActiveLocked` and queues message deduped by `issued_id`.
+/// Returns `Some(BadgeIssued)` if newly issued, or `.None` if already issued (no-op).
+pub fn ProgressStore.issue_badge(
+    mut store: ProgressStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    badge_id: i64,
+    user_id: i64,
+    met_criterion_ids: [i64],
+    now: i64,
+) -> Option<BadgeIssued> fails { ProgressError } {
+    let .Some(badge) = store.badges.lookup(badge_id) else {
+        fail ProgressError.NotFound
+    }
+    if badge.status != BadgeStatus.Active && badge.status != BadgeStatus.ActiveLocked {
+        fail ProgressError.BadgeNotActive
+    }
+    if is_badge_expired_at(badge, now) {
+        fail ProgressError.BadgeExpired
+    }
+    let .Some(recipient) = users.get(user_id) else {
+        fail ProgressError.NotFound
+    }
+    if recipient.status != lms.auth.UserStatus.Active {
+        fail ProgressError.AccessDenied
+    }
+    if !rbac.has_capability(users, user_id, CAP_BADGES_EARN, badge.context_id) {
+        fail ProgressError.CapabilityForbidden
+    }
+    // Idempotent no-op if already issued.
+    if store.badge_issued.contains(BadgeUserKey { badge_id, user_id }) {
+        return .None
+    }
+
+    let issued_id = store.next_issued_id
+    store.next_issued_id = checked_inc_i64(issued_id)?
+    let uniquehash = deterministic_badge_hash(issued_id, badge_id, user_id, now)
+    let dateexpire = compute_issued_expiry(badge, now)
+    let issued = BadgeIssued {
+        id: issued_id,
+        badge_id,
+        user_id,
+        uniquehash,
+        dateissued: now,
+        dateexpire,
+        visible: true,
+    }
+    store.badge_issued.insert(BadgeUserKey { badge_id, user_id }, issued.clone())
+
+    for i in 0u64..met_criterion_ids.len {
+        let crit_id = met_criterion_ids[i]
+        let cmid = store.next_badge_crit_met_id
+        store.next_badge_crit_met_id = checked_inc_i64(cmid)?
+        store.badge_criteria_met.insert(
+            CritUserKey { criterion_id: crit_id, user_id },
+            BadgeCriterionMet {
+                id: cmid,
+                issued_id: .Some(issued_id),
+                criterion_id: crit_id,
+                user_id,
+                datemet: now,
+            },
+        )
+    }
+
+    // Active -> ActiveLocked on first issue.
+    if badge.status == BadgeStatus.Active {
+        let locked_badge = BadgeDef {
+            id: badge.id,
+            name: badge.name,
+            description_sanitized: badge.description_sanitized,
+            issuername: badge.issuername,
+            badge_type: badge.badge_type,
+            course_id: badge.course_id,
+            context_id: badge.context_id,
+            status: BadgeStatus.ActiveLocked,
+            expiry: badge.expiry,
+            message_template: badge.message_template,
+            messagesubject: badge.messagesubject,
+            timecreated: badge.timecreated,
+            timemodified: now,
+        }
+        store.badges.insert(badge_id, locked_badge.clone())
+        enqueue_badge_message(mut store, locked_badge, recipient, issued_id, now)?
+    } else {
+        enqueue_badge_message(mut store, badge, recipient, issued_id, now)?
+    }
+
+    let seq = store.alloc_eval_seq()
+    let ev_id = make_event_id("badge_awarded", badge.context_id, badge_id, user_id, seq)
+    record_event(mut store, ev_id, event_badge_awarded(), "issued:$issued_id", now)
+    .Some(issued)
+}
+
+/// Evaluate criteria and issue a badge (plus cascade dependent `Badge` criteria with `visited`).
+pub fn ProgressStore.try_award_badge_with_cascade(
+    mut store: ProgressStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    badge_id: i64,
+    user_id: i64,
+    now: i64,
+) -> Vec<BadgeIssued> fails { ProgressError } {
+    let awarded: Vec<BadgeIssued> = []
+    let visited: Set<i64> = Set.new()
+    try_award_badge_inner(mut store, users, rbac, courses, badge_id, user_id, now, mut visited, mut awarded)?
+    awarded
+}
+
+priv fn try_award_badge_inner(
+    mut store: ProgressStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    badge_id: i64,
+    user_id: i64,
+    now: i64,
+    mut visited: Set<i64>,
+    mut awarded: Vec<BadgeIssued>,
+) fails { ProgressError } {
+    if visited.contains(badge_id) {
+        return
+    }
+    // Use `visited` as the active recursion stack so diamond graphs
+    // (A -> {B(A&&C), C(A)}) can retry B once C is awarded in the same cascade.
+    let _ = visited.insert(badge_id)
+    let .Some(badge) = store.badges.lookup(badge_id) else {
+        let _ = visited.remove(badge_id)
+        return
+    }
+    if badge.status != BadgeStatus.Active && badge.status != BadgeStatus.ActiveLocked {
+        let _ = visited.remove(badge_id)
+        return
+    }
+    if is_badge_expired_at(badge, now) {
+        let _ = visited.remove(badge_id)
+        return
+    }
+    if store.badge_issued.contains(BadgeUserKey { badge_id, user_id }) {
+        let _ = visited.remove(badge_id)
+        return
+    }
+    if !rbac.has_capability(users, user_id, CAP_BADGES_EARN, badge.context_id) {
+        let _ = visited.remove(badge_id)
+        return
+    }
+    let (ok, met_ids) = store.review_badge_criteria(users, courses, badge_id, user_id)
+    if !ok {
+        let _ = visited.remove(badge_id)
+        return
+    }
+    let issued_opt = store.issue_badge(users, rbac, badge_id, user_id, met_ids.view_of(), now) catch {
+        e => {
+            let _ = visited.remove(badge_id)
+            fail e
+        }
+    }
+    if issued_opt is .Some(issued) {
+        awarded.push(move issued)
+        // Cascade to any badge that has a Badge criterion referencing `badge_id`.
+        let b_keys = store.badges.keys_view().to_vec()
+        b_keys.sort()
+        for next_bid in b_keys {
+            let c_keys = store.badge_criteria.keys_view().to_vec()
+            let depends = false
+            for cid in c_keys {
+                if store.badge_criteria.lookup(cid) is .Some(crit) {
+                    if crit.badge_id == next_bid &&
+                        crit.criterion_type == BadgeCriterionType.Badge &&
+                        crit.target_ids.contains(badge_id) {
+                        depends = true
+                    }
+                }
+            }
+            if depends {
+                try_award_badge_inner(mut store, users, rbac, courses, next_bid, user_id, now, mut visited, mut awarded) catch {
+                    e => {
+                        let _ = visited.remove(badge_id)
+                        fail e
+                    }
+                }
+            }
+        }
+    }
+    let _ = visited.remove(badge_id)
+}
+
+@derive(Copy, Eq, Show)
+pub struct ManualAwardInput {
+    pub badge_id: i64,
+    pub recipient_id: i64,
+    pub issuer_id: i64,
+    pub issuer_role_id: i64,
+    pub now: i64,
+}
+
+/// `MDL-83902`: `award_manager::process_manual_award`.
+/// Atomic: validates recipient existence, `Active` status, `CAP_BADGES_EARN`, badge status,
+/// expiry, and `!is_issued` BEFORE inserting `badge_manual_awards`, and rolls back on error.
+pub fn ProgressStore.process_manual_award(
+    mut store: ProgressStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    input: ManualAwardInput,
+) -> Option<BadgeIssued> fails { ProgressError } {
+    let .Some(badge) = store.badges.lookup(input.badge_id) else {
+        fail ProgressError.NotFound
+    }
+    if !rbac.has_capability(users, input.issuer_id, CAP_BADGES_AWARD, badge.context_id) {
+        fail ProgressError.CapabilityForbidden
+    }
+    if badge.status != BadgeStatus.Active && badge.status != BadgeStatus.ActiveLocked {
+        fail ProgressError.BadgeNotActive
+    }
+    if is_badge_expired_at(badge, input.now) {
+        fail ProgressError.BadgeExpired
+    }
+    let .Some(recipient) = users.get(input.recipient_id) else {
+        fail ProgressError.NotFound
+    }
+    if recipient.status != lms.auth.UserStatus.Active {
+        fail ProgressError.AccessDenied
+    }
+    if !rbac.has_capability(users, input.recipient_id, CAP_BADGES_EARN, badge.context_id) {
+        fail ProgressError.CapabilityForbidden
+    }
+    let key = BadgeUserKey { badge_id: input.badge_id, user_id: input.recipient_id }
+    if store.badge_issued.contains(key) {
+        return .None
+    }
+    let inserted_manual = !store.badge_manual_awards.contains(key)
+    if inserted_manual {
+        let mid = store.next_manual_award_id
+        store.next_manual_award_id = checked_inc_i64(mid)?
+        store.badge_manual_awards.insert(
+            key,
+            BadgeManualAward {
+                id: mid,
+                badge_id: input.badge_id,
+                recipient_id: input.recipient_id,
+                issuer_id: input.issuer_id,
+                issuer_role_id: input.issuer_role_id,
+                datemet: input.now,
+            },
+        )
+    }
+    let manual_crit_ids: Vec<i64> = []
+    let c_keys = store.badge_criteria.keys_view().to_vec()
+    for cid in c_keys {
+        if store.badge_criteria.lookup(cid) is .Some(crit) {
+            if crit.badge_id == input.badge_id && crit.criterion_type == BadgeCriterionType.Manual {
+                manual_crit_ids.push(crit.id)
+            }
+        }
+    }
+    store.issue_badge(users, rbac, input.badge_id, input.recipient_id, manual_crit_ids.view_of(), input.now) catch {
+        e => {
+            if inserted_manual {
+                let _ = store.badge_manual_awards.remove(key)
+            }
+            fail e
+        }
+    }
+}
+
+priv fn finalize_revocation(
+    mut store: ProgressStore,
+    badge: BadgeDef,
+    issued: BadgeIssued,
+    actor_id: i64,
+    is_manual_revoke: bool,
+    reason: str,
+    now: i64,
+) fails { ProgressError } {
+    let key = BadgeUserKey { badge_id: badge.id, user_id: issued.user_id }
+    let _ = store.badge_issued.remove(key)
+    let _ = store.badge_manual_awards.remove(key)
+
+    let rid = store.next_revocation_id
+    store.next_revocation_id = checked_inc_i64(rid)?
+    store.revocation_log.push(BadgeRevocationEntry {
+        id: rid,
+        issued_id: issued.id,
+        badge_id: badge.id,
+        user_id: issued.user_id,
+        actor_id,
+        is_manual_revoke,
+        reason: reason.clone(),
+        revoked_at: now,
+    })
+
+    // Status remains ActiveLocked (or InactiveLocked) after revocation!
+    let seq = store.alloc_eval_seq()
+    let ev_id = make_event_id("badge_revoked", badge.context_id, badge.id, issued.user_id, seq)
+    record_event(mut store, ev_id, event_badge_revoked(), "revoked:${issued.id}", now)
+}
+
+/// `MDL-83902`: `award_manager::process_manual_revoke` — requires an existing
+/// `badge_manual_award` row (else `NotFound`).
+pub fn ProgressStore.process_manual_revoke(
+    mut store: ProgressStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    badge_id: i64,
+    user_id: i64,
+    actor_id: i64,
+    reason: str,
+    now: i64,
+) fails { ProgressError } {
+    let .Some(badge) = store.badges.lookup(badge_id) else {
+        fail ProgressError.NotFound
+    }
+    if !rbac.has_capability(users, actor_id, CAP_BADGES_REVOKE, badge.context_id) {
+        fail ProgressError.CapabilityForbidden
+    }
+    let key = BadgeUserKey { badge_id, user_id }
+    if !store.badge_manual_awards.contains(key) {
+        fail ProgressError.NotFound
+    }
+    let .Some(issued) = store.badge_issued.lookup(key) else {
+        fail ProgressError.NotFound
+    }
+    finalize_revocation(mut store, badge, issued, actor_id, true, reason, now)?
+}
+
+/// Administrative force-revoke of any active badge issue (including automatic awards).
+pub fn ProgressStore.revoke_issued_badge(
+    mut store: ProgressStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    badge_id: i64,
+    user_id: i64,
+    actor_id: i64,
+    reason: str,
+    now: i64,
+) fails { ProgressError } {
+    let .Some(badge) = store.badges.lookup(badge_id) else {
+        fail ProgressError.NotFound
+    }
+    if !rbac.has_capability(users, actor_id, CAP_BADGES_REVOKE, badge.context_id) {
+        fail ProgressError.CapabilityForbidden
+    }
+    let key = BadgeUserKey { badge_id, user_id }
+    let .Some(issued) = store.badge_issued.lookup(key) else {
+        fail ProgressError.NotFound
+    }
+    finalize_revocation(mut store, badge, issued, actor_id, false, reason, now)?
+}
+
+// ============================================================================
+// `\core_badges\event\observer` & scheduled tasks
+// ============================================================================
+
+/// `\core_badges\event\observer::course_module_completion_updated`:
+/// - Processes ONLY `{Complete(1), CompletePass(2), CompleteFail(3)}`.
+/// - Ignores `Incomplete(0)` and raw `CompleteFailHidden(4)`.
+/// - Re-checks activity availability at `now` (including date boundaries!) before awarding.
+pub fn ProgressStore.observe_badge_cm_completion(
+    mut store: ProgressStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    grades: lms.grades.GradeStore,
+    cm_id: i64,
+    user_id: i64,
+    raw_state: CompletionState,
+    now: i64,
+) -> Vec<BadgeIssued> fails { ProgressError } {
+    if raw_state == CompletionState.Incomplete || raw_state == CompletionState.CompleteFailHidden {
+        return []
+    }
+    // Re-check activity availability at current `now` (blocks premature issue at t - 1!).
+    let avail = explain_availability(store, users, rbac, courses, grades, cm_id, user_id, now, false)?
+    if !avail.available && !avail.bypassed {
+        return []
+    }
+    let awarded: Vec<BadgeIssued> = []
+    let b_keys = store.badges.keys_view().to_vec()
+    b_keys.sort()
+    let c_keys = store.badge_criteria.keys_view().to_vec()
+    for bid in b_keys {
+        let relevant = false
+        for cid in c_keys {
+            if store.badge_criteria.lookup(cid) is .Some(crit) {
+                if crit.badge_id == bid &&
+                    crit.criterion_type == BadgeCriterionType.Activity &&
+                    crit.target_ids.contains(cm_id) {
+                    relevant = true
+                }
+            }
+        }
+        if relevant {
+            let more = store.try_award_badge_with_cascade(users, rbac, courses, bid, user_id, now)?
+            for item in more {
+                awarded.push(item.clone())
+            }
+        }
+    }
+    awarded
+}
+
+pub fn ProgressStore.observe_badge_course_completed(
+    mut store: ProgressStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    course_id: i64,
+    user_id: i64,
+    now: i64,
+) -> Vec<BadgeIssued> fails { ProgressError } {
+    let awarded: Vec<BadgeIssued> = []
+    let b_keys = store.badges.keys_view().to_vec()
+    b_keys.sort()
+    let c_keys = store.badge_criteria.keys_view().to_vec()
+    for bid in b_keys {
+        let relevant = false
+        for cid in c_keys {
+            if store.badge_criteria.lookup(cid) is .Some(crit) {
+                if crit.badge_id == bid &&
+                    (crit.criterion_type == BadgeCriterionType.Course ||
+                        crit.criterion_type == BadgeCriterionType.Courseset) &&
+                    crit.target_ids.contains(course_id) {
+                    relevant = true
+                }
+            }
+        }
+        if relevant {
+            let more = store.try_award_badge_with_cascade(users, rbac, courses, bid, user_id, now)?
+            for item in more {
+                awarded.push(item.clone())
+            }
+        }
+    }
+    awarded
+}
+
+pub fn ProgressStore.observe_badge_profile_or_cohort(
+    mut store: ProgressStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    criterion_type: BadgeCriterionType,
+    user_id: i64,
+    now: i64,
+) -> Vec<BadgeIssued> fails { ProgressError } {
+    let awarded: Vec<BadgeIssued> = []
+    let b_keys = store.badges.keys_view().to_vec()
+    b_keys.sort()
+    let c_keys = store.badge_criteria.keys_view().to_vec()
+    for bid in b_keys {
+        let relevant = false
+        for cid in c_keys {
+            if store.badge_criteria.lookup(cid) is .Some(crit) {
+                if crit.badge_id == bid && crit.criterion_type == criterion_type {
+                    relevant = true
+                }
+            }
+        }
+        if relevant {
+            let more = store.try_award_badge_with_cascade(users, rbac, courses, bid, user_id, now)?
+            for item in more {
+                awarded.push(item.clone())
+            }
+        }
+    }
+    awarded
+}
+
+priv fn badge_activity_criteria_available(
+    store: ProgressStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    grades: lms.grades.GradeStore,
+    badge_id: i64,
+    user_id: i64,
+    now: i64,
+) -> bool fails { ProgressError } {
+    let c_keys = store.badge_criteria.keys_view().to_vec()
+    for cid in c_keys {
+        if store.badge_criteria.lookup(cid) is .Some(crit) {
+            if crit.badge_id == badge_id && crit.criterion_type == BadgeCriterionType.Activity {
+                let all_avail = true
+                let any_avail = false
+                for cm_id in crit.target_ids {
+                    let avail_ok = try {
+                        let a = explain_availability(store, users, rbac, courses, grades, cm_id, user_id, now, false)?
+                        a.available || a.bypassed
+                    } catch {
+                        ProgressError.NotFound
+                        | ProgressError.InvalidAvailabilityTree
+                        | ProgressError.SiteCourseForbidden
+                        | ProgressError.CourseDeletionInProgress => false,
+                        e => fail e,
+                    }
+                    if avail_ok { any_avail = true } else { all_avail = false }
+                }
+                let crit_avail = if crit.method == BadgeAggregation.All { all_avail } else { any_avail }
+                if !crit_avail {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+/// `badges_cron_task(now)` with grade store for full availability re-check on `Activity`-criterion badges.
+pub fn ProgressStore.run_badges_cron_task_with_grades(
+    mut store: ProgressStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    grades: lms.grades.GradeStore,
+    now: i64,
+) -> Vec<BadgeIssued> fails { ProgressError } {
+    let awarded: Vec<BadgeIssued> = []
+    let b_keys = store.badges.keys_view().to_vec()
+    b_keys.sort()
+    let all_users = users.list_users()
+    for bid in b_keys {
+        let .Some(badge) = store.badges.lookup(bid) else {
+            continue
+        }
+        if badge.status != BadgeStatus.Active && badge.status != BadgeStatus.ActiveLocked {
+            continue
+        }
+        if is_badge_expired_at(badge, now) {
+            continue
+        }
+        if badge.badge_type == BadgeType.Course {
+            let .Some(cid) = badge.course_id else {
+                continue
+            }
+            let .Some(course) = courses.get_course(cid) else {
+                continue
+            }
+            if !course.visible || course.startdate >= now || course.deletioninprogress {
+                continue
+            }
+        }
+        for u in all_users {
+            if u.status == lms.auth.UserStatus.Active {
+                if !badge_activity_criteria_available(store, users, rbac, courses, grades, bid, u.id, now)? {
+                    continue
+                }
+                let more = store.try_award_badge_with_cascade(users, rbac, courses, bid, u.id, now)?
+                for item in more {
+                    awarded.push(item.clone())
+                }
+            }
+        }
+    }
+    awarded
+}
+
+/// `badges_cron_task(now)`: evaluates `Active`/`ActiveLocked` non-expired badges.
+/// Course badges additionally require `course.visible && course.startdate < now && !course.deletioninprogress`.
+/// Re-checks activity availability for `Activity`-criterion badges (grade-based restrictions fail closed
+/// unless callers use `run_badges_cron_task_with_grades`).
+pub fn ProgressStore.run_badges_cron_task(
+    mut store: ProgressStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    now: i64,
+) -> Vec<BadgeIssued> fails { ProgressError } {
+    let empty_grades = lms.grades.GradeStore.new()
+    store.run_badges_cron_task_with_grades(users, rbac, courses, empty_grades, now)?
+}
+
+/// `badges_message_task(now)`: delivers pending queued badge notifications exactly once.
+pub fn ProgressStore.run_badges_message_task(
+    mut store: ProgressStore,
+    now: i64,
+) -> u64 {
+    let delivered_now: u64 = 0u64
+    let updated: Vec<BadgeMessage> = []
+    for msg in store.badge_message_queue {
+        if !msg.delivered {
+            delivered_now += 1u64
+            updated.push(BadgeMessage {
+                id: msg.id,
+                issued_id: msg.issued_id,
+                badge_id: msg.badge_id,
+                user_id: msg.user_id,
+                subject: msg.subject.clone(),
+                body_sanitized: msg.body_sanitized.clone(),
+                delivered: true,
+                queued_at: msg.queued_at,
+                delivered_at: now,
+            })
+        } else {
+            updated.push(msg.clone())
+        }
+    }
+    store.badge_message_queue = updated
+    delivered_now
+}

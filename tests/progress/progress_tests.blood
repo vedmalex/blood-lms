@@ -1,0 +1,1756 @@
+namespace lms.progress.tests
+
+priv struct TestEnv {
+    pub users: lms.auth.UserStore,
+    pub rbac: lms.auth.RbacStore,
+    pub courses: lms.courses.CourseStore,
+    pub enrol: lms.enrol.EnrolStore,
+    pub grades: lms.grades.GradeStore,
+    pub store: lms.progress.ProgressStore,
+    pub bus: lms.core.EventBus,
+    pub admin_id: i64,
+    pub teacher_id: i64,
+    pub student_id: i64,
+    pub student2_id: i64,
+    pub guest_id: i64,
+    pub course_id: i64,
+    pub course_ctx: i64,
+    pub role_teacher: i64,
+    pub role_student: i64,
+    pub enrol_manual_id: i64,
+}
+
+priv fn setup_env() -> TestEnv fails { lms.auth.AuthError, lms.courses.CourseError, lms.enrol.EnrolError } {
+    let users = lms.auth.UserStore.new()
+    let admin = users.create_user(lms.auth.NewUser {
+        username: "admin",
+        email: "admin@example.org",
+        firstname: "Ada",
+        lastname: "Admin",
+        password_hash: "h",
+        auth_plugin: "manual",
+    }, 100i64)?
+    let teacher = users.create_user(lms.auth.NewUser {
+        username: "teacher",
+        email: "teacher@example.org",
+        firstname: "Tessa",
+        lastname: "Teacher",
+        password_hash: "h",
+        auth_plugin: "manual",
+    }, 100i64)?
+    let student = users.create_user(lms.auth.NewUser {
+        username: "student",
+        email: "student@example.org",
+        firstname: "Sam",
+        lastname: "Student",
+        password_hash: "h",
+        auth_plugin: "manual",
+    }, 100i64)?
+    let student2 = users.create_user(lms.auth.NewUser {
+        username: "student2",
+        email: "student2@example.org",
+        firstname: "Riley",
+        lastname: "Learner",
+        password_hash: "h",
+        auth_plugin: "manual",
+    }, 100i64)?
+    let guest = users.create_user(lms.auth.NewUser {
+        username: "guest",
+        email: "guest@example.org",
+        firstname: "Gary",
+        lastname: "Guest",
+        password_hash: "h",
+        auth_plugin: "manual",
+    }, 100i64)?
+
+    let rbac = lms.auth.RbacStore.new()
+    lms.progress.register_progress_capabilities(mut rbac)?
+    let _ = rbac.create_role(1i64, "teacher", "Teacher")?
+    let _ = rbac.create_role(2i64, "student", "Student")?
+    rbac.set_role_permission(1i64, lms.progress.CAP_COURSE_IGNORE_AVAIL, lms.auth.Permission.Allow)?
+    rbac.set_role_permission(1i64, lms.progress.CAP_COURSE_OVERRIDE_COMPLETION, lms.auth.Permission.Allow)?
+    rbac.set_role_permission(1i64, lms.progress.CAP_COURSE_TOGGLE_COMPLETION, lms.auth.Permission.Allow)?
+    rbac.set_role_permission(1i64, lms.progress.CAP_SITE_ACCESS_ALL_GROUPS, lms.auth.Permission.Allow)?
+    rbac.set_role_permission(1i64, lms.progress.CAP_BADGES_AWARD, lms.auth.Permission.Allow)?
+    rbac.set_role_permission(1i64, lms.progress.CAP_BADGES_REVOKE, lms.auth.Permission.Allow)?
+    rbac.set_role_permission(1i64, lms.progress.CAP_BADGES_EARN, lms.auth.Permission.Allow)?
+    rbac.set_role_permission(2i64, lms.progress.CAP_COURSE_TOGGLE_COMPLETION, lms.auth.Permission.Allow)?
+    rbac.set_role_permission(2i64, lms.progress.CAP_BADGES_EARN, lms.auth.Permission.Allow)?
+
+    let courses = lms.courses.CourseStore.new()
+    let cat = courses.create_category(lms.courses.NewCategory.basic("Sci"), lms.ui_model.Role.Admin, 100i64)?
+    // Reserve course id 1 (SITEID) so real course gets id 2.
+    let _site = courses.create_course(lms.courses.NewCourse.basic(cat.id, admin.id, "Site", "SITE"), lms.ui_model.Role.Admin, 100i64)?
+    let nc = lms.courses.NewCourse.basic(cat.id, teacher.id, "Algebra", "ALG101")
+    let c_input = lms.courses.NewCourse {
+        category_id: nc.category_id,
+        owner_id: nc.owner_id,
+        fullname: nc.fullname,
+        shortname: nc.shortname,
+        idnumber: "ALG101",
+        summary: "",
+        format: nc.format,
+        num_sections: nc.num_sections,
+        startdate: 1000i64,
+        enddate: 0i64,
+        visible: true,
+        showgrades: true,
+        newsitems: nc.newsitems,
+        downloadcontent: false,
+        groupmode: nc.groupmode,
+        groupmodeforce: false,
+        defaultgroupingid: 0i64,
+        lang: "",
+        theme: "",
+        enablecompletion: true,
+        originalcourseid: 0i64,
+    }
+    let course = courses.create_course(c_input, lms.ui_model.Role.Admin, 100i64)?
+
+    let course_ctx = 10i64
+    let _ = rbac.add_context(course_ctx, lms.auth.ContextLevel.Course, course.id, .Some(lms.auth.SYSTEM_CONTEXT_ID))?
+    rbac.assign_role(teacher.id, 1i64, course_ctx)?
+    rbac.assign_role(student.id, 2i64, course_ctx)?
+    rbac.assign_role(student2.id, 2i64, course_ctx)?
+
+    let enrol = lms.enrol.EnrolStore.new()
+    enrol.register_course_context(course.id, course_ctx)?
+    let inst = enrol.add_instance(
+        courses,
+        lms.enrol.NewEnrolInstance.basic(lms.enrol.EnrolMethod.Manual, course.id, 2i64),
+        admin.id,
+        lms.ui_model.Role.Admin,
+        100i64,
+    )?
+    let _ = enrol.manual_enrol_user(
+        courses,
+        users,
+        mut rbac,
+        inst.id,
+        student.id,
+        lms.enrol.EnrolUpdateSpec {
+            status: lms.enrol.UserEnrolmentStatus.Active,
+            timestart: 500i64,
+            timeend: 0i64,
+        },
+        admin.id,
+        lms.ui_model.Role.Admin,
+        100i64,
+    )?
+
+    let grades = lms.grades.GradeStore.new()
+    let store = lms.progress.ProgressStore.new()
+    let bus = lms.core.EventBus.new()
+    lms.progress.register_progress_observers(mut bus)
+
+    TestEnv {
+        users,
+        rbac,
+        courses,
+        enrol,
+        grades,
+        store,
+        bus,
+        admin_id: admin.id,
+        teacher_id: teacher.id,
+        student_id: student.id,
+        student2_id: student2.id,
+        guest_id: guest.id,
+        course_id: course.id,
+        course_ctx,
+        role_teacher: 1i64,
+        role_student: 2i64,
+        enrol_manual_id: inst.id,
+    }
+}
+
+priv fn add_mod_ctx(mut rbac: lms.auth.RbacStore, course_ctx: i64, mod_ctx: i64, cm_instance: i64) fails { lms.auth.AuthError } {
+    let _ = rbac.add_context(mod_ctx, lms.auth.ContextLevel.Module, cm_instance, .Some(course_ctx))?
+}
+
+test "capabilities_count_unique_and_event_id_canonical" {
+    let caps = lms.progress.progress_capabilities()
+    assert caps.len() == 50u64
+    let seen: Set<str> = Set.new()
+    for c in caps {
+        assert seen.insert(c.clone())
+    }
+    assert seen.len() == 50u64
+    assert lms.progress.make_event_id("badge_awarded", 10i64, 3i64, 7i64, 42u64) == "badge_awarded:10:3:7:42"
+    let ek = lms.progress.event_course_module_completion_updated()
+    assert ek.kind == "event-class"
+    assert ek.name == "course_module_completion_updated"
+}
+
+test "availability_demorgan_totally_hide_and_unknown_lax_strict" {
+    let env = setup_env()?
+    let f_and = lms.progress.get_logic_flags(lms.progress.AvailOp.And, false)
+    assert f_and.and_op && !f_and.inner_not
+    let f_not_or = lms.progress.get_logic_flags(lms.progress.AvailOp.NotOr, false)
+    assert f_not_or.and_op && f_not_or.inner_not
+    let f_not_and = lms.progress.get_logic_flags(lms.progress.AvailOp.NotAnd, false)
+    assert !f_not_and.and_op && f_not_and.inner_not
+
+    // showc mismatch rejected
+    let bad_tree = lms.progress.AvailNode {
+        op: lms.progress.AvailOp.And,
+        show_all: true,
+        showc: [],
+        children: [lms.progress.AvailChild.Leaf(lms.progress.AvailCondition.Date {
+            direction: lms.progress.DateDirection.From,
+            timestamp: 2000i64,
+        })],
+    }
+    let bad_res = try {
+        lms.progress.validate_availability_tree(bad_tree, lms.progress.AvailEvalMode.Lax)?
+        false
+    } catch {
+        lms.progress.ProgressError.InvalidAvailabilityTree => true,
+        e => fail e,
+    }
+    assert bad_res
+
+    // UnknownCondition: Lax skips without `not` inversion; Strict rejects
+    let unk_tree = lms.progress.AvailNode {
+        op: lms.progress.AvailOp.NotAnd,
+        show_all: true,
+        showc: [],
+        children: [lms.progress.AvailChild.Leaf(lms.progress.AvailCondition.UnknownCondition {
+            plugin_type: "custom_missing",
+        })],
+    }
+    let ctx_lax = lms.progress.AvailContext {
+        course_id: env.course_id,
+        context_id: env.course_ctx,
+        cm_id: 1i64,
+        activity_grouping_id: 0i64,
+        user_id: env.student_id,
+        now: 1000i64,
+        mode: lms.progress.AvailEvalMode.Lax,
+        is_guest: false,
+    }
+    let r_lax = lms.progress.evaluate_availability(env.store, env.users, env.rbac, env.courses, env.grades, ctx_lax, .Some(unk_tree.clone()))?
+    assert r_lax.available
+    let strict_err = try {
+        lms.progress.validate_availability_tree(unk_tree, lms.progress.AvailEvalMode.Strict)?
+        false
+    } catch {
+        lms.progress.ProgressError.InvalidAvailabilityTree => true,
+        e => fail e,
+    }
+    assert strict_err
+
+    // AND collects all failed children & sets totally_hide when any failed child has showc[i] == false
+    let hidden_tree = lms.progress.AvailNode {
+        op: lms.progress.AvailOp.And,
+        show_all: true,
+        showc: [true, false],
+        children: [
+            lms.progress.AvailChild.Leaf(lms.progress.AvailCondition.Date {
+                direction: lms.progress.DateDirection.From,
+                timestamp: 2000i64,
+            }),
+            lms.progress.AvailChild.Leaf(lms.progress.AvailCondition.Date {
+                direction: lms.progress.DateDirection.From,
+                timestamp: 3000i64,
+            }),
+        ],
+    }
+    let stu_r = lms.progress.evaluate_availability(env.store, env.users, env.rbac, env.courses, env.grades, ctx_lax, .Some(hidden_tree.clone()))?
+    assert !stu_r.available && stu_r.totally_hidden && stu_r.failed_reasons.is_empty()
+
+    let teacher_ctx = lms.progress.AvailContext {
+        course_id: env.course_id,
+        context_id: env.course_ctx,
+        cm_id: 1i64,
+        activity_grouping_id: 0i64,
+        user_id: env.teacher_id,
+        now: 1000i64,
+        mode: lms.progress.AvailEvalMode.Lax,
+        is_guest: false,
+    }
+    let t_r = lms.progress.evaluate_availability(env.store, env.users, env.rbac, env.courses, env.grades, teacher_ctx, .Some(hidden_tree))?
+    assert t_r.available && t_r.bypassed && t_r.failed_reasons.len() == 2u64
+}
+
+test "availability_completion_previous_cycles_hidden_state_and_missing_not" {
+    let env = setup_env()?
+    add_mod_ctx(mut env.rbac, env.course_ctx, 20i64, 1i64)?
+    add_mod_ctx(mut env.rbac, env.course_ctx, 21i64, 2i64)?
+    add_mod_ctx(mut env.rbac, env.course_ctx, 22i64, 3i64)?
+    add_mod_ctx(mut env.rbac, env.course_ctx, 23i64, 4i64)?
+
+    let cm1 = env.store.add_course_module(env.courses, lms.progress.NewCourseModule.basic(env.course_id, 20i64, "CM1", 10i64, lms.progress.CompletionTracking.Manual))?
+    let cm2_none = env.store.add_course_module(env.courses, lms.progress.NewCourseModule.basic(env.course_id, 21i64, "CM2None", 20i64, lms.progress.CompletionTracking.r#None))?
+    let cm3_del = env.store.add_course_module(env.courses, lms.progress.NewCourseModule.basic(env.course_id, 22i64, "CM3Del", 30i64, lms.progress.CompletionTracking.Manual))?
+    env.store.mark_module_deleting(cm3_del.id)?
+    let cm4 = env.store.add_course_module(env.courses, lms.progress.NewCourseModule.basic(env.course_id, 23i64, "CM4", 40i64, lms.progress.CompletionTracking.Manual))?
+
+    // OPTION_PREVIOUS skips deleting & tracking==None -> resolves to cm1
+    assert lms.progress.resolve_previous_cm(env.store, env.course_id, cm4.id) == .Some(cm1.id)
+    assert cm2_none.id > 0i64
+
+    // Reject expected == CompleteFailHidden(4)
+    let bad_c4 = lms.progress.AvailNode {
+        op: lms.progress.AvailOp.And,
+        show_all: true,
+        showc: [true],
+        children: [lms.progress.AvailChild.Leaf(lms.progress.AvailCondition.Completion {
+            cm_id: cm1.id,
+            expected: lms.progress.CompletionState.CompleteFailHidden,
+        })],
+    }
+    let rej_4 = try {
+        let _ = env.store.set_module_availability(cm4.id, .Some(bad_c4))?
+        false
+    } catch {
+        lms.progress.ProgressError.InvalidAvailabilityTree => true,
+        e => fail e,
+    }
+    assert rej_4
+
+    // Self-cycle via OPTION_PREVIOUS or direct id -> CycleDetected
+    let cm1_dep_cm4 = lms.progress.AvailNode {
+        op: lms.progress.AvailOp.And,
+        show_all: true,
+        showc: [true],
+        children: [lms.progress.AvailChild.Leaf(lms.progress.AvailCondition.Completion {
+            cm_id: cm4.id,
+            expected: lms.progress.CompletionState.Complete,
+        })],
+    }
+    let _ = env.store.set_module_availability(cm1.id, .Some(cm1_dep_cm4))?
+    let cm4_prev = lms.progress.AvailNode {
+        op: lms.progress.AvailOp.And,
+        show_all: true,
+        showc: [true],
+        children: [lms.progress.AvailChild.Leaf(lms.progress.AvailCondition.Completion {
+            cm_id: lms.progress.OPTION_PREVIOUS,
+            expected: lms.progress.CompletionState.Complete,
+        })],
+    }
+    let cyc = try {
+        let _ = env.store.set_module_availability(cm4.id, .Some(cm4_prev))?
+        false
+    } catch {
+        lms.progress.ProgressError.CycleDetected => true,
+        e => fail e,
+    }
+    assert cyc
+
+    // Missing CM returns false even under `not` (NotAnd)
+    let missing_not = lms.progress.AvailNode {
+        op: lms.progress.AvailOp.NotAnd,
+        show_all: true,
+        showc: [],
+        children: [lms.progress.AvailChild.Leaf(lms.progress.AvailCondition.Completion {
+            cm_id: 9999i64,
+            expected: lms.progress.CompletionState.Complete,
+        })],
+    }
+    let ctx = lms.progress.AvailContext {
+        course_id: env.course_id,
+        context_id: env.course_ctx,
+        cm_id: cm4.id,
+        activity_grouping_id: 0i64,
+        user_id: env.student_id,
+        now: 1000i64,
+        mode: lms.progress.AvailEvalMode.Lax,
+        is_guest: false,
+    }
+    let miss_res = lms.progress.evaluate_availability(env.store, env.users, env.rbac, env.courses, env.grades, ctx, .Some(missing_not))?
+    assert !miss_res.available
+}
+
+test "availability_grade_exact_128bit_negative_minmax_and_hidden_suppress" {
+    let env = setup_env()?
+    // Item max=250.00000, min=0; final=174.99999 -> 69.999996% MUST NOT pass min=70%!
+    let gi = env.grades.create_grade_item(
+        env.courses,
+        lms.grades.NewGradeItem.manual(env.course_id, "Exam", 250i64),
+        100i64,
+    )?
+    let _ = env.grades.update_final_grade(
+        env.courses,
+        env.users,
+        gi.id,
+        env.student_id,
+        .Some(lms.grades.ScaledNum.from_micros5(17_499_999i64)),
+        .Some("test"),
+        env.teacher_id,
+        1000i64,
+    )?
+    let tree_70 = lms.progress.AvailNode {
+        op: lms.progress.AvailOp.And,
+        show_all: true,
+        showc: [true],
+        children: [lms.progress.AvailChild.Leaf(lms.progress.AvailCondition.Grade {
+            item_id: gi.id,
+            min: .Some(lms.grades.ScaledNum.from_micros5(7_000_000i64)),
+            max: .None,
+        })],
+    }
+    let ctx = lms.progress.AvailContext {
+        course_id: env.course_id,
+        context_id: env.course_ctx,
+        cm_id: 1i64,
+        activity_grouping_id: 0i64,
+        user_id: env.student_id,
+        now: 1000i64,
+        mode: lms.progress.AvailEvalMode.Lax,
+        is_guest: false,
+    }
+    let r70 = lms.progress.evaluate_availability(env.store, env.users, env.rbac, env.courses, env.grades, ctx, .Some(tree_70))?
+    assert !r70.available
+
+    // min > max is allowed and evaluates to false
+    let tree_inverted = lms.progress.AvailNode {
+        op: lms.progress.AvailOp.And,
+        show_all: true,
+        showc: [true],
+        children: [lms.progress.AvailChild.Leaf(lms.progress.AvailCondition.Grade {
+            item_id: gi.id,
+            min: .Some(lms.grades.ScaledNum.from_micros5(8_000_000i64)),
+            max: .Some(lms.grades.ScaledNum.from_micros5(2_000_000i64)),
+        })],
+    }
+    let r_inv = lms.progress.evaluate_availability(env.store, env.users, env.rbac, env.courses, env.grades, ctx, .Some(tree_inverted))?
+    assert !r_inv.available
+
+    // Negative final < rawmin (rawmin=50, final=10) handled safely without underflow
+    let neg_gi_in = lms.grades.NewGradeItem {
+        course_id: env.course_id,
+        category_id: .None,
+        itemname: "NegItem",
+        itemtype: lms.grades.ItemType.Manual,
+        itemmodule: "",
+        iteminstance: 0i64,
+        itemnumber: 0i64,
+        idnumber: "",
+        calculation: "",
+        gradetype: lms.grades.GradeType.Value,
+        grademax: lms.grades.ScaledNum.from_micros5(10_000_000i64),
+        grademin: lms.grades.ScaledNum.from_micros5(5_000_000i64),
+        scale_id: .None,
+        outcome_id: .None,
+        gradepass: lms.grades.ScaledNum.zero(),
+        multfactor: lms.grades.ScaledNum.from_micros5(lms.grades.GRADE_SCALE),
+        plusfactor: lms.grades.ScaledNum.zero(),
+        aggregationcoef: lms.grades.ScaledNum.zero(),
+        aggregationcoef2: lms.grades.ScaledNum.zero(),
+        sortorder: 0i64,
+        display: lms.grades.DisplayType.Real,
+        decimals: 2u8,
+        hidden: 1i64,
+        weightoverride: false,
+    }
+    let hgi = env.grades.create_grade_item(env.courses, neg_gi_in, 100i64)?
+    let _ = env.grades.update_final_grade(
+        env.courses,
+        env.users,
+        hgi.id,
+        env.student_id,
+        .Some(lms.grades.ScaledNum.from_micros5(1_000_000i64)),
+        .Some("test"),
+        env.teacher_id,
+        1000i64,
+    )?
+    let tree_hidden_grade = lms.progress.AvailNode {
+        op: lms.progress.AvailOp.And,
+        show_all: true,
+        showc: [true],
+        children: [lms.progress.AvailChild.Leaf(lms.progress.AvailCondition.Grade {
+            item_id: hgi.id,
+            min: .Some(lms.grades.ScaledNum.from_micros5(1_000_000i64)),
+            max: .None,
+        })],
+    }
+    let r_hid = lms.progress.evaluate_availability(env.store, env.users, env.rbac, env.courses, env.grades, ctx, .Some(tree_hidden_grade))?
+    assert !r_hid.available
+    assert r_hid.failed_reasons.len() == 1u64
+    assert r_hid.failed_reasons[0] == "requires_grade_hidden"
+}
+
+test "availability_group_accessallgroups_bypass_and_profile_fail_closed" {
+    let env = setup_env()?
+    let grp = env.courses.create_group(
+        lms.courses.NewGroup {
+            course_id: env.course_id,
+            name: "G1",
+            idnumber: "",
+            description: "",
+            visibility: lms.courses.GroupVisibility.All,
+            participation: true,
+        },
+        env.teacher_id,
+        lms.ui_model.Role.Teacher,
+        100i64,
+    )?
+    let _ = env.courses.add_group_member(grp.id, env.student_id, env.teacher_id, lms.ui_model.Role.Teacher, 100i64)?
+
+    // NOT in group G1: student fails, teacher with accessallgroups bypasses even under NOT!
+    let not_grp = lms.progress.AvailNode {
+        op: lms.progress.AvailOp.NotAnd,
+        show_all: true,
+        showc: [],
+        children: [lms.progress.AvailChild.Leaf(lms.progress.AvailCondition.Group {
+            group_id: .Some(grp.id),
+        })],
+    }
+    let stu_ctx = lms.progress.AvailContext {
+        course_id: env.course_id,
+        context_id: env.course_ctx,
+        cm_id: 1i64,
+        activity_grouping_id: 0i64,
+        user_id: env.student_id,
+        now: 1000i64,
+        mode: lms.progress.AvailEvalMode.Lax,
+        is_guest: false,
+    }
+    assert !(lms.progress.evaluate_availability(env.store, env.users, env.rbac, env.courses, env.grades, stu_ctx, .Some(not_grp.clone()))?).available
+    let t_ctx = lms.progress.AvailContext {
+        course_id: env.course_id,
+        context_id: env.course_ctx,
+        cm_id: 1i64,
+        activity_grouping_id: 0i64,
+        user_id: env.teacher_id,
+        now: 1000i64,
+        mode: lms.progress.AvailEvalMode.Lax,
+        is_guest: false,
+    }
+    assert (lms.progress.evaluate_availability(env.store, env.users, env.rbac, env.courses, env.grades, t_ctx, .Some(not_grp))?).available
+
+    // Profile: PHP empty("0"), DoesNotContain("0") == true, Guest fail-closed even under NOT!
+    let _ = env.store.create_custom_profile_field("badge_tier", "Tier", "0")?
+    let prof_empty = lms.progress.AvailNode {
+        op: lms.progress.AvailOp.And,
+        show_all: true,
+        showc: [true],
+        children: [lms.progress.AvailChild.Leaf(lms.progress.AvailCondition.Profile {
+            field: lms.progress.ProfileFieldRef.Custom("badge_tier"),
+            op: lms.progress.ProfileOp.IsEmpty,
+            value: .None,
+        })],
+    }
+    assert (lms.progress.evaluate_availability(env.store, env.users, env.rbac, env.courses, env.grades, stu_ctx, .Some(prof_empty))?).available
+
+    let prof_dnc_zero = lms.progress.AvailNode {
+        op: lms.progress.AvailOp.And,
+        show_all: true,
+        showc: [true],
+        children: [lms.progress.AvailChild.Leaf(lms.progress.AvailCondition.Profile {
+            field: lms.progress.ProfileFieldRef.Standard(lms.progress.StdProfileField.Firstname),
+            op: lms.progress.ProfileOp.DoesNotContain,
+            value: .Some("0"),
+        })],
+    }
+    assert (lms.progress.evaluate_availability(env.store, env.users, env.rbac, env.courses, env.grades, stu_ctx, .Some(prof_dnc_zero))?).available
+
+    let prof_not_eq = lms.progress.AvailNode {
+        op: lms.progress.AvailOp.NotAnd,
+        show_all: true,
+        showc: [],
+        children: [lms.progress.AvailChild.Leaf(lms.progress.AvailCondition.Profile {
+            field: lms.progress.ProfileFieldRef.Standard(lms.progress.StdProfileField.Firstname),
+            op: lms.progress.ProfileOp.IsEqualTo,
+            value: .Some("Sam"),
+        })],
+    }
+    let guest_ctx = lms.progress.AvailContext {
+        course_id: env.course_id,
+        context_id: env.course_ctx,
+        cm_id: 1i64,
+        activity_grouping_id: 0i64,
+        user_id: env.guest_id,
+        now: 1000i64,
+        mode: lms.progress.AvailEvalMode.Lax,
+        is_guest: true,
+    }
+    assert !(lms.progress.evaluate_availability(env.store, env.users, env.rbac, env.courses, env.grades, guest_ctx, .Some(prof_not_eq))?).available
+}
+
+test "completion_oracle_free_override_hold_mdl87084_mdl86332_and_tasks" {
+    let env = setup_env()?
+    add_mod_ctx(mut env.rbac, env.course_ctx, 30i64, 10i64)?
+    add_mod_ctx(mut env.rbac, env.course_ctx, 31i64, 11i64)?
+
+    // Hidden grade item with gradepass=50 -> internal_get_grade_state returns CompleteFailHidden(4)
+    let gi_in = lms.grades.NewGradeItem {
+        course_id: env.course_id,
+        category_id: .None,
+        itemname: "Quiz",
+        itemtype: lms.grades.ItemType.Mod,
+        itemmodule: "quiz",
+        iteminstance: 1i64,
+        itemnumber: 0i64,
+        idnumber: "",
+        calculation: "",
+        gradetype: lms.grades.GradeType.Value,
+        grademax: lms.grades.ScaledNum.from_micros5(10_000_000i64),
+        grademin: lms.grades.ScaledNum.zero(),
+        scale_id: .None,
+        outcome_id: .None,
+        gradepass: lms.grades.ScaledNum.from_micros5(5_000_000i64),
+        multfactor: lms.grades.ScaledNum.from_micros5(lms.grades.GRADE_SCALE),
+        plusfactor: lms.grades.ScaledNum.zero(),
+        aggregationcoef: lms.grades.ScaledNum.zero(),
+        aggregationcoef2: lms.grades.ScaledNum.zero(),
+        sortorder: 0i64,
+        display: lms.grades.DisplayType.Real,
+        decimals: 2u8,
+        hidden: 1i64,
+        weightoverride: false,
+    }
+    let gi = env.grades.create_grade_item(env.courses, gi_in, 100i64)?
+    let g_fail = env.grades.update_final_grade(env.courses, env.users, gi.id, env.student_id, .Some(lms.grades.ScaledNum.from_micros5(2_000_000i64)), .Some("q"), env.teacher_id, 1000i64)?
+    assert lms.progress.internal_get_grade_state(gi, .Some(g_fail), true, 1000i64) == lms.progress.CompletionState.CompleteFailHidden
+    assert lms.progress.normalize_core_completion_state(lms.progress.CompletionState.CompleteFailHidden, true) == lms.progress.CompletionState.Incomplete
+    assert lms.progress.normalize_core_completion_state(lms.progress.CompletionState.CompleteFailHidden, false) == lms.progress.CompletionState.Complete
+
+    let cm_auto = env.store.add_course_module(env.courses, lms.progress.NewCourseModule {
+        course_id: env.course_id,
+        context_id: 30i64,
+        name: "AutoQuiz",
+        sortorder: 1i64,
+        grouping_id: 0i64,
+        tracking: lms.progress.CompletionTracking.Automatic,
+        require_view: false,
+        require_grade: true,
+        completion_passgrade: true,
+        grade_item_id: .Some(gi.id),
+        availability: .None,
+    })?
+    let saved_auto = env.store.update_activity_completion_from_grade(env.courses, env.grades, cm_auto.id, env.student_id, 1000i64)?
+    assert saved_auto.completionstate == lms.progress.CompletionState.Incomplete
+
+    // MDL-87084: reject bare Complete(1) on passgrade activity with gradepass > 0
+    let mdl87084 = try {
+        let _ = env.store.override_activity_completion(env.users, env.rbac, env.courses, env.grades, cm_auto.id, env.student_id, env.teacher_id, lms.ui_model.Role.Teacher, lms.progress.CompletionState.Complete, 1000i64)?
+        false
+    } catch {
+        lms.progress.ProgressError.PassGradeStateRequired => true,
+        e => fail e,
+    }
+    assert mdl87084
+    // Explicit CompleteFailHidden(4) rejected
+    let rej_4 = try {
+        let _ = env.store.override_activity_completion(env.users, env.rbac, env.courses, env.grades, cm_auto.id, env.student_id, env.teacher_id, lms.ui_model.Role.Teacher, lms.progress.CompletionState.CompleteFailHidden, 1000i64)?
+        false
+    } catch {
+        lms.progress.ProgressError.InvalidInput => true,
+        e => fail e,
+    }
+    assert rej_4
+
+    // Manual toggle: self-only!
+    let cm_man = env.store.add_course_module(env.courses, lms.progress.NewCourseModule.basic(env.course_id, 31i64, "Manual", 2i64, lms.progress.CompletionTracking.Manual))?
+    let denied_other = try {
+        let _ = env.store.update_manual_completion(env.users, env.rbac, env.courses, env.enrol, env.grades, lms.progress.ManualToggleInput {
+            cm_id: cm_man.id,
+            actor_id: env.teacher_id,
+            subject_user_id: env.student_id,
+            actor_role: lms.ui_model.Role.Teacher,
+            mark_complete: true,
+            now: 1000i64,
+            is_guest: false,
+        })?
+        false
+    } catch {
+        lms.progress.ProgressError.AccessDenied => true,
+        e => fail e,
+    }
+    assert denied_other
+    let ok_self = env.store.update_manual_completion(env.users, env.rbac, env.courses, env.enrol, env.grades, lms.progress.ManualToggleInput {
+        cm_id: cm_man.id,
+        actor_id: env.student_id,
+        subject_user_id: env.student_id,
+        actor_role: lms.ui_model.Role.Student,
+        mark_complete: true,
+        now: 1000i64,
+        is_guest: false,
+    })?
+    assert ok_self.completionstate == lms.progress.CompletionState.Complete
+
+    // daily_task strict `<` boundary (timestart=500)
+    assert env.store.run_completion_daily_task(env.courses, env.enrol, env.users, 500i64)? == 0u64
+    assert env.store.run_completion_daily_task(env.courses, env.enrol, env.users, 501i64)? == 1u64
+
+    // regular_task Unenrol criterion must NOT fire for never-enrolled student2
+    let _ = env.store.add_course_criterion(env.courses, lms.progress.CourseCompletionCriterion {
+        id: 0i64,
+        course_id: env.course_id,
+        criterion_type: lms.progress.CourseCriterionType.Unenrol,
+        module_instance: 0i64,
+        timeend: 0i64,
+        enrolperiod: 0i64,
+        gradepass: .None,
+        role_id: 0i64,
+        course_instance: 0i64,
+    })?
+    let completed = env.store.run_completion_regular_task(env.courses, env.enrol, env.users, env.rbac, env.grades, 600i64)?
+    assert completed.is_empty()
+
+    // MDL-86332: clear_criteria IncludeReferencingCourses deletes Course criteria pointing to course_id
+    let cat_id = (env.courses.get_course(env.course_id) ?? fail lms.progress.ProgressError.NotFound).category_id
+    let c2_base = lms.courses.NewCourse.basic(cat_id, env.teacher_id, "C2", "C2")
+    let c2_in = lms.courses.NewCourse {
+        category_id: c2_base.category_id,
+        owner_id: c2_base.owner_id,
+        fullname: c2_base.fullname,
+        shortname: c2_base.shortname,
+        idnumber: "C2",
+        summary: "",
+        format: c2_base.format,
+        num_sections: c2_base.num_sections,
+        startdate: 0i64,
+        enddate: 0i64,
+        visible: true,
+        showgrades: true,
+        newsitems: c2_base.newsitems,
+        downloadcontent: false,
+        groupmode: c2_base.groupmode,
+        groupmodeforce: false,
+        defaultgroupingid: 0i64,
+        lang: "",
+        theme: "",
+        enablecompletion: true,
+        originalcourseid: 0i64,
+    }
+    let c2 = env.courses.create_course(c2_in, lms.ui_model.Role.Admin, 100i64)?
+    let _ = env.store.add_course_criterion(env.courses, lms.progress.CourseCompletionCriterion {
+        id: 0i64,
+        course_id: c2.id,
+        criterion_type: lms.progress.CourseCriterionType.Course,
+        module_instance: 0i64,
+        timeend: 0i64,
+        enrolperiod: 0i64,
+        gradepass: .None,
+        role_id: 0i64,
+        course_instance: env.course_id,
+    })?
+    assert env.store.clear_criteria(env.course_id, lms.progress.CriteriaClearMode.IncludeReferencingCourses) == 2u64
+}
+
+test "competency_evidence_0_2_3_push_template_cohort_and_plan_sm_guards" {
+    let env = setup_env()?
+    let sc = lms.progress.ScaleConfig {
+        scale_id: 1i64,
+        values: [
+            lms.progress.ScaleValueConfig { value: 1i64, scaledefault: false, proficient: false },
+            lms.progress.ScaleValueConfig { value: 2i64, scaledefault: true, proficient: true },
+        ],
+    }
+    let fw = env.store.create_framework("FW", "FW1", lms.auth.SYSTEM_CONTEXT_ID, sc, true)?
+    let c1 = env.store.create_competency(fw.id, "C1", "C1", .None, .None, lms.progress.RuleOutcome.Complete)?
+    let c2 = env.store.create_competency(fw.id, "C2", "C2", .Some(c1.id), .None, lms.progress.RuleOutcome.Complete)?
+
+    // Reparent cycle check
+    let cyc = try {
+        let _ = env.store.reparent_competency(c1.id, .Some(c2.id))?
+        false
+    } catch {
+        lms.progress.ProgressError.CycleDetected => true,
+        e => fail e,
+    }
+    assert cyc
+
+    // EvidenceAction.Log rejects grade; Complete rejects grade & stores default (2, true); Override(None) clears
+    let log_bad = try {
+        let _ = env.store.add_competency_evidence(lms.progress.EvidenceInput {
+            user_id: env.student_id,
+            competency_id: c1.id,
+            context_id: env.course_ctx,
+            course_id: .Some(env.course_id),
+            action: lms.progress.EvidenceAction.Log,
+            action_user_id: env.teacher_id,
+            desc: "log",
+            grade: .Some(1i64),
+            override_existing_grade: false,
+            now: 1000i64,
+        })?
+        false
+    } catch {
+        lms.progress.ProgressError.InvalidInput => true,
+        e => fail e,
+    }
+    assert log_bad
+
+    // pushratingstouserplans = false keeps user_comp empty while updating user_comp_courses
+    env.store.set_course_comp_setting(env.course_id, false)
+    let ev_comp = env.store.add_competency_evidence(lms.progress.EvidenceInput {
+        user_id: env.student_id,
+        competency_id: c1.id,
+        context_id: env.course_ctx,
+        course_id: .Some(env.course_id),
+        action: lms.progress.EvidenceAction.Complete,
+        action_user_id: env.teacher_id,
+        desc: "done",
+        grade: .None,
+        override_existing_grade: false,
+        now: 1000i64,
+    })?
+    assert ev_comp.grade == .Some(2i64) && ev_comp.proficiency == .Some(true)
+    assert env.store.user_comps.lookup(lms.progress.UserCompKey { user_id: env.student_id, competency_id: c1.id }).is_none()
+
+    // pushratingstouserplans = true pushes rating to user_comp, Override(None) clears both
+    env.store.set_course_comp_setting(env.course_id, true)
+    let _ = env.store.add_competency_evidence(lms.progress.EvidenceInput {
+        user_id: env.student_id,
+        competency_id: c1.id,
+        context_id: env.course_ctx,
+        course_id: .Some(env.course_id),
+        action: lms.progress.EvidenceAction.Complete,
+        action_user_id: env.teacher_id,
+        desc: "done2",
+        grade: .None,
+        override_existing_grade: true,
+        now: 1010i64,
+    })?
+    assert (env.store.user_comps.lookup(lms.progress.UserCompKey { user_id: env.student_id, competency_id: c1.id }) ?? fail lms.progress.ProgressError.NotFound).grade == .Some(2i64)
+    let _ = env.store.add_competency_evidence(lms.progress.EvidenceInput {
+        user_id: env.student_id,
+        competency_id: c1.id,
+        context_id: env.course_ctx,
+        course_id: .Some(env.course_id),
+        action: lms.progress.EvidenceAction.Override,
+        action_user_id: env.teacher_id,
+        desc: "clear",
+        grade: .None,
+        override_existing_grade: true,
+        now: 1020i64,
+    })?
+    assert (env.store.user_comps.lookup(lms.progress.UserCompKey { user_id: env.student_id, competency_id: c1.id }) ?? fail lms.progress.ProgressError.NotFound).grade.is_none()
+
+    // Template hidden rejected; visible template -> cohort sync idempotent & guards 5 transitions
+    let hid_tpl = env.store.create_template(lms.progress.NewTemplateInput {
+        shortname: "Hid",
+        description: "",
+        context_id: lms.auth.SYSTEM_CONTEXT_ID,
+        visible: false,
+        duedate: 0i64,
+        recreate_unlinked: false,
+    })?
+    let coh = env.courses.create_cohort(lms.courses.NewCohort {
+        context_level: lms.auth.ContextLevel.System,
+        context_id: lms.auth.SYSTEM_CONTEXT_ID,
+        name: "Coh",
+        idnumber: "COH1",
+        description: "",
+        visible: true,
+    }, lms.ui_model.Role.Admin, 100i64)?
+    let _ = env.courses.add_cohort_member(coh.id, env.student_id, lms.ui_model.Role.Admin, 100i64)?
+    let tpl_hid_err = try {
+        let _ = env.store.create_plans_from_template_cohort(env.courses, hid_tpl.id, coh.id, 1000i64)?
+        false
+    } catch {
+        lms.progress.ProgressError.TemplateHidden => true,
+        e => fail e,
+    }
+    assert tpl_hid_err
+
+    let tpl = env.store.create_template(lms.progress.NewTemplateInput {
+        shortname: "Tpl",
+        description: "",
+        context_id: lms.auth.SYSTEM_CONTEXT_ID,
+        visible: true,
+        duedate: 1500i64,
+        recreate_unlinked: false,
+    })?
+    env.store.link_template_competency(tpl.id, c1.id)?
+    let created1 = env.store.create_plans_from_template_cohort(env.courses, tpl.id, coh.id, 1000i64)?
+    assert created1.len() == 1u64
+    let created2 = env.store.create_plans_from_template_cohort(env.courses, tpl.id, coh.id, 1000i64)?
+    assert created2.is_empty()
+    let tp_id = created1[0].id
+
+    // All 5 !is_based_on_template() guards must fail on template-based plan!
+    let g_unapp = try { let _ = env.store.unapprove_plan(tp_id, 1000i64)?; false } catch { lms.progress.ProgressError.InvalidTransition => true, e => fail e }
+    let g_app = try { let _ = env.store.approve_plan(tp_id, 1000i64)?; false } catch { lms.progress.ProgressError.InvalidTransition => true, e => fail e }
+    let g_req = try { let _ = env.store.plan_request_review(tp_id, env.student_id, 1000i64)?; false } catch { lms.progress.ProgressError.InvalidTransition => true, e => fail e }
+    let g_start = try { let _ = env.store.plan_start_review(tp_id, env.teacher_id, 1000i64)?; false } catch { lms.progress.ProgressError.InvalidTransition => true, e => fail e }
+    let g_stop = try { let _ = env.store.plan_stop_review(tp_id, 1000i64)?; false } catch { lms.progress.ProgressError.InvalidTransition => true, e => fail e }
+    assert g_unapp && g_app && g_req && g_start && g_stop
+
+    // Complete archives snapshots; reopen removes archive and resets duedate <= now + 600
+    let _ = env.store.complete_plan(tp_id, 1000i64)?
+    assert env.store.user_comp_plans.len() == 1u64
+    let reopened = env.store.reopen_plan(tp_id, 1000i64)?
+    assert env.store.user_comp_plans.is_empty()
+    assert reopened.duedate == 0i64
+    let unlinked = env.store.unlink_plan_from_template(tp_id, 1000i64)?
+    assert unlinked.template_id.is_none() && unlinked.orig_template_id == .Some(tpl.id)
+}
+
+test "badges_social_rejected_same_vtime_revoke_reissue_mdl87859_and_boundary_replay" {
+    let env = setup_env()?
+    add_mod_ctx(mut env.rbac, env.course_ctx, 40i64, 40i64)?
+
+    let date_tree = lms.progress.AvailNode {
+        op: lms.progress.AvailOp.And,
+        show_all: true,
+        showc: [true],
+        children: [lms.progress.AvailChild.Leaf(lms.progress.AvailCondition.Date {
+            direction: lms.progress.DateDirection.From,
+            timestamp: 2000i64,
+        })],
+    }
+    let cm = env.store.add_course_module(env.courses, lms.progress.NewCourseModule {
+        course_id: env.course_id,
+        context_id: 40i64,
+        name: "Milestone",
+        sortorder: 1i64,
+        grouping_id: 0i64,
+        tracking: lms.progress.CompletionTracking.Manual,
+        require_view: false,
+        require_grade: false,
+        completion_passgrade: true,
+        grade_item_id: .None,
+        availability: .Some(date_tree),
+    })?
+
+    let b = env.store.create_badge(env.courses, lms.progress.NewBadge {
+        name: "Hero",
+        description: "desc",
+        issuername: "LMS",
+        badge_type: lms.progress.BadgeType.Course,
+        course_id: .Some(env.course_id),
+        context_id: env.course_ctx,
+        expiry: lms.progress.ExpiryInput { fixed_date: .None, relative_period: .Some(500i64) },
+        message_template: "Hi %firstname% %lastname% <script>x()</script>",
+        messagesubject: "Earned",
+    }, 100i64)?
+
+    // Reject Social(3)
+    let soc_err = try {
+        let _ = env.store.add_badge_criterion(lms.progress.NewBadgeCriterion {
+            badge_id: b.id,
+            criterion_type: lms.progress.BadgeCriterionType.Social,
+            method: lms.progress.BadgeAggregation.All,
+            target_ids: [],
+            profile_fields: [],
+            issuer_role_id: .None,
+            min_date: 0i64,
+        })?
+        false
+    } catch {
+        lms.progress.ProgressError.InvalidInput => true,
+        e => fail e,
+    }
+    assert soc_err
+
+    // MDL-87859 recipient substitution + sanitization
+    let u_stu = env.users.get(env.student_id) ?? fail lms.progress.ProgressError.NotFound
+    let msg = lms.progress.render_badge_award_message(b, u_stu)
+    assert msg.contains("Sam") && msg.contains("Student") && !msg.contains("Riley") && !msg.contains("<script>")
+
+    // Add Activity criterion & enable badge
+    let _ = env.store.add_badge_criterion(lms.progress.NewBadgeCriterion {
+        badge_id: b.id,
+        criterion_type: lms.progress.BadgeCriterionType.Activity,
+        method: lms.progress.BadgeAggregation.All,
+        target_ids: [cm.id],
+        profile_fields: [],
+        issuer_role_id: .None,
+        min_date: 0i64,
+    })?
+    let _ = env.store.enable_badge(b.id, 100i64)?
+
+    // Pre-mark completion state directly to test date boundary observer replay.
+    env.store.cm_completions.insert(
+        lms.progress.CmUserKey { cm_id: cm.id, user_id: env.student_id },
+        lms.progress.CourseModuleCompletion {
+            id: 1i64,
+            cm_id: cm.id,
+            user_id: env.student_id,
+            completionstate: lms.progress.CompletionState.CompletePass,
+            viewed: true,
+            overrideby: .None,
+            timemodified: 1999i64,
+        },
+    )
+
+    // t - 1 (1999): blocked by date availability + retry deduped
+    let seq1 = env.store.alloc_eval_seq()
+    let eid1 = lms.progress.make_event_id("course_module_completion_updated", env.course_ctx, cm.id, env.student_id, seq1)
+    let o1 = lms.progress.dispatch_cm_completion_event(mut env.store, mut env.bus, env.users, env.rbac, env.courses, env.grades, eid1, cm.id, env.student_id, lms.progress.CompletionState.CompletePass, 1999i64)?
+    assert !o1.deduplicated && o1.badges_awarded.is_empty()
+    let o1_dup = lms.progress.dispatch_cm_completion_event(mut env.store, mut env.bus, env.users, env.rbac, env.courses, env.grades, eid1, cm.id, env.student_id, lms.progress.CompletionState.CompletePass, 1999i64)?
+    assert o1_dup.deduplicated
+
+    // t (2000): new eval_seq -> badge issued & message delivered!
+    let seq2 = env.store.alloc_eval_seq()
+    let eid2 = lms.progress.make_event_id("course_module_completion_updated", env.course_ctx, cm.id, env.student_id, seq2)
+    let o2 = lms.progress.dispatch_cm_completion_event(mut env.store, mut env.bus, env.users, env.rbac, env.courses, env.grades, eid2, cm.id, env.student_id, lms.progress.CompletionState.CompletePass, 2000i64)?
+    assert !o2.deduplicated && o2.badges_awarded.len() == 1u64 && o2.messages_delivered == 1u64
+    let first_issue = o2.badges_awarded[0]
+
+    // t + 1 (2001): retry deduped; new eval_seq is idempotent no-op!
+    let o2_dup = lms.progress.dispatch_cm_completion_event(mut env.store, mut env.bus, env.users, env.rbac, env.courses, env.grades, eid2, cm.id, env.student_id, lms.progress.CompletionState.CompletePass, 2001i64)?
+    assert o2_dup.deduplicated
+    let seq3 = env.store.alloc_eval_seq()
+    let eid3 = lms.progress.make_event_id("course_module_completion_updated", env.course_ctx, cm.id, env.student_id, seq3)
+    let o3 = lms.progress.dispatch_cm_completion_event(mut env.store, mut env.bus, env.users, env.rbac, env.courses, env.grades, eid3, cm.id, env.student_id, lms.progress.CompletionState.CompletePass, 2001i64)?
+    assert !o3.deduplicated && o3.badges_awarded.is_empty() && o3.messages_delivered == 0u64
+
+    // process_manual_revoke MUST fail NotFound for auto-issued badge; revoke_issued_badge succeeds & keeps ActiveLocked
+    let man_rev_err = try {
+        env.store.process_manual_revoke(env.users, env.rbac, b.id, env.student_id, env.teacher_id, "nope", 2001i64)?
+        false
+    } catch {
+        lms.progress.ProgressError.NotFound => true,
+        e => fail e,
+    }
+    assert man_rev_err
+    env.store.revoke_issued_badge(env.users, env.rbac, b.id, env.student_id, env.teacher_id, "admin", 2001i64)?
+    assert (env.store.badges.lookup(b.id) ?? fail lms.progress.ProgressError.NotFound).status == lms.progress.BadgeStatus.ActiveLocked
+    assert !env.store.is_badge_issued(b.id, env.student_id)
+
+    // Same-vtime re-issue (2001) gets distinct issued_id, distinct uniquehash, and queues a distinct message!
+    let reissued = env.store.issue_badge(env.users, env.rbac, b.id, env.student_id, [], 2001i64)? ?? fail lms.progress.ProgressError.NotFound
+    assert reissued.id != first_issue.id
+    assert reissued.uniquehash != first_issue.uniquehash
+    assert env.store.run_badges_message_task(2001i64) == 1u64
+
+    // badges_cron_task respects course.visible & startdate < now
+    let cron_before = env.store.run_badges_cron_task(env.users, env.rbac, env.courses, 1000i64)?
+    assert cron_before.is_empty()
+}
+
+test "availability_grouping_date_profile_ops_and_suspended_fail_closed" {
+    let env = setup_env()?
+    let g1 = env.courses.create_group(
+        lms.courses.NewGroup {
+            course_id: env.course_id,
+            name: "Alpha",
+            idnumber: "",
+            description: "",
+            visibility: lms.courses.GroupVisibility.All,
+            participation: true,
+        },
+        env.teacher_id,
+        lms.ui_model.Role.Teacher,
+        100i64,
+    )?
+    let gr = env.courses.create_grouping(
+        lms.courses.NewGrouping {
+            course_id: env.course_id,
+            name: "GrpA",
+            idnumber: "",
+            description: "",
+        },
+        env.teacher_id,
+        lms.ui_model.Role.Teacher,
+        100i64,
+    )?
+    let _ = env.courses.assign_group_to_grouping(gr.id, g1.id, env.teacher_id, lms.ui_model.Role.Teacher, 100i64)?
+    let _ = env.courses.add_group_member(g1.id, env.student_id, env.teacher_id, lms.ui_model.Role.Teacher, 100i64)?
+
+    // Grouping with use_activity_grouping: true and NOT wrapper (teacher bypasses via accessallgroups)
+    let gr_tree = lms.progress.AvailNode {
+        op: lms.progress.AvailOp.NotAnd,
+        show_all: true,
+        showc: [],
+        children: [lms.progress.AvailChild.Leaf(lms.progress.AvailCondition.Grouping {
+            grouping_id: 0i64,
+            use_activity_grouping: true,
+        })],
+    }
+    let stu_ctx = lms.progress.AvailContext {
+        course_id: env.course_id,
+        context_id: env.course_ctx,
+        cm_id: 1i64,
+        activity_grouping_id: gr.id,
+        user_id: env.student_id,
+        now: 1000i64,
+        mode: lms.progress.AvailEvalMode.Lax,
+        is_guest: false,
+    }
+    assert !(lms.progress.evaluate_availability(env.store, env.users, env.rbac, env.courses, env.grades, stu_ctx, .Some(gr_tree.clone()))?).available
+    let t_ctx = lms.progress.AvailContext {
+        course_id: env.course_id,
+        context_id: env.course_ctx,
+        cm_id: 1i64,
+        activity_grouping_id: gr.id,
+        user_id: env.teacher_id,
+        now: 1000i64,
+        mode: lms.progress.AvailEvalMode.Lax,
+        is_guest: false,
+    }
+    assert (lms.progress.evaluate_availability(env.store, env.users, env.rbac, env.courses, env.grades, t_ctx, .Some(gr_tree))?).available
+
+    // Date boundaries: From is >=, Until is <
+    let date_window = lms.progress.AvailNode {
+        op: lms.progress.AvailOp.And,
+        show_all: true,
+        showc: [true, true],
+        children: [
+            lms.progress.AvailChild.Leaf(lms.progress.AvailCondition.Date { direction: lms.progress.DateDirection.From, timestamp: 1000i64 }),
+            lms.progress.AvailChild.Leaf(lms.progress.AvailCondition.Date { direction: lms.progress.DateDirection.Until, timestamp: 2000i64 }),
+        ],
+    }
+    let c_999 = lms.progress.AvailContext { course_id: env.course_id, context_id: env.course_ctx, cm_id: 1i64, activity_grouping_id: 0i64, user_id: env.student_id, now: 999i64, mode: lms.progress.AvailEvalMode.Lax, is_guest: false }
+    let c_1000 = lms.progress.AvailContext { course_id: env.course_id, context_id: env.course_ctx, cm_id: 1i64, activity_grouping_id: 0i64, user_id: env.student_id, now: 1000i64, mode: lms.progress.AvailEvalMode.Lax, is_guest: false }
+    let c_1999 = lms.progress.AvailContext { course_id: env.course_id, context_id: env.course_ctx, cm_id: 1i64, activity_grouping_id: 0i64, user_id: env.student_id, now: 1999i64, mode: lms.progress.AvailEvalMode.Lax, is_guest: false }
+    let c_2000 = lms.progress.AvailContext { course_id: env.course_id, context_id: env.course_ctx, cm_id: 1i64, activity_grouping_id: 0i64, user_id: env.student_id, now: 2000i64, mode: lms.progress.AvailEvalMode.Lax, is_guest: false }
+    assert !(lms.progress.evaluate_availability(env.store, env.users, env.rbac, env.courses, env.grades, c_999, .Some(date_window.clone()))?).available
+    assert (lms.progress.evaluate_availability(env.store, env.users, env.rbac, env.courses, env.grades, c_1000, .Some(date_window.clone()))?).available
+    assert (lms.progress.evaluate_availability(env.store, env.users, env.rbac, env.courses, env.grades, c_1999, .Some(date_window.clone()))?).available
+    assert !(lms.progress.evaluate_availability(env.store, env.users, env.rbac, env.courses, env.grades, c_2000, .Some(date_window))?).available
+
+    // UserProfileExt (8 extra std fields) + StartsWith/EndsWith/Contains/DoesNotContain("") + case sensitivity
+    env.store.set_user_profile_ext(lms.progress.UserProfileExt {
+        user_id: env.student_id,
+        city: "Vrindavan",
+        country: "IN",
+        idnumber: "ID-42",
+        institution: "Academy",
+        department: "Math",
+        phone1: "111",
+        phone2: "222",
+        address: "Lane 1",
+    })
+    let city_starts = lms.progress.AvailNode {
+        op: lms.progress.AvailOp.And,
+        show_all: true,
+        showc: [true],
+        children: [lms.progress.AvailChild.Leaf(lms.progress.AvailCondition.Profile {
+            field: lms.progress.ProfileFieldRef.Standard(lms.progress.StdProfileField.City),
+            op: lms.progress.ProfileOp.StartsWith,
+            value: .Some("Vrin"),
+        })],
+    }
+    assert (lms.progress.evaluate_availability(env.store, env.users, env.rbac, env.courses, env.grades, stu_ctx, .Some(city_starts))?).available
+    let city_case = lms.progress.AvailNode {
+        op: lms.progress.AvailOp.And,
+        show_all: true,
+        showc: [true],
+        children: [lms.progress.AvailChild.Leaf(lms.progress.AvailCondition.Profile {
+            field: lms.progress.ProfileFieldRef.Standard(lms.progress.StdProfileField.City),
+            op: lms.progress.ProfileOp.StartsWith,
+            value: .Some("vrin"),
+        })],
+    }
+    assert !(lms.progress.evaluate_availability(env.store, env.users, env.rbac, env.courses, env.grades, stu_ctx, .Some(city_case))?).available
+    let dnc_empty = lms.progress.AvailNode {
+        op: lms.progress.AvailOp.And,
+        show_all: true,
+        showc: [true],
+        children: [lms.progress.AvailChild.Leaf(lms.progress.AvailCondition.Profile {
+            field: lms.progress.ProfileFieldRef.Standard(lms.progress.StdProfileField.Department),
+            op: lms.progress.ProfileOp.DoesNotContain,
+            value: .Some(""),
+        })],
+    }
+    assert (lms.progress.evaluate_availability(env.store, env.users, env.rbac, env.courses, env.grades, stu_ctx, .Some(dnc_empty))?).available
+
+    // Suspended user fail-closed even under NOT!
+    let _ = env.users.set_status(env.student2_id, lms.auth.UserStatus.Suspended, 200i64)?
+    let susp_ctx = lms.progress.AvailContext {
+        course_id: env.course_id,
+        context_id: env.course_ctx,
+        cm_id: 1i64,
+        activity_grouping_id: 0i64,
+        user_id: env.student2_id,
+        now: 1000i64,
+        mode: lms.progress.AvailEvalMode.Lax,
+        is_guest: false,
+    }
+    let not_eq = lms.progress.AvailNode {
+        op: lms.progress.AvailOp.NotAnd,
+        show_all: true,
+        showc: [],
+        children: [lms.progress.AvailChild.Leaf(lms.progress.AvailCondition.Profile {
+            field: lms.progress.ProfileFieldRef.Standard(lms.progress.StdProfileField.Firstname),
+            op: lms.progress.ProfileOp.IsEqualTo,
+            value: .Some("Nope"),
+        })],
+    }
+    assert !(lms.progress.evaluate_availability(env.store, env.users, env.rbac, env.courses, env.grades, susp_ctx, .Some(not_eq))?).available
+}
+
+test "completion_matching_override_hold_site_disabled_and_all_any_agg" {
+    let env = setup_env()?
+    add_mod_ctx(mut env.rbac, env.course_ctx, 50i64, 50i64)?
+    add_mod_ctx(mut env.rbac, env.course_ctx, 51i64, 51i64)?
+
+    // SITEID forbidden
+    let site_err = try {
+        let _ = env.store.add_course_module(env.courses, lms.progress.NewCourseModule.basic(lms.progress.SITEID, 50i64, "SiteCM", 1i64, lms.progress.CompletionTracking.Manual))?
+        false
+    } catch {
+        lms.progress.ProgressError.SiteCourseForbidden => true,
+        e => fail e,
+    }
+    assert site_err
+
+    // Grade item visible (hidden=0) with gradepass=50 -> internal_get_grade_state returns Pass/Fail even when return_pass_fail=false!
+    let gi_vis = env.grades.create_grade_item(env.courses, lms.grades.NewGradeItem {
+        course_id: env.course_id,
+        category_id: .None,
+        itemname: "VisQuiz",
+        itemtype: lms.grades.ItemType.Mod,
+        itemmodule: "quiz",
+        iteminstance: 5i64,
+        itemnumber: 0i64,
+        idnumber: "",
+        calculation: "",
+        gradetype: lms.grades.GradeType.Value,
+        grademax: lms.grades.ScaledNum.from_micros5(10_000_000i64),
+        grademin: lms.grades.ScaledNum.zero(),
+        scale_id: .None,
+        outcome_id: .None,
+        gradepass: lms.grades.ScaledNum.from_micros5(5_000_000i64),
+        multfactor: lms.grades.ScaledNum.from_micros5(lms.grades.GRADE_SCALE),
+        plusfactor: lms.grades.ScaledNum.zero(),
+        aggregationcoef: lms.grades.ScaledNum.zero(),
+        aggregationcoef2: lms.grades.ScaledNum.zero(),
+        sortorder: 0i64,
+        display: lms.grades.DisplayType.Real,
+        decimals: 2u8,
+        hidden: 0i64,
+        weightoverride: false,
+    }, 100i64)?
+    let g_pass = env.grades.update_final_grade(env.courses, env.users, gi_vis.id, env.student_id, .Some(lms.grades.ScaledNum.from_micros5(7_000_000i64)), .Some("ok"), env.teacher_id, 1000i64)?
+    assert lms.progress.internal_get_grade_state(gi_vis, .Some(g_pass), false, 1000i64) == lms.progress.CompletionState.CompletePass
+
+    // Override hold: override to Complete(1), then auto-grade recalculation MUST hold override!
+    let cm_a = env.store.add_course_module(env.courses, lms.progress.NewCourseModule {
+        course_id: env.course_id,
+        context_id: 50i64,
+        name: "AutoHold",
+        sortorder: 1i64,
+        grouping_id: 0i64,
+        tracking: lms.progress.CompletionTracking.Automatic,
+        require_view: false,
+        require_grade: true,
+        completion_passgrade: false,
+        grade_item_id: .Some(gi_vis.id),
+        availability: .None,
+    })?
+    let ov = env.store.override_activity_completion(env.users, env.rbac, env.courses, env.grades, cm_a.id, env.student_id, env.teacher_id, lms.ui_model.Role.Teacher, lms.progress.CompletionState.Complete, 1000i64)?
+    assert ov.overrideby == .Some(env.teacher_id)
+    let _ = env.grades.update_final_grade(env.courses, env.users, gi_vis.id, env.student_id, .Some(lms.grades.ScaledNum.from_micros5(1_000_000i64)), .Some("low"), env.teacher_id, 1010i64)?
+    let held = env.store.update_activity_completion_from_grade(env.courses, env.grades, cm_a.id, env.student_id, 1020i64)?
+    assert held.completionstate == lms.progress.CompletionState.Complete && held.overrideby == .Some(env.teacher_id)
+
+    // Defensive normalization of corrupted raw CompleteFailHidden(4) stored in cm_completions
+    let cm_b = env.store.add_course_module(env.courses, lms.progress.NewCourseModule {
+        course_id: env.course_id,
+        context_id: 51i64,
+        name: "TargetB",
+        sortorder: 2i64,
+        grouping_id: 0i64,
+        tracking: lms.progress.CompletionTracking.Automatic,
+        require_view: false,
+        require_grade: true,
+        completion_passgrade: true,
+        grade_item_id: .Some(gi_vis.id),
+        availability: .None,
+    })?
+    env.store.cm_completions.insert(
+        lms.progress.CmUserKey { cm_id: cm_b.id, user_id: env.student_id },
+        lms.progress.CourseModuleCompletion {
+            id: 99i64,
+            cm_id: cm_b.id,
+            user_id: env.student_id,
+            completionstate: lms.progress.CompletionState.CompleteFailHidden,
+            viewed: true,
+            overrideby: .None,
+            timemodified: 1000i64,
+        },
+    )
+    let req_incomplete = lms.progress.AvailNode {
+        op: lms.progress.AvailOp.And,
+        show_all: true,
+        showc: [true],
+        children: [lms.progress.AvailChild.Leaf(lms.progress.AvailCondition.Completion {
+            cm_id: cm_b.id,
+            expected: lms.progress.CompletionState.Incomplete,
+        })],
+    }
+    let ctx = lms.progress.AvailContext { course_id: env.course_id, context_id: env.course_ctx, cm_id: cm_a.id, activity_grouping_id: 0i64, user_id: env.student_id, now: 1000i64, mode: lms.progress.AvailEvalMode.Lax, is_guest: false }
+    // Normalized raw 4 with passgrade=true -> Incomplete(0), which matches expected Incomplete!
+    assert (lms.progress.evaluate_availability(env.store, env.users, env.rbac, env.courses, env.grades, ctx, .Some(req_incomplete))?).available
+
+    // mark_course_complete never overwrites existing timecompleted > 0
+    let (cc1, new1) = env.store.mark_course_complete(env.course_id, env.student_id, 1500i64)?
+    let (cc2, new2) = env.store.mark_course_complete(env.course_id, env.student_id, 2500i64)?
+    assert new1 && !new2 && cc1.timecompleted == 1500i64 && cc2.timecompleted == 1500i64
+}
+
+test "competency_user_evidence_recreate_unlinked_and_plan_sm_full" {
+    let env = setup_env()?
+    let sc = lms.progress.ScaleConfig {
+        scale_id: 1i64,
+        values: [
+            lms.progress.ScaleValueConfig { value: 1i64, scaledefault: false, proficient: false },
+            lms.progress.ScaleValueConfig { value: 2i64, scaledefault: true, proficient: true },
+        ],
+    }
+    let fw = env.store.create_framework("FW2", "FW2", lms.auth.SYSTEM_CONTEXT_ID, sc, true)?
+    let comp = env.store.create_competency(fw.id, "CompA", "CA", .None, .None, lms.progress.RuleOutcome.Complete)?
+
+    // UserEvidence + request_review_of_user_evidence_linked_competencies
+    let ue = env.store.create_user_evidence(env.student_id, "Portfolio", "<b>ok</b><script>x</script>", "https://example.org", 1000i64)?
+    assert !ue.description_sanitized.contains("<script>")
+    env.store.link_user_evidence_competency(ue.id, comp.id)?
+    assert env.store.request_review_of_user_evidence_linked_competencies(ue.id, 1000i64)? == 1u64
+    let uc = env.store.user_comps.lookup(lms.progress.UserCompKey { user_id: env.student_id, competency_id: comp.id }) ?? fail lms.progress.ProgressError.NotFound
+    assert uc.status == lms.progress.UserCompetencyStatus.WaitingForReview
+
+    // Full non-template plan SM + reopen duedate threshold (> now + 600 preserved)
+    let p = env.store.create_plan(env.student_id, "Personal", 1601i64, 1000i64)?
+    let p = env.store.plan_request_review(p.id, env.student_id, 1000i64)?
+    assert p.status == lms.progress.PlanStatus.WaitingForReview
+    let p = env.store.plan_start_review(p.id, env.teacher_id, 1000i64)?
+    assert p.status == lms.progress.PlanStatus.InReview
+    let p = env.store.plan_stop_review(p.id, 1000i64)?
+    assert p.status == lms.progress.PlanStatus.Draft
+    let p = env.store.approve_plan(p.id, 1000i64)?
+    assert p.status == lms.progress.PlanStatus.Active
+    let p = env.store.unapprove_plan(p.id, 1000i64)?
+    assert p.status == lms.progress.PlanStatus.Draft
+    let p = env.store.complete_plan(p.id, 1000i64)?
+    assert p.status == lms.progress.PlanStatus.Complete
+    // duedate 1601 > 1000 + 600 (1600) -> MUST be preserved!
+    let p = env.store.reopen_plan(p.id, 1000i64)?
+    assert p.status == lms.progress.PlanStatus.Active && p.duedate == 1601i64
+
+    // recreate_unlinked = true recreates after unlink
+    let coh = env.courses.create_cohort(lms.courses.NewCohort {
+        context_level: lms.auth.ContextLevel.System,
+        context_id: lms.auth.SYSTEM_CONTEXT_ID,
+        name: "CohR",
+        idnumber: "COHR",
+        description: "",
+        visible: true,
+    }, lms.ui_model.Role.Admin, 100i64)?
+    let _ = env.courses.add_cohort_member(coh.id, env.student_id, lms.ui_model.Role.Admin, 100i64)?
+    let tpl = env.store.create_template(lms.progress.NewTemplateInput {
+        shortname: "TplR",
+        description: "",
+        context_id: lms.auth.SYSTEM_CONTEXT_ID,
+        visible: true,
+        duedate: 0i64,
+        recreate_unlinked: true,
+    })?
+    let c1 = env.store.create_plans_from_template_cohort(env.courses, tpl.id, coh.id, 1000i64)?
+    assert c1.len() == 1u64
+    let _ = env.store.unlink_plan_from_template(c1[0].id, 1001i64)?
+    let c2 = env.store.create_plans_from_template_cohort(env.courses, tpl.id, coh.id, 1002i64)?
+    assert c2.len() == 1u64
+}
+
+test "badges_criterion_matrix_cycles_passgrade_manual_award_and_cron" {
+    let env = setup_env()?
+    add_mod_ctx(mut env.rbac, env.course_ctx, 60i64, 60i64)?
+
+    // Fixed expiry takes precedence over Relative
+    assert lms.progress.resolve_expiry(lms.progress.ExpiryInput { fixed_date: .Some(5000i64), relative_period: .Some(100i64) }) == lms.progress.ExpiryKind.Fixed(5000i64)
+
+    let b_site = env.store.create_badge(env.courses, lms.progress.NewBadge {
+        name: "SiteB",
+        description: "",
+        issuername: "LMS",
+        badge_type: lms.progress.BadgeType.Site,
+        course_id: .None,
+        context_id: lms.auth.SYSTEM_CONTEXT_ID,
+        expiry: lms.progress.ExpiryInput { fixed_date: .None, relative_period: .None },
+        message_template: "",
+        messagesubject: "",
+    }, 100i64)?
+    // Activity criterion forbidden on Site badge
+    let act_on_site = try {
+        let _ = env.store.add_badge_criterion(lms.progress.NewBadgeCriterion {
+            badge_id: b_site.id,
+            criterion_type: lms.progress.BadgeCriterionType.Activity,
+            method: lms.progress.BadgeAggregation.All,
+            target_ids: [1i64],
+            profile_fields: [],
+            issuer_role_id: .None,
+            min_date: 0i64,
+        })?
+        false
+    } catch {
+        lms.progress.ProgressError.InvalidInput => true,
+        e => fail e,
+    }
+    assert act_on_site
+
+    // Badge cycle detection (A -> B -> A)
+    let b1 = env.store.create_badge(env.courses, lms.progress.NewBadge {
+        name: "B1", description: "", issuername: "LMS", badge_type: lms.progress.BadgeType.Course, course_id: .Some(env.course_id), context_id: env.course_ctx,
+        expiry: lms.progress.ExpiryInput { fixed_date: .None, relative_period: .None }, message_template: "", messagesubject: "",
+    }, 100i64)?
+    let b2 = env.store.create_badge(env.courses, lms.progress.NewBadge {
+        name: "B2", description: "", issuername: "LMS", badge_type: lms.progress.BadgeType.Course, course_id: .Some(env.course_id), context_id: env.course_ctx,
+        expiry: lms.progress.ExpiryInput { fixed_date: .None, relative_period: .None }, message_template: "", messagesubject: "",
+    }, 100i64)?
+    let _ = env.store.add_badge_criterion(lms.progress.NewBadgeCriterion { badge_id: b1.id, criterion_type: lms.progress.BadgeCriterionType.Badge, method: lms.progress.BadgeAggregation.All, target_ids: [b2.id], profile_fields: [], issuer_role_id: .None, min_date: 0i64 })?
+    let cyc_b = try {
+        let _ = env.store.add_badge_criterion(lms.progress.NewBadgeCriterion { badge_id: b2.id, criterion_type: lms.progress.BadgeCriterionType.Badge, method: lms.progress.BadgeAggregation.All, target_ids: [b1.id], profile_fields: [], issuer_role_id: .None, min_date: 0i64 })?
+        false
+    } catch {
+        lms.progress.ProgressError.CycleDetected => true,
+        e => fail e,
+    }
+    assert cyc_b
+
+    // award_criteria_activity: completion_passgrade rejects CompleteFail(3)
+    let cm_pg = env.store.add_course_module(env.courses, lms.progress.NewCourseModule {
+        course_id: env.course_id, context_id: 60i64, name: "PG", sortorder: 1i64, grouping_id: 0i64,
+        tracking: lms.progress.CompletionTracking.Automatic, require_view: false, require_grade: true, completion_passgrade: true, grade_item_id: .None, availability: .None,
+    })?
+    let _ = env.store.add_badge_criterion(lms.progress.NewBadgeCriterion { badge_id: b2.id, criterion_type: lms.progress.BadgeCriterionType.Activity, method: lms.progress.BadgeAggregation.All, target_ids: [cm_pg.id], profile_fields: [], issuer_role_id: .None, min_date: 0i64 })?
+    let _ = env.store.enable_badge(b1.id, 100i64)?
+    let _ = env.store.enable_badge(b2.id, 100i64)?
+    env.store.cm_completions.insert(
+        lms.progress.CmUserKey { cm_id: cm_pg.id, user_id: env.student_id },
+        lms.progress.CourseModuleCompletion { id: 2i64, cm_id: cm_pg.id, user_id: env.student_id, completionstate: lms.progress.CompletionState.CompleteFail, viewed: true, overrideby: .None, timemodified: 1000i64 },
+    )
+    let fail_award = env.store.observe_badge_cm_completion(env.users, env.rbac, env.courses, env.grades, cm_pg.id, env.student_id, lms.progress.CompletionState.CompleteFail, 1500i64)?
+    assert fail_award.is_empty()
+
+    // Now CompletePass(2) triggers b2 AND cascades to b1!
+    env.store.cm_completions.insert(
+        lms.progress.CmUserKey { cm_id: cm_pg.id, user_id: env.student_id },
+        lms.progress.CourseModuleCompletion { id: 2i64, cm_id: cm_pg.id, user_id: env.student_id, completionstate: lms.progress.CompletionState.CompletePass, viewed: true, overrideby: .None, timemodified: 1501i64 },
+    )
+    let cascade = env.store.observe_badge_cm_completion(env.users, env.rbac, env.courses, env.grades, cm_pg.id, env.student_id, lms.progress.CompletionState.CompletePass, 1501i64)?
+    assert cascade.len() == 2u64
+    assert env.store.is_badge_issued(b2.id, env.student_id) && env.store.is_badge_issued(b1.id, env.student_id)
+
+    // Manual award & manual revoke (MDL-83902)
+    let b_man = env.store.create_badge(env.courses, lms.progress.NewBadge {
+        name: "Man", description: "", issuername: "LMS", badge_type: lms.progress.BadgeType.Course, course_id: .Some(env.course_id), context_id: env.course_ctx,
+        expiry: lms.progress.ExpiryInput { fixed_date: .None, relative_period: .None }, message_template: "", messagesubject: "",
+    }, 100i64)?
+    let _ = env.store.enable_badge(b_man.id, 100i64)?
+    let ma = env.store.process_manual_award(env.users, env.rbac, lms.progress.ManualAwardInput {
+        badge_id: b_man.id,
+        recipient_id: env.student_id,
+        issuer_id: env.teacher_id,
+        issuer_role_id: env.role_teacher,
+        now: 1502i64,
+    })?
+    assert ma.is_some() && env.store.is_badge_issued(b_man.id, env.student_id)
+    env.store.process_manual_revoke(env.users, env.rbac, b_man.id, env.student_id, env.teacher_id, "done", 1503i64)?
+    assert !env.store.is_badge_issued(b_man.id, env.student_id)
+    assert (env.store.badges.lookup(b_man.id) ?? fail lms.progress.ProgressError.NotFound).status == lms.progress.BadgeStatus.ActiveLocked
+}
+
+test "completion_passgrade_override_hold_and_incomplete_not_held" {
+    let env = setup_env()?
+    add_mod_ctx(mut env.rbac, env.course_ctx, 70i64, 70i64)?
+
+    // Visible grade item with gradepass = 50 so MDL-87084 requires CompletePass/CompleteFail/Incomplete.
+    let gi = env.grades.create_grade_item(env.courses, lms.grades.NewGradeItem {
+        course_id: env.course_id,
+        category_id: .None,
+        itemname: "PassQuiz",
+        itemtype: lms.grades.ItemType.Mod,
+        itemmodule: "quiz",
+        iteminstance: 70i64,
+        itemnumber: 0i64,
+        idnumber: "",
+        calculation: "",
+        gradetype: lms.grades.GradeType.Value,
+        grademax: lms.grades.ScaledNum.from_micros5(10_000_000i64),
+        grademin: lms.grades.ScaledNum.zero(),
+        scale_id: .None,
+        outcome_id: .None,
+        gradepass: lms.grades.ScaledNum.from_micros5(5_000_000i64),
+        multfactor: lms.grades.ScaledNum.from_micros5(lms.grades.GRADE_SCALE),
+        plusfactor: lms.grades.ScaledNum.zero(),
+        aggregationcoef: lms.grades.ScaledNum.zero(),
+        aggregationcoef2: lms.grades.ScaledNum.zero(),
+        sortorder: 0i64,
+        display: lms.grades.DisplayType.Real,
+        decimals: 2u8,
+        hidden: 0i64,
+        weightoverride: false,
+    }, 100i64)?
+
+    let cm = env.store.add_course_module(env.courses, lms.progress.NewCourseModule {
+        course_id: env.course_id,
+        context_id: 70i64,
+        name: "PassGradeQuiz",
+        sortorder: 1i64,
+        grouping_id: 0i64,
+        tracking: lms.progress.CompletionTracking.Automatic,
+        require_view: false,
+        require_grade: true,
+        completion_passgrade: true,
+        grade_item_id: .Some(gi.id),
+        availability: .None,
+    })?
+
+    // 1. Teacher overrides to CompletePass with NO grade -> must stay CompletePass with overrideby set.
+    let ov_pass = env.store.override_activity_completion(env.users, env.rbac, env.courses, env.grades, cm.id, env.student_id, env.teacher_id, lms.ui_model.Role.Teacher, lms.progress.CompletionState.CompletePass, 1000i64)?
+    assert ov_pass.completionstate == lms.progress.CompletionState.CompletePass && ov_pass.overrideby == .Some(env.teacher_id)
+    let held_empty = env.store.update_activity_completion_from_grade(env.courses, env.grades, cm.id, env.student_id, 1010i64)?
+    assert held_empty.completionstate == lms.progress.CompletionState.CompletePass && held_empty.overrideby == .Some(env.teacher_id)
+
+    // Subsequent failing grade MUST still preserve the CompletePass override.
+    let _ = env.grades.update_final_grade(env.courses, env.users, gi.id, env.student_id, .Some(lms.grades.ScaledNum.from_micros5(1_000_000i64)), .Some("low"), env.teacher_id, 1020i64)?
+    let held_fail = env.store.update_activity_completion_from_grade(env.courses, env.grades, cm.id, env.student_id, 1030i64)?
+    assert held_fail.completionstate == lms.progress.CompletionState.CompletePass && held_fail.overrideby == .Some(env.teacher_id)
+
+    // 2. Teacher overrides to CompleteFail -> subsequent passing grade MUST still preserve CompleteFail override.
+    let ov_fail = env.store.override_activity_completion(env.users, env.rbac, env.courses, env.grades, cm.id, env.student_id, env.teacher_id, lms.ui_model.Role.Teacher, lms.progress.CompletionState.CompleteFail, 1040i64)?
+    assert ov_fail.completionstate == lms.progress.CompletionState.CompleteFail && ov_fail.overrideby == .Some(env.teacher_id)
+    let _ = env.grades.update_final_grade(env.courses, env.users, gi.id, env.student_id, .Some(lms.grades.ScaledNum.from_micros5(9_000_000i64)), .Some("high"), env.teacher_id, 1050i64)?
+    let held_cf = env.store.update_activity_completion_from_grade(env.courses, env.grades, cm.id, env.student_id, 1060i64)?
+    assert held_cf.completionstate == lms.progress.CompletionState.CompleteFail && held_cf.overrideby == .Some(env.teacher_id)
+
+    // 3. Teacher overrides to Incomplete -> NOT held, so automatic re-evaluation updates to CompletePass and clears overrideby.
+    let ov_inc = env.store.override_activity_completion(env.users, env.rbac, env.courses, env.grades, cm.id, env.student_id, env.teacher_id, lms.ui_model.Role.Teacher, lms.progress.CompletionState.Incomplete, 1070i64)?
+    assert ov_inc.completionstate == lms.progress.CompletionState.Incomplete && ov_inc.overrideby == .Some(env.teacher_id)
+    let re_eval = env.store.update_activity_completion_from_grade(env.courses, env.grades, cm.id, env.student_id, 1080i64)?
+    assert re_eval.completionstate == lms.progress.CompletionState.CompletePass && re_eval.overrideby.is_none()
+}
+
+test "da_m1_cross_course_grade_group_grouping_fail_closed_under_not" {
+    let env = setup_env()?
+    let cat_id = (env.courses.get_course(env.course_id) ?? fail lms.progress.ProgressError.NotFound).category_id
+    let c2 = env.courses.create_course(lms.courses.NewCourse.basic(cat_id, env.teacher_id, "Other", "OTH101"), lms.ui_model.Role.Admin, 100i64)?
+
+    // Cross-course grade item (belongs to c2, evaluated in env.course_id)
+    let gi_other = env.grades.create_grade_item(env.courses, lms.grades.NewGradeItem.manual(c2.id, "OtherItem", 100i64), 100i64)?
+    let _ = env.grades.update_final_grade(env.courses, env.users, gi_other.id, env.student_id, .Some(lms.grades.ScaledNum.from_micros5(9_000_000i64)), .None, env.teacher_id, 1000i64)?
+
+    // Cross-course group & grouping (belong to c2)
+    let g_other = env.courses.create_group(lms.courses.NewGroup {
+        course_id: c2.id,
+        name: "OtherG",
+        idnumber: "",
+        description: "",
+        visibility: lms.courses.GroupVisibility.All,
+        participation: true,
+    }, env.teacher_id, lms.ui_model.Role.Teacher, 100i64)?
+    let _ = env.courses.add_group_member(g_other.id, env.student_id, env.teacher_id, lms.ui_model.Role.Teacher, 100i64)?
+    let gr_other = env.courses.create_grouping(lms.courses.NewGrouping {
+        course_id: c2.id,
+        name: "OtherGr",
+        idnumber: "",
+        description: "",
+    }, env.teacher_id, lms.ui_model.Role.Teacher, 100i64)?
+    let _ = env.courses.assign_group_to_grouping(gr_other.id, g_other.id, env.teacher_id, lms.ui_model.Role.Teacher, 100i64)?
+
+    let stu_ctx = lms.progress.AvailContext {
+        course_id: env.course_id,
+        context_id: env.course_ctx,
+        cm_id: 1i64,
+        activity_grouping_id: 0i64,
+        user_id: env.student_id,
+        now: 1000i64,
+        mode: lms.progress.AvailEvalMode.Lax,
+        is_guest: false,
+    }
+    let t_ctx = lms.progress.AvailContext {
+        course_id: env.course_id,
+        context_id: env.course_ctx,
+        cm_id: 1i64,
+        activity_grouping_id: 0i64,
+        user_id: env.teacher_id,
+        now: 1000i64,
+        mode: lms.progress.AvailEvalMode.Lax,
+        is_guest: false,
+    }
+
+    // Both not=false and not=true must return hard false for cross-course Grade, Group, Grouping, and missing Grade!
+    let grade_pos = lms.progress.AvailNode { op: lms.progress.AvailOp.And, show_all: true, showc: [true], children: [lms.progress.AvailChild.Leaf(lms.progress.AvailCondition.Grade { item_id: gi_other.id, min: .Some(lms.grades.ScaledNum.from_micros5(5_000_000i64)), max: .None })] }
+    let grade_not = lms.progress.AvailNode { op: lms.progress.AvailOp.NotAnd, show_all: true, showc: [], children: [lms.progress.AvailChild.Leaf(lms.progress.AvailCondition.Grade { item_id: gi_other.id, min: .Some(lms.grades.ScaledNum.from_micros5(5_000_000i64)), max: .None })] }
+    let grade_miss_not = lms.progress.AvailNode { op: lms.progress.AvailOp.NotAnd, show_all: true, showc: [], children: [lms.progress.AvailChild.Leaf(lms.progress.AvailCondition.Grade { item_id: 9999i64, min: .Some(lms.grades.ScaledNum.from_micros5(5_000_000i64)), max: .None })] }
+    let grp_pos = lms.progress.AvailNode { op: lms.progress.AvailOp.And, show_all: true, showc: [true], children: [lms.progress.AvailChild.Leaf(lms.progress.AvailCondition.Group { group_id: .Some(g_other.id) })] }
+    let grp_not = lms.progress.AvailNode { op: lms.progress.AvailOp.NotAnd, show_all: true, showc: [], children: [lms.progress.AvailChild.Leaf(lms.progress.AvailCondition.Group { group_id: .Some(g_other.id) })] }
+    let gr_pos = lms.progress.AvailNode { op: lms.progress.AvailOp.And, show_all: true, showc: [true], children: [lms.progress.AvailChild.Leaf(lms.progress.AvailCondition.Grouping { grouping_id: gr_other.id, use_activity_grouping: false })] }
+    let gr_not = lms.progress.AvailNode { op: lms.progress.AvailOp.NotAnd, show_all: true, showc: [], children: [lms.progress.AvailChild.Leaf(lms.progress.AvailCondition.Grouping { grouping_id: gr_other.id, use_activity_grouping: false })] }
+
+    assert !(lms.progress.evaluate_availability(env.store, env.users, env.rbac, env.courses, env.grades, stu_ctx, .Some(grade_pos))?).available
+    assert !(lms.progress.evaluate_availability(env.store, env.users, env.rbac, env.courses, env.grades, stu_ctx, .Some(grade_not))?).available
+    assert !(lms.progress.evaluate_availability(env.store, env.users, env.rbac, env.courses, env.grades, stu_ctx, .Some(grade_miss_not))?).available
+    assert !(lms.progress.evaluate_availability(env.store, env.users, env.rbac, env.courses, env.grades, stu_ctx, .Some(grp_pos))?).available
+    assert !(lms.progress.evaluate_availability(env.store, env.users, env.rbac, env.courses, env.grades, stu_ctx, .Some(grp_not.clone()))?).available
+    assert !(lms.progress.evaluate_availability(env.store, env.users, env.rbac, env.courses, env.grades, stu_ctx, .Some(gr_pos))?).available
+    assert !(lms.progress.evaluate_availability(env.store, env.users, env.rbac, env.courses, env.grades, stu_ctx, .Some(gr_not.clone()))?).available
+    // Even a user with accessallgroups (without ignoreavailabilityrestrictions) cannot bypass cross-course Group / Grouping mismatch!
+    // Teacher additionally has ignoreavailabilityrestrictions, so condition fails (bypassed == true).
+    let t_grp_res = lms.progress.evaluate_availability(env.store, env.users, env.rbac, env.courses, env.grades, t_ctx, .Some(grp_not.clone()))?
+    let t_gr_res = lms.progress.evaluate_availability(env.store, env.users, env.rbac, env.courses, env.grades, t_ctx, .Some(gr_not.clone()))?
+    assert t_grp_res.bypassed && t_gr_res.bypassed
+    env.rbac.set_context_override(env.course_ctx, env.role_teacher, lms.progress.CAP_COURSE_IGNORE_AVAIL, lms.auth.Permission.Prevent)?
+    assert !(lms.progress.evaluate_availability(env.store, env.users, env.rbac, env.courses, env.grades, t_ctx, .Some(grp_not))?).available
+    assert !(lms.progress.evaluate_availability(env.store, env.users, env.rbac, env.courses, env.grades, t_ctx, .Some(gr_not))?).available
+}
+
+test "da_m2_l5_l6_mark_viewed_clears_override_and_role_duration_validation" {
+    let env = setup_env()?
+    add_mod_ctx(mut env.rbac, env.course_ctx, 80i64, 80i64)?
+
+    let cm_view = env.store.add_course_module(env.courses, lms.progress.NewCourseModule {
+        course_id: env.course_id,
+        context_id: 80i64,
+        name: "AutoView",
+        sortorder: 1i64,
+        grouping_id: 0i64,
+        tracking: lms.progress.CompletionTracking.Automatic,
+        require_view: true,
+        require_grade: false,
+        completion_passgrade: false,
+        grade_item_id: .None,
+        availability: .None,
+    })?
+
+    // M2: override to Incomplete, then mark_viewed recomputes Complete AND clears stale overrideby!
+    let ov_inc = env.store.override_activity_completion(env.users, env.rbac, env.courses, env.grades, cm_view.id, env.student_id, env.teacher_id, lms.ui_model.Role.Teacher, lms.progress.CompletionState.Incomplete, 1000i64)?
+    assert ov_inc.overrideby == .Some(env.teacher_id)
+    let viewed = env.store.mark_viewed(env.users, env.rbac, env.courses, env.enrol, env.grades, cm_view.id, env.student_id, lms.ui_model.Role.Student, 1010i64, false)?
+    assert viewed.completionstate == lms.progress.CompletionState.Complete && viewed.overrideby.is_none()
+
+    // L6: override_activity_completion validates subject_user_id > 0 and existence
+    let bad_uid = try {
+        let _ = env.store.override_activity_completion(env.users, env.rbac, env.courses, env.grades, cm_view.id, 0i64, env.teacher_id, lms.ui_model.Role.Teacher, lms.progress.CompletionState.Complete, 1020i64)?
+        false
+    } catch {
+        lms.progress.ProgressError.InvalidInput => true,
+        e => fail e,
+    }
+    let missing_uid = try {
+        let _ = env.store.override_activity_completion(env.users, env.rbac, env.courses, env.grades, cm_view.id, 9999i64, env.teacher_id, lms.ui_model.Role.Teacher, lms.progress.CompletionState.Complete, 1020i64)?
+        false
+    } catch {
+        lms.progress.ProgressError.NotFound => true,
+        e => fail e,
+    }
+    assert bad_uid && missing_uid
+
+    // L5: unregistered course context MUST fail closed for Role criterion (never match system role)
+    let cat_id = (env.courses.get_course(env.course_id) ?? fail lms.progress.ProgressError.NotFound).category_id
+    let c_unreg_base = lms.courses.NewCourse.basic(cat_id, env.teacher_id, "NoCtx", "NOCTX")
+    let c_unreg = env.courses.create_course(lms.courses.NewCourse {
+        category_id: c_unreg_base.category_id, owner_id: c_unreg_base.owner_id, fullname: c_unreg_base.fullname, shortname: c_unreg_base.shortname,
+        idnumber: "NOCTX", summary: "", format: c_unreg_base.format, num_sections: c_unreg_base.num_sections,
+        startdate: 0i64, enddate: 0i64, visible: true, showgrades: true, newsitems: c_unreg_base.newsitems,
+        downloadcontent: false, groupmode: c_unreg_base.groupmode, groupmodeforce: false, defaultgroupingid: 0i64,
+        lang: "", theme: "", enablecompletion: true, originalcourseid: 0i64,
+    }, lms.ui_model.Role.Admin, 100i64)?
+    env.rbac.assign_role(env.student_id, env.role_teacher, lms.auth.SYSTEM_CONTEXT_ID)?
+    let _ = env.store.mark_course_in_progress(c_unreg.id, env.student_id, 500i64)?
+    let _ = env.store.add_course_criterion(env.courses, lms.progress.CourseCompletionCriterion {
+        id: 0i64, course_id: c_unreg.id, criterion_type: lms.progress.CourseCriterionType.Role,
+        module_instance: 0i64, timeend: 0i64, enrolperiod: 0i64, gradepass: .None, role_id: env.role_teacher, course_instance: 0i64,
+    })?
+    let done_unreg = env.store.run_completion_regular_task(env.courses, env.enrol, env.users, env.rbac, env.grades, 600i64)?
+    assert done_unreg.is_empty()
+
+    // L6: Duration criterion with near-i64::MAX enrolperiod does not overflow/wrap
+    let _ = env.store.add_course_criterion(env.courses, lms.progress.CourseCompletionCriterion {
+        id: 0i64, course_id: c_unreg.id, criterion_type: lms.progress.CourseCriterionType.Duration,
+        module_instance: 0i64, timeend: 0i64, enrolperiod: std.i64.MAX, gradepass: .None, role_id: 0i64, course_instance: 0i64,
+    })?
+    let done_dur = env.store.run_completion_regular_task(env.courses, env.enrol, env.users, env.rbac, env.grades, 1000i64)?
+    assert done_dur.is_empty()
+}
+
+test "da_m3_l4_l7_atomic_manual_award_diamond_cascade_single_pass_and_cron_avail" {
+    let env = setup_env()?
+    add_mod_ctx(mut env.rbac, env.course_ctx, 90i64, 90i64)?
+
+    // M3: Suspended recipient or missing CAP_BADGES_EARN leaves ZERO orphan badge_manual_awards rows!
+    let b_man = env.store.create_badge(env.courses, lms.progress.NewBadge {
+        name: "ManualAtomic", description: "", issuername: "LMS", badge_type: lms.progress.BadgeType.Course,
+        course_id: .Some(env.course_id), context_id: env.course_ctx,
+        expiry: lms.progress.ExpiryInput { fixed_date: .None, relative_period: .None },
+        message_template: "Hi %firstname% %lastname%!", messagesubject: "",
+    }, 100i64)?
+    let _ = env.store.enable_badge(b_man.id, 100i64)?
+    let _ = env.users.set_status(env.student2_id, lms.auth.UserStatus.Suspended, 150i64)?
+    let susp_err = try {
+        let _ = env.store.process_manual_award(env.users, env.rbac, lms.progress.ManualAwardInput {
+            badge_id: b_man.id, recipient_id: env.student2_id, issuer_id: env.teacher_id, issuer_role_id: env.role_teacher, now: 200i64,
+        })?
+        false
+    } catch {
+        lms.progress.ProgressError.AccessDenied => true,
+        e => fail e,
+    }
+    assert susp_err && env.store.badge_manual_awards.is_empty()
+    let no_cap_err = try {
+        let _ = env.store.process_manual_award(env.users, env.rbac, lms.progress.ManualAwardInput {
+            badge_id: b_man.id, recipient_id: env.guest_id, issuer_id: env.teacher_id, issuer_role_id: env.role_teacher, now: 200i64,
+        })?
+        false
+    } catch {
+        lms.progress.ProgressError.CapabilityForbidden => true,
+        e => fail e,
+    }
+    assert no_cap_err && env.store.badge_manual_awards.is_empty()
+
+    // L7: single-pass placeholder substitution (no double substitution of %lastname% inside firstname!)
+    let tricky_user = env.users.create_user(lms.auth.NewUser {
+        username: "tricky",
+        email: "tricky@example.org",
+        firstname: "%lastname%",
+        lastname: "LAST",
+        password_hash: "h",
+        auth_plugin: "manual",
+    }, 100i64)?
+    let rendered = lms.progress.render_badge_award_message(b_man, tricky_user)
+    assert rendered == "Hi %lastname% LAST!"
+
+    // L4: diamond cascade A(1) -> {B(2, requires A && C), C(3, requires A)} awards B in SAME cascade!
+    let b_a = env.store.create_badge(env.courses, lms.progress.NewBadge {
+        name: "A", description: "", issuername: "LMS", badge_type: lms.progress.BadgeType.Course,
+        course_id: .Some(env.course_id), context_id: env.course_ctx,
+        expiry: lms.progress.ExpiryInput { fixed_date: .None, relative_period: .None }, message_template: "", messagesubject: "",
+    }, 100i64)?
+    let b_b = env.store.create_badge(env.courses, lms.progress.NewBadge {
+        name: "B", description: "", issuername: "LMS", badge_type: lms.progress.BadgeType.Course,
+        course_id: .Some(env.course_id), context_id: env.course_ctx,
+        expiry: lms.progress.ExpiryInput { fixed_date: .None, relative_period: .None }, message_template: "", messagesubject: "",
+    }, 100i64)?
+    let b_c = env.store.create_badge(env.courses, lms.progress.NewBadge {
+        name: "C", description: "", issuername: "LMS", badge_type: lms.progress.BadgeType.Course,
+        course_id: .Some(env.course_id), context_id: env.course_ctx,
+        expiry: lms.progress.ExpiryInput { fixed_date: .None, relative_period: .None }, message_template: "", messagesubject: "",
+    }, 100i64)?
+    let _ = env.store.add_badge_criterion(lms.progress.NewBadgeCriterion { badge_id: b_a.id, criterion_type: lms.progress.BadgeCriterionType.Manual, method: lms.progress.BadgeAggregation.All, target_ids: [], profile_fields: [], issuer_role_id: .None, min_date: 0i64 })?
+    let _ = env.store.add_badge_criterion(lms.progress.NewBadgeCriterion { badge_id: b_b.id, criterion_type: lms.progress.BadgeCriterionType.Badge, method: lms.progress.BadgeAggregation.All, target_ids: [b_a.id, b_c.id], profile_fields: [], issuer_role_id: .None, min_date: 0i64 })?
+    let _ = env.store.add_badge_criterion(lms.progress.NewBadgeCriterion { badge_id: b_c.id, criterion_type: lms.progress.BadgeCriterionType.Badge, method: lms.progress.BadgeAggregation.All, target_ids: [b_a.id], profile_fields: [], issuer_role_id: .None, min_date: 0i64 })?
+    let _ = env.store.enable_badge(b_a.id, 100i64)?
+    let _ = env.store.enable_badge(b_b.id, 100i64)?
+    let _ = env.store.enable_badge(b_c.id, 100i64)?
+    env.store.badge_manual_awards.insert(
+        lms.progress.BadgeUserKey { badge_id: b_a.id, user_id: env.student_id },
+        lms.progress.BadgeManualAward { id: 99i64, badge_id: b_a.id, recipient_id: env.student_id, issuer_id: env.teacher_id, issuer_role_id: env.role_teacher, datemet: 1500i64 },
+    )
+    let diamond = env.store.try_award_badge_with_cascade(env.users, env.rbac, env.courses, b_a.id, env.student_id, 1500i64)?
+    assert diamond.len() == 3u64
+    assert env.store.is_badge_issued(b_a.id, env.student_id) && env.store.is_badge_issued(b_b.id, env.student_id) && env.store.is_badge_issued(b_c.id, env.student_id)
+
+    // L7: badges_cron_task re-checks Activity availability (blocked at t-1, awarded at t)!
+    let date_tree = lms.progress.AvailNode {
+        op: lms.progress.AvailOp.And, show_all: true, showc: [true],
+        children: [lms.progress.AvailChild.Leaf(lms.progress.AvailCondition.Date { direction: lms.progress.DateDirection.From, timestamp: 2000i64 })],
+    }
+    let cm_cron = env.store.add_course_module(env.courses, lms.progress.NewCourseModule {
+        course_id: env.course_id, context_id: 90i64, name: "CronCM", sortorder: 1i64, grouping_id: 0i64,
+        tracking: lms.progress.CompletionTracking.Manual, require_view: false, require_grade: false, completion_passgrade: false, grade_item_id: .None, availability: .Some(date_tree),
+    })?
+    env.store.cm_completions.insert(
+        lms.progress.CmUserKey { cm_id: cm_cron.id, user_id: env.student_id },
+        lms.progress.CourseModuleCompletion { id: 50i64, cm_id: cm_cron.id, user_id: env.student_id, completionstate: lms.progress.CompletionState.Complete, viewed: true, overrideby: .None, timemodified: 1999i64 },
+    )
+    let b_cron = env.store.create_badge(env.courses, lms.progress.NewBadge {
+        name: "CronB", description: "", issuername: "LMS", badge_type: lms.progress.BadgeType.Course,
+        course_id: .Some(env.course_id), context_id: env.course_ctx,
+        expiry: lms.progress.ExpiryInput { fixed_date: .None, relative_period: .None }, message_template: "", messagesubject: "",
+    }, 100i64)?
+    let _ = env.store.add_badge_criterion(lms.progress.NewBadgeCriterion { badge_id: b_cron.id, criterion_type: lms.progress.BadgeCriterionType.Activity, method: lms.progress.BadgeAggregation.All, target_ids: [cm_cron.id], profile_fields: [], issuer_role_id: .None, min_date: 0i64 })?
+    let _ = env.store.enable_badge(b_cron.id, 100i64)?
+    let _ = env.store.run_badges_cron_task(env.users, env.rbac, env.courses, 1999i64)?
+    assert !env.store.is_badge_issued(b_cron.id, env.student_id)
+    let _ = env.store.run_badges_cron_task(env.users, env.rbac, env.courses, 2000i64)?
+    assert env.store.is_badge_issued(b_cron.id, env.student_id)
+}

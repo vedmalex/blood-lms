@@ -1,0 +1,264 @@
+namespace lms.progress
+
+pub const HANDLER_COMPETENCY_OBSERVER: str = "core_competency_observer"
+pub const HANDLER_BADGES_OBSERVER: str = "core_badges_event_observer"
+
+/// Register W10 secondary-action observers on `lms.core.EventBus` using exact Moodle `EventKey`s.
+pub fn register_progress_observers(mut bus: lms.core.EventBus) {
+    bus.register(event_course_module_completion_updated(), HANDLER_COMPETENCY_OBSERVER)
+    bus.register(event_course_module_completion_updated(), HANDLER_BADGES_OBSERVER)
+    bus.register(event_course_completed(), HANDLER_COMPETENCY_OBSERVER)
+    bus.register(event_course_completed(), HANDLER_BADGES_OBSERVER)
+    bus.register(event_badge_awarded(), HANDLER_BADGES_OBSERVER)
+    bus.register(event_user_updated(), HANDLER_BADGES_OBSERVER)
+    bus.register(event_cohort_member_added(), HANDLER_BADGES_OBSERVER)
+    bus.register(event_competency_evidence_created(), HANDLER_BADGES_OBSERVER)
+}
+
+@derive(Eq, Show)
+pub struct ProgressDispatchOutcome {
+    pub event_id: str,
+    pub deduplicated: bool,
+    pub competency_triggers: u64,
+    pub badges_awarded: Vec<BadgeIssued>,
+    pub messages_delivered: u64,
+}
+
+/// Unified idempotent dispatch for `course_module_completion_updated`.
+/// Re-delivering the exact same `event_id` is deduplicated by `EventBus.seen_event_ids`.
+/// A new logical event (e.g., crossing a date boundary `t - 1 -> t`) uses a fresh `eval_seq`.
+pub fn dispatch_cm_completion_event(
+    mut store: ProgressStore,
+    mut bus: lms.core.EventBus,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    grades: lms.grades.GradeStore,
+    event_id: str,
+    cm_id: i64,
+    user_id: i64,
+    raw_state: CompletionState,
+    now: i64,
+) -> ProgressDispatchOutcome fails { ProgressError } {
+    let key = event_course_module_completion_updated()
+    let dr = bus.dispatch(event_id, key, "cm:$cm_id:user:$user_id")
+    if dr.deduplicated {
+        return ProgressDispatchOutcome {
+            event_id: dr.event_id,
+            deduplicated: true,
+            competency_triggers: 0u64,
+            badges_awarded: [],
+            messages_delivered: 0u64,
+        }
+    }
+    record_event(mut store, event_id, key, "cm:$cm_id:user:$user_id", now)
+    let comp_triggers = store.observe_competency_cm_completion(cm_id, user_id, raw_state, now)?
+    let badges = store.observe_badge_cm_completion(users, rbac, courses, grades, cm_id, user_id, raw_state, now)?
+    let msgs = store.run_badges_message_task(now)
+    ProgressDispatchOutcome {
+        event_id: dr.event_id,
+        deduplicated: false,
+        competency_triggers: comp_triggers,
+        badges_awarded: move badges,
+        messages_delivered: msgs,
+    }
+}
+
+pub fn dispatch_course_completed_event(
+    mut store: ProgressStore,
+    mut bus: lms.core.EventBus,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    enrol: lms.enrol.EnrolStore,
+    event_id: str,
+    course_id: i64,
+    user_id: i64,
+    now: i64,
+) -> ProgressDispatchOutcome fails { ProgressError } {
+    let key = event_course_completed()
+    let dr = bus.dispatch(event_id, key, "course:$course_id:user:$user_id")
+    if dr.deduplicated {
+        return ProgressDispatchOutcome {
+            event_id: dr.event_id,
+            deduplicated: true,
+            competency_triggers: 0u64,
+            badges_awarded: [],
+            messages_delivered: 0u64,
+        }
+    }
+    record_event(mut store, event_id, key, "course:$course_id:user:$user_id", now)
+    let comp_triggers = store.observe_competency_course_completed(enrol, course_id, user_id, now)?
+    let badges = store.observe_badge_course_completed(users, rbac, courses, course_id, user_id, now)?
+    let msgs = store.run_badges_message_task(now)
+    ProgressDispatchOutcome {
+        event_id: dr.event_id,
+        deduplicated: false,
+        competency_triggers: comp_triggers,
+        badges_awarded: move badges,
+        messages_delivered: msgs,
+    }
+}
+
+pub fn dispatch_badge_awarded_event(
+    mut store: ProgressStore,
+    mut bus: lms.core.EventBus,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    event_id: str,
+    badge_id: i64,
+    user_id: i64,
+    now: i64,
+) -> ProgressDispatchOutcome fails { ProgressError } {
+    let key = event_badge_awarded()
+    let dr = bus.dispatch(event_id, key, "badge:$badge_id:user:$user_id")
+    if dr.deduplicated {
+        return ProgressDispatchOutcome {
+            event_id: dr.event_id,
+            deduplicated: true,
+            competency_triggers: 0u64,
+            badges_awarded: [],
+            messages_delivered: 0u64,
+        }
+    }
+    record_event(mut store, event_id, key, "badge:$badge_id:user:$user_id", now)
+    let badges = store.observe_badge_profile_or_cohort(
+        users,
+        rbac,
+        courses,
+        BadgeCriterionType.Badge,
+        user_id,
+        now,
+    )?
+    let msgs = store.run_badges_message_task(now)
+    ProgressDispatchOutcome {
+        event_id: dr.event_id,
+        deduplicated: false,
+        competency_triggers: 0u64,
+        badges_awarded: move badges,
+        messages_delivered: msgs,
+    }
+}
+
+pub fn dispatch_profile_updated_event(
+    mut store: ProgressStore,
+    mut bus: lms.core.EventBus,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    event_id: str,
+    user_id: i64,
+    now: i64,
+) -> ProgressDispatchOutcome fails { ProgressError } {
+    let key = event_user_updated()
+    let dr = bus.dispatch(event_id, key, "user:$user_id")
+    if dr.deduplicated {
+        return ProgressDispatchOutcome {
+            event_id: dr.event_id,
+            deduplicated: true,
+            competency_triggers: 0u64,
+            badges_awarded: [],
+            messages_delivered: 0u64,
+        }
+    }
+    record_event(mut store, event_id, key, "user:$user_id", now)
+    let badges = store.observe_badge_profile_or_cohort(
+        users,
+        rbac,
+        courses,
+        BadgeCriterionType.Profile,
+        user_id,
+        now,
+    )?
+    let msgs = store.run_badges_message_task(now)
+    ProgressDispatchOutcome {
+        event_id: dr.event_id,
+        deduplicated: false,
+        competency_triggers: 0u64,
+        badges_awarded: move badges,
+        messages_delivered: msgs,
+    }
+}
+
+pub fn dispatch_cohort_member_added_event(
+    mut store: ProgressStore,
+    mut bus: lms.core.EventBus,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    event_id: str,
+    cohort_id: i64,
+    user_id: i64,
+    now: i64,
+) -> ProgressDispatchOutcome fails { ProgressError } {
+    let key = event_cohort_member_added()
+    let dr = bus.dispatch(event_id, key, "cohort:$cohort_id:user:$user_id")
+    if dr.deduplicated {
+        return ProgressDispatchOutcome {
+            event_id: dr.event_id,
+            deduplicated: true,
+            competency_triggers: 0u64,
+            badges_awarded: [],
+            messages_delivered: 0u64,
+        }
+    }
+    record_event(mut store, event_id, key, "cohort:$cohort_id:user:$user_id", now)
+    let badges = store.observe_badge_profile_or_cohort(
+        users,
+        rbac,
+        courses,
+        BadgeCriterionType.Cohort,
+        user_id,
+        now,
+    )?
+    let msgs = store.run_badges_message_task(now)
+    ProgressDispatchOutcome {
+        event_id: dr.event_id,
+        deduplicated: false,
+        competency_triggers: 0u64,
+        badges_awarded: move badges,
+        messages_delivered: msgs,
+    }
+}
+
+pub fn dispatch_competency_evidence_event(
+    mut store: ProgressStore,
+    mut bus: lms.core.EventBus,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    event_id: str,
+    competency_id: i64,
+    user_id: i64,
+    now: i64,
+) -> ProgressDispatchOutcome fails { ProgressError } {
+    let key = event_competency_evidence_created()
+    let dr = bus.dispatch(event_id, key, "comp:$competency_id:user:$user_id")
+    if dr.deduplicated {
+        return ProgressDispatchOutcome {
+            event_id: dr.event_id,
+            deduplicated: true,
+            competency_triggers: 0u64,
+            badges_awarded: [],
+            messages_delivered: 0u64,
+        }
+    }
+    record_event(mut store, event_id, key, "comp:$competency_id:user:$user_id", now)
+    let badges = store.observe_badge_profile_or_cohort(
+        users,
+        rbac,
+        courses,
+        BadgeCriterionType.Competency,
+        user_id,
+        now,
+    )?
+    let msgs = store.run_badges_message_task(now)
+    ProgressDispatchOutcome {
+        event_id: dr.event_id,
+        deduplicated: false,
+        competency_triggers: 0u64,
+        badges_awarded: move badges,
+        messages_delivered: msgs,
+    }
+}

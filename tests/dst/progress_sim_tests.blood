@@ -1,0 +1,553 @@
+namespace lms
+
+priv fn progress_test_assert_keys_in_order(json_line: str, keys: [str]) fails { std.NotFound } {
+    let prev: u64 = 0u64
+    for i in 0u64..keys.len() {
+        let pos = json_line.find(keys[i])?
+        if i > 0u64 {
+            assert pos > prev
+        }
+        prev = pos
+    }
+}
+
+priv fn progress_test_assert_valid_jsonl(trace: str, seed: i64) fails { std.json.Bad, std.NotFound } {
+    let lines = trace.trim().split("\n")
+    assert lines.len() >= 14u64
+
+    let header = lines[0]
+    let hc = std.json.Cursor.new(std.bytes.of_str(header).view_of())
+    assert hc.field("record")?.as_str()? == "header"
+    assert hc.field("format_version")?.as_str()? == "w10-jsonl-1"
+    assert hc.field("blood_version")?.as_str()? == "0.0.28"
+    assert hc.field("moodle_version")?.as_str()? == "2026100502.02"
+    assert hc.field("profile")?.as_str()? == "progress-ui"
+    assert hc.field("scenario")?.as_str()? == "w10-progress-ui-dst"
+    assert hc.field("revision")?.as_str()? == DST_W10_REVISION
+    assert hc.field("seed")?.as_i64()? == seed
+    assert hc.field("actor_budget")?.as_u64()? == DST_W10_ACTOR_BUDGET
+    assert hc.field("step_budget")?.as_u64()? == DST_W10_STEP_BUDGET
+    assert hc.field("fonts")?.as_str()? == DST_W10_FONTS
+    let sc_val = hc.field("scale")?.as_f64()?
+    assert sc_val == 1.0 || sc_val == 2.0
+    assert hc.field("viewport_w")?.as_u64()? >= 800u64
+    assert hc.field("viewport_h")?.as_u64()? >= 600u64
+    assert header.contains("\"fixture_hash\":\"blake3:")
+
+    let header_keys = [
+        "\"actor_budget\":",
+        "\"blood_version\":",
+        "\"fixture_hash\":",
+        "\"fonts\":",
+        "\"format_version\":",
+        "\"locale\":",
+        "\"moodle_version\":",
+        "\"motion\":",
+        "\"profile\":",
+        "\"record\":",
+        "\"revision\":",
+        "\"scale\":",
+        "\"scenario\":",
+        "\"seed\":",
+        "\"step_budget\":",
+        "\"theme\":",
+        "\"viewport_h\":",
+        "\"viewport_w\":",
+    ]
+    progress_test_assert_keys_in_order(header, header_keys)?
+
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        assert !line.is_empty()
+        assert !line.contains("0x")
+        assert !line.contains("T00:")
+        assert !line.contains("Z\"")
+        let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+        let rec = cur.field("record")?.as_str()?
+        assert rec == "header" || rec == "step" || rec == "summary"
+    }
+
+    let step_keys = [
+        "\"a11y_name\":",
+        "\"a11y_role\":",
+        "\"action\":",
+        "\"action_enabled\":",
+        "\"action_visible\":",
+        "\"actor\":",
+        "\"delivery_order\":",
+        "\"fault\":",
+        "\"focus_after\":",
+        "\"focus_before\":",
+        "\"input\":",
+        "\"input_kind\":",
+        "\"invariants\":",
+        "\"key_path\":",
+        "\"observed\":",
+        "\"record\":",
+        "\"state\":",
+        "\"step\":",
+        "\"vtime\":",
+    ]
+    let input_keys = ["\"key\":", "\"msg\":", "\"role\":"]
+    let inv_keys = [
+        "\"competency_plan_transitions_valid\":",
+        "\"completion_states_and_override_valid\":",
+        "\"no_duplicate_badge_or_message\":",
+        "\"no_hidden_condition_leak\":",
+        "\"no_premature_access_before_boundary\":",
+        "\"revoke_and_expiry_enforced\":",
+        "\"role_and_ui_actions_enforced\":",
+    ]
+    let state_keys = [
+        "\"accessible_count\":",
+        "\"badges_issued_count\":",
+        "\"badges_revoked_count\":",
+        "\"completed_count\":",
+        "\"plan_status\":",
+        "\"status\":",
+    ]
+    for si in 1u64..(lines.len() - 1u64) {
+        let sline = lines[si]
+        progress_test_assert_keys_in_order(sline, step_keys)?
+        progress_test_assert_keys_in_order(sline, input_keys)?
+        progress_test_assert_keys_in_order(sline, inv_keys)?
+        progress_test_assert_keys_in_order(sline, state_keys)?
+        assert sline.contains("\"competency_plan_transitions_valid\":true")
+        assert sline.contains("\"completion_states_and_override_valid\":true")
+        assert sline.contains("\"no_duplicate_badge_or_message\":true")
+        assert sline.contains("\"no_hidden_condition_leak\":true")
+        assert sline.contains("\"no_premature_access_before_boundary\":true")
+        assert sline.contains("\"revoke_and_expiry_enforced\":true")
+        assert sline.contains("\"role_and_ui_actions_enforced\":true")
+        let st_cur = std.json.Cursor.new(std.bytes.of_str(sline).view_of())
+        let st_actor = st_cur.field("actor")?.as_u64()?
+        let st_role = st_cur.field("input")?.field("role")?.as_str()?
+        if st_role == "admin" {
+            assert st_actor == 0u64
+        } else if st_role == "teacher" {
+            assert st_actor == 1u64
+        } else if st_role == "student" {
+            assert st_actor == 2u64
+        } else if st_role == "guest" {
+            assert st_actor == 3u64
+        } else {
+            assert false
+        }
+    }
+
+    let summary = lines[lines.len() - 1u64]
+    let sc = std.json.Cursor.new(std.bytes.of_str(summary).view_of())
+    assert sc.field("record")?.as_str()? == "summary"
+    assert sc.field("status")?.as_str()? == "PASS"
+    assert sc.field("first_divergence")?.as_str()? == ""
+    assert sc.field("expected")?.as_str()? == ""
+    assert sc.field("observed")?.as_str()? == "ok"
+    assert sc.field("seed")?.as_i64()? == seed
+    assert sc.field("steps")?.as_u64()? == lines.len() - 2u64
+    assert sc.field("vtime")?.as_i64()? > 0i64
+    assert sc.field("replay_cmd")?.as_str()? == "DST_MODE=w10 DST_SEED=$seed ./scripts/dst"
+    assert summary.contains("\"state_digest\":\"blake3:")
+
+    let summary_keys = [
+        "\"expected\":",
+        "\"faults_hit\":",
+        "\"first_divergence\":",
+        "\"observed\":",
+        "\"record\":",
+        "\"replay_cmd\":",
+        "\"seed\":",
+        "\"state_digest\":",
+        "\"status\":",
+        "\"steps\":",
+        "\"vtime\":",
+    ]
+    progress_test_assert_keys_in_order(summary, summary_keys)?
+
+    let required_faults = [
+        "badge_revoke_and_plan_reopen_lifecycle",
+        "completion_override_hold_and_passgrade",
+        "completion_repeat_at_date_boundary",
+        "duplicate_badge_or_competency_event_deduped",
+        "hidden_condition_or_grade_leak_blocked",
+        "premature_access_attempt_blocked",
+        "unauthorized_or_cross_user_access_blocked",
+    ]
+    progress_test_assert_keys_in_order(summary, [
+        "\"badge_revoke_and_plan_reopen_lifecycle\"",
+        "\"completion_override_hold_and_passgrade\"",
+        "\"completion_repeat_at_date_boundary\"",
+        "\"duplicate_badge_or_competency_event_deduped\"",
+        "\"hidden_condition_or_grade_leak_blocked\"",
+        "\"premature_access_attempt_blocked\"",
+        "\"unauthorized_or_cross_user_access_blocked\"",
+    ])?
+    for marker in required_faults {
+        assert summary.contains("\"$marker\"")
+        assert trace.contains("\"fault\":\"$marker\"")
+    }
+}
+
+test "w10 progress dst determinism, all 7 fault markers, all 7 invariants, sorted jsonl and protocol" {
+    let first = simulate_progress_jsonl(42i64)
+    let second = simulate_progress_jsonl(42i64)
+    assert first == second
+    assert first != simulate_progress_jsonl(43i64)
+
+    progress_test_assert_valid_jsonl(first, 42i64)?
+
+    assert first.contains("\"action\":\"nested_availability_and_69_99999_blocked\"")
+    assert first.contains("\"action\":\"totally_hidden_and_fail_hidden_normalized\"")
+    assert first.contains("\"action\":\"date_boundary_t_minus_1_blocked_and_deduped\"")
+    assert first.contains("\"action\":\"date_boundary_t_accessible_and_issued_once\"")
+    assert first.contains("\"action\":\"duplicate_event_retry_and_new_seq_noop\"")
+    assert first.contains("\"action\":\"mdl87084_reject_and_override_hold\"")
+    assert first.contains("\"action\":\"same_vtime_reissue_and_plan_reopen\"")
+    assert first.contains("\"action\":\"unauthorized_roles_site_del_and_cross_user_blocked\"")
+    assert first.contains("\"action\":\"template_plan_guard_and_expired_badge_cron\"")
+    assert first.contains("\"action\":\"competency_evidence_plan_sm_unlink_and_clear_criteria\"")
+
+    assert dst_run_progress_mode("w10", 42i64) == first
+    assert dst_run_progress_mode("unknown-mode", 42i64).starts_with("FAIL ")
+}
+
+test "w10 progress dst seeded property holds deterministically across seeds" (seed: u64) {
+    let sim_seed = (seed % 1000u64).to_i64() + 1i64
+    let first = simulate_progress_jsonl(sim_seed)
+    let second = simulate_progress_jsonl(sim_seed)
+    assert first == second
+    progress_test_assert_valid_jsonl(first, sim_seed)?
+}
+
+test "w10 progress dst 100-seed sweep is deterministic with at least 90 unique digests" {
+    let sum = run_progress_sweep(1i64, 100u64)
+    assert sum.deterministic
+    assert sum.failed == 0u64
+    assert sum.passed == 100u64
+    assert sum.digests.len() == 100u64
+    assert sum.unique_digests >= 90u64
+    assert sum.unique_digests == 100u64
+    assert sum.digests[0] != sum.digests[1]
+
+    let tsv = dst_run_progress_mode("w10-sweep", 1i64)
+    let tsv_lines = tsv.trim().split("\n")
+    assert tsv_lines.len() == 102u64
+    assert tsv_lines[0] == "seed\tdigest"
+    assert tsv.contains("1\tblake3:")
+    assert tsv.contains("100\tblake3:")
+    assert tsv_lines[101] == "PASS profile=progress-ui passed=100 unique=100 deterministic=true"
+    assert !tsv.contains("FAIL ")
+}
+
+test "w10 progress dst invariant checker detects real corruption across all 7 invariants" {
+    let (s, _) = progress_dst_init_state(42i64, DST_W10_REVISION)?
+    let ok_flags = progress_checks_all_true()
+    progress_dst_sync_and_step(mut s)
+
+    // Baseline clean state passes all 7 invariants.
+    let (inv0, _, div0, _, _) = progress_dst_check_invariants(mut s, lms.ui.progress.KEY_ROOT, ok_flags)
+    assert inv0.competency_plan_transitions_valid &&
+        inv0.completion_states_and_override_valid &&
+        inv0.no_duplicate_badge_or_message &&
+        inv0.no_hidden_condition_leak &&
+        inv0.no_premature_access_before_boundary &&
+        inv0.revoke_and_expiry_enforced &&
+        inv0.role_and_ui_actions_enforced
+    assert div0 == ""
+
+    // Populate real course modules, groups, plans, badges, and completions.
+    let cid = s.oracle.course_id
+    let c_ctx = s.oracle.course_ctx_id
+    let owner = s.oracle.owner_id
+    let s1 = s.oracle.student1_id
+    let s2 = s.oracle.student2_id
+    let gate_ts = s.fixture.gate_ts
+    let cm_ctx = 501i64
+    let cm_h_ctx = 502i64
+    let _ = s.ui.rbac.add_context(cm_ctx, .Module, 901i64, .Some(c_ctx))?
+    let _ = s.ui.rbac.add_context(cm_h_ctx, .Module, 902i64, .Some(c_ctx))?
+
+    let grp_sec = s.ui.courses.create_group(
+        lms.courses.NewGroup {
+            course_id: cid,
+            name: "SECRET_GROUP_${s.fixture.base_id}",
+            idnumber: "teeth_sg",
+            description: "secret",
+            visibility: .All,
+            participation: true,
+        },
+        owner, .Teacher, s.vtime,
+    )?
+    let cm_date = s.ui.store.add_course_module(
+        s.ui.courses,
+        lms.progress.NewCourseModule {
+            course_id: cid,
+            context_id: cm_ctx,
+            name: "Teeth Date Cm",
+            sortorder: 1i64,
+            grouping_id: 0i64,
+            tracking: .Manual,
+            require_view: false,
+            require_grade: false,
+            completion_passgrade: false,
+            grade_item_id: .None,
+            availability: .Some(lms.progress.AvailNode {
+                op: .And,
+                show_all: true,
+                showc: [true],
+                children: [.Leaf(.Date { direction: .From, timestamp: gate_ts })],
+            }),
+        },
+    )?
+    let cm_hidden = s.ui.store.add_course_module(
+        s.ui.courses,
+        lms.progress.NewCourseModule {
+            course_id: cid,
+            context_id: cm_h_ctx,
+            name: "Teeth Hidden Cm",
+            sortorder: 2i64,
+            grouping_id: 0i64,
+            tracking: .Manual,
+            require_view: false,
+            require_grade: false,
+            completion_passgrade: false,
+            grade_item_id: .None,
+            availability: .Some(lms.progress.AvailNode {
+                op: .And,
+                show_all: false,
+                showc: [false],
+                children: [.Leaf(.Group { group_id: .Some(grp_sec.id) })],
+            }),
+        },
+    )?
+    let cohort = s.ui.courses.create_cohort(
+        lms.courses.NewCohort {
+            context_level: .System,
+            context_id: lms.auth.SYSTEM_CONTEXT_ID,
+            name: "TeethCoh",
+            idnumber: "tcoh",
+            description: "c",
+            visible: true,
+        },
+        .Admin, s.vtime,
+    )?
+    let _ = s.ui.courses.add_cohort_member(cohort.id, s1, .Admin, s.vtime)?
+    let tpl = s.ui.store.create_template(lms.progress.NewTemplateInput {
+        shortname: "TeethTpl",
+        description: "d",
+        context_id: lms.auth.SYSTEM_CONTEXT_ID,
+        visible: true,
+        duedate: 0i64,
+        recreate_unlinked: false,
+    })?
+    s.ui.store.link_template_cohort(tpl.id, cohort.id)?
+    let tpl_plans = s.ui.store.create_plans_from_template_cohort(s.ui.courses, tpl.id, cohort.id, s.vtime)?
+    let tpl_plan_id = tpl_plans[0].id
+    s.oracle.template_plan_ids.push(tpl_plan_id)
+
+    let badge = s.ui.store.create_badge(
+        s.ui.courses,
+        lms.progress.NewBadge {
+            name: "TeethBadge",
+            description: "b",
+            issuername: "Academy",
+            badge_type: .Course,
+            course_id: .Some(cid),
+            context_id: c_ctx,
+            expiry: lms.progress.ExpiryInput { fixed_date: .None, relative_period: .None },
+            message_template: "Hi %firstname% %lastname%!",
+            messagesubject: "Earned",
+        },
+        s.vtime,
+    )?
+    let _ = s.ui.store.add_badge_criterion(lms.progress.NewBadgeCriterion {
+        badge_id: badge.id,
+        criterion_type: .Manual,
+        method: .Any,
+        target_ids: [],
+        profile_fields: [],
+        issuer_role_id: .Some(W10_TEACHER_ROLE_ID),
+        min_date: 0i64,
+    })?
+    let _ = s.ui.store.enable_badge(badge.id, s.vtime)?
+    let issued_opt = s.ui.store.process_manual_award(
+        s.ui.users, s.ui.rbac,
+        lms.progress.ManualAwardInput {
+            badge_id: badge.id, recipient_id: s1, issuer_id: owner, issuer_role_id: W10_TEACHER_ROLE_ID, now: s.vtime,
+        },
+    )?
+    let .Some(issued) = issued_opt else { assert false }
+    let _ = s.ui.store.run_badges_message_task(s.vtime)
+
+    // Sync UI to student1 viewing cm_date at vtime = gate_ts - 1.
+    s.vtime = gate_ts - 1i64
+    s.ui.now = s.vtime
+    s.ui.set_actor(.Student, s1)
+    s.ui.select_course(.Some(cid), c_ctx)
+    s.ui.select_cm(.Some(cm_date.id))
+    progress_dst_sync_and_step(mut s)
+
+    s.oracle.access_expectations = [
+        AccessExpectation { cm_id: cm_date.id, user_id: s1, is_guest: false, expect_available: false },
+    ]
+    let (inv_base, _, _, _, _) = progress_dst_check_invariants(mut s, lms.ui.progress.KEY_ROOT, ok_flags)
+    assert inv_base.competency_plan_transitions_valid &&
+        inv_base.completion_states_and_override_valid &&
+        inv_base.no_duplicate_badge_or_message &&
+        inv_base.no_hidden_condition_leak &&
+        inv_base.no_premature_access_before_boundary &&
+        inv_base.revoke_and_expiry_enforced &&
+        inv_base.role_and_ui_actions_enforced
+
+    // Tooth #1 (no_premature_access_before_boundary): shift cm_date availability backwards to open at gate_ts - 1.
+    let _ = s.ui.store.set_module_availability(
+        cm_date.id,
+        .Some(lms.progress.AvailNode {
+            op: .And,
+            show_all: true,
+            showc: [true],
+            children: [.Leaf(.Date { direction: .From, timestamp: gate_ts - 10i64 })],
+        }),
+    )?
+    let (inv1, _, div1, _, _) = progress_dst_check_invariants(mut s, lms.ui.progress.KEY_ROOT, ok_flags)
+    assert !inv1.no_premature_access_before_boundary
+    assert div1 == "invariant:no_premature_access_before_boundary"
+    // Restore cm_date availability.
+    let _ = s.ui.store.set_module_availability(
+        cm_date.id,
+        .Some(lms.progress.AvailNode {
+            op: .And,
+            show_all: true,
+            showc: [true],
+            children: [.Leaf(.Date { direction: .From, timestamp: gate_ts })],
+        }),
+    )?
+
+    // Tooth #2 (no_duplicate_badge_or_message): insert duplicate BadgeIssued row AND test duplicate message.
+    let dup_key = lms.progress.BadgeUserKey { badge_id: badge.id, user_id: s2 }
+    s.ui.store.badge_issued.insert(dup_key, issued.clone())
+    let (inv2a, _, div2a, _, _) = progress_dst_check_invariants(mut s, lms.ui.progress.KEY_ROOT, ok_flags)
+    assert !inv2a.no_duplicate_badge_or_message
+    assert div2a == "invariant:no_duplicate_badge_or_message"
+    let _ = s.ui.store.badge_issued.remove(dup_key)
+    let orig_msgs_len = s.ui.store.badge_message_queue.len()
+    s.ui.store.badge_message_queue.push(lms.progress.BadgeMessage {
+        id: 9999i64,
+        issued_id: issued.id,
+        badge_id: badge.id,
+        user_id: s1,
+        subject: "Dup",
+        body_sanitized: "Dup msg",
+        delivered: false,
+        queued_at: s.vtime,
+        delivered_at: 0i64,
+    })
+    let (inv2b, _, div2b, _, _) = progress_dst_check_invariants(mut s, lms.ui.progress.KEY_ROOT, ok_flags)
+    assert !inv2b.no_duplicate_badge_or_message
+    assert div2b == "invariant:no_duplicate_badge_or_message"
+    let _ = s.ui.store.badge_message_queue.pop()?
+    assert s.ui.store.badge_message_queue.len() == orig_msgs_len
+
+    // Tooth #3 (completion_states_and_override_valid): corrupt stored completionstate to raw CompleteFailHidden(4).
+    let cmc_key = lms.progress.CmUserKey { cm_id: cm_date.id, user_id: s1 }
+    s.ui.store.cm_completions.insert(cmc_key, lms.progress.CourseModuleCompletion {
+        id: 777i64,
+        cm_id: cm_date.id,
+        user_id: s1,
+        completionstate: .CompleteFailHidden,
+        viewed: true,
+        overrideby: .None,
+        timemodified: s.vtime,
+    })
+    let (inv3, _, div3, _, _) = progress_dst_check_invariants(mut s, lms.ui.progress.KEY_ROOT, ok_flags)
+    assert !inv3.completion_states_and_override_valid
+    assert div3 == "invariant:completion_states_and_override_valid"
+    let _ = s.ui.store.cm_completions.remove(cmc_key)
+
+    // Tooth #4 (competency_plan_transitions_valid): mutate template-based plan status to WaitingForReview.
+    let .Some(orig_tpl_plan) = s.ui.store.plans.lookup(tpl_plan_id) else { assert false }
+    s.ui.store.plans.insert(tpl_plan_id, lms.progress.CompetencyPlan {
+        id: orig_tpl_plan.id,
+        user_id: orig_tpl_plan.user_id,
+        name: orig_tpl_plan.name.clone(),
+        status: .WaitingForReview,
+        template_id: orig_tpl_plan.template_id,
+        orig_template_id: orig_tpl_plan.orig_template_id,
+        reviewer_id: orig_tpl_plan.reviewer_id,
+        duedate: orig_tpl_plan.duedate,
+        timecreated: orig_tpl_plan.timecreated,
+        timemodified: s.vtime,
+    })
+    let (inv4, _, div4, _, _) = progress_dst_check_invariants(mut s, lms.ui.progress.KEY_ROOT, ok_flags)
+    assert !inv4.competency_plan_transitions_valid
+    assert div4 == "invariant:competency_plan_transitions_valid"
+    s.ui.store.plans.insert(tpl_plan_id, orig_tpl_plan)
+
+    // Tooth #5 (revoke_and_expiry_enforced): revoke badge then corrupt status from ActiveLocked back to Active.
+    s.ui.store.process_manual_revoke(s.ui.users, s.ui.rbac, badge.id, s1, owner, "revoke teeth", s.vtime)?
+    let .Some(revoked_badge) = s.ui.store.badges.lookup(badge.id) else { assert false }
+    assert revoked_badge.status == .ActiveLocked
+    s.ui.store.badges.insert(badge.id, lms.progress.BadgeDef {
+        id: revoked_badge.id,
+        name: revoked_badge.name.clone(),
+        description_sanitized: revoked_badge.description_sanitized.clone(),
+        issuername: revoked_badge.issuername.clone(),
+        badge_type: revoked_badge.badge_type,
+        course_id: revoked_badge.course_id,
+        context_id: revoked_badge.context_id,
+        status: .Active,
+        expiry: revoked_badge.expiry,
+        message_template: revoked_badge.message_template.clone(),
+        messagesubject: revoked_badge.messagesubject.clone(),
+        timecreated: revoked_badge.timecreated,
+        timemodified: s.vtime,
+    })
+    let (inv5, _, div5, _, _) = progress_dst_check_invariants(mut s, lms.ui.progress.KEY_ROOT, ok_flags)
+    assert !inv5.revoke_and_expiry_enforced
+    assert div5 == "invariant:revoke_and_expiry_enforced"
+    s.ui.store.badges.insert(badge.id, revoked_badge)
+
+    // Tooth #6 (no_hidden_condition_leak): inject another user's name into badge_message_queue AND leak hidden token.
+    let saved_msg = s.ui.store.badge_message_queue[0].clone()
+    s.ui.store.badge_message_queue.push(lms.progress.BadgeMessage {
+        id: 8888i64,
+        issued_id: 8888i64,
+        badge_id: badge.id,
+        user_id: s1,
+        subject: "Leak",
+        body_sanitized: "Hello SecretUser_${s.fixture.base_id}",
+        delivered: false,
+        queued_at: s.vtime,
+        delivered_at: 0i64,
+    })
+    let (inv6a, _, div6a, _, _) = progress_dst_check_invariants(mut s, lms.ui.progress.KEY_ROOT, ok_flags)
+    assert !inv6a.no_hidden_condition_leak
+    assert div6a == "invariant:no_hidden_condition_leak"
+    let _ = s.ui.store.badge_message_queue.pop()?
+    assert !saved_msg.body_sanitized.contains("SecretUser_")
+
+    s.ui.select_cm(.Some(cm_hidden.id))
+    progress_dst_sync_and_step(mut s)
+    s.ui.last_explanation = "Requires SECRET_GROUP_${s.fixture.base_id}"
+    let (inv6b, _, div6b, _, _) = progress_dst_check_invariants(mut s, lms.ui.progress.KEY_ROOT, ok_flags)
+    assert !inv6b.no_hidden_condition_leak
+    assert div6b == "invariant:no_hidden_condition_leak"
+    s.ui.last_explanation = ""
+
+    // Tooth #7 (role_and_ui_actions_enforced): corrupt UI role / in_flight / subject_user_id without re-rendering.
+    s.ui.select_cm(.Some(cm_date.id))
+    progress_dst_sync_and_step(mut s)
+    s.ui.role = .Guest
+    let (inv7a, _, div7a, _, _) = progress_dst_check_invariants(mut s, lms.ui.progress.KEY_ROOT, ok_flags)
+    assert !inv7a.role_and_ui_actions_enforced
+    assert div7a == "invariant:role_and_ui_actions_enforced"
+    s.ui.role = .Student
+    s.ui.in_flight = true
+    let (inv7b, _, div7b, _, _) = progress_dst_check_invariants(mut s, lms.ui.progress.KEY_ROOT, ok_flags)
+    assert !inv7b.role_and_ui_actions_enforced
+    assert div7b == "invariant:role_and_ui_actions_enforced"
+    s.ui.in_flight = false
+    s.ui.subject_user_id = s2
+    let (inv7c, _, div7c, _, _) = progress_dst_check_invariants(mut s, lms.ui.progress.KEY_ROOT, ok_flags)
+    assert !inv7c.role_and_ui_actions_enforced
+    assert div7c == "invariant:role_and_ui_actions_enforced"
+}

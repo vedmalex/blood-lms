@@ -1,0 +1,1041 @@
+namespace lms.progress
+
+pub fn ProgressStore.add_course_module(
+    mut store: ProgressStore,
+    courses: lms.courses.CourseStore,
+    input: NewCourseModule,
+) -> CourseModuleDef fails { ProgressError } {
+    let _ = is_valid_non_site_course(courses, input.course_id)?
+    let name = input.name.trim()
+    if name.is_empty() {
+        fail ProgressError.InvalidInput
+    }
+    let id = store.next_cm_id
+    store.next_cm_id = checked_inc_i64(id)?
+
+    // Insert temporarily without availability so OPTION_PREVIOUS resolves against sortorder.
+    let base_cm = CourseModuleDef {
+        id,
+        course_id: input.course_id,
+        context_id: input.context_id,
+        name,
+        sortorder: input.sortorder,
+        grouping_id: input.grouping_id,
+        tracking: input.tracking,
+        require_view: input.require_view,
+        require_grade: input.require_grade,
+        completion_passgrade: input.completion_passgrade,
+        grade_item_id: input.grade_item_id,
+        availability: .None,
+        deleting: false,
+    }
+    store.course_modules.insert(id, base_cm.clone())
+
+    if input.availability is .Some(tree) {
+        let valid = try {
+            validate_availability_tree(tree, AvailEvalMode.Lax)?
+            check_availability_cycles(store, input.course_id, id, tree)?
+            true
+        } catch {
+            e => {
+                let _ = store.course_modules.remove(id)
+                fail e
+            }
+        }
+        if valid {
+            let with_avail = CourseModuleDef {
+                id: base_cm.id,
+                course_id: base_cm.course_id,
+                context_id: base_cm.context_id,
+                name: base_cm.name,
+                sortorder: base_cm.sortorder,
+                grouping_id: base_cm.grouping_id,
+                tracking: base_cm.tracking,
+                require_view: base_cm.require_view,
+                require_grade: base_cm.require_grade,
+                completion_passgrade: base_cm.completion_passgrade,
+                grade_item_id: base_cm.grade_item_id,
+                availability: .Some(tree.clone()),
+                deleting: base_cm.deleting,
+            }
+            store.course_modules.insert(id, with_avail.clone())
+            return with_avail
+        }
+    }
+    base_cm
+}
+
+pub fn ProgressStore.set_module_availability(
+    mut store: ProgressStore,
+    cm_id: i64,
+    availability: Option<AvailNode>,
+) -> CourseModuleDef fails { ProgressError } {
+    let .Some(cm) = store.course_modules.lookup(cm_id) else {
+        fail ProgressError.NotFound
+    }
+    if cm.deleting {
+        fail ProgressError.NotFound
+    }
+    if availability is .Some(tree) {
+        validate_availability_tree(tree, AvailEvalMode.Lax)?
+        check_availability_cycles(store, cm.course_id, cm.id, tree)?
+    }
+    let updated = CourseModuleDef {
+        id: cm.id,
+        course_id: cm.course_id,
+        context_id: cm.context_id,
+        name: cm.name,
+        sortorder: cm.sortorder,
+        grouping_id: cm.grouping_id,
+        tracking: cm.tracking,
+        require_view: cm.require_view,
+        require_grade: cm.require_grade,
+        completion_passgrade: cm.completion_passgrade,
+        grade_item_id: cm.grade_item_id,
+        availability: availability.clone(),
+        deleting: cm.deleting,
+    }
+    store.course_modules.insert(cm_id, updated.clone())
+    updated
+}
+
+pub fn ProgressStore.mark_module_deleting(
+    mut store: ProgressStore,
+    cm_id: i64,
+) fails { ProgressError } {
+    let .Some(cm) = store.course_modules.lookup(cm_id) else {
+        fail ProgressError.NotFound
+    }
+    let updated = CourseModuleDef {
+        id: cm.id,
+        course_id: cm.course_id,
+        context_id: cm.context_id,
+        name: cm.name,
+        sortorder: cm.sortorder,
+        grouping_id: cm.grouping_id,
+        tracking: cm.tracking,
+        require_view: cm.require_view,
+        require_grade: cm.require_grade,
+        completion_passgrade: cm.completion_passgrade,
+        grade_item_id: cm.grade_item_id,
+        availability: cm.availability,
+        deleting: true,
+    }
+    store.course_modules.insert(cm_id, move updated)
+}
+
+pub fn ProgressStore.get_course_module(
+    store: ProgressStore,
+    cm_id: i64,
+) -> Option<CourseModuleDef> {
+    store.course_modules.lookup(cm_id)
+}
+
+pub fn ProgressStore.get_cm_completion(
+    store: ProgressStore,
+    cm_id: i64,
+    user_id: i64,
+) -> Option<CourseModuleCompletion> {
+    store.cm_completions.lookup(CmUserKey { cm_id, user_id })
+}
+
+/// Internal grade-state evaluation matching Moodle `completionlib.php:728-737,1167-1174`.
+/// Returns `CompleteFailHidden(4)` when a passing-grade check fails while the item is hidden.
+/// NEVER write the raw result of this function directly to `cm_completions` — always pass
+/// through `normalize_core_completion_state()` first!
+pub fn internal_get_grade_state(
+    item: lms.grades.GradeItem,
+    grade_opt: Option<lms.grades.GradeGrade>,
+    return_pass_fail: bool,
+    now: i64,
+) -> CompletionState {
+    let .Some(grade) = grade_opt else {
+        return CompletionState.Incomplete
+    }
+    let score_opt: Option<lms.grades.ScaledNum> = match grade.finalgrade {
+        .Some(fg) => .Some(fg),
+        .None => grade.rawgrade,
+    }
+    let .Some(score) = score_opt else {
+        return CompletionState.Incomplete
+    }
+    let item_hidden = lms.grades.is_hidden_at(item.hidden, now)
+    if item.gradepass.micros5 >= 1i64 && (return_pass_fail || !item_hidden) {
+        if score.micros5 >= item.gradepass.micros5 {
+            CompletionState.CompletePass
+        } else if item_hidden {
+            CompletionState.CompleteFailHidden
+        } else {
+            CompletionState.CompleteFail
+        }
+    } else {
+        CompletionState.Complete
+    }
+}
+
+priv fn save_cm_completion(
+    mut store: ProgressStore,
+    cm: CourseModuleDef,
+    user_id: i64,
+    state: CompletionState,
+    viewed: bool,
+    overrideby: Option<i64>,
+    now: i64,
+) -> CourseModuleCompletion fails { ProgressError } {
+    // Defense-in-depth: never persist raw CompleteFailHidden(4).
+    let safe_state = normalize_core_completion_state(state, cm.completion_passgrade)
+    let key = CmUserKey { cm_id: cm.id, user_id }
+    let id = match store.cm_completions.lookup(key) {
+        .Some(existing) => existing.id,
+        .None => {
+            let nid = store.next_cm_compl_id
+            store.next_cm_compl_id = checked_inc_i64(nid)?
+            nid
+        }
+    }
+    let rec = CourseModuleCompletion {
+        id,
+        cm_id: cm.id,
+        user_id,
+        completionstate: safe_state,
+        viewed,
+        overrideby,
+        timemodified: now,
+    }
+    store.cm_completions.insert(key, rec)
+    rec
+}
+
+priv fn require_completion_enabled_course(
+    courses: lms.courses.CourseStore,
+    course_id: i64,
+) -> lms.courses.Course fails { ProgressError } {
+    let course = is_valid_non_site_course(courses, course_id)?
+    if !course.enablecompletion {
+        fail ProgressError.CompletionDisabled
+    }
+    course
+}
+
+priv fn is_override_held(existing: Option<CourseModuleCompletion>) -> bool {
+    match existing {
+        .Some(rec) => {
+            rec.overrideby.is_some() && (
+                rec.completionstate == CompletionState.Complete ||
+                    rec.completionstate == CompletionState.CompletePass ||
+                    rec.completionstate == CompletionState.CompleteFail
+            )
+        }
+        .None => false,
+    }
+}
+
+priv fn require_enrolled_or_manager(
+    courses: lms.courses.CourseStore,
+    enrol: lms.enrol.EnrolStore,
+    users: lms.auth.UserStore,
+    course: lms.courses.Course,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+) fails { ProgressError } {
+    if lms.courses.can_manage_course(actor_id, actor_role, course.owner_id) {
+        return
+    }
+    if !enrol.is_enrolled(courses, users, course.id, actor_id, true, now) {
+        fail ProgressError.AccessDenied
+    }
+}
+
+/// Parameters for manual completion toggle (avoids `bool_param_flag`).
+@derive(Copy, Eq, Show)
+pub struct ManualToggleInput {
+    pub cm_id: i64,
+    pub actor_id: i64,
+    pub subject_user_id: i64,
+    pub actor_role: lms.ui_model.Role,
+    pub mark_complete: bool,
+    pub now: i64,
+    pub is_guest: bool,
+}
+
+/// Manual completion toggle: self-only (`actor_id == subject_user_id`),
+/// active enrolment or manager, `is_available || bypassed`,
+/// `moodle/course:togglecompletion`, and not overridden.
+/// Rejects ANY `overrideby.is_some()` (including `Incomplete`) with `OverrideHeld`
+/// so students cannot manually toggle over an explicit instructor override
+/// (automatic grade/view triggers still re-evaluate `Incomplete` overrides).
+pub fn ProgressStore.update_manual_completion(
+    mut store: ProgressStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    enrol: lms.enrol.EnrolStore,
+    grades: lms.grades.GradeStore,
+    input: ManualToggleInput,
+) -> CourseModuleCompletion fails { ProgressError } {
+    if input.actor_id <= 0i64 || input.actor_id != input.subject_user_id {
+        fail ProgressError.AccessDenied
+    }
+    let .Some(cm) = store.course_modules.lookup(input.cm_id) else {
+        fail ProgressError.NotFound
+    }
+    if cm.deleting {
+        fail ProgressError.NotFound
+    }
+    let course = require_completion_enabled_course(courses, cm.course_id)?
+    if cm.tracking != CompletionTracking.Manual {
+        fail ProgressError.InvalidInput
+    }
+    require_enrolled_or_manager(courses, enrol, users, course, input.actor_id, input.actor_role, input.now)?
+    if !rbac.has_capability(users, input.actor_id, CAP_COURSE_TOGGLE_COMPLETION, cm.context_id) {
+        fail ProgressError.CapabilityForbidden
+    }
+    let avail = explain_availability(store, users, rbac, courses, grades, cm.id, input.subject_user_id, input.now, input.is_guest)?
+    if !avail.available && !avail.bypassed {
+        fail ProgressError.AvailabilityBlocked
+    }
+    let existing = store.cm_completions.lookup(CmUserKey { cm_id: cm.id, user_id: input.subject_user_id })
+    if existing is .Some(rec) {
+        if rec.overrideby.is_some() {
+            fail ProgressError.OverrideHeld
+        }
+    }
+    let target_state = if input.mark_complete {
+        CompletionState.Complete
+    } else {
+        CompletionState.Incomplete
+    }
+    let viewed = match existing {
+        .Some(rec) => rec.viewed,
+        .None => false,
+    }
+    let saved = save_cm_completion(mut store, cm, input.subject_user_id, target_state, viewed, .None, input.now)?
+    sync_activity_criteria_for_cm(mut store, cm.course_id, cm.id, input.subject_user_id, saved.completionstate, input.now)?
+    saved
+}
+
+/// Mark a module viewed (enforces course validity, `enablecompletion`, availability or bypass).
+/// Triggers automatic completion if `tracking == Automatic && require_view && !require_grade`.
+pub fn ProgressStore.mark_viewed(
+    mut store: ProgressStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    enrol: lms.enrol.EnrolStore,
+    grades: lms.grades.GradeStore,
+    cm_id: i64,
+    user_id: i64,
+    actor_role: lms.ui_model.Role,
+    now: i64,
+    is_guest: bool,
+) -> CourseModuleCompletion fails { ProgressError } {
+    if user_id <= 0i64 {
+        fail ProgressError.AccessDenied
+    }
+    let .Some(cm) = store.course_modules.lookup(cm_id) else {
+        fail ProgressError.NotFound
+    }
+    if cm.deleting {
+        fail ProgressError.NotFound
+    }
+    let course = require_completion_enabled_course(courses, cm.course_id)?
+    require_enrolled_or_manager(courses, enrol, users, course, user_id, actor_role, now)?
+    let avail = explain_availability(store, users, rbac, courses, grades, cm.id, user_id, now, is_guest)?
+    if !avail.available && !avail.bypassed {
+        fail ProgressError.AvailabilityBlocked
+    }
+    let existing = store.cm_completions.lookup(CmUserKey { cm_id: cm.id, user_id })
+    let curr_state = match existing {
+        .Some(rec) => rec.completionstate,
+        .None => CompletionState.Incomplete,
+    }
+    let curr_override: Option<i64> = match existing {
+        .Some(rec) => rec.overrideby,
+        .None => .None,
+    }
+    let (next_state, next_override): (CompletionState, Option<i64>) = if cm.tracking == CompletionTracking.Automatic && cm.require_view && !is_override_held(existing) {
+        if cm.require_grade {
+            if cm.grade_item_id is .Some(gi_id) {
+                if grades.get_grade_item(gi_id) is .Some(item) {
+                    let raw = internal_get_grade_state(item, grades.get_grade(gi_id, user_id), cm.completion_passgrade, now)
+                    let norm = normalize_core_completion_state(raw, cm.completion_passgrade)
+                    // Recomputed automatic completion clears any non-held (Incomplete) overrideby.
+                    (norm, .None)
+                } else {
+                    (curr_state, curr_override)
+                }
+            } else {
+                (curr_state, curr_override)
+            }
+        } else {
+            // Recomputed automatic view completion clears any non-held (Incomplete) overrideby.
+            (CompletionState.Complete, .None)
+        }
+    } else {
+        (curr_state, curr_override)
+    }
+    let saved = save_cm_completion(mut store, cm, user_id, next_state, true, next_override, now)?
+    sync_activity_criteria_for_cm(mut store, cm.course_id, cm.id, user_id, saved.completionstate, now)?
+    saved
+}
+
+/// Update automatic activity completion from grades.
+/// Enforces override hold when `overrideby.is_some()` and state is `Complete | CompletePass | CompleteFail`
+/// (allowing `Incomplete` overrides to be re-evaluated; re-check MDL-87084 parity on live 5.3.2+ in W18)
+/// and normalizes `CompleteFailHidden(4)` into `{0, 1}` before persistence (no oracle leak).
+pub fn ProgressStore.update_activity_completion_from_grade(
+    mut store: ProgressStore,
+    courses: lms.courses.CourseStore,
+    grades: lms.grades.GradeStore,
+    cm_id: i64,
+    user_id: i64,
+    now: i64,
+) -> CourseModuleCompletion fails { ProgressError } {
+    let .Some(cm) = store.course_modules.lookup(cm_id) else {
+        fail ProgressError.NotFound
+    }
+    if cm.deleting {
+        fail ProgressError.NotFound
+    }
+    let _ = require_completion_enabled_course(courses, cm.course_id)?
+    if cm.tracking != CompletionTracking.Automatic || !cm.require_grade {
+        fail ProgressError.InvalidInput
+    }
+    let existing = store.cm_completions.lookup(CmUserKey { cm_id: cm.id, user_id })
+    // Override hold: keep teacher override when current state is Complete.
+    if is_override_held(existing) {
+        let .Some(rec) = existing else {
+            fail ProgressError.NotFound
+        }
+        return rec
+    }
+    let viewed = match existing {
+        .Some(rec) => rec.viewed,
+        .None => false,
+    }
+    if cm.require_view && !viewed {
+        let saved = save_cm_completion(mut store, cm, user_id, CompletionState.Incomplete, false, .None, now)?
+        sync_activity_criteria_for_cm(mut store, cm.course_id, cm.id, user_id, saved.completionstate, now)?
+        return saved
+    }
+    let .Some(gi_id) = cm.grade_item_id else {
+        fail ProgressError.NotFound
+    }
+    let .Some(item) = grades.get_grade_item(gi_id) else {
+        fail ProgressError.NotFound
+    }
+    let grade_opt = grades.get_grade(gi_id, user_id)
+    let raw_state = internal_get_grade_state(item, grade_opt, cm.completion_passgrade, now)
+    let normalized = normalize_core_completion_state(raw_state, cm.completion_passgrade)
+    let saved = save_cm_completion(mut store, cm, user_id, normalized, viewed, .None, now)?
+    sync_activity_criteria_for_cm(mut store, cm.course_id, cm.id, user_id, saved.completionstate, now)?
+    saved
+}
+
+/// Override activity completion (`moodle/course:overridecompletion`).
+/// Enforces `MDL-87084`: forbids bare `Complete(1)` when `completion_passgrade && gradepass.micros5 >= 1i64`
+/// (`PassGradeStateRequired`), and forbids manual `CompleteFailHidden(4)` (`InvalidInput`).
+pub fn ProgressStore.override_activity_completion(
+    mut store: ProgressStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    grades: lms.grades.GradeStore,
+    cm_id: i64,
+    subject_user_id: i64,
+    actor_id: i64,
+    actor_role: lms.ui_model.Role,
+    new_state: CompletionState,
+    now: i64,
+) -> CourseModuleCompletion fails { ProgressError } {
+    if new_state == CompletionState.CompleteFailHidden {
+        fail ProgressError.InvalidInput
+    }
+    if subject_user_id <= 0i64 {
+        fail ProgressError.InvalidInput
+    }
+    if users.get(subject_user_id).is_none() {
+        fail ProgressError.NotFound
+    }
+    let .Some(cm) = store.course_modules.lookup(cm_id) else {
+        fail ProgressError.NotFound
+    }
+    if cm.deleting {
+        fail ProgressError.NotFound
+    }
+    let course = require_completion_enabled_course(courses, cm.course_id)?
+    if !lms.courses.can_manage_course(actor_id, actor_role, course.owner_id) {
+        fail ProgressError.AccessDenied
+    }
+    if !rbac.has_capability(users, actor_id, CAP_COURSE_OVERRIDE_COMPLETION, cm.context_id) {
+        fail ProgressError.CapabilityForbidden
+    }
+    // MDL-87084: reject ambiguous bare Complete(1) when passgrade is required and gradepass > 0.
+    if cm.completion_passgrade && new_state == CompletionState.Complete {
+        let has_gradepass = match cm.grade_item_id {
+            .Some(gi_id) => {
+                match grades.get_grade_item(gi_id) {
+                    .Some(item) => item.gradepass.micros5 >= 1i64,
+                    .None => false,
+                }
+            }
+            .None => false,
+        }
+        if has_gradepass {
+            fail ProgressError.PassGradeStateRequired
+        }
+    }
+    let viewed = match store.cm_completions.lookup(CmUserKey { cm_id: cm.id, user_id: subject_user_id }) {
+        .Some(rec) => rec.viewed,
+        .None => false,
+    }
+    let saved = save_cm_completion(mut store, cm, subject_user_id, new_state, viewed, .Some(actor_id), now)?
+    sync_activity_criteria_for_cm(mut store, cm.course_id, cm.id, subject_user_id, saved.completionstate, now)?
+    saved
+}
+
+// ============================================================================
+// Course completion criteria & aggregation
+// ============================================================================
+
+pub fn ProgressStore.set_course_completion_overall_method(
+    mut store: ProgressStore,
+    course_id: i64,
+    method: CourseAggMethod,
+) {
+    store.course_completion_settings.insert(
+        course_id,
+        CourseCompletionSettings {
+            course_id,
+            overall_method: method,
+        },
+    )
+}
+
+pub fn ProgressStore.set_course_criterion_method(
+    mut store: ProgressStore,
+    course_id: i64,
+    criterion_type: CourseCriterionType,
+    method: CourseAggMethod,
+) {
+    store.course_crit_methods.insert(
+        CourseCritMethodKey { course_id, criterion_type },
+        method,
+    )
+}
+
+pub fn ProgressStore.add_course_criterion(
+    mut store: ProgressStore,
+    courses: lms.courses.CourseStore,
+    criterion: CourseCompletionCriterion,
+) -> CourseCompletionCriterion fails { ProgressError } {
+    let _ = require_completion_enabled_course(courses, criterion.course_id)?
+    let id = store.next_course_crit_id
+    store.next_course_crit_id = checked_inc_i64(id)?
+    let saved = CourseCompletionCriterion {
+        id,
+        course_id: criterion.course_id,
+        criterion_type: criterion.criterion_type,
+        module_instance: criterion.module_instance,
+        timeend: criterion.timeend,
+        enrolperiod: criterion.enrolperiod,
+        gradepass: criterion.gradepass,
+        role_id: criterion.role_id,
+        course_instance: criterion.course_instance,
+    }
+    store.course_criteria.insert(id, saved.clone())
+    saved
+}
+
+/// `MDL-86332`: Clear course completion criteria; when `mode == IncludeReferencingCourses`,
+/// also delete `Course`-type criteria in other courses referencing `course_id`.
+pub fn ProgressStore.clear_criteria(
+    mut store: ProgressStore,
+    course_id: i64,
+    mode: CriteriaClearMode,
+) -> u64 {
+    let to_remove: Vec<i64> = []
+    let keys = store.course_criteria.keys_view().to_vec()
+    for cid in keys {
+        if store.course_criteria.lookup(cid) is .Some(crit) {
+            let match_own = crit.course_id == course_id
+            let match_ref = mode == CriteriaClearMode.IncludeReferencingCourses &&
+                crit.criterion_type == CourseCriterionType.Course &&
+                crit.course_instance == course_id
+            if match_own || match_ref {
+                to_remove.push(cid)
+            }
+        }
+    }
+    let removed: u64 = 0u64
+    for cid in to_remove {
+        if store.course_criteria.remove(cid).is_some() {
+            removed += 1u64
+        }
+        // Clean up corresponding criterion completions.
+        let cc_remove: Vec<CritUserKey> = []
+        let cc_keys = store.course_crit_completions.keys_view().to_vec()
+        for k in cc_keys {
+            if k.criterion_id == cid {
+                cc_remove.push(k)
+            }
+        }
+        for k in cc_remove {
+            let _ = store.course_crit_completions.remove(k)
+        }
+    }
+    removed
+}
+
+priv fn ensure_course_completion_row(
+    mut store: ProgressStore,
+    course_id: i64,
+    user_id: i64,
+    timeenrolled: i64,
+) -> CourseCompletion fails { ProgressError } {
+    let key = CourseUserKey { course_id, user_id }
+    if store.course_completions.lookup(key) is .Some(existing) {
+        return existing
+    }
+    let id = store.next_course_compl_id
+    store.next_course_compl_id = checked_inc_i64(id)?
+    let row = CourseCompletion {
+        id,
+        user_id,
+        course_id,
+        timeenrolled,
+        timestarted: 0i64,
+        timecompleted: 0i64,
+        reaggregate: 0i64,
+        completedself: false,
+    }
+    store.course_completions.insert(key, row)
+    row
+}
+
+priv fn mark_criterion_complete(
+    mut store: ProgressStore,
+    crit: CourseCompletionCriterion,
+    user_id: i64,
+    gradefinal: Option<lms.grades.ScaledNum>,
+    unenroled: i64,
+    now: i64,
+) fails { ProgressError } {
+    let key = CritUserKey { criterion_id: crit.id, user_id }
+    if store.course_crit_completions.lookup(key) is .Some(existing) {
+        if existing.timecompleted > 0i64 {
+            return
+        }
+    }
+    let id = store.next_course_crit_compl_id
+    store.next_course_crit_compl_id = checked_inc_i64(id)?
+    store.course_crit_completions.insert(
+        key,
+        CourseCompletionCritCompl {
+            id,
+            user_id,
+            course_id: crit.course_id,
+            criterion_id: crit.id,
+            gradefinal,
+            unenroled,
+            timecompleted: now,
+        },
+    )
+}
+
+priv fn sync_activity_criteria_for_cm(
+    mut store: ProgressStore,
+    course_id: i64,
+    cm_id: i64,
+    user_id: i64,
+    state: CompletionState,
+    now: i64,
+) fails { ProgressError } {
+    let is_complete = state == CompletionState.Complete || state == CompletionState.CompletePass
+    let keys = store.course_criteria.keys_view().to_vec()
+    for cid in keys {
+        if store.course_criteria.lookup(cid) is .Some(crit) {
+            if crit.course_id == course_id &&
+                crit.criterion_type == CourseCriterionType.Activity &&
+                crit.module_instance == cm_id {
+                if is_complete {
+                    mark_criterion_complete(mut store, crit, user_id, .None, 0i64, now)?
+                } else {
+                    let _ = store.course_crit_completions.remove(CritUserKey {
+                        criterion_id: crit.id,
+                        user_id,
+                    })
+                }
+            }
+        }
+    }
+}
+
+pub fn ProgressStore.mark_course_in_progress(
+    mut store: ProgressStore,
+    course_id: i64,
+    user_id: i64,
+    now: i64,
+) -> CourseCompletion fails { ProgressError } {
+    let existing = ensure_course_completion_row(mut store, course_id, user_id, now)?
+    let updated = CourseCompletion {
+        id: existing.id,
+        user_id: existing.user_id,
+        course_id: existing.course_id,
+        timeenrolled: existing.timeenrolled,
+        timestarted: if existing.timestarted == 0i64 { now } else { existing.timestarted },
+        timecompleted: existing.timecompleted,
+        reaggregate: now,
+        completedself: existing.completedself,
+    }
+    store.course_completions.insert(CourseUserKey { course_id, user_id }, updated)
+    updated
+}
+
+/// Never overwrites an existing `timecompleted > 0`.
+pub fn ProgressStore.mark_course_complete(
+    mut store: ProgressStore,
+    course_id: i64,
+    user_id: i64,
+    now: i64,
+) -> (CourseCompletion, bool) fails { ProgressError } {
+    let existing = ensure_course_completion_row(mut store, course_id, user_id, now)?
+    if existing.timecompleted > 0i64 {
+        return (existing, false)
+    }
+    let updated = CourseCompletion {
+        id: existing.id,
+        user_id: existing.user_id,
+        course_id: existing.course_id,
+        timeenrolled: existing.timeenrolled,
+        timestarted: if existing.timestarted == 0i64 { now } else { existing.timestarted },
+        timecompleted: now,
+        reaggregate: 0i64,
+        completedself: existing.completedself,
+    }
+    store.course_completions.insert(CourseUserKey { course_id, user_id }, updated)
+    (updated, true)
+}
+
+pub fn ProgressStore.mark_course_self_completed(
+    mut store: ProgressStore,
+    courses: lms.courses.CourseStore,
+    enrol: lms.enrol.EnrolStore,
+    users: lms.auth.UserStore,
+    course_id: i64,
+    user_id: i64,
+    now: i64,
+) -> (CourseCompletion, bool) fails { ProgressError } {
+    let _ = require_completion_enabled_course(courses, course_id)?
+    if !enrol.is_enrolled(courses, users, course_id, user_id, true, now) {
+        fail ProgressError.AccessDenied
+    }
+    let found_self: Option<CourseCompletionCriterion> = .None
+    let keys = store.course_criteria.keys_view().to_vec()
+    for cid in keys {
+        if store.course_criteria.lookup(cid) is .Some(crit) {
+            if crit.course_id == course_id && crit.criterion_type == CourseCriterionType.r#Self {
+                found_self = .Some(move crit)
+            }
+        }
+    }
+    let .Some(self_crit) = found_self else {
+        fail ProgressError.NotFound
+    }
+    let existing = ensure_course_completion_row(mut store, course_id, user_id, now)?
+    let updated = CourseCompletion {
+        id: existing.id,
+        user_id: existing.user_id,
+        course_id: existing.course_id,
+        timeenrolled: existing.timeenrolled,
+        timestarted: if existing.timestarted == 0i64 { now } else { existing.timestarted },
+        timecompleted: existing.timecompleted,
+        reaggregate: now,
+        completedself: true,
+    }
+    store.course_completions.insert(CourseUserKey { course_id, user_id }, updated)
+    mark_criterion_complete(mut store, self_crit, user_id, .None, 0i64, now)?
+    store.aggregate_course_completion(course_id, user_id, now)?
+}
+
+/// Aggregate all criteria for `(course_id, user_id)` using per-type `All`/`Any`
+/// and overall `All`/`Any`, resetting `reaggregate = 0`.
+/// Returns `(CourseCompletion, newly_completed)`.
+pub fn ProgressStore.aggregate_course_completion(
+    mut store: ProgressStore,
+    course_id: i64,
+    user_id: i64,
+    now: i64,
+) -> (CourseCompletion, bool) fails { ProgressError } {
+    let existing = ensure_course_completion_row(mut store, course_id, user_id, now)?
+    let overall_method = match store.course_completion_settings.lookup(course_id) {
+        .Some(s) => s.overall_method,
+        .None => CourseAggMethod.All,
+    }
+
+    let types_present: Vec<CourseCriterionType> = []
+    let all_crits: Vec<CourseCompletionCriterion> = []
+    let keys = store.course_criteria.keys_view().to_vec()
+    keys.sort()
+    for cid in keys {
+        if store.course_criteria.lookup(cid) is .Some(crit) {
+            if crit.course_id == course_id {
+                if !types_present.contains(crit.criterion_type) {
+                    types_present.push(crit.criterion_type)
+                }
+                all_crits.push(move crit)
+            }
+        }
+    }
+
+    if types_present.is_empty() {
+        let cleared = CourseCompletion {
+            id: existing.id,
+            user_id: existing.user_id,
+            course_id: existing.course_id,
+            timeenrolled: existing.timeenrolled,
+            timestarted: existing.timestarted,
+            timecompleted: existing.timecompleted,
+            reaggregate: 0i64,
+            completedself: existing.completedself,
+        }
+        store.course_completions.insert(CourseUserKey { course_id, user_id }, cleared)
+        return (cleared, false)
+    }
+
+    let all_types_met = true
+    let any_type_met = false
+    for ct in types_present {
+        let type_method = store.course_crit_methods.lookup(CourseCritMethodKey {
+            course_id,
+            criterion_type: ct,
+        }) ?? CourseAggMethod.All
+        let type_all_met = true
+        let type_any_met = false
+        for crit in all_crits {
+            if crit.criterion_type == ct {
+                let is_met = match store.course_crit_completions.lookup(CritUserKey {
+                    criterion_id: crit.id,
+                    user_id,
+                }) {
+                    .Some(cc) => cc.timecompleted > 0i64,
+                    .None => false,
+                }
+                if is_met {
+                    type_any_met = true
+                } else {
+                    type_all_met = false
+                }
+            }
+        }
+        let this_type_met = match type_method {
+            CourseAggMethod.All => type_all_met,
+            CourseAggMethod.Any => type_any_met,
+        }
+        if this_type_met {
+            any_type_met = true
+        } else {
+            all_types_met = false
+        }
+    }
+
+    let overall_met = match overall_method {
+        CourseAggMethod.All => all_types_met,
+        CourseAggMethod.Any => any_type_met,
+    }
+    if overall_met {
+        return store.mark_course_complete(course_id, user_id, now)?
+    }
+    let cleared = CourseCompletion {
+        id: existing.id,
+        user_id: existing.user_id,
+        course_id: existing.course_id,
+        timeenrolled: existing.timeenrolled,
+        timestarted: existing.timestarted,
+        timecompleted: existing.timecompleted,
+        reaggregate: 0i64,
+        completedself: existing.completedself,
+    }
+    store.course_completions.insert(CourseUserKey { course_id, user_id }, cleared)
+    (cleared, false)
+}
+
+/// `completion_daily_task`: creates missing `course_completions` rows for active enrolments
+/// using strict inequalities `ue.timestart < now && (ue.timeend > now || ue.timeend == 0)`.
+pub fn ProgressStore.run_completion_daily_task(
+    mut store: ProgressStore,
+    courses: lms.courses.CourseStore,
+    enrol: lms.enrol.EnrolStore,
+    users: lms.auth.UserStore,
+    now: i64,
+) -> u64 fails { ProgressError } {
+    let created: u64 = 0u64
+    let all_courses = courses.list_all_courses()
+    let all_users = users.list_users()
+    for course in all_courses {
+        if course.id != SITEID && course.enablecompletion && !course.deletioninprogress {
+            for user in all_users {
+                let ues = enrol.list_user_enrolments_in_course(course.id, user.id)
+                let earliest_start: Option<i64> = .None
+                for ue in ues {
+                    let strict_active = ue.status == lms.enrol.UserEnrolmentStatus.Active &&
+                        ue.timestart < now &&
+                        (ue.timeend > now || ue.timeend == 0i64)
+                    if strict_active {
+                        earliest_start = match earliest_start {
+                            .None => .Some(ue.timestart),
+                            .Some(s) => if ue.timestart < s { .Some(ue.timestart) } else { .Some(s) },
+                        }
+                    }
+                }
+                if earliest_start is .Some(start_ts) {
+                    let key = CourseUserKey { course_id: course.id, user_id: user.id }
+                    if !store.course_completions.contains(key) {
+                        let _ = ensure_course_completion_row(mut store, course.id, user.id, start_ts)?
+                        created += 1u64
+                    }
+                }
+            }
+        }
+    }
+    created
+}
+
+/// `completion_regular_task`: evaluates `Date`, `Duration`, `Unenrol` (strictly gated on
+/// prior `course_completions` row or historical `is_enrolled(only_active: false)` while
+/// currently `!is_enrolled(only_active: true)`), `Grade`, `Role`, `Course` criteria,
+/// then runs `aggregate_course_completion`.
+/// Returns list of newly completed `(course_id, user_id)` pairs.
+pub fn ProgressStore.run_completion_regular_task(
+    mut store: ProgressStore,
+    courses: lms.courses.CourseStore,
+    enrol: lms.enrol.EnrolStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    grades: lms.grades.GradeStore,
+    now: i64,
+) -> Vec<CourseUserKey> fails { ProgressError } {
+    let newly_completed: Vec<CourseUserKey> = []
+    let all_users = users.list_users()
+    let crit_keys = store.course_criteria.keys_view().to_vec()
+    crit_keys.sort()
+
+    let course_ids_set: Set<i64> = Set.new()
+    for cid in crit_keys {
+        if store.course_criteria.lookup(cid) is .Some(crit) {
+            let _ = course_ids_set.insert(crit.course_id)
+        }
+    }
+    let course_ids = course_ids_set.items_view().to_vec()
+    course_ids.sort()
+
+    for course_id in course_ids {
+        let .Some(course) = courses.get_course(course_id) else {
+            continue
+        }
+        if course.id == SITEID || !course.enablecompletion || course.deletioninprogress {
+            continue
+        }
+        let ctx_id_opt = enrol.get_course_context(course_id)
+        for user in all_users {
+            let uid = user.id
+            let has_cc_row = store.course_completions.contains(CourseUserKey { course_id, user_id: uid })
+            let has_any_enrol = enrol.is_enrolled(courses, users, course_id, uid, false, now)
+            let is_active_enrol = enrol.is_enrolled(courses, users, course_id, uid, true, now)
+            // Only evaluate criteria for users who are/were associated with this course.
+            if !has_cc_row && !has_any_enrol {
+                continue
+            }
+            for cid in crit_keys {
+                if store.course_criteria.lookup(cid) is .Some(crit) {
+                    if crit.course_id != course_id {
+                        continue
+                    }
+                    match crit.criterion_type {
+                        CourseCriterionType.Date => {
+                            if crit.timeend > 0i64 && now >= crit.timeend {
+                                mark_criterion_complete(mut store, crit, uid, .None, 0i64, now)?
+                            }
+                        }
+                        CourseCriterionType.Duration => {
+                            if store.course_completions.lookup(CourseUserKey { course_id, user_id: uid }) is .Some(cc) {
+                                if cc.timeenrolled > 0i64 && crit.enrolperiod > 0i64 {
+                                    let due = std.i64.checked_add(cc.timeenrolled, crit.enrolperiod) catch {
+                                        std.Overflow => std.i64.MAX
+                                    }
+                                    if now >= due {
+                                        mark_criterion_complete(mut store, crit, uid, .None, 0i64, now)?
+                                    }
+                                }
+                            }
+                        }
+                        CourseCriterionType.Unenrol => {
+                            // Never fires for never-enrolled users!
+                            if (has_cc_row || has_any_enrol) && !is_active_enrol {
+                                mark_criterion_complete(mut store, crit, uid, .None, now, now)?
+                            }
+                        }
+                        CourseCriterionType.Grade => {
+                            if crit.gradepass is .Some(gp) {
+                                let course_items = grades.list_course_items(course_id)
+                                for item in course_items {
+                                    if item.itemtype == lms.grades.ItemType.Course {
+                                        if grades.get_grade(item.id, uid) is .Some(g) {
+                                            if g.finalgrade is .Some(fg) {
+                                                if fg.micros5 >= gp.micros5 {
+                                                    mark_criterion_complete(mut store, crit, uid, .Some(fg), 0i64, now)?
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        CourseCriterionType.Role => {
+                            // Fail closed: require a real registered course context (never fall back to SYSTEM_CONTEXT_ID).
+                            if crit.role_id > 0i64 {
+                                if ctx_id_opt is .Some(ctx_id) {
+                                    if rbac.has_role_assignment(uid, crit.role_id, ctx_id) {
+                                        mark_criterion_complete(mut store, crit, uid, .None, 0i64, now)?
+                                    }
+                                }
+                            }
+                        }
+                        CourseCriterionType.Course => {
+                            if crit.course_instance > 0i64 {
+                                if store.course_completions.lookup(CourseUserKey {
+                                    course_id: crit.course_instance,
+                                    user_id: uid,
+                                }) is .Some(other_cc) {
+                                    if other_cc.timecompleted > 0i64 {
+                                        mark_criterion_complete(mut store, crit, uid, .None, 0i64, now)?
+                                    }
+                                }
+                            }
+                        }
+                        CourseCriterionType.Activity => {
+                            if crit.module_instance > 0i64 {
+                                if store.cm_completions.lookup(CmUserKey {
+                                    cm_id: crit.module_instance,
+                                    user_id: uid,
+                                }) is .Some(cmc) {
+                                    if cmc.completionstate == CompletionState.Complete ||
+                                        cmc.completionstate == CompletionState.CompletePass {
+                                        mark_criterion_complete(mut store, crit, uid, .None, 0i64, now)?
+                                    }
+                                }
+                            }
+                        }
+                        CourseCriterionType.r#Self => {}
+                    }
+                }
+            }
+            let (_, became_complete) = store.aggregate_course_completion(course_id, uid, now)?
+            if became_complete {
+                newly_completed.push(CourseUserKey { course_id, user_id: uid })
+            }
+        }
+    }
+    newly_completed
+}

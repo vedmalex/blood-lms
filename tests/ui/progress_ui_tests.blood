@@ -1,0 +1,1228 @@
+namespace lms.ui.progress
+
+priv const TEACHER_ROLE_ID: i64 = 3i64
+priv const STUDENT_ROLE_ID: i64 = 5i64
+
+priv fn mk_user(
+    mut users: lms.auth.UserStore,
+    username: str,
+    firstname: str,
+    lastname: str,
+    email: str,
+    now: i64,
+) -> i64 fails { lms.auth.AuthError } {
+    let u = users.create_user(
+        lms.auth.NewUser {
+            username: username.clone(),
+            email: email.clone(),
+            firstname: firstname.clone(),
+            lastname: lastname.clone(),
+            password_hash: "hash",
+            auth_plugin: "manual",
+        },
+        now,
+    )?
+    u.id
+}
+
+priv struct W10UiFixture {
+    pub state: ProgressUiState,
+    pub admin_id: i64,
+    pub teacher_id: i64,
+    pub other_teacher_id: i64,
+    pub student1_id: i64,
+    pub student2_id: i64,
+    pub outsider_id: i64,
+    pub guest_id: i64,
+    pub site_id: i64,
+    pub course_id: i64,
+    pub course_ctx_id: i64,
+    pub cm_manual_id: i64,
+    pub cm_manual_ctx: i64,
+    pub cm_date_id: i64,
+    pub cm_date_ctx: i64,
+    pub cm_hidden_id: i64,
+    pub cm_hidden_ctx: i64,
+    pub cm_passgrade_id: i64,
+    pub cm_passgrade_ctx: i64,
+    pub hidden_grade_item_id: i64,
+    pub plan_s1_draft_id: i64,
+    pub plan_s1_tpl_id: i64,
+    pub plan_s2_id: i64,
+    pub badge_activity_id: i64,
+    pub badge_manual_id: i64,
+    pub gate_ts: i64,
+}
+
+priv fn build_fixture(
+    role: lms.ui_model.Role,
+    actor_kind: str,
+    now: i64,
+) -> W10UiFixture fails { lms.auth.AuthError, lms.courses.CourseError, lms.enrol.EnrolError, lms.grades.GradeError, lms.progress.ProgressError } {
+    let gate_ts = 2000i64
+    let users = lms.auth.UserStore.new(1i64)
+    let admin_id = mk_user(mut users, "admin", "Ada", "Admin", "admin@example.org", 10i64)?
+    let teacher_id = mk_user(mut users, "owner_t", "Tessa", "Owner", "t1@example.org", 10i64)?
+    let other_teacher_id = mk_user(mut users, "other_t", "Owen", "Other", "t2@example.org", 10i64)?
+    let student1_id = mk_user(mut users, "student1", "Alice", "Learner", "s1@example.org", 10i64)?
+    let student2_id = mk_user(mut users, "student2", "Bob", "SecretName", "s2@example.org", 10i64)?
+    let outsider_id = mk_user(mut users, "outsider", "Out", "Sider", "out@example.org", 10i64)?
+    let guest_id = mk_user(mut users, "guest", "Gary", "Guest", "guest@example.org", 10i64)?
+
+    let rbac = lms.auth.RbacStore.new()
+    lms.progress.register_progress_capabilities(mut rbac)?
+    let _ = rbac.create_role(TEACHER_ROLE_ID, "editingteacher", "Teacher")?
+    let _ = rbac.create_role(STUDENT_ROLE_ID, "student", "Student")?
+
+    rbac.set_role_permission(TEACHER_ROLE_ID, lms.progress.CAP_COURSE_IGNORE_AVAIL, .Allow)?
+    rbac.set_role_permission(TEACHER_ROLE_ID, lms.progress.CAP_COURSE_OVERRIDE_COMPLETION, .Allow)?
+    rbac.set_role_permission(TEACHER_ROLE_ID, lms.progress.CAP_COURSE_TOGGLE_COMPLETION, .Allow)?
+    rbac.set_role_permission(TEACHER_ROLE_ID, lms.progress.CAP_COMP_PLAN_MANAGE, .Allow)?
+    rbac.set_role_permission(TEACHER_ROLE_ID, lms.progress.CAP_COMP_PLAN_REVIEW, .Allow)?
+    rbac.set_role_permission(TEACHER_ROLE_ID, lms.progress.CAP_BADGES_AWARD, .Allow)?
+    rbac.set_role_permission(TEACHER_ROLE_ID, lms.progress.CAP_BADGES_REVOKE, .Allow)?
+    rbac.set_role_permission(TEACHER_ROLE_ID, lms.progress.CAP_BADGES_EARN, .Allow)?
+    rbac.set_role_permission(TEACHER_ROLE_ID, lms.progress.CAP_SITE_ACCESS_ALL_GROUPS, .Allow)?
+
+    rbac.set_role_permission(STUDENT_ROLE_ID, lms.progress.CAP_COURSE_TOGGLE_COMPLETION, .Allow)?
+    rbac.set_role_permission(STUDENT_ROLE_ID, lms.progress.CAP_COMP_PLAN_REQUEST_REVIEW_OWN, .Allow)?
+    rbac.set_role_permission(STUDENT_ROLE_ID, lms.progress.CAP_BADGES_EARN, .Allow)?
+
+    let cat_ctx_id = 10i64
+    let course_ctx_id = 20i64
+    let cm_manual_ctx = 101i64
+    let cm_date_ctx = 102i64
+    let cm_hidden_ctx = 103i64
+    let cm_passgrade_ctx = 104i64
+
+    let _ = rbac.add_context(cat_ctx_id, .Category, 1i64, .Some(lms.auth.SYSTEM_CONTEXT_ID))?
+    let _ = rbac.add_context(course_ctx_id, .Course, 2i64, .Some(cat_ctx_id))?
+    let _ = rbac.add_context(cm_manual_ctx, .Module, 1i64, .Some(course_ctx_id))?
+    let _ = rbac.add_context(cm_date_ctx, .Module, 2i64, .Some(course_ctx_id))?
+    let _ = rbac.add_context(cm_hidden_ctx, .Module, 3i64, .Some(course_ctx_id))?
+    let _ = rbac.add_context(cm_passgrade_ctx, .Module, 4i64, .Some(course_ctx_id))?
+
+    rbac.assign_role(admin_id, TEACHER_ROLE_ID, course_ctx_id)?
+    rbac.assign_role(teacher_id, TEACHER_ROLE_ID, course_ctx_id)?
+    rbac.assign_role(student1_id, STUDENT_ROLE_ID, course_ctx_id)?
+    rbac.assign_role(student2_id, STUDENT_ROLE_ID, course_ctx_id)?
+
+    let courses = lms.courses.CourseStore.new(1i64)
+    let cat = courses.create_category(lms.courses.NewCategory.basic("ProgressCat", 0i64), .Admin, 10i64)?
+    let site = courses.create_course(
+        lms.courses.NewCourse.basic(cat.id, admin_id, "Site Home", "SITE"),
+        .Admin,
+        10i64,
+    )?
+    let nc = lms.courses.NewCourse.basic(cat.id, teacher_id, "Blood Progress 101", "BLD101")
+    let course = courses.create_course(
+        lms.courses.NewCourse {
+            enablecompletion: true,
+            startdate: 500i64,
+            ..nc
+        },
+        .Admin,
+        10i64,
+    )?
+
+    let enrol = lms.enrol.EnrolStore.new(1i64, admin_id)
+    enrol.register_course_context(course.id, course_ctx_id)?
+    let manual = enrol.add_instance(
+        courses,
+        lms.enrol.NewEnrolInstance.basic(.Manual, course.id, STUDENT_ROLE_ID),
+        admin_id,
+        .Admin,
+        10i64,
+    )?
+    let _ = enrol.manual_enrol_user(
+        courses,
+        users,
+        mut rbac,
+        manual.id,
+        student1_id,
+        lms.enrol.EnrolUpdateSpec { status: .Active, timestart: 100i64, timeend: 0i64 },
+        admin_id,
+        .Admin,
+        10i64,
+    )?
+    let _ = enrol.manual_enrol_user(
+        courses,
+        users,
+        mut rbac,
+        manual.id,
+        student2_id,
+        lms.enrol.EnrolUpdateSpec { status: .Active, timestart: 100i64, timeend: 0i64 },
+        admin_id,
+        .Admin,
+        10i64,
+    )?
+
+    let grades = lms.grades.GradeStore.new(1i64)
+    let _ = grades.create_category(
+        courses,
+        lms.grades.NewGradeCategory.basic(course.id, "Total", .Mean),
+        10i64,
+    )?
+    let gi_in = lms.grades.NewGradeItem.manual(course.id, "Hidden Quiz", 100i64)
+    let hidden_gi = grades.create_grade_item(
+        courses,
+        lms.grades.NewGradeItem {
+            gradepass: lms.grades.ScaledNum.from_int(70i64)?,
+            hidden: 1i64,
+            ..gi_in
+        },
+        10i64,
+    )?
+    let _ = grades.update_raw_grade(
+        courses,
+        users,
+        hidden_gi.id,
+        student1_id,
+        .Some(lms.grades.ScaledNum.from_int(45i64)?),
+        .Some("secret failing grade"),
+        teacher_id,
+        10i64,
+    )?
+
+    let store = lms.progress.ProgressStore.new(1i64)
+    let bus = lms.core.EventBus.new()
+    lms.progress.register_progress_observers(mut bus)
+
+    // 1. Open manual module
+    let cm_manual = store.add_course_module(
+        courses,
+        lms.progress.NewCourseModule.basic(course.id, cm_manual_ctx, "Lesson 1", 1i64, .Manual),
+    )?
+
+    // 2. Date-gated manual module (visible explanation, blocked before gate_ts=2000)
+    let date_tree = lms.progress.AvailNode {
+        op: .And,
+        show_all: true,
+        showc: [true],
+        children: [
+            lms.progress.AvailChild.Leaf(lms.progress.AvailCondition.Date {
+                direction: .From,
+                timestamp: gate_ts,
+            }),
+        ],
+    }
+    let cm_date_in = lms.progress.NewCourseModule.basic(course.id, cm_date_ctx, "Timed Lab", 2i64, .Manual)
+    let cm_date = store.add_course_module(
+        courses,
+        lms.progress.NewCourseModule {
+            availability: .Some(date_tree),
+            ..cm_date_in
+        },
+    )?
+
+    // 3. Totally hidden module (showc: [false]) with hidden grade condition
+    let hidden_tree = lms.progress.AvailNode {
+        op: .And,
+        show_all: false,
+        showc: [false],
+        children: [
+            lms.progress.AvailChild.Leaf(lms.progress.AvailCondition.Grade {
+                item_id: hidden_gi.id,
+                min: .Some(lms.grades.ScaledNum.from_int(70i64)?),
+                max: .None,
+            }),
+        ],
+    }
+    let cm_hid_in = lms.progress.NewCourseModule.basic(course.id, cm_hidden_ctx, "Secret Bonus", 3i64, .Manual)
+    let cm_hidden = store.add_course_module(
+        courses,
+        lms.progress.NewCourseModule {
+            availability: .Some(hidden_tree),
+            ..cm_hid_in
+        },
+    )?
+
+    // 4. Passgrade automatic module linked to hidden_gi (for MDL-87084 + hidden grade neutrality)
+    let cm_pg_in = lms.progress.NewCourseModule.basic(course.id, cm_passgrade_ctx, "Passgrade Exam", 4i64, .Automatic)
+    let cm_passgrade = store.add_course_module(
+        courses,
+        lms.progress.NewCourseModule {
+            require_grade: true,
+            completion_passgrade: true,
+            grade_item_id: .Some(hidden_gi.id),
+            ..cm_pg_in
+        },
+    )?
+
+    // Self-completion course criterion
+    let _ = store.add_course_criterion(
+        courses,
+        lms.progress.CourseCompletionCriterion {
+            id: 0i64,
+            course_id: course.id,
+            criterion_type: .r#Self,
+            module_instance: 0i64,
+            timeend: 0i64,
+            enrolperiod: 0i64,
+            gradepass: .None,
+            role_id: 0i64,
+            course_instance: 0i64,
+        },
+    )?
+
+    // Plans: student1 draft, student1 template-based, student2 private draft
+    let plan_s1_draft = store.create_plan(student1_id, "Alice Plan", 5000i64, 10i64)?
+    let tpl = store.create_template(lms.progress.NewTemplateInput {
+        shortname: "CohortTpl",
+        description: "Template plan",
+        context_id: course_ctx_id,
+        visible: true,
+        duedate: 5000i64,
+        recreate_unlinked: false,
+    })?
+    let coh = courses.create_cohort(
+        lms.courses.NewCohort {
+            context_level: .System,
+            context_id: lms.auth.SYSTEM_CONTEXT_ID,
+            name: "Cohort A",
+            idnumber: "COHA",
+            description: "",
+            visible: true,
+        },
+        .Admin,
+        10i64,
+    )?
+    let _ = courses.add_cohort_member(coh.id, student1_id, .Admin, 10i64)?
+    let tpl_plans = store.create_plans_from_template_cohort(courses, tpl.id, coh.id, 10i64)?
+    let plan_s1_tpl_id = tpl_plans[0].id
+    let plan_s2 = store.create_plan(student2_id, "Bob Private Plan", 5000i64, 10i64)?
+
+    // Badges: activity badge on cm_date + manual badge
+    let b_act = store.create_badge(
+        courses,
+        lms.progress.NewBadge {
+            name: "Timed Champion",
+            description: "Completed timed lab",
+            issuername: "Blood LMS",
+            badge_type: .Course,
+            course_id: .Some(course.id),
+            context_id: course_ctx_id,
+            expiry: lms.progress.ExpiryInput { fixed_date: .None, relative_period: .None },
+            message_template: "Congrats %firstname% %lastname% for %badgename%",
+            messagesubject: "Badge earned",
+        },
+        10i64,
+    )?
+    let _ = store.add_badge_criterion(lms.progress.NewBadgeCriterion {
+        badge_id: b_act.id,
+        criterion_type: .Activity,
+        method: .All,
+        target_ids: [cm_date.id],
+        profile_fields: [],
+        issuer_role_id: .None,
+        min_date: 0i64,
+    })?
+    let _ = store.enable_badge(b_act.id, 11i64)?
+
+    let b_man = store.create_badge(
+        courses,
+        lms.progress.NewBadge {
+            name: "Mentor Award",
+            description: "Manual honour",
+            issuername: "Blood LMS",
+            badge_type: .Course,
+            course_id: .Some(course.id),
+            context_id: course_ctx_id,
+            expiry: lms.progress.ExpiryInput { fixed_date: .None, relative_period: .None },
+            message_template: "Awarded to %firstname% %lastname%: %badgename%",
+            messagesubject: "Manual badge",
+        },
+        10i64,
+    )?
+    let _ = store.add_badge_criterion(lms.progress.NewBadgeCriterion {
+        badge_id: b_man.id,
+        criterion_type: .Manual,
+        method: .All,
+        target_ids: [],
+        profile_fields: [],
+        issuer_role_id: .Some(TEACHER_ROLE_ID),
+        min_date: 0i64,
+    })?
+    let _ = store.enable_badge(b_man.id, 11i64)?
+
+    let actor_id = match actor_kind {
+        "admin" => admin_id,
+        "owner" => teacher_id,
+        "other" => other_teacher_id,
+        "student1" => student1_id,
+        "student2" => student2_id,
+        "outsider" => outsider_id,
+        "guest" => guest_id,
+        _ => 0i64,
+    }
+
+    let state = ProgressUiState.with_stores(
+        role,
+        actor_id,
+        move store,
+        move bus,
+        move users,
+        move rbac,
+        move courses,
+        move enrol,
+        move grades,
+        now,
+    )
+    state.select_course(.Some(course.id), course_ctx_id)
+    state.select_cm(.Some(cm_manual.id))
+    state.select_plan(.Some(plan_s1_draft.id))
+    state.select_badge(.Some(b_man.id))
+    state.set_subject_user(student1_id)
+
+    W10UiFixture {
+        state,
+        admin_id,
+        teacher_id,
+        other_teacher_id,
+        student1_id,
+        student2_id,
+        outsider_id,
+        guest_id,
+        site_id: site.id,
+        course_id: course.id,
+        course_ctx_id,
+        cm_manual_id: cm_manual.id,
+        cm_manual_ctx,
+        cm_date_id: cm_date.id,
+        cm_date_ctx,
+        cm_hidden_id: cm_hidden.id,
+        cm_hidden_ctx,
+        cm_passgrade_id: cm_passgrade.id,
+        cm_passgrade_ctx,
+        hidden_grade_item_id: hidden_gi.id,
+        plan_s1_draft_id: plan_s1_draft.id,
+        plan_s1_tpl_id,
+        plan_s2_id: plan_s2.id,
+        badge_activity_id: b_act.id,
+        badge_manual_id: b_man.id,
+        gate_ts,
+    }
+}
+
+priv fn step_scene(
+    mut w: ui.Scene<ProgressUiMsg>,
+    s: ProgressUiState,
+    mut sh: ui.FakeShell,
+) {
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+}
+
+priv fn click_control(
+    mut w: ui.Scene<ProgressUiMsg>,
+    mut s: ProgressUiState,
+    mut sh: ui.FakeShell,
+    action_key: str,
+) {
+    let id = control_id(action_key)
+    let .Some(rect) = w.rect_of(id) else {
+        assert false
+        return
+    }
+    let cx = rect.x + rect.w * 0.5
+    let cy = rect.y + rect.h * 0.5
+    w.input_with(mut s, .Move { x: cx, y: cy }, draw, on)
+    w.input_with(mut s, .Down { x: cx, y: cy }, draw, on)
+    w.input_with(mut s, .Up { x: cx, y: cy }, draw, on)
+    step_scene(mut w, s, mut sh)
+}
+
+priv fn activate_control(
+    mut w: ui.Scene<ProgressUiMsg>,
+    mut s: ProgressUiState,
+    mut sh: ui.FakeShell,
+    action_key: str,
+) {
+    w.input_with(mut s, .Activate { id: control_id(action_key) }, draw, on)
+    step_scene(mut w, s, mut sh)
+}
+
+priv fn press_key(
+    mut w: ui.Scene<ProgressUiMsg>,
+    mut s: ProgressUiState,
+    mut sh: ui.FakeShell,
+    key: ui.KeyIn,
+    mods: ui.Mods,
+) {
+    w.input_with(mut s, .Key { key, mods }, draw, on)
+    step_scene(mut w, s, mut sh)
+}
+
+priv fn assert_ui_actions_gate(
+    w: ui.Scene<ProgressUiMsg>,
+    role: lms.ui_model.Role,
+    perms: ProgressUiPerms,
+) {
+    let req = required_actions(perms, role)
+    let forb = forbidden_actions(perms, role)
+    let all = all_action_keys()
+    assert req.len() + forb.len() == all.len()
+    for k in req {
+        assert !forb.contains(k)
+        assert control_visible(w, k)
+        assert control_enabled(w, k)
+        assert a11y_role_for(k) == "button"
+        assert !a11y_name_for(k).is_empty()
+    }
+    for k in forb {
+        assert !req.contains(k)
+        assert !control_visible(w, k)
+        assert !control_enabled(w, k)
+    }
+}
+
+priv fn base_mgr_perms() -> ProgressUiPerms {
+    ProgressUiPerms {
+        actor_valid: true,
+        has_course: true,
+        enable_completion: true,
+        is_enrolled_in_course: true,
+        is_self_subject: true,
+        can_manage: true,
+        can_ignore_restrictions: true,
+        can_toggle_manual: true,
+        can_override_completion: true,
+        can_request_plan_review: false,
+        can_manage_plan: true,
+        can_award_badge: true,
+        can_revoke_badge: true,
+        is_available: true,
+        is_totally_hidden: false,
+        bypassed: false,
+        tracking_mode: .Manual,
+        completion_passgrade: false,
+        has_self_completion_crit: true,
+        is_override_held: false,
+        has_plan: true,
+        plan_belongs_to_actor: false,
+        plan_status: .Draft,
+        plan_is_template_based: false,
+        has_badge: true,
+        badge_status: .Active,
+        badge_is_issued_to_subject: false,
+        in_flight: false,
+    }
+}
+
+test "w10 ui actions matrix across roles course guards and in_flight" {
+    // 1. !has_course, !actor_valid, in_flight -> ALL 11 forbidden for every role
+    for role in [lms.ui_model.Role.Admin, lms.ui_model.Role.Teacher, lms.ui_model.Role.Student, lms.ui_model.Role.Guest] {
+        assert required_actions(ProgressUiPerms { has_course: false, ..base_mgr_perms() }, role).is_empty()
+        assert required_actions(ProgressUiPerms { actor_valid: false, ..base_mgr_perms() }, role).is_empty()
+        assert required_actions(ProgressUiPerms { in_flight: true, ..base_mgr_perms() }, role).is_empty()
+    }
+
+    // 2. Manager (Admin / owner Teacher) exact matrix
+    let p_mgr = base_mgr_perms()
+    let req_mgr = required_actions(p_mgr, .Teacher)
+    assert req_mgr.contains(KEY_ACTIVITY_OPEN)
+    assert req_mgr.contains(KEY_EXPLAIN_TOGGLE)
+    assert req_mgr.contains(KEY_MANUAL_TOGGLE)
+    assert req_mgr.contains(KEY_COMPLETION_OVERRIDE)
+    assert req_mgr.contains(KEY_PLAN_APPROVE)
+    assert req_mgr.contains(KEY_PLAN_COMPLETE)
+    assert req_mgr.contains(KEY_PLAN_REOPEN)
+    assert req_mgr.contains(KEY_BADGE_AWARD_MANUAL)
+    assert !req_mgr.contains(KEY_BADGE_REVOKE)
+    assert !req_mgr.contains(KEY_COURSE_SELF_COMPLETE)
+    assert !req_mgr.contains(KEY_PLAN_REQUEST_REVIEW)
+
+    // Staff viewing another user (is_self_subject == false) loses MANUAL_TOGGLE
+    let p_other_subj = ProgressUiPerms { is_self_subject: false, ..p_mgr }
+    assert !action_allowed(p_other_subj, .Teacher, KEY_MANUAL_TOGGLE)
+    assert action_allowed(p_other_subj, .Teacher, KEY_COMPLETION_OVERRIDE)
+
+    // Without can_manage_plan -> all 3 manager plan actions denied
+    let p_no_plan_cap = ProgressUiPerms { can_manage_plan: false, ..p_mgr }
+    assert !action_allowed(p_no_plan_cap, .Admin, KEY_PLAN_APPROVE)
+    assert !action_allowed(p_no_plan_cap, .Admin, KEY_PLAN_COMPLETE)
+    assert !action_allowed(p_no_plan_cap, .Admin, KEY_PLAN_REOPEN)
+
+    // Template-based plan forbids PLAN_APPROVE, allows COMPLETE & REOPEN
+    let p_tpl_plan = ProgressUiPerms { plan_is_template_based: true, ..p_mgr }
+    assert !action_allowed(p_tpl_plan, .Admin, KEY_PLAN_APPROVE)
+    assert action_allowed(p_tpl_plan, .Admin, KEY_PLAN_COMPLETE)
+    assert action_allowed(p_tpl_plan, .Admin, KEY_PLAN_REOPEN)
+
+    // Complete plan forbids PLAN_COMPLETE & PLAN_APPROVE, keeps PLAN_REOPEN
+    let p_comp_plan = ProgressUiPerms { plan_status: .Complete, ..p_mgr }
+    assert !action_allowed(p_comp_plan, .Admin, KEY_PLAN_APPROVE)
+    assert !action_allowed(p_comp_plan, .Admin, KEY_PLAN_COMPLETE)
+    assert action_allowed(p_comp_plan, .Admin, KEY_PLAN_REOPEN)
+
+    // Badge issued swaps AWARD -> REVOKE; Archived/Inactive forbids both
+    let p_issued = ProgressUiPerms { badge_is_issued_to_subject: true, badge_status: .ActiveLocked, ..p_mgr }
+    assert !action_allowed(p_issued, .Admin, KEY_BADGE_AWARD_MANUAL)
+    assert action_allowed(p_issued, .Admin, KEY_BADGE_REVOKE)
+    assert !action_allowed(ProgressUiPerms { badge_status: .Archived, ..p_mgr }, .Admin, KEY_BADGE_AWARD_MANUAL)
+    assert !action_allowed(ProgressUiPerms { badge_status: .Inactive, ..p_mgr }, .Admin, KEY_BADGE_AWARD_MANUAL)
+
+    // 3. Enrolled Student exact matrix
+    let p_stu = ProgressUiPerms {
+        can_manage: false,
+        can_ignore_restrictions: false,
+        can_override_completion: false,
+        can_request_plan_review: true,
+        can_manage_plan: false,
+        can_award_badge: false,
+        can_revoke_badge: false,
+        plan_belongs_to_actor: true,
+        ..base_mgr_perms()
+    }
+    let req_stu = required_actions(p_stu, .Student)
+    assert req_stu.len() == 5u64
+    assert req_stu.contains(KEY_ACTIVITY_OPEN)
+    assert req_stu.contains(KEY_EXPLAIN_TOGGLE)
+    assert req_stu.contains(KEY_MANUAL_TOGGLE)
+    assert req_stu.contains(KEY_COURSE_SELF_COMPLETE)
+    assert req_stu.contains(KEY_PLAN_REQUEST_REVIEW)
+
+    // Unenrolled Student keeps open/explain/plan_request_review, loses manual_toggle & self_complete
+    let p_unenr = ProgressUiPerms { is_enrolled_in_course: false, ..p_stu }
+    assert !action_allowed(p_unenr, .Student, KEY_MANUAL_TOGGLE)
+    assert !action_allowed(p_unenr, .Student, KEY_COURSE_SELF_COMPLETE)
+    assert action_allowed(p_unenr, .Student, KEY_PLAN_REQUEST_REVIEW)
+
+    // 4. Non-owner Teacher & Guest -> all 11 forbidden
+    let p_non_owner = ProgressUiPerms { can_manage: false, ..p_mgr }
+    assert required_actions(p_non_owner, .Teacher).is_empty()
+    assert required_actions(p_non_owner, .Guest).is_empty()
+
+    // 5. Real Scene gate checks across SITEID, None, hidden course, DeletionPending, and all 6 states
+    let fx = build_fixture(.Admin, "admin", 1500i64)?
+    let w = ui.Scene.open<ProgressUiMsg>(256u64, 1024.0, 768.0)
+    let sh = ui.FakeShell {}
+
+    // No course
+    fx.state.select_course(.None, 0i64)
+    step_scene(mut w, fx.state, mut sh)
+    assert !compute_perms(fx.state).has_course
+    assert_ui_actions_gate(w, fx.state.role, compute_perms(fx.state))
+
+    // SITEID=1
+    fx.state.select_course(.Some(fx.site_id), 0i64)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert !compute_perms(fx.state).has_course
+    assert_ui_actions_gate(w, fx.state.role, compute_perms(fx.state))
+
+    // Real course, Restricted (cm_date at t-1), InProgress (cm_manual), Completed, CompletedPass, CompletedFail, Overridden
+    fx.state.select_course(.Some(fx.course_id), fx.course_ctx_id)
+    fx.state.select_plan(.Some(fx.plan_s1_draft_id))
+    fx.state.select_badge(.Some(fx.badge_manual_id))
+    fx.state.set_subject_user(fx.student1_id)
+
+    fx.state.set_actor(.Student, fx.student1_id)
+    fx.state.select_cm(.Some(fx.cm_date_id))
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert fx.state.status == .Restricted
+    assert_ui_actions_gate(w, fx.state.role, compute_perms(fx.state))
+
+    fx.state.select_cm(.Some(fx.cm_manual_id))
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert fx.state.status == .InProgress
+    assert_ui_actions_gate(w, fx.state.role, compute_perms(fx.state))
+
+    // Complete -> Completed
+    activate_control(mut w, mut fx.state, mut sh, KEY_MANUAL_TOGGLE)
+    assert fx.state.status == .Completed
+    assert_ui_actions_gate(w, fx.state.role, compute_perms(fx.state))
+
+    // Non-owner Teacher & Guest
+    fx.state.set_actor(.Teacher, fx.other_teacher_id)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert_ui_actions_gate(w, fx.state.role, compute_perms(fx.state))
+
+    fx.state.set_actor(.Guest, fx.guest_id)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert_ui_actions_gate(w, fx.state.role, compute_perms(fx.state))
+
+    // Admin override states: CompletedPass, CompletedFail, Overridden
+    fx.state.set_actor(.Admin, fx.admin_id)
+    fx.state.set_subject_user(fx.student1_id)
+    fx.state.select_cm(.Some(fx.cm_passgrade_id))
+    fx.state.pending_override_state = .CompletePass
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    activate_control(mut w, mut fx.state, mut sh, KEY_COMPLETION_OVERRIDE)
+    assert fx.state.status == .Overridden
+    assert_ui_actions_gate(w, fx.state.role, compute_perms(fx.state))
+
+    // Verify CompletedPass and CompletedFail status derivation without overrideby
+    fx.state.store.cm_completions.insert(
+        lms.progress.CmUserKey { cm_id: fx.cm_passgrade_id, user_id: fx.student1_id },
+        lms.progress.CourseModuleCompletion {
+            id: 901i64,
+            cm_id: fx.cm_passgrade_id,
+            user_id: fx.student1_id,
+            completionstate: .CompletePass,
+            viewed: true,
+            overrideby: .None,
+            timemodified: 1500i64,
+        },
+    )
+    fx.state.sync_from_store()
+    assert fx.state.status == .CompletedPass
+
+    fx.state.store.cm_completions.insert(
+        lms.progress.CmUserKey { cm_id: fx.cm_passgrade_id, user_id: fx.student1_id },
+        lms.progress.CourseModuleCompletion {
+            id: 901i64,
+            cm_id: fx.cm_passgrade_id,
+            user_id: fx.student1_id,
+            completionstate: .CompleteFail,
+            viewed: true,
+            overrideby: .None,
+            timemodified: 1500i64,
+        },
+    )
+    fx.state.sync_from_store()
+    assert fx.state.status == .CompletedFail
+
+    // Hidden course blocks Student, allows Admin
+    let _ = fx.state.courses.set_course_visibility(
+        fx.course_id,
+        false,
+        fx.admin_id,
+        .Admin,
+        1501i64,
+    )?
+    fx.state.set_actor(.Student, fx.student1_id)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert !compute_perms(fx.state).has_course
+    assert_ui_actions_gate(w, fx.state.role, compute_perms(fx.state))
+
+    fx.state.set_actor(.Admin, fx.admin_id)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert compute_perms(fx.state).has_course
+
+    // DeletionPending blocks Admin
+    let _ = fx.state.courses.begin_delete_course(fx.course_id, .Admin, 1502i64)?
+    fx.state.sync_from_store()
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert !compute_perms(fx.state).has_course
+    assert_ui_actions_gate(w, fx.state.role, compute_perms(fx.state))
+}
+
+test "w10 ui is_totally_hidden suppresses activity only and staff bypass sees hidden marker" {
+    let fx = build_fixture(.Student, "student1", 1500i64)?
+    let w = ui.Scene.open<ProgressUiMsg>(256u64, 1024.0, 768.0)
+    let sh = ui.FakeShell {}
+
+    fx.state.select_cm(.Some(fx.cm_hidden_id))
+    fx.state.select_plan(.Some(fx.plan_s1_draft_id))
+    step_scene(mut w, fx.state, mut sh)
+
+    let stu_perms = compute_perms(fx.state)
+    assert stu_perms.is_totally_hidden
+    assert !stu_perms.can_ignore_restrictions
+    assert !stu_perms.is_available
+    assert !stu_perms.bypassed
+
+    // All 4 activity-scoped controls MUST be hidden
+    assert !control_visible(w, KEY_ACTIVITY_OPEN)
+    assert !control_visible(w, KEY_EXPLAIN_TOGGLE)
+    assert !control_visible(w, KEY_MANUAL_TOGGLE)
+    assert !control_visible(w, KEY_COMPLETION_OVERRIDE)
+    let scroll = ui.key(KEY_ROOT).child("progress_scroll")
+    assert w.rect_of(scroll.child("activity_section")).is_none()
+
+    // Course-level and user-plan-level controls MUST remain enabled!
+    assert control_visible(w, KEY_COURSE_SELF_COMPLETE)
+    assert control_visible(w, KEY_PLAN_REQUEST_REVIEW)
+
+    // Hidden explanation MUST stay empty for student
+    let av_stu = lms.progress.explain_availability(
+        fx.state.store,
+        fx.state.users,
+        fx.state.rbac,
+        fx.state.courses,
+        fx.state.grades,
+        fx.cm_hidden_id,
+        fx.student1_id,
+        fx.state.now,
+        false,
+    )?
+    assert av_stu.totally_hidden
+    assert format_explanation(av_stu, false).is_empty()
+
+    // Staff with ignoreavailabilityrestrictions sees full tree + [HIDDEN/BYPASSED]
+    fx.state.set_actor(.Teacher, fx.teacher_id)
+    fx.state.select_cm(.Some(fx.cm_hidden_id))
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    let t_perms = compute_perms(fx.state)
+    assert t_perms.can_ignore_restrictions
+    assert t_perms.bypassed
+    assert t_perms.is_totally_hidden
+    assert control_visible(w, KEY_ACTIVITY_OPEN)
+    assert control_visible(w, KEY_EXPLAIN_TOGGLE)
+    assert w.rect_of(scroll.child("activity_section")).is_some()
+
+    activate_control(mut w, mut fx.state, mut sh, KEY_EXPLAIN_TOGGLE)
+    assert fx.state.explain_open
+    assert fx.state.last_explanation.contains("HIDDEN/BYPASSED")
+}
+
+test "w10 ui hidden grade neutrality and strict cross user isolation" {
+    let fx = build_fixture(.Teacher, "owner", 1500i64)?
+    let w = ui.Scene.open<ProgressUiMsg>(256u64, 1024.0, 768.0)
+    let sh = ui.FakeShell {}
+
+    // Award manual badge to student2 so student2 has an MDL-87859 message containing "Bob SecretName"
+    fx.state.set_subject_user(fx.student2_id)
+    fx.state.select_badge(.Some(fx.badge_manual_id))
+    fx.state.select_plan(.Some(fx.plan_s2_id))
+    step_scene(mut w, fx.state, mut sh)
+    activate_control(mut w, mut fx.state, mut sh, KEY_BADGE_AWARD_MANUAL)
+    assert fx.state.last_badge_message_user_id == fx.student2_id
+    assert fx.state.last_badge_message.contains("Bob SecretName")
+
+    // Switch to Student 1 -> subject_user_id resets, transient badge message clears!
+    fx.state.set_actor(.Student, fx.student1_id)
+    assert fx.state.subject_user_id == fx.student1_id
+    assert fx.state.last_badge_message.is_empty()
+    assert fx.state.last_badge_message_user_id == 0i64
+
+    // Student 1 tries to view student2's plan & directly tamper with subject_user_id
+    fx.state.select_plan(.Some(fx.plan_s2_id))
+    fx.state.subject_user_id = fx.student2_id
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert !compute_perms(fx.state).has_plan
+    assert !control_visible(w, KEY_PLAN_REQUEST_REVIEW)
+    let scroll = ui.key(KEY_ROOT).child("progress_scroll")
+    assert w.rect_of(scroll.child("student_plan_section").child("student_plan_info")).is_none()
+    assert w.rect_of(scroll.child("student_badge_section").child("student_badge_message")).is_none()
+    for msg in fx.state.store.badge_message_queue {
+        assert w.rect_of(scroll.child("student_badge_section").child("own_badge_msg_${msg.id}")).is_none()
+    }
+
+    // Hidden grade neutrality: student label never reveals numeric grade or "not passed"
+    let .Some(cm_pg) = fx.state.store.get_course_module(fx.cm_passgrade_id) else {
+        assert false
+        return
+    }
+    let rec_fail = lms.progress.CourseModuleCompletion {
+        id: 77i64,
+        cm_id: fx.cm_passgrade_id,
+        user_id: fx.student1_id,
+        completionstate: .CompleteFail,
+        viewed: true,
+        overrideby: .None,
+        timemodified: 1500i64,
+    }
+    let stu_lbl = safe_completion_label(fx.state.grades, cm_pg, .Some(rec_fail), fx.student1_id, 1500i64, false)
+    assert stu_lbl == "Completed / awaiting passing grade"
+    assert !stu_lbl.contains("45")
+    assert !stu_lbl.contains("not passed")
+
+    let staff_lbl = safe_completion_label(fx.state.grades, cm_pg, .Some(rec_fail), fx.student1_id, 1500i64, true)
+    assert staff_lbl == "Completed (not passed)"
+
+    // Non-owner Teacher resets subject_user_id & clears cached buffers on set_actor and select_course
+    fx.state.set_actor(.Teacher, fx.teacher_id)
+    fx.state.set_subject_user(fx.student2_id)
+    fx.state.last_badge_message = "Owner leaked"
+    fx.state.last_badge_message_user_id = fx.student2_id
+    fx.state.set_actor(.Teacher, fx.other_teacher_id)
+    assert fx.state.subject_user_id == fx.other_teacher_id
+    assert fx.state.last_badge_message.is_empty()
+    assert w.rect_of(scroll.child("plan_section")).is_none()
+
+    fx.state.select_course(.Some(fx.course_id), fx.course_ctx_id)
+    assert fx.state.subject_user_id == fx.other_teacher_id
+    assert fx.state.last_explanation.is_empty()
+    assert fx.state.last_activity_opened == 0i64
+}
+
+test "w10 ui student e2e date boundary manual toggle badge award self complete and plan review" {
+    let fx = build_fixture(.Student, "student1", 1999i64)?
+    let w = ui.Scene.open<ProgressUiMsg>(256u64, 1024.0, 768.0)
+    let sh = ui.FakeShell {}
+
+    fx.state.select_cm(.Some(fx.cm_date_id))
+    fx.state.select_plan(.Some(fx.plan_s1_draft_id))
+    step_scene(mut w, fx.state, mut sh)
+
+    // At t - 1 (1999 < 2000): restricted, visible explanation allowed, manual toggle hidden
+    assert fx.state.status == .Restricted
+    assert control_visible(w, KEY_ACTIVITY_OPEN)
+    assert control_visible(w, KEY_EXPLAIN_TOGGLE)
+    assert !control_visible(w, KEY_MANUAL_TOGGLE)
+
+    click_control(mut w, mut fx.state, mut sh, KEY_ACTIVITY_OPEN)
+    assert fx.state.last_activity_opened == 0i64
+    assert fx.state.last_error == "availability_blocked"
+    assert fx.state.explain_open
+    assert fx.state.last_explanation.contains("Not yet available")
+    assert !fx.state.in_flight
+
+    click_control(mut w, mut fx.state, mut sh, KEY_EXPLAIN_TOGGLE)
+    assert !fx.state.explain_open
+    assert fx.state.explain_toggle_count == 1u64
+
+    // Advance virtual clock to t = 2000 -> activity opens, manual toggle appears
+    fx.state.now = fx.gate_ts
+    fx.state.sync_from_store()
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert fx.state.status == .InProgress
+    assert control_visible(w, KEY_MANUAL_TOGGLE)
+
+    click_control(mut w, mut fx.state, mut sh, KEY_ACTIVITY_OPEN)
+    assert fx.state.last_activity_opened == fx.cm_date_id
+    assert fx.state.activity_open_count == 1u64
+
+    // Toggle manual completion -> observer awards activity badge ONCE + delivers MDL-87859 message
+    click_control(mut w, mut fx.state, mut sh, KEY_MANUAL_TOGGLE)
+    assert fx.state.status == .Completed
+    assert fx.state.manual_toggle_count == 1u64
+    assert fx.state.store.is_badge_issued(fx.badge_activity_id, fx.student1_id)
+    assert fx.state.store.badge_message_queue.len() == 1u64
+    assert fx.state.last_badge_message.contains("Alice Learner")
+    assert fx.state.last_badge_message_user_id == fx.student1_id
+
+    // Course self-completion
+    click_control(mut w, mut fx.state, mut sh, KEY_COURSE_SELF_COMPLETE)
+    assert fx.state.course_self_complete_count == 1u64
+    let .Some(cc) = fx.state.store.course_completions.lookup(lms.progress.CourseUserKey {
+        course_id: fx.course_id,
+        user_id: fx.student1_id,
+    }) else {
+        assert false
+        return
+    }
+    assert cc.completedself
+
+    // Plan request review (Draft -> WaitingForReview)
+    click_control(mut w, mut fx.state, mut sh, KEY_PLAN_REQUEST_REVIEW)
+    assert fx.state.plan_request_review_count == 1u64
+    let .Some(pl) = fx.state.store.plans.lookup(fx.plan_s1_draft_id) else {
+        assert false
+        return
+    }
+    assert pl.status == .WaitingForReview
+    assert !control_visible(w, KEY_PLAN_REQUEST_REVIEW)
+}
+
+test "w10 ui staff lifecycle override mdl87084 plan template guard and badge award revoke" {
+    let fx = build_fixture(.Teacher, "owner", 2500i64)?
+    let w = ui.Scene.open<ProgressUiMsg>(256u64, 1024.0, 768.0)
+    let sh = ui.FakeShell {}
+
+    fx.state.set_subject_user(fx.student1_id)
+    fx.state.select_cm(.Some(fx.cm_manual_id))
+    step_scene(mut w, fx.state, mut sh)
+
+    // Staff marking another user cannot use MANUAL_TOGGLE
+    assert !control_visible(w, KEY_MANUAL_TOGGLE)
+    let _ = on(mut fx.state, .ManualToggle, ui.Cmds.new<ProgressUiMsg>())
+    assert fx.state.last_error == "action_forbidden"
+    assert !fx.state.in_flight
+
+    // MDL-87084: override passgrade CM with bare Complete -> rejected + in_flight reset!
+    fx.state.select_cm(.Some(fx.cm_passgrade_id))
+    fx.state.pending_override_state = .Complete
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    click_control(mut w, mut fx.state, mut sh, KEY_COMPLETION_OVERRIDE)
+    assert fx.state.last_error == "pass_grade_state_required"
+    assert !fx.state.in_flight
+    assert fx.state.completion_override_count == 0u64
+
+    // Explicit CompletePass override succeeds
+    fx.state.pending_override_state = .CompletePass
+    click_control(mut w, mut fx.state, mut sh, KEY_COMPLETION_OVERRIDE)
+    assert fx.state.last_error.is_empty()
+    assert fx.state.completion_override_count == 1u64
+    assert fx.state.status == .Overridden
+
+    // Template-based plan blocks PLAN_APPROVE
+    fx.state.select_plan(.Some(fx.plan_s1_tpl_id))
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert !control_visible(w, KEY_PLAN_APPROVE)
+    let _ = on(mut fx.state, .PlanApprove, ui.Cmds.new<ProgressUiMsg>())
+    assert fx.state.last_error == "action_forbidden"
+
+    // Non-template draft plan: Approve -> Complete -> Reopen
+    fx.state.select_plan(.Some(fx.plan_s1_draft_id))
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    click_control(mut w, mut fx.state, mut sh, KEY_PLAN_APPROVE)
+    assert fx.state.plan_approve_count == 1u64
+    click_control(mut w, mut fx.state, mut sh, KEY_PLAN_COMPLETE)
+    assert fx.state.plan_complete_count == 1u64
+    assert !control_visible(w, KEY_PLAN_COMPLETE)
+    click_control(mut w, mut fx.state, mut sh, KEY_PLAN_REOPEN)
+    assert fx.state.plan_reopen_count == 1u64
+    let .Some(reopened) = fx.state.store.plans.lookup(fx.plan_s1_draft_id) else {
+        assert false
+        return
+    }
+    assert reopened.status == .Active
+
+    // Badge manual award -> ActiveLocked -> revoke keeps ActiveLocked
+    fx.state.select_badge(.Some(fx.badge_manual_id))
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert control_visible(w, KEY_BADGE_AWARD_MANUAL)
+    assert !control_visible(w, KEY_BADGE_REVOKE)
+    click_control(mut w, mut fx.state, mut sh, KEY_BADGE_AWARD_MANUAL)
+    assert fx.state.badge_award_manual_count == 1u64
+    assert fx.state.store.is_badge_issued(fx.badge_manual_id, fx.student1_id)
+    assert control_visible(w, KEY_BADGE_REVOKE)
+    assert !control_visible(w, KEY_BADGE_AWARD_MANUAL)
+
+    click_control(mut w, mut fx.state, mut sh, KEY_BADGE_REVOKE)
+    assert fx.state.badge_revoke_count == 1u64
+    assert !fx.state.store.is_badge_issued(fx.badge_manual_id, fx.student1_id)
+    let .Some(b_after) = fx.state.store.badges.lookup(fx.badge_manual_id) else {
+        assert false
+        return
+    }
+    assert b_after.status == .ActiveLocked
+}
+
+test "w10 ui double activate guard and unconditional in_flight reset" {
+    let fx = build_fixture(.Student, "student1", 2500i64)?
+    let w = ui.Scene.open<ProgressUiMsg>(256u64, 1024.0, 768.0)
+    let sh = ui.FakeShell {}
+    fx.state.select_cm(.Some(fx.cm_manual_id))
+    step_scene(mut w, fx.state, mut sh)
+
+    let _ = on(mut fx.state, .BeginGuardedAction, ui.Cmds.new<ProgressUiMsg>())
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert fx.state.in_flight
+    for k in all_action_keys() {
+        assert !control_visible(w, k)
+        assert !control_enabled(w, k)
+    }
+
+    // Re-entrant activation is blocked
+    let _ = on(mut fx.state, .ManualToggle, ui.Cmds.new<ProgressUiMsg>())
+    assert fx.state.double_activate_blocked_count == 1u64
+    assert fx.state.manual_toggle_count == 0u64
+    assert fx.state.last_error == "in_flight"
+
+    let _ = on(mut fx.state, .CompleteGuardedAction, ui.Cmds.new<ProgressUiMsg>())
+    assert !fx.state.in_flight
+
+    // Force AvailabilityBlocked error -> in_flight resets to false
+    fx.state.now = 1500i64
+    fx.state.select_cm(.Some(fx.cm_date_id))
+    let _ = on(mut fx.state, .ActivityOpen, ui.Cmds.new<ProgressUiMsg>())
+    assert fx.state.last_error == "availability_blocked"
+    assert !fx.state.in_flight
+
+    // Force PassGradeStateRequired error -> in_flight resets to false
+    fx.state.set_actor(.Admin, fx.admin_id)
+    fx.state.select_cm(.Some(fx.cm_passgrade_id))
+    fx.state.pending_override_state = .Complete
+    let _ = on(mut fx.state, .CompletionOverride, ui.Cmds.new<ProgressUiMsg>())
+    assert fx.state.last_error == "pass_grade_state_required"
+    assert !fx.state.in_flight
+}
+
+test "w10 ui keyboard rtl arabic motion pref and a11y metadata" {
+    let fx = build_fixture(.Student, "student1", 2500i64)?
+    let w = ui.Scene.open<ProgressUiMsg>(256u64, 1024.0, 768.0)
+    let sh = ui.FakeShell {}
+    fx.state.select_cm(.Some(fx.cm_manual_id))
+    fx.state.select_plan(.Some(fx.plan_s1_draft_id))
+    sync_motion_pref(mut w, fx.state.motion)
+    step_scene(mut w, fx.state, mut sh)
+
+    let no_mods = ui.Mods {}
+    let shift_mods = ui.Mods { shift: true }
+
+    // Tab / Shift+Tab focus order + Enter activation
+    press_key(mut w, mut fx.state, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(KEY_ACTIVITY_OPEN)
+    assert w.focus_visible()
+    press_key(mut w, mut fx.state, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(KEY_EXPLAIN_TOGGLE)
+    press_key(mut w, mut fx.state, mut sh, .Tab, shift_mods)
+    assert w.focused() == control_id(KEY_ACTIVITY_OPEN)
+    press_key(mut w, mut fx.state, mut sh, .Enter, no_mods)
+    assert fx.state.activity_open_count == 1u64
+
+    // RTL Arabic reverses horizontal order in activity_actions
+    let .Some(r_open_ltr) = w.rect_of(control_id(KEY_ACTIVITY_OPEN)) else {
+        assert false
+        return
+    }
+    let .Some(r_exp_ltr) = w.rect_of(control_id(KEY_EXPLAIN_TOGGLE)) else {
+        assert false
+        return
+    }
+    assert r_open_ltr.x < r_exp_ltr.x
+
+    fx.state.locale = .Ar
+    assert lms.ui_model.locale_direction(fx.state.locale) == .Rtl
+    assert to_ui_direction(.Rtl) == .RightToLeft
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    let .Some(r_open_rtl) = w.rect_of(control_id(KEY_ACTIVITY_OPEN)) else {
+        assert false
+        return
+    }
+    let .Some(r_exp_rtl) = w.rect_of(control_id(KEY_EXPLAIN_TOGGLE)) else {
+        assert false
+        return
+    }
+    assert r_open_rtl.x > r_exp_rtl.x
+
+    // Reduced / Instant motion + Ru/Ar labels
+    fx.state.locale = .Ru
+    assert !localized_label(.Ru, KEY_MANUAL_TOGGLE).is_empty()
+    assert !localized_label(.Ar, KEY_BADGE_REVOKE).is_empty()
+    fx.state.motion = .Reduced
+    sync_motion_pref(mut w, fx.state.motion)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    click_control(mut w, mut fx.state, mut sh, KEY_EXPLAIN_TOGGLE)
+    assert fx.state.explain_toggle_count == 1u64
+
+    fx.state.motion = .Instant
+    sync_motion_pref(mut w, fx.state.motion)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    activate_control(mut w, mut fx.state, mut sh, KEY_EXPLAIN_TOGGLE)
+    assert fx.state.explain_toggle_count == 2u64
+
+    // Canonical IDs, key paths, and a11y metadata
+    assert control_id(KEY_ROOT) != ui.Id.none()
+    assert control_key_from_id(control_id(KEY_ROOT)) == KEY_ROOT
+    assert control_key_path(KEY_ROOT) == KEY_ROOT
+    assert a11y_role_for(KEY_ROOT) == "region"
+    assert !a11y_name_for(KEY_ROOT).is_empty()
+    for k in all_action_keys() {
+        let id = control_id(k)
+        assert id != ui.Id.none()
+        assert control_key_from_id(id) == k
+        assert control_key_path(k).starts_with(KEY_ROOT)
+        assert control_key_path(k).ends_with(k)
+        assert a11y_role_for(k) == "button"
+        assert !a11y_name_for(k).is_empty()
+    }
+    assert control_id("unknown_w10_key") == ui.Id.none()
+    assert control_key_from_id(ui.Id.none()) == ""
+}
+
+test "w10 ui warm redraw allocation parity d2 equals d1" {
+    let fx = build_fixture(.Student, "student1", 2500i64)?
+    let w = ui.Scene.open<ProgressUiMsg>(256u64, 1024.0, 768.0)
+    let sh = ui.FakeShell {}
+    fx.state.select_cm(.Some(fx.cm_manual_id))
+    fx.state.select_plan(.Some(fx.plan_s1_draft_id))
+    sync_motion_pref(mut w, fx.state.motion)
+
+    // Warm 2 frames before measuring
+    step_scene(mut w, fx.state, mut sh)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+
+    let presented_before = sh.presented
+    let a0 = std.perf.heap_allocs()
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    let a1 = std.perf.heap_allocs()
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    let a2 = std.perf.heap_allocs()
+
+    assert sh.presented == presented_before + 2u64
+    assert (a2 - a1) == (a1 - a0)
+}
+
+test "w10 ui l8 no selected cm hides explain duplicate badge event prevented and dispatch errors surfaced" {
+    // 1. Staff with selected_cm_id == .None MUST NOT see wf_w10_explain_toggle or wf_w10_activity_open
+    let fx = build_fixture(.Admin, "admin", 2500i64)?
+    let w = ui.Scene.open<ProgressUiMsg>(256u64, 1024.0, 768.0)
+    let sh = ui.FakeShell {}
+    fx.state.select_cm(.None)
+    step_scene(mut w, fx.state, mut sh)
+
+    let p_none = compute_perms(fx.state)
+    assert !p_none.can_ignore_restrictions
+    assert !action_allowed(p_none, .Admin, KEY_EXPLAIN_TOGGLE)
+    assert !action_allowed(p_none, .Admin, KEY_ACTIVITY_OPEN)
+    assert !control_visible(w, KEY_EXPLAIN_TOGGLE)
+    assert !control_enabled(w, KEY_EXPLAIN_TOGGLE)
+    assert !control_visible(w, KEY_ACTIVITY_OPEN)
+    assert !control_enabled(w, KEY_ACTIVITY_OPEN)
+
+    // 2. Manual badge award logs EXACTLY 1 badge_awarded entry in store.event_log (no duplicate!)
+    fx.state.set_subject_user(fx.student1_id)
+    fx.state.select_badge(.Some(fx.badge_manual_id))
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    click_control(mut w, mut fx.state, mut sh, KEY_BADGE_AWARD_MANUAL)
+    let award_events = 0u64
+    for ev in fx.state.store.event_log {
+        if ev.key.name == "badge_awarded" {
+            award_events += 1u64
+        }
+    }
+    assert award_events == 1u64
+    assert fx.state.last_error.is_empty()
+    assert fx.state.bus.seen_event_ids.len() == 1u64
+
+    // 3a. ActivityOpen surfaces dispatch_cm_completion_event errors via record_progress_error
+    let fx_err = build_fixture(.Student, "student1", 2500i64)?
+    let auto_cm = fx_err.state.store.add_course_module(
+        fx_err.state.courses,
+        lms.progress.NewCourseModule {
+            require_view: true,
+            ..lms.progress.NewCourseModule.basic(fx_err.course_id, 199i64, "AutoView", 5i64, .Automatic)
+        },
+    )?
+    // Broken module_comp referencing missing competency_id forces ProgressError.NotFound in observer
+    fx_err.state.store.module_comps.insert(
+        lms.progress.ModuleCompKey { cm_id: auto_cm.id, competency_id: 99999i64 },
+        lms.progress.ModuleCompetencyLink {
+            id: 999i64,
+            cm_id: auto_cm.id,
+            course_id: fx_err.course_id,
+            competency_id: 99999i64,
+            rule_outcome: .Complete,
+            override_grade: false,
+        },
+    )
+    fx_err.state.select_cm(.Some(auto_cm.id))
+    let _ = on(mut fx_err.state, .ActivityOpen, ui.Cmds.new<ProgressUiMsg>())
+    assert fx_err.state.last_error == "not_found"
+    assert !fx_err.state.in_flight
+    assert fx_err.state.blocked_count == 1u64
+
+    // 3b. CourseSelfComplete surfaces dispatch_course_completed_event errors via record_progress_error
+    let fx_self = build_fixture(.Student, "student1", 2500i64)?
+    fx_self.state.store.course_comps.insert(
+        lms.progress.CourseCompKey { course_id: fx_self.course_id, competency_id: 99999i64 },
+        lms.progress.CourseCompetencyLink {
+            id: 998i64,
+            course_id: fx_self.course_id,
+            competency_id: 99999i64,
+            rule_outcome: .Complete,
+            sortorder: 1i64,
+        },
+    )
+    let _ = on(mut fx_self.state, .CourseSelfComplete, ui.Cmds.new<ProgressUiMsg>())
+    assert fx_self.state.last_error == "not_found"
+    assert !fx_self.state.in_flight
+    assert fx_self.state.blocked_count == 1u64
+}

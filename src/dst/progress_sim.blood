@@ -1,0 +1,2868 @@
+namespace lms
+
+pub const DST_W10_FORMAT_VERSION: str = "w10-jsonl-1"
+pub const DST_W10_BLOOD_VERSION: str = "0.0.28"
+pub const DST_W10_MOODLE_VERSION: str = "2026100502.02"
+pub const DST_W10_PROFILE: str = "progress-ui"
+pub const DST_W10_REVISION: str = "8992265"
+pub const DST_W10_SCENARIO: str = "w10-progress-ui-dst"
+pub const DST_W10_FONTS: str = "outline-deterministic-v1"
+pub const DST_W10_ACTOR_BUDGET: u64 = 4u64
+pub const DST_W10_STEP_BUDGET: u64 = 64u64
+pub const DST_W10_SWEEP_COUNT: u64 = 100u64
+pub const DST_W10_MIN_UNIQUE_DIGESTS: u64 = 90u64
+
+priv const W10_GRADE_SCALE: i64 = 100_000i64
+priv const W10_TEACHER_ROLE_ID: i64 = 3i64
+priv const W10_STUDENT_ROLE_ID: i64 = 5i64
+
+pub struct ProgressSweepSummary {
+    pub start_seed: i64,
+    pub count: u64,
+    pub passed: u64,
+    pub failed: u64,
+    pub unique_digests: u64,
+    pub deterministic: bool,
+    pub digests: Vec<str>,
+    pub first_error: str,
+}
+
+priv struct ProgressDstFixture {
+    base_id: i64,
+    init_now: i64,
+    gate_ts: i64,
+    viewport_w: u64,
+    viewport_h: u64,
+    viewport_wf: f32,
+    viewport_hf: f32,
+    scale: f64,
+    scale_f32: f32,
+    theme: str,
+    locale_enum: lms.ui_model.Locale,
+    locale: str,
+    motion_enum: lms.ui_model.MotionPref,
+    motion: str,
+    fixture_hash: str,
+}
+
+priv struct ProgressDstStepInput {
+    key: str,
+    msg: str,
+    role: str,
+}
+
+@derive(Copy)
+priv struct ProgressDstInvariants {
+    competency_plan_transitions_valid: bool,
+    completion_states_and_override_valid: bool,
+    no_duplicate_badge_or_message: bool,
+    no_hidden_condition_leak: bool,
+    no_premature_access_before_boundary: bool,
+    revoke_and_expiry_enforced: bool,
+    role_and_ui_actions_enforced: bool,
+}
+
+priv fn ProgressDstInvariants.all_ok(inv: ProgressDstInvariants) -> bool {
+    inv.competency_plan_transitions_valid &&
+        inv.completion_states_and_override_valid &&
+        inv.no_duplicate_badge_or_message &&
+        inv.no_hidden_condition_leak &&
+        inv.no_premature_access_before_boundary &&
+        inv.revoke_and_expiry_enforced &&
+        inv.role_and_ui_actions_enforced
+}
+
+@derive(Copy)
+priv struct ProgressStepCheckFlags {
+    access_ok: bool,
+    badge_dedup_ok: bool,
+    completion_ok: bool,
+    comp_plan_ok: bool,
+    revoke_expiry_ok: bool,
+    no_leak_ok: bool,
+    role_ui_ok: bool,
+}
+
+priv fn progress_checks_all_true() -> ProgressStepCheckFlags {
+    ProgressStepCheckFlags {
+        access_ok: true,
+        badge_dedup_ok: true,
+        completion_ok: true,
+        comp_plan_ok: true,
+        revoke_expiry_ok: true,
+        no_leak_ok: true,
+        role_ui_ok: true,
+    }
+}
+
+priv struct ProgressDstSnapshot {
+    accessible_count: u64,
+    badges_issued_count: u64,
+    badges_revoked_count: u64,
+    completed_count: u64,
+    plan_status: str,
+    status: str,
+    state_digest: str,
+}
+
+priv struct ProgressDstVerdict {
+    status: str,
+    first_divergence: str,
+    expected: str,
+    observed: str,
+}
+
+@derive(Copy)
+priv struct OverrideHoldSnap {
+    cm_id: i64,
+    user_id: i64,
+    state: lms.progress.CompletionState,
+}
+
+@derive(Copy)
+priv struct PushRatingCheck {
+    user_id: i64,
+    course_id: i64,
+    competency_id: i64,
+    expect_pushed_to_plan: bool,
+    expected_grade: i64,
+}
+
+@derive(Copy)
+priv struct AccessExpectation {
+    cm_id: i64,
+    user_id: i64,
+    is_guest: bool,
+    expect_available: bool,
+}
+
+priv struct UserLeakEntry {
+    user_id: i64,
+    token: str,
+}
+
+priv struct ProgressDstOracle {
+    admin_id: i64,
+    owner_id: i64,
+    other_teacher_id: i64,
+    student1_id: i64,
+    student2_id: i64,
+    outsider_id: i64,
+    guest_id: i64,
+    site_id: i64,
+    course_id: i64,
+    course_ctx_id: i64,
+    deleting_course_id: i64,
+    deleting_course_ctx_id: i64,
+    tracked_cm_ids: Vec<i64>,
+    primary_plan_id: i64,
+    template_plan_ids: Vec<i64>,
+    override_holds: Vec<OverrideHoldSnap>,
+    access_expectations: Vec<AccessExpectation>,
+    expired_badge_ids: Vec<i64>,
+    push_rating_checks: Vec<PushRatingCheck>,
+    hidden_leak_tokens: Vec<str>,
+    user_leak_entries: Vec<UserLeakEntry>,
+    acl_checks_ok: bool,
+}
+
+priv struct ProgressDstState {
+    seed: i64,
+    revision: str,
+    fixture: ProgressDstFixture,
+    ui: lms.ui.progress.ProgressUiState,
+    scene: ui.Scene<lms.ui.progress.ProgressUiMsg>,
+    shell: ui.FakeShell,
+    oracle: ProgressDstOracle,
+    vtime: i64,
+    step: u64,
+    delivery_order: u64,
+    faults_hit: Vec<str>,
+    trace: str,
+}
+
+priv struct ProgressDstStepMeta {
+    actor: u64,
+    action: str,
+    control_key: str,
+    input_kind: str,
+    fault: str,
+    focus_before: str,
+    focus_after: str,
+    observed: str,
+}
+
+// ============================================================================
+// Independent Reference Availability Evaluator (zero SUT evaluator calls)
+// ============================================================================
+
+priv fn ref_php_empty(s: str) -> bool {
+    s.is_empty() || s == "0"
+}
+
+priv fn ref_logic_flags(op: lms.progress.AvailOp, outer_not: bool) -> (bool, bool) {
+    let negative = match op {
+        .NotAnd | .NotOr => true,
+        .And | .Or => false,
+    }
+    let inner_not = if negative { !outer_not } else { outer_not }
+    let base_and = match op {
+        .And | .NotAnd => true,
+        .Or | .NotOr => false,
+    }
+    let and_op = if inner_not { !base_and } else { base_and }
+    (and_op, inner_not)
+}
+
+priv fn ref_normalize_completion(raw: lms.progress.CompletionState, require_pass: bool) -> lms.progress.CompletionState {
+    match raw {
+        .CompleteFailHidden => if require_pass { .Incomplete } else { .Complete },
+        other => other,
+    }
+}
+
+priv fn ref_resolve_prev_cm(store: lms.progress.ProgressStore, course_id: i64, current_cm_id: i64) -> Option<i64> {
+    let .Some(curr) = store.course_modules.lookup(current_cm_id) else {
+        return .None
+    }
+    if curr.course_id != course_id {
+        return .None
+    }
+    let best_id: Option<i64> = .None
+    let best_sort: i64 = std.i64.MIN
+    let keys = store.course_modules.keys_view().to_vec()
+    keys.sort()
+    for cid in keys {
+        if cid != current_cm_id {
+            if store.course_modules.lookup(cid) is .Some(m) {
+                if m.course_id == course_id && !m.deleting && m.tracking != .r#None {
+                    let before = m.sortorder < curr.sortorder || (m.sortorder == curr.sortorder && m.id < curr.id)
+                    if before {
+                        let better = match best_id {
+                            .None => true,
+                            .Some(bid) => m.sortorder > best_sort || (m.sortorder == best_sort && m.id > bid),
+                        }
+                        if better {
+                            best_id = .Some(m.id)
+                            best_sort = m.sortorder
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best_id
+}
+
+priv fn ref_grade_cmp_128(
+    final_m: i64,
+    min_m: i64,
+    max_m: i64,
+    pct_m: i64,
+    is_min: bool,
+) -> bool {
+    if max_m <= min_m {
+        return false
+    }
+    if final_m < min_m {
+        return !is_min
+    }
+    let diff_u: u64 = (final_m - min_m).to_u64()
+    let den_u: u64 = (max_m - min_m).to_u64()
+    let pct_u: u64 = pct_m.to_u64()
+    let hundred_scale: u64 = 100u64 * W10_GRADE_SCALE.to_u64()
+    let lhs: std.u64.Wide = std.u64.mul_wide(diff_u, hundred_scale)
+    let rhs: std.u64.Wide = std.u64.mul_wide(pct_u, den_u)
+    if is_min {
+        lhs.hi > rhs.hi || (lhs.hi == rhs.hi && lhs.lo >= rhs.lo)
+    } else {
+        lhs.hi < rhs.hi || (lhs.hi == rhs.hi && lhs.lo < rhs.lo)
+    }
+}
+
+priv fn ref_std_profile_val(
+    store: lms.progress.ProgressStore,
+    users: lms.auth.UserStore,
+    user_id: i64,
+    field: lms.progress.StdProfileField,
+) -> Option<str> {
+    let .Some(u) = users.get(user_id) else {
+        return .None
+    }
+    let ext = store.get_user_profile_ext(user_id)
+    let v = match field {
+        .Firstname => u.firstname.clone(),
+        .Lastname => u.lastname.clone(),
+        .Email => u.email.clone(),
+        .City => ext.city.clone(),
+        .Country => ext.country.clone(),
+        .Idnumber => ext.idnumber.clone(),
+        .Institution => ext.institution.clone(),
+        .Department => ext.department.clone(),
+        .Phone1 => ext.phone1.clone(),
+        .Phone2 => ext.phone2.clone(),
+        .Address => ext.address.clone(),
+    }
+    .Some(v)
+}
+
+priv fn ref_match_profile_op(val: str, op: lms.progress.ProfileOp, target_opt: Option<str>) -> bool {
+    match op {
+        .IsEmpty => ref_php_empty(val),
+        .IsNotEmpty => !ref_php_empty(val),
+        .Contains => match target_opt {
+            .Some(t) => val.contains(t),
+            .None => false,
+        },
+        .DoesNotContain => match target_opt {
+            .Some(t) => if ref_php_empty(t) { true } else { !val.contains(t) },
+            .None => true,
+        },
+        .IsEqualTo => match target_opt {
+            .Some(t) => val == t,
+            .None => false,
+        },
+        .StartsWith => match target_opt {
+            .Some(t) => val.starts_with(t),
+            .None => false,
+        },
+        .EndsWith => match target_opt {
+            .Some(t) => val.ends_with(t),
+            .None => false,
+        },
+    }
+}
+
+priv fn ref_eval_leaf(
+    store: lms.progress.ProgressStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    grades: lms.grades.GradeStore,
+    cm: lms.progress.CourseModuleDef,
+    user_id: i64,
+    now: i64,
+    is_guest: bool,
+    outer_not: bool,
+    cond: lms.progress.AvailCondition,
+) -> (bool, bool) {
+    match cond {
+        .UnknownCondition { plugin_type: _ } => (true, true),
+        .Completion { cm_id, expected } => {
+            let target_opt: Option<i64> = if cm_id == lms.progress.OPTION_PREVIOUS {
+                ref_resolve_prev_cm(store, cm.course_id, cm.id)
+            } else {
+                .Some(cm_id)
+            }
+            let .Some(tid) = target_opt else {
+                return (false, false)
+            }
+            let .Some(tcm) = store.course_modules.lookup(tid) else {
+                return (false, false)
+            }
+            if tcm.deleting {
+                return (false, false)
+            }
+            let raw_st = match store.get_cm_completion(tid, user_id) {
+                .Some(c) => c.completionstate,
+                .None => lms.progress.CompletionState.Incomplete,
+            }
+            let norm = ref_normalize_completion(raw_st, tcm.completion_passgrade)
+            let ok = match expected {
+                .Complete => norm == .Complete || norm == .CompletePass,
+                .Incomplete => norm == .Incomplete || norm == .CompleteFail,
+                .CompletePass => norm == .CompletePass,
+                .CompleteFail => norm == .CompleteFail,
+                .CompleteFailHidden => false,
+            }
+            (if outer_not { !ok } else { ok }, false)
+        }
+        .Date { direction, timestamp } => {
+            let ok = match direction {
+                .From => now >= timestamp,
+                .Until => now < timestamp,
+            }
+            (if outer_not { !ok } else { ok }, false)
+        }
+        .Grade { item_id, min, max } => {
+            let .Some(item) = grades.get_grade_item(item_id) else {
+                return (false, false)
+            }
+            if item.course_id != cm.course_id {
+                return (false, false)
+            }
+            let .Some(g) = grades.get_grade(item_id, user_id) else {
+                return (if outer_not { true } else { false }, false)
+            }
+            let .Some(fg) = g.finalgrade else {
+                return (if outer_not { true } else { false }, false)
+            }
+            if g.rawgrademax.micros5 <= g.rawgrademin.micros5 {
+                return (if outer_not { true } else { false }, false)
+            }
+            let ok = true
+            if min is .Some(mn) {
+                if !ref_grade_cmp_128(fg.micros5, g.rawgrademin.micros5, g.rawgrademax.micros5, mn.micros5, true) {
+                    ok = false
+                }
+            }
+            if max is .Some(mx) {
+                if !ref_grade_cmp_128(fg.micros5, g.rawgrademin.micros5, g.rawgrademax.micros5, mx.micros5, false) {
+                    ok = false
+                }
+            }
+            (if outer_not { !ok } else { ok }, false)
+        }
+        .Group { group_id } => {
+            if rbac.has_capability(users, user_id, lms.progress.CAP_SITE_ACCESS_ALL_GROUPS, cm.context_id) {
+                return (true, false)
+            }
+            let ok = match group_id {
+                .Some(gid) => if gid > 0i64 {
+                    match courses.get_group(gid) {
+                        .Some(grp) => {
+                            if grp.course_id != cm.course_id {
+                                return (false, false)
+                            }
+                            courses.is_group_member(gid, user_id)
+                        }
+                        .None => return (false, false),
+                    }
+                } else {
+                    !courses.list_user_group_ids_in_course(cm.course_id, user_id).is_empty()
+                },
+                .None => !courses.list_user_group_ids_in_course(cm.course_id, user_id).is_empty(),
+            }
+            (if outer_not { !ok } else { ok }, false)
+        }
+        .Grouping { grouping_id, use_activity_grouping } => {
+            if rbac.has_capability(users, user_id, lms.progress.CAP_SITE_ACCESS_ALL_GROUPS, cm.context_id) {
+                return (true, false)
+            }
+            let gid = if use_activity_grouping { cm.grouping_id } else { grouping_id }
+            let ok = if gid > 0i64 {
+                match courses.get_grouping(gid) {
+                    .Some(gr) => {
+                        if gr.course_id != cm.course_id {
+                            return (false, false)
+                        }
+                        courses.is_user_in_grouping(gid, user_id)
+                    }
+                    .None => return (false, false),
+                }
+            } else {
+                false
+            }
+            (if outer_not { !ok } else { ok }, false)
+        }
+        .Profile { field, op, value } => {
+            if is_guest || !users.is_active(user_id) {
+                return (false, false)
+            }
+            let val_opt: Option<str> = match field {
+                .Standard(sf) => ref_std_profile_val(store, users, user_id, sf),
+                .Custom(sn) => store.get_custom_profile_value(user_id, sn),
+            }
+            let .Some(val) = val_opt else {
+                return (false, false)
+            }
+            let ok = ref_match_profile_op(val, op, value)
+            (if outer_not { !ok } else { ok }, false)
+        }
+    }
+}
+
+priv fn ref_eval_node(
+    store: lms.progress.ProgressStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    grades: lms.grades.GradeStore,
+    cm: lms.progress.CourseModuleDef,
+    user_id: i64,
+    now: i64,
+    is_guest: bool,
+    outer_not: bool,
+    node: lms.progress.AvailNode,
+) -> bool {
+    if node.children.is_empty() {
+        return true
+    }
+    let (and_op, inner_not) = ref_logic_flags(node.op, outer_not)
+    let matched_any = false
+    let failed_any = false
+    let evaluated_any = false
+    for ch in node.children {
+        let (ok, skipped) = match ch {
+            .Leaf(cond) => ref_eval_leaf(store, users, rbac, courses, grades, cm, user_id, now, is_guest, inner_not, cond),
+            .Group(sub) => (ref_eval_node(store, users, rbac, courses, grades, cm, user_id, now, is_guest, inner_not, sub), false),
+        }
+        if !skipped {
+            evaluated_any = true
+            if ok {
+                matched_any = true
+            } else {
+                failed_any = true
+            }
+        }
+    }
+    if !evaluated_any {
+        return true
+    }
+    if and_op {
+        !failed_any
+    } else {
+        matched_any
+    }
+}
+
+priv fn ref_is_cm_available(
+    store: lms.progress.ProgressStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    grades: lms.grades.GradeStore,
+    cm_id: i64,
+    user_id: i64,
+    now: i64,
+    is_guest: bool,
+) -> bool {
+    let .Some(cm) = store.course_modules.lookup(cm_id) else {
+        return false
+    }
+    if cm.deleting {
+        return false
+    }
+    match cm.availability {
+        .None => true,
+        .Some(tree) => ref_eval_node(store, users, rbac, courses, grades, cm, user_id, now, is_guest, false, tree),
+    }
+}
+
+// ============================================================================
+// Fixture, hashing, UI helpers
+// ============================================================================
+
+priv fn progress_dst_blake3_tag(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let digest = std.hash.blake3(bytes.view_of())
+    "blake3:${std.enc.hex_32(digest)}"
+}
+
+priv fn progress_dst_build_fixture(seed: i64, mut rng: std.rand.Rng) -> ProgressDstFixture {
+    let base_id = rng.range_i64(1000i64, 99999i64)
+    let init_now = 50_000i64 + rng.range_i64(0i64, 50_000i64)
+    let gate_ts = init_now + 100i64 + rng.range_i64(0i64, 400i64)
+
+    let vp_idx = rng.below(3u64)
+    let (viewport_w, viewport_h, viewport_wf, viewport_hf): (u64, u64, f32, f32) = if vp_idx == 0u64 {
+        (800u64, 600u64, 800.0, 600.0)
+    } else if vp_idx == 1u64 {
+        (960u64, 640u64, 960.0, 640.0)
+    } else {
+        (1024u64, 768u64, 1024.0, 768.0)
+    }
+    let scale_idx = rng.below(2u64)
+    let (scale, scale_f32): (f64, f32) = if scale_idx == 0u64 {
+        (1.0, 1.0)
+    } else {
+        (2.0, 2.0)
+    }
+
+    let themes = ["light", "dark", "high_contrast"]
+    let theme = themes[rng.below(themes.len())].clone()
+
+    let loc_idx = rng.below(3u64)
+    let locale_enum = if loc_idx == 0u64 {
+        lms.ui_model.Locale.En
+    } else if loc_idx == 1u64 {
+        lms.ui_model.Locale.Ru
+    } else {
+        lms.ui_model.Locale.Ar
+    }
+    let locale = lms.ui_model.locale_code(locale_enum)
+
+    let mot_idx = rng.below(3u64)
+    let motion_enum = if mot_idx == 0u64 {
+        lms.ui_model.MotionPref.Full
+    } else if mot_idx == 1u64 {
+        lms.ui_model.MotionPref.Reduced
+    } else {
+        lms.ui_model.MotionPref.Instant
+    }
+    let motion = lms.ui_model.motion_name(motion_enum)
+
+    let canonical = "moodle=$DST_W10_MOODLE_VERSION|profile=$DST_W10_PROFILE|seed=$seed|base=$base_id|now=$init_now|gate=$gate_ts|vp=${viewport_w}x${viewport_h}|sc=$scale|th=$theme|loc=$locale|mot=$motion"
+    let fixture_hash = progress_dst_blake3_tag(canonical)
+
+    ProgressDstFixture {
+        base_id,
+        init_now,
+        gate_ts,
+        viewport_w,
+        viewport_h,
+        viewport_wf,
+        viewport_hf,
+        scale,
+        scale_f32,
+        theme,
+        locale_enum,
+        locale,
+        motion_enum,
+        motion,
+        fixture_hash,
+    }
+}
+
+priv struct ProgressDstUserSpec {
+    username: str,
+    firstname: str,
+    lastname: str,
+    email: str,
+}
+
+priv fn progress_dst_mk_user(
+    mut users: lms.auth.UserStore,
+    spec: ProgressDstUserSpec,
+    now: i64,
+) -> i64 fails { lms.progress.ProgressError } {
+    let u = users.create_user(
+        lms.auth.NewUser {
+            username: spec.username.clone(),
+            email: spec.email.clone(),
+            firstname: spec.firstname.clone(),
+            lastname: spec.lastname.clone(),
+            password_hash: "hash_${spec.username}",
+            auth_plugin: "manual",
+        },
+        now,
+    ) catch {
+        _ => fail lms.progress.ProgressError.AccessDenied,
+    }
+    u.id
+}
+
+priv fn progress_dst_step_scene(mut s: ProgressDstState) {
+    let _ = s.scene.step_with(s.ui, mut s.shell, ui.OutlineText {}, lms.ui.progress.draw)
+}
+
+priv fn progress_dst_sync_and_step(mut s: ProgressDstState) {
+    s.ui.sync_from_store()
+    s.scene.invalidate()
+    progress_dst_step_scene(mut s)
+}
+
+priv fn progress_dst_current_focus_key(s: ProgressDstState) -> str {
+    let k = lms.ui.progress.control_key_from_id(s.scene.focused())
+    if k.is_empty() {
+        s.ui.focus_key.clone()
+    } else {
+        k
+    }
+}
+
+priv fn progress_dst_activate_control(mut s: ProgressDstState, action_key: str) {
+    s.scene.input_with(
+        mut s.ui,
+        .Activate { id: lms.ui.progress.control_id(action_key) },
+        lms.ui.progress.draw,
+        lms.ui.progress.on,
+    )
+    progress_dst_step_scene(mut s)
+}
+
+priv fn progress_dst_record_fault(mut s: ProgressDstState, marker: str) {
+    if !s.faults_hit.contains(marker) {
+        s.faults_hit.push(marker.clone())
+        s.faults_hit.sort()
+    }
+}
+
+priv fn progress_dst_advance(mut s: ProgressDstState, dt: i64) {
+    s.step += 1u64
+    s.vtime += dt
+    s.ui.now = s.vtime
+    s.delivery_order += 1u64
+}
+
+priv fn progress_dst_set_vtime(mut s: ProgressDstState, target: i64) {
+    s.step += 1u64
+    s.vtime = target
+    s.ui.now = s.vtime
+    s.delivery_order += 1u64
+}
+
+priv fn progress_dst_step_input(key: str, msg: str, role: str) -> ProgressDstStepInput {
+    ProgressDstStepInput {
+        key: key.clone(),
+        msg: msg.clone(),
+        role: role.clone(),
+    }
+}
+
+priv fn progress_dst_role_actor(role: lms.ui_model.Role) -> u64 {
+    match role {
+        .Admin => 0u64,
+        .Teacher => 1u64,
+        .Student => 2u64,
+        .Guest => 3u64,
+    }
+}
+
+priv fn progress_dst_count_stats(s: ProgressDstState) -> (u64, u64, u64, u64, str) {
+    let accessible: u64 = 0u64
+    for cm_id in s.oracle.tracked_cm_ids {
+        if ref_is_cm_available(
+            s.ui.store,
+            s.ui.users,
+            s.ui.rbac,
+            s.ui.courses,
+            s.ui.grades,
+            cm_id,
+            s.oracle.student1_id,
+            s.vtime,
+            false,
+        ) {
+            accessible += 1u64
+        }
+    }
+    let completed: u64 = 0u64
+    for cmc_key in s.ui.store.cm_completions.keys_view().to_vec() {
+        if s.ui.store.cm_completions.lookup(cmc_key) is .Some(c) {
+            if c.completionstate == .Complete || c.completionstate == .CompletePass {
+                completed += 1u64
+            }
+        }
+    }
+    let issued = s.ui.store.badge_issued.len()
+    let revoked = s.ui.store.revocation_log.len()
+    let plan_status = if s.oracle.primary_plan_id > 0i64 {
+        match s.ui.store.plans.lookup(s.oracle.primary_plan_id) {
+            .Some(p) => lms.ui.progress.plan_status_name(p.status),
+            .None => "None",
+        }
+    } else {
+        "None"
+    }
+    (accessible, issued, revoked, completed, plan_status)
+}
+
+priv fn progress_dst_compute_state_digest(
+    s: ProgressDstState,
+    accessible_count: u64,
+    issued_count: u64,
+    revoked_count: u64,
+    completed_count: u64,
+    plan_status: str,
+) -> str {
+    let cm_keys = s.ui.store.cm_completions.keys_view().to_vec()
+    let cm_rows: Vec<str> = []
+    for k in cm_keys {
+        if s.ui.store.cm_completions.lookup(k) is .Some(c) {
+            let ov = if c.overrideby.is_some() { "O" } else { "N" }
+            cm_rows.push("${k.cm_id}:${k.user_id}:${lms.progress.completion_state_code(c.completionstate)}:$ov:${c.timemodified};")
+        }
+    }
+    cm_rows.sort()
+    let cm_acc = ""
+    for r in cm_rows {
+        cm_acc.push(r)
+    }
+    let b_keys = s.ui.store.badge_issued.keys_view().to_vec()
+    let b_rows: Vec<str> = []
+    for bk in b_keys {
+        if s.ui.store.badge_issued.lookup(bk) is .Some(bi) {
+            b_rows.push("${bk.badge_id}:${bk.user_id}:${bi.id}:${bi.dateissued};")
+        }
+    }
+    b_rows.sort()
+    let b_acc = ""
+    for r in b_rows {
+        b_acc.push(r)
+    }
+    let buf = "base=${s.fixture.base_id}|gate=${s.fixture.gate_ts}|vtime=${s.vtime}|step=${s.step}|deliv=${s.delivery_order}|st=${lms.ui.progress.state_kind_name(s.ui.status)}|role=${lms.ui_model.role_name(s.ui.role)}|loc=${s.fixture.locale}|mot=${s.fixture.motion}|acc=$accessible_count|bi=$issued_count|br=$revoked_count|cc=$completed_count|ps=$plan_status|ev=${s.ui.store.event_log.len()}|msgs=${s.ui.store.badge_message_queue.len()}|ao=${s.ui.activity_open_count}|et=${s.ui.explain_toggle_count}|mt=${s.ui.manual_toggle_count}|co=${s.ui.completion_override_count}|csc=${s.ui.course_self_complete_count}|prr=${s.ui.plan_request_review_count}|pa=${s.ui.plan_approve_count}|pc=${s.ui.plan_complete_count}|pr=${s.ui.plan_reopen_count}|ba=${s.ui.badge_award_manual_count}|bre=${s.ui.badge_revoke_count}|da=${s.ui.double_activate_blocked_count}|rd=${s.ui.role_denied_count}|blk=${s.ui.blocked_count}|foc=${progress_dst_current_focus_key(s)}|a11y=${s.scene.a11y_count()}|$cm_acc|$b_acc"
+    progress_dst_blake3_tag(buf)
+}
+
+// ============================================================================
+// 7 Independent Step Invariants
+// ============================================================================
+
+priv fn progress_dst_check_invariants(
+    mut s: ProgressDstState,
+    control_key: str,
+    flags: ProgressStepCheckFlags,
+) -> (ProgressDstInvariants, ProgressDstSnapshot, str, str, str) {
+    let access_ok = flags.access_ok
+    let badge_dedup_ok = flags.badge_dedup_ok
+    let completion_ok = flags.completion_ok
+    let comp_plan_ok = flags.comp_plan_ok
+    let revoke_expiry_ok = flags.revoke_expiry_ok
+    let no_leak_ok = flags.no_leak_ok
+    let role_ui_ok = flags.role_ui_ok
+
+    // 1. no_premature_access_before_boundary (independent reference evaluator)
+    for ae in s.oracle.access_expectations {
+        let ref_ok = ref_is_cm_available(
+            s.ui.store,
+            s.ui.users,
+            s.ui.rbac,
+            s.ui.courses,
+            s.ui.grades,
+            ae.cm_id,
+            ae.user_id,
+            s.vtime,
+            ae.is_guest,
+        )
+        if ref_ok != ae.expect_available {
+            access_ok = false
+        }
+    }
+    let eff_perms_for_acc = s.ui.perms()
+    if !eff_perms_for_acc.can_manage && !eff_perms_for_acc.can_ignore_restrictions && s.ui.last_activity_opened > 0i64 {
+        let opened_ok = ref_is_cm_available(
+            s.ui.store,
+            s.ui.users,
+            s.ui.rbac,
+            s.ui.courses,
+            s.ui.grades,
+            s.ui.last_activity_opened,
+            s.ui.actor_id,
+            s.vtime,
+            s.ui.role == .Guest,
+        )
+        if !opened_ok {
+            access_ok = false
+        }
+    }
+
+    // 2. no_duplicate_badge_or_message
+    let seen_issued_ids: Set<i64> = Set.new()
+    let seen_hashes: Set<str> = Set.new()
+    let seen_pairs: Set<lms.progress.BadgeUserKey> = Set.new()
+    for bk in s.ui.store.badge_issued.keys_view().to_vec() {
+        if s.ui.store.badge_issued.lookup(bk) is .Some(bi) {
+            if bi.badge_id != bk.badge_id || bi.user_id != bk.user_id {
+                badge_dedup_ok = false
+            }
+            if !seen_pairs.insert(lms.progress.BadgeUserKey { badge_id: bi.badge_id, user_id: bi.user_id }) {
+                badge_dedup_ok = false
+            }
+            if !seen_issued_ids.insert(bi.id) {
+                badge_dedup_ok = false
+            }
+            if !seen_hashes.insert(bi.uniquehash.clone()) {
+                badge_dedup_ok = false
+            }
+            match s.ui.store.badges.lookup(bi.badge_id) {
+                .Some(b) => {
+                    if b.status == .Inactive || b.status == .Archived {
+                        badge_dedup_ok = false
+                    }
+                }
+                .None => {
+                    badge_dedup_ok = false
+                }
+            }
+        }
+    }
+    let seen_msg_issued_ids: Set<i64> = Set.new()
+    for msg in s.ui.store.badge_message_queue {
+        if !seen_msg_issued_ids.insert(msg.issued_id) {
+            badge_dedup_ok = false
+        }
+    }
+
+    // 3. completion_states_and_override_valid
+    for ck in s.ui.store.cm_completions.keys_view().to_vec() {
+        if s.ui.store.cm_completions.lookup(ck) is .Some(c) {
+            let code = lms.progress.completion_state_code(c.completionstate)
+            if code < 0i64 || code > 3i64 {
+                completion_ok = false
+            }
+            if c.overrideby.is_some() {
+                if s.ui.store.course_modules.lookup(ck.cm_id) is .Some(cm) {
+                    if cm.completion_passgrade && c.completionstate == .Complete {
+                        if cm.grade_item_id is .Some(gi_id) {
+                            if s.ui.grades.get_grade_item(gi_id) is .Some(gi) {
+                                if gi.gradepass.micros5 >= 1i64 {
+                                    completion_ok = false
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for oh in s.oracle.override_holds {
+        match s.ui.store.get_cm_completion(oh.cm_id, oh.user_id) {
+            .Some(c) => {
+                if c.overrideby.is_none() || c.completionstate != oh.state {
+                    completion_ok = false
+                }
+            }
+            .None => {
+                completion_ok = false
+            }
+        }
+    }
+
+    // 4. competency_plan_transitions_valid
+    for pid in s.ui.store.plans.keys_view().to_vec() {
+        if s.ui.store.plans.lookup(pid) is .Some(p) {
+            let pc = lms.progress.plan_status_code(p.status)
+            if pc < 0i64 || pc > 4i64 {
+                comp_plan_ok = false
+            }
+            if p.is_based_on_template() {
+                if p.status == .WaitingForReview || p.status == .InReview {
+                    comp_plan_ok = false
+                }
+            }
+        }
+    }
+    for tpid in s.oracle.template_plan_ids {
+        if s.ui.store.plans.lookup(tpid) is .Some(tp) {
+            if tp.status == .WaitingForReview || tp.status == .InReview {
+                comp_plan_ok = false
+            }
+        }
+    }
+    for eid in s.ui.store.evidences.keys_view().to_vec() {
+        if s.ui.store.evidences.lookup(eid) is .Some(ev) {
+            let ac = lms.progress.evidence_action_code(ev.action)
+            if ac != 0i64 && ac != 2i64 && ac != 3i64 {
+                comp_plan_ok = false
+            }
+            if ev.action == .Log && (ev.grade.is_some() || ev.proficiency.is_some()) {
+                comp_plan_ok = false
+            }
+            if ev.action == .Complete && (ev.grade.is_none() || ev.proficiency.is_none()) {
+                comp_plan_ok = false
+            }
+        }
+    }
+    for prc in s.oracle.push_rating_checks {
+        let ucc = s.ui.store.user_comp_courses.lookup(lms.progress.UserCourseCompKey {
+            user_id: prc.user_id,
+            course_id: prc.course_id,
+            competency_id: prc.competency_id,
+        })
+        if ucc is .None {
+            comp_plan_ok = false
+        }
+        let uc = s.ui.store.user_comps.lookup(lms.progress.UserCompKey {
+            user_id: prc.user_id,
+            competency_id: prc.competency_id,
+        })
+        if prc.expect_pushed_to_plan {
+            match uc {
+                .Some(row) => {
+                    if row.grade != .Some(prc.expected_grade) {
+                        comp_plan_ok = false
+                    }
+                }
+                .None => {
+                    comp_plan_ok = false
+                }
+            }
+        } else {
+            if uc is .Some(row) {
+                if row.grade.is_some() {
+                    comp_plan_ok = false
+                }
+            }
+        }
+    }
+
+    // 5. revoke_and_expiry_enforced
+    let active_issued_ids: Set<i64> = Set.new()
+    for bk in s.ui.store.badge_issued.keys_view().to_vec() {
+        if s.ui.store.badge_issued.lookup(bk) is .Some(bi) {
+            let _ = active_issued_ids.insert(bi.id)
+        }
+    }
+    for rev in s.ui.store.revocation_log {
+        if active_issued_ids.contains(rev.issued_id) {
+            revoke_expiry_ok = false
+        }
+        match s.ui.store.badges.lookup(rev.badge_id) {
+            .Some(b) => {
+                if b.status == .Active || b.status == .Inactive {
+                    revoke_expiry_ok = false
+                }
+            }
+            .None => {
+                revoke_expiry_ok = false
+            }
+        }
+    }
+    for ebid in s.oracle.expired_badge_ids {
+        for bk in s.ui.store.badge_issued.keys_view().to_vec() {
+            if bk.badge_id == ebid {
+                if s.ui.store.badge_issued.lookup(bk) is .Some(bi) {
+                    if bi.dateexpire > 0i64 && bi.dateissued >= bi.dateexpire {
+                        revoke_expiry_ok = false
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. no_hidden_condition_leak
+    let perms = s.ui.perms()
+    if !perms.can_manage && !perms.can_ignore_restrictions && perms.is_totally_hidden {
+        for tok in s.oracle.hidden_leak_tokens {
+            if !tok.is_empty() {
+                if s.ui.last_explanation.contains(tok) || s.ui.last_rendered_summary.contains(tok) {
+                    no_leak_ok = false
+                }
+            }
+        }
+    }
+    for msg in s.ui.store.badge_message_queue {
+        for ule in s.oracle.user_leak_entries {
+            if ule.user_id != msg.user_id && !ule.token.is_empty() {
+                if msg.body_sanitized.contains(ule.token) {
+                    no_leak_ok = false
+                }
+            }
+        }
+    }
+    if !s.ui.last_badge_message.is_empty() && s.ui.last_badge_message_user_id > 0i64 {
+        for ule in s.oracle.user_leak_entries {
+            if ule.user_id != s.ui.last_badge_message_user_id && !ule.token.is_empty() {
+                if s.ui.last_badge_message.contains(ule.token) {
+                    no_leak_ok = false
+                }
+            }
+        }
+    }
+
+    // 7. role_and_ui_actions_enforced
+    if !s.oracle.acl_checks_ok {
+        role_ui_ok = false
+    }
+    if s.ui.in_flight {
+        role_ui_ok = false
+    }
+    if !perms.can_manage && s.ui.subject_user_id != s.ui.actor_id {
+        role_ui_ok = false
+    }
+    let req = lms.ui.progress.required_actions(perms, s.ui.role)
+    let forb = lms.ui.progress.forbidden_actions(perms, s.ui.role)
+    if req.len() + forb.len() != lms.ui.progress.all_action_keys().len() {
+        role_ui_ok = false
+    }
+    for k in req {
+        if !lms.ui.progress.control_visible(s.scene, k) ||
+            !lms.ui.progress.control_enabled(s.scene, k) ||
+            lms.ui.progress.a11y_role_for(k).is_empty() ||
+            lms.ui.progress.a11y_name_for(k).is_empty() {
+            role_ui_ok = false
+        }
+    }
+    for k in forb {
+        if lms.ui.progress.control_visible(s.scene, k) ||
+            lms.ui.progress.control_enabled(s.scene, k) {
+            role_ui_ok = false
+        }
+    }
+    if s.scene.a11y_count() == 0u64 ||
+        lms.ui.progress.control_key_path(control_key).is_empty() ||
+        lms.ui.progress.a11y_role_for(control_key).is_empty() ||
+        lms.ui.progress.a11y_name_for(control_key).is_empty() {
+        role_ui_ok = false
+    }
+
+    let inv = ProgressDstInvariants {
+        competency_plan_transitions_valid: comp_plan_ok,
+        completion_states_and_override_valid: completion_ok,
+        no_duplicate_badge_or_message: badge_dedup_ok,
+        no_hidden_condition_leak: no_leak_ok,
+        no_premature_access_before_boundary: access_ok,
+        revoke_and_expiry_enforced: revoke_expiry_ok,
+        role_and_ui_actions_enforced: role_ui_ok,
+    }
+
+    let (accessible_count, badges_issued_count, badges_revoked_count, completed_count, plan_status) = progress_dst_count_stats(s)
+    let snap = ProgressDstSnapshot {
+        accessible_count,
+        badges_issued_count,
+        badges_revoked_count,
+        completed_count,
+        plan_status: plan_status.clone(),
+        status: lms.ui.progress.state_kind_name(s.ui.status),
+        state_digest: progress_dst_compute_state_digest(
+            s,
+            accessible_count,
+            badges_issued_count,
+            badges_revoked_count,
+            completed_count,
+            plan_status,
+        ),
+    }
+
+    let first_div = ""
+    let exp_msg = ""
+    let obs_msg = "ok"
+    if !access_ok {
+        first_div = "invariant:no_premature_access_before_boundary"
+        exp_msg = "availability tree matches independent reference evaluator with no premature access"
+        obs_msg = "premature access or availability tree mismatch detected"
+    } else if !badge_dedup_ok {
+        first_div = "invariant:no_duplicate_badge_or_message"
+        exp_msg = "unique (badge_id,user_id), issued_id, uniquehash, message issued_id; no Inactive/Archived awards"
+        obs_msg = "duplicate badge issuance/message or invalid badge status issuance detected"
+    } else if !completion_ok {
+        first_div = "invariant:completion_states_and_override_valid"
+        exp_msg = "stored completionstate in {0,1,2,3}, override hold intact, MDL-87084 passgrade respected"
+        obs_msg = "raw CompleteFailHidden(4), broken override hold, or MDL-87084 violation detected"
+    } else if !comp_plan_ok {
+        first_div = "invariant:competency_plan_transitions_valid"
+        exp_msg = "valid plan.status, template-based plans never in review workflow, valid evidence actions and pushratingstouserplans"
+        obs_msg = "invalid competency evidence, pushrating mismatch, or template-based plan review transition"
+    } else if !revoke_expiry_ok {
+        first_div = "invariant:revoke_and_expiry_enforced"
+        exp_msg = "revoked issued_id absent, ActiveLocked preserved after revoke, expired badges not re-awarded"
+        obs_msg = "revoked badge still active or unlocked, or expired badge awarded"
+    } else if !no_leak_ok {
+        first_div = "invariant:no_hidden_condition_leak"
+        exp_msg = "totally_hidden suppresses activity details and badge messages contain only actual recipient name"
+        obs_msg = "hidden condition/grade token or cross-user badge message leak detected"
+    } else if !role_ui_ok {
+        first_div = "invariant:role_and_ui_actions_enforced"
+        exp_msg = "all 11 wf_w10_* UI_ACTIONS match live ui.Scene with a11y metadata, DoubleActivateGuard clean, and user isolation"
+        obs_msg = "UI_ACTIONS mismatch, stale in_flight, cross-user subject leak, or ACL violation"
+    }
+
+    (inv, snap, first_div, exp_msg, obs_msg)
+}
+
+// ============================================================================
+// Canonical w10-jsonl-1 Serialization (std.json.Writer, sorted keys)
+// ============================================================================
+
+priv fn progress_dst_write_header(s: ProgressDstState) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("actor_budget", DST_W10_ACTOR_BUDGET)
+    w.field_str("blood_version", DST_W10_BLOOD_VERSION)
+    w.field_str("fixture_hash", s.fixture.fixture_hash)
+    w.field_str("fonts", DST_W10_FONTS)
+    w.field_str("format_version", DST_W10_FORMAT_VERSION)
+    w.field_str("locale", s.fixture.locale)
+    w.field_str("moodle_version", DST_W10_MOODLE_VERSION)
+    w.field_str("motion", s.fixture.motion)
+    w.field_str("profile", DST_W10_PROFILE)
+    w.field_str("record", "header")
+    w.field_str("revision", s.revision)
+    w.field_f64("scale", s.fixture.scale)
+    w.field_str("scenario", DST_W10_SCENARIO)
+    w.field_i64("seed", s.seed)
+    w.field_u64("step_budget", DST_W10_STEP_BUDGET)
+    w.field_str("theme", s.fixture.theme)
+    w.field_u64("viewport_h", s.fixture.viewport_h)
+    w.field_u64("viewport_w", s.fixture.viewport_w)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn progress_dst_write_step(
+    s: ProgressDstState,
+    meta: ProgressDstStepMeta,
+    inp: ProgressDstStepInput,
+    inv: ProgressDstInvariants,
+    snap: ProgressDstSnapshot,
+) -> str {
+    let a11y_name = lms.ui.progress.a11y_name_for(meta.control_key)
+    let a11y_role = lms.ui.progress.a11y_role_for(meta.control_key)
+    let action_enabled = lms.ui.progress.control_enabled(s.scene, meta.control_key)
+    let action_visible = lms.ui.progress.control_visible(s.scene, meta.control_key)
+    let key_path = lms.ui.progress.control_key_path(meta.control_key)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("a11y_name", a11y_name)
+    w.field_str("a11y_role", a11y_role)
+    w.field_str("action", meta.action)
+    w.field_bool("action_enabled", action_enabled)
+    w.field_bool("action_visible", action_visible)
+    w.field_u64("actor", meta.actor)
+    w.field_u64("delivery_order", s.delivery_order)
+    w.field_str("fault", meta.fault)
+    w.field_str("focus_after", meta.focus_after)
+    w.field_str("focus_before", meta.focus_before)
+    w.field_object("input") { mut iw =>
+        iw.field_str("key", inp.key)
+        iw.field_str("msg", inp.msg)
+        iw.field_str("role", inp.role)
+    }
+    w.field_str("input_kind", meta.input_kind)
+    w.field_object("invariants") { mut ivw =>
+        ivw.field_bool("competency_plan_transitions_valid", inv.competency_plan_transitions_valid)
+        ivw.field_bool("completion_states_and_override_valid", inv.completion_states_and_override_valid)
+        ivw.field_bool("no_duplicate_badge_or_message", inv.no_duplicate_badge_or_message)
+        ivw.field_bool("no_hidden_condition_leak", inv.no_hidden_condition_leak)
+        ivw.field_bool("no_premature_access_before_boundary", inv.no_premature_access_before_boundary)
+        ivw.field_bool("revoke_and_expiry_enforced", inv.revoke_and_expiry_enforced)
+        ivw.field_bool("role_and_ui_actions_enforced", inv.role_and_ui_actions_enforced)
+    }
+    w.field_str("key_path", key_path)
+    w.field_str("observed", meta.observed)
+    w.field_str("record", "step")
+    w.field_object("state") { mut sw =>
+        sw.field_u64("accessible_count", snap.accessible_count)
+        sw.field_u64("badges_issued_count", snap.badges_issued_count)
+        sw.field_u64("badges_revoked_count", snap.badges_revoked_count)
+        sw.field_u64("completed_count", snap.completed_count)
+        sw.field_str("plan_status", snap.plan_status)
+        sw.field_str("status", snap.status)
+    }
+    w.field_u64("step", s.step)
+    w.field_i64("vtime", s.vtime)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn progress_dst_write_summary(
+    s: ProgressDstState,
+    state_digest: str,
+    verdict: ProgressDstVerdict,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("expected", verdict.expected)
+    w.field_array("faults_hit") { mut fw =>
+        for i in 0u64..s.faults_hit.len() {
+            fw.str(s.faults_hit[i])
+        }
+    }
+    w.field_str("first_divergence", verdict.first_divergence)
+    w.field_str("observed", verdict.observed)
+    w.field_str("record", "summary")
+    w.field_str("replay_cmd", "DST_MODE=w10 DST_SEED=${s.seed} ./scripts/dst")
+    w.field_i64("seed", s.seed)
+    w.field_str("state_digest", state_digest)
+    w.field_str("status", verdict.status)
+    w.field_u64("steps", s.step)
+    w.field_i64("vtime", s.vtime)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn progress_dst_finish_step(
+    mut s: ProgressDstState,
+    actor: u64,
+    action: str,
+    control_key: str,
+    input_kind: str,
+    inp: ProgressDstStepInput,
+    fault: str,
+    focus_before: str,
+    observed: str,
+    flags: ProgressStepCheckFlags,
+) -> (bool, ProgressDstSnapshot, str, str, str) {
+    if fault != "none" {
+        progress_dst_record_fault(mut s, fault)
+    }
+    let focus_after = progress_dst_current_focus_key(s)
+    let (inv, snap, div, exp_m, obs_m) = progress_dst_check_invariants(mut s, control_key, flags)
+    let meta = ProgressDstStepMeta {
+        actor,
+        action: action.clone(),
+        control_key: control_key.clone(),
+        input_kind: input_kind.clone(),
+        fault: fault.clone(),
+        focus_before: focus_before.clone(),
+        focus_after,
+        observed: observed.clone(),
+    }
+    s.trace.push(progress_dst_write_step(s, meta, inp, inv, snap))
+    if !inv.all_ok() {
+        return (false, snap, div, exp_m, obs_m)
+    }
+    (true, snap, "", "", "ok")
+}
+
+priv fn progress_dst_fail_trace(
+    mut s: ProgressDstState,
+    snap: ProgressDstSnapshot,
+    div: str,
+    exp_m: str,
+    obs_m: str,
+) -> str {
+    let v = ProgressDstVerdict {
+        status: "FAIL",
+        first_divergence: div.clone(),
+        expected: exp_m.clone(),
+        observed: obs_m.clone(),
+    }
+    s.trace.push(progress_dst_write_summary(s, snap.state_digest, v))
+    s.trace.clone()
+}
+
+priv fn progress_dst_has_all_mandatory_faults(hits: [str]) -> (bool, str) {
+    let required = [
+        "badge_revoke_and_plan_reopen_lifecycle",
+        "completion_override_hold_and_passgrade",
+        "completion_repeat_at_date_boundary",
+        "duplicate_badge_or_competency_event_deduped",
+        "hidden_condition_or_grade_leak_blocked",
+        "premature_access_attempt_blocked",
+        "unauthorized_or_cross_user_access_blocked",
+    ]
+    for req in required {
+        let present = false
+        for h in hits {
+            if h == req {
+                present = true
+            }
+        }
+        if !present {
+            return (false, req.clone())
+        }
+    }
+    (true, "")
+}
+
+// ============================================================================
+// State Initialization & Real Store Wiring
+// ============================================================================
+
+priv fn progress_dst_init_state(seed: i64, revision: str) -> (ProgressDstState, std.rand.Rng) fails { lms.progress.ProgressError } {
+    let rng = std.rand.seeded(seed.to_u64())
+    let fixture = progress_dst_build_fixture(seed, mut rng)
+    let vtime = fixture.init_now
+
+    let users = lms.auth.UserStore.new(1i64)
+    let admin_id = progress_dst_mk_user(mut users, ProgressDstUserSpec { username: "admin_${fixture.base_id}", firstname: "Ada", lastname: "Admin", email: "admin@example.org" }, vtime)?
+    let owner_id = progress_dst_mk_user(mut users, ProgressDstUserSpec { username: "owner_${fixture.base_id}", firstname: "Tessa", lastname: "Owner", email: "t1@example.org" }, vtime)?
+    let other_teacher_id = progress_dst_mk_user(mut users, ProgressDstUserSpec { username: "other_t_${fixture.base_id}", firstname: "Owen", lastname: "Other", email: "t2@example.org" }, vtime)?
+    let student1_id = progress_dst_mk_user(mut users, ProgressDstUserSpec { username: "stud1_${fixture.base_id}", firstname: "Alice", lastname: "Learner_${fixture.base_id}", email: "s1@example.org" }, vtime)?
+    let student2_id = progress_dst_mk_user(mut users, ProgressDstUserSpec { username: "stud2_${fixture.base_id}", firstname: "Bob", lastname: "SecretUser_${fixture.base_id}", email: "s2@example.org" }, vtime)?
+    let outsider_id = progress_dst_mk_user(mut users, ProgressDstUserSpec { username: "outsider_${fixture.base_id}", firstname: "Out", lastname: "Sider", email: "out@example.org" }, vtime)?
+    let guest_id = progress_dst_mk_user(mut users, ProgressDstUserSpec { username: "guest_${fixture.base_id}", firstname: "Gary", lastname: "Guest", email: "guest@example.org" }, vtime)?
+
+    let rbac = lms.auth.RbacStore.new()
+    lms.progress.register_progress_capabilities(mut rbac) catch { _ => fail lms.progress.ProgressError.AccessDenied }
+    let _ = rbac.create_role(W10_TEACHER_ROLE_ID, "editingteacher", "Teacher") catch { _ => fail lms.progress.ProgressError.AccessDenied }
+    let _ = rbac.create_role(W10_STUDENT_ROLE_ID, "student", "Student") catch { _ => fail lms.progress.ProgressError.AccessDenied }
+    rbac.set_role_permission(W10_TEACHER_ROLE_ID, lms.progress.CAP_COURSE_IGNORE_AVAIL, .Allow) catch { _ => fail lms.progress.ProgressError.AccessDenied }
+    rbac.set_role_permission(W10_TEACHER_ROLE_ID, lms.progress.CAP_COURSE_OVERRIDE_COMPLETION, .Allow) catch { _ => fail lms.progress.ProgressError.AccessDenied }
+    rbac.set_role_permission(W10_TEACHER_ROLE_ID, lms.progress.CAP_COURSE_TOGGLE_COMPLETION, .Allow) catch { _ => fail lms.progress.ProgressError.AccessDenied }
+    rbac.set_role_permission(W10_TEACHER_ROLE_ID, lms.progress.CAP_SITE_ACCESS_ALL_GROUPS, .Allow) catch { _ => fail lms.progress.ProgressError.AccessDenied }
+    rbac.set_role_permission(W10_TEACHER_ROLE_ID, lms.progress.CAP_COMP_PLAN_MANAGE, .Allow) catch { _ => fail lms.progress.ProgressError.AccessDenied }
+    rbac.set_role_permission(W10_TEACHER_ROLE_ID, lms.progress.CAP_COMP_PLAN_REVIEW, .Allow) catch { _ => fail lms.progress.ProgressError.AccessDenied }
+    rbac.set_role_permission(W10_TEACHER_ROLE_ID, lms.progress.CAP_BADGES_AWARD, .Allow) catch { _ => fail lms.progress.ProgressError.AccessDenied }
+    rbac.set_role_permission(W10_TEACHER_ROLE_ID, lms.progress.CAP_BADGES_REVOKE, .Allow) catch { _ => fail lms.progress.ProgressError.AccessDenied }
+    rbac.set_role_permission(W10_TEACHER_ROLE_ID, lms.progress.CAP_BADGES_EARN, .Allow) catch { _ => fail lms.progress.ProgressError.AccessDenied }
+
+    rbac.set_role_permission(W10_STUDENT_ROLE_ID, lms.progress.CAP_COURSE_TOGGLE_COMPLETION, .Allow) catch { _ => fail lms.progress.ProgressError.AccessDenied }
+    rbac.set_role_permission(W10_STUDENT_ROLE_ID, lms.progress.CAP_COMP_PLAN_REQUEST_REVIEW_OWN, .Allow) catch { _ => fail lms.progress.ProgressError.AccessDenied }
+    rbac.set_role_permission(W10_STUDENT_ROLE_ID, lms.progress.CAP_BADGES_EARN, .Allow) catch { _ => fail lms.progress.ProgressError.AccessDenied }
+
+    let courses = lms.courses.CourseStore.new(1i64)
+    let cat = courses.create_category(lms.courses.NewCategory.basic("W10 Main", 0i64), .Admin, vtime) catch {
+        _ => fail lms.progress.ProgressError.InvalidInput,
+    }
+    let site_course = courses.create_course(
+        lms.courses.NewCourse.basic(cat.id, admin_id, "Site Home", "site"),
+        .Admin,
+        vtime,
+    ) catch {
+        _ => fail lms.progress.ProgressError.InvalidInput,
+    }
+    let c1_base = lms.courses.NewCourse.basic(cat.id, owner_id, "Progress Core", "PRG-W10-${fixture.base_id}")
+    let c1 = courses.create_course(
+        lms.courses.NewCourse {
+            category_id: c1_base.category_id,
+            owner_id: c1_base.owner_id,
+            fullname: c1_base.fullname,
+            shortname: c1_base.shortname.clone(),
+            idnumber: c1_base.shortname,
+            summary: "",
+            format: c1_base.format,
+            num_sections: c1_base.num_sections,
+            startdate: vtime - 1000i64,
+            enddate: 0i64,
+            visible: true,
+            showgrades: true,
+            newsitems: c1_base.newsitems,
+            downloadcontent: false,
+            groupmode: c1_base.groupmode,
+            groupmodeforce: false,
+            defaultgroupingid: 0i64,
+            lang: "",
+            theme: "",
+            enablecompletion: true,
+            originalcourseid: 0i64,
+        },
+        .Admin,
+        vtime,
+    ) catch {
+        _ => fail lms.progress.ProgressError.InvalidInput,
+    }
+    let c_del = courses.create_course(
+        lms.courses.NewCourse.basic(cat.id, owner_id, "Deleting Course", "DEL-W10-${fixture.base_id}"),
+        .Admin,
+        vtime,
+    ) catch {
+        _ => fail lms.progress.ProgressError.InvalidInput,
+    }
+    let _ = courses.begin_delete_course(c_del.id, .Admin, vtime) catch {
+        _ => fail lms.progress.ProgressError.InvalidInput,
+    }
+
+    let cat_ctx_id = 10i64
+    let course_ctx_id = 20i64
+    let del_ctx_id = 30i64
+    let _ = rbac.add_context(cat_ctx_id, .Category, cat.id, .Some(lms.auth.SYSTEM_CONTEXT_ID)) catch { _ => fail lms.progress.ProgressError.AccessDenied }
+    let _ = rbac.add_context(course_ctx_id, .Course, c1.id, .Some(cat_ctx_id)) catch { _ => fail lms.progress.ProgressError.AccessDenied }
+    let _ = rbac.add_context(del_ctx_id, .Course, c_del.id, .Some(cat_ctx_id)) catch { _ => fail lms.progress.ProgressError.AccessDenied }
+
+    rbac.assign_role(admin_id, W10_TEACHER_ROLE_ID, course_ctx_id) catch { _ => fail lms.progress.ProgressError.AccessDenied }
+    rbac.assign_role(owner_id, W10_TEACHER_ROLE_ID, course_ctx_id) catch { _ => fail lms.progress.ProgressError.AccessDenied }
+    rbac.assign_role(student1_id, W10_STUDENT_ROLE_ID, course_ctx_id) catch { _ => fail lms.progress.ProgressError.AccessDenied }
+    rbac.assign_role(student2_id, W10_STUDENT_ROLE_ID, course_ctx_id) catch { _ => fail lms.progress.ProgressError.AccessDenied }
+
+    let enrol = lms.enrol.EnrolStore.new(1i64, admin_id)
+    enrol.register_course_context(c1.id, course_ctx_id) catch { _ => fail lms.progress.ProgressError.AccessDenied }
+    enrol.register_course_context(c_del.id, del_ctx_id) catch { _ => fail lms.progress.ProgressError.AccessDenied }
+    let inst = enrol.add_instance(
+        courses,
+        lms.enrol.NewEnrolInstance.basic(.Manual, c1.id, W10_STUDENT_ROLE_ID),
+        admin_id,
+        .Admin,
+        vtime,
+    ) catch {
+        _ => fail lms.progress.ProgressError.AccessDenied,
+    }
+    let _ = enrol.manual_enrol_user(
+        courses, users, mut rbac, inst.id, student1_id,
+        lms.enrol.EnrolUpdateSpec { status: .Active, timestart: vtime - 500i64, timeend: 0i64 },
+        admin_id, .Admin, vtime,
+    ) catch { _ => fail lms.progress.ProgressError.AccessDenied }
+    let _ = enrol.manual_enrol_user(
+        courses, users, mut rbac, inst.id, student2_id,
+        lms.enrol.EnrolUpdateSpec { status: .Active, timestart: vtime - 500i64, timeend: 0i64 },
+        admin_id, .Admin, vtime,
+    ) catch { _ => fail lms.progress.ProgressError.AccessDenied }
+
+    let grades = lms.grades.GradeStore.new(1i64)
+    let store = lms.progress.ProgressStore.new(1i64)
+    let bus = lms.core.EventBus.new()
+    lms.progress.register_progress_observers(mut bus)
+
+    let ui_state = lms.ui.progress.ProgressUiState.with_stores(
+        .Admin,
+        admin_id,
+        move store,
+        move bus,
+        move users,
+        move rbac,
+        move courses,
+        move enrol,
+        move grades,
+        vtime,
+    )
+    ui_state.locale = fixture.locale_enum
+    ui_state.motion = fixture.motion_enum
+
+    let scene = ui.Scene.open<lms.ui.progress.ProgressUiMsg>(256u64, fixture.viewport_wf, fixture.viewport_hf)
+    scene.set_pixel_scale(fixture.scale_f32)
+    lms.ui.progress.sync_motion_pref(mut scene, ui_state.motion)
+    let shell = ui.FakeShell {}
+
+    let oracle = ProgressDstOracle {
+        admin_id,
+        owner_id,
+        other_teacher_id,
+        student1_id,
+        student2_id,
+        outsider_id,
+        guest_id,
+        site_id: site_course.id,
+        course_id: c1.id,
+        course_ctx_id,
+        deleting_course_id: c_del.id,
+        deleting_course_ctx_id: del_ctx_id,
+        tracked_cm_ids: [],
+        primary_plan_id: 0i64,
+        template_plan_ids: [],
+        override_holds: [],
+        access_expectations: [],
+        expired_badge_ids: [],
+        push_rating_checks: [],
+        hidden_leak_tokens: ["HIDDEN_SECRET_GRADE_${fixture.base_id}", "69.999996", "SECRET_GROUP_${fixture.base_id}"],
+        user_leak_entries: [
+            UserLeakEntry { user_id: student1_id, token: "Learner_${fixture.base_id}" },
+            UserLeakEntry { user_id: student2_id, token: "SecretUser_${fixture.base_id}" },
+        ],
+        acl_checks_ok: true,
+    }
+
+    let state = ProgressDstState {
+        seed,
+        revision: revision.clone(),
+        fixture,
+        ui: ui_state,
+        scene,
+        shell,
+        oracle,
+        vtime,
+        step: 0u64,
+        delivery_order: 0u64,
+        faults_hit: [],
+        trace: "",
+    }
+    state.trace = progress_dst_write_header(state)
+    (state, rng)
+}
+
+// ============================================================================
+// Main Simulation Driver
+// ============================================================================
+
+priv fn simulate_progress_inner(seed: i64, revision: str) -> str {
+    let init_res: Result<(ProgressDstState, std.rand.Rng), lms.progress.ProgressError> = try {
+        progress_dst_init_state(seed, revision)?
+    }
+    let .Ok((s, rng)) = init_res else {
+        let err_w = std.json.Writer.new()
+        err_w.begin_object()
+        err_w.field_str("expected", "init ok")
+        err_w.field_array("faults_hit") { mut _fw => }
+        err_w.field_str("first_divergence", "init")
+        err_w.field_str("observed", "init failed")
+        err_w.field_str("record", "summary")
+        err_w.field_str("replay_cmd", "DST_MODE=w10 DST_SEED=$seed ./scripts/dst")
+        err_w.field_i64("seed", seed)
+        err_w.field_str("state_digest", "blake3:00")
+        err_w.field_str("status", "FAIL")
+        err_w.field_u64("steps", 0u64)
+        err_w.field_i64("vtime", 0i64)
+        err_w.end_object()
+        err_w.newline()
+        return err_w.finish()
+    }
+
+    let last_snap = ProgressDstSnapshot {
+        accessible_count: 0u64,
+        badges_issued_count: 0u64,
+        badges_revoked_count: 0u64,
+        completed_count: 0u64,
+        plan_status: "None",
+        status: "Restricted",
+        state_digest: "",
+    }
+
+    let c1_id = s.oracle.course_id
+    let c1_ctx = s.oracle.course_ctx_id
+    let owner_id = s.oracle.owner_id
+    let other_teacher_id = s.oracle.other_teacher_id
+    let s1 = s.oracle.student1_id
+    let s2 = s.oracle.student2_id
+    let outsider = s.oracle.outsider_id
+    let guest_id = s.oracle.guest_id
+    let gate_ts = s.fixture.gate_ts
+    let base_id = s.fixture.base_id
+
+    // Seed groups, groupings, cohorts, profile extensions, and custom profile fields.
+    let grp_a = s.ui.courses.create_group(
+        lms.courses.NewGroup {
+            course_id: c1_id,
+            name: "GroupA",
+            idnumber: "ga_$base_id",
+            description: "ok",
+            visibility: .All,
+            participation: true,
+        },
+        owner_id, .Teacher, s.vtime,
+    ) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:group_a", "ok", "$e"),
+    }
+    let grp_secret = s.ui.courses.create_group(
+        lms.courses.NewGroup {
+            course_id: c1_id,
+            name: "SECRET_GROUP_$base_id",
+            idnumber: "gs_$base_id",
+            description: "secret",
+            visibility: .All,
+            participation: true,
+        },
+        owner_id, .Teacher, s.vtime,
+    ) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:group_secret", "ok", "$e"),
+    }
+    let grping = s.ui.courses.create_grouping(
+        lms.courses.NewGrouping {
+            course_id: c1_id,
+            name: "MainGrouping",
+            idnumber: "grping_$base_id",
+            description: "g",
+        },
+        owner_id, .Teacher, s.vtime,
+    ) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:grouping", "ok", "$e"),
+    }
+    let _ = s.ui.courses.assign_group_to_grouping(grping.id, grp_a.id, owner_id, .Teacher, s.vtime) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:assign_grouping", "ok", "$e"),
+    }
+    let _ = s.ui.courses.add_group_member(grp_a.id, s1, owner_id, .Teacher, s.vtime) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:add_grp_member", "ok", "$e"),
+    }
+    let cohort = s.ui.courses.create_cohort(
+        lms.courses.NewCohort {
+            context_level: .System,
+            context_id: lms.auth.SYSTEM_CONTEXT_ID,
+            name: "W10Cohort",
+            idnumber: "coh_$base_id",
+            description: "c",
+            visible: true,
+        },
+        .Admin, s.vtime,
+    ) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:cohort", "ok", "$e"),
+    }
+    let _ = s.ui.courses.add_cohort_member(cohort.id, s1, .Admin, s.vtime) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:add_cohort_member", "ok", "$e"),
+    }
+
+    s.ui.store.set_user_profile_ext(lms.progress.UserProfileExt {
+        user_id: s1,
+        city: "Vrindavan",
+        country: "IN",
+        idnumber: "S1_$base_id",
+        institution: "Academy",
+        department: "0",
+        phone1: "",
+        phone2: "",
+        address: "",
+    })
+    let _ = s.ui.store.create_custom_profile_field("track", "Track", "standard") catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:custom_field", "ok", "$e"),
+    }
+    s.ui.store.set_custom_profile_data(s1, "track", "honors") catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:custom_data", "ok", "$e"),
+    }
+
+    // Create grade items: exact-rounding item (69.999996% < 70%) and hidden passgrade item.
+    let gi_pct = s.ui.grades.create_grade_item(
+        s.ui.courses,
+        lms.grades.NewGradeItem {
+            course_id: c1_id,
+            category_id: .None,
+            itemname: "BoundaryQuiz",
+            itemtype: .Manual,
+            itemmodule: "",
+            iteminstance: 0i64,
+            itemnumber: 0i64,
+            idnumber: "bq_$base_id",
+            calculation: "",
+            gradetype: .Value,
+            grademax: lms.grades.ScaledNum { micros5: 100i64 * W10_GRADE_SCALE },
+            grademin: lms.grades.ScaledNum.zero(),
+            scale_id: .None,
+            outcome_id: .None,
+            gradepass: lms.grades.ScaledNum { micros5: 70i64 * W10_GRADE_SCALE },
+            multfactor: lms.grades.ScaledNum { micros5: W10_GRADE_SCALE },
+            plusfactor: lms.grades.ScaledNum.zero(),
+            aggregationcoef: lms.grades.ScaledNum.zero(),
+            aggregationcoef2: lms.grades.ScaledNum.zero(),
+            sortorder: 1i64,
+            display: .Real,
+            decimals: 2u8,
+            hidden: 0i64,
+            weightoverride: false,
+        },
+        s.vtime,
+    ) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:gi_pct", "ok", "$e"),
+    }
+    let gi_hidden = s.ui.grades.create_grade_item(
+        s.ui.courses,
+        lms.grades.NewGradeItem {
+            course_id: c1_id,
+            category_id: .None,
+            itemname: "HIDDEN_SECRET_GRADE_$base_id",
+            itemtype: .Manual,
+            itemmodule: "",
+            iteminstance: 0i64,
+            itemnumber: 0i64,
+            idnumber: "hg_$base_id",
+            calculation: "",
+            gradetype: .Value,
+            grademax: lms.grades.ScaledNum { micros5: 100i64 * W10_GRADE_SCALE },
+            grademin: lms.grades.ScaledNum.zero(),
+            scale_id: .None,
+            outcome_id: .None,
+            gradepass: lms.grades.ScaledNum { micros5: 60i64 * W10_GRADE_SCALE },
+            multfactor: lms.grades.ScaledNum { micros5: W10_GRADE_SCALE },
+            plusfactor: lms.grades.ScaledNum.zero(),
+            aggregationcoef: lms.grades.ScaledNum.zero(),
+            aggregationcoef2: lms.grades.ScaledNum.zero(),
+            sortorder: 2i64,
+            display: .Real,
+            decimals: 2u8,
+            hidden: 1i64,
+            weightoverride: false,
+        },
+        s.vtime,
+    ) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:gi_hidden", "ok", "$e"),
+    }
+    // Give student1 69.99999 (just below 70.00000) on gi_pct, and 40 (hidden fail) on gi_hidden.
+    let _ = s.ui.grades.update_raw_grade(
+        s.ui.courses, s.ui.users, gi_pct.id, s1,
+        .Some(lms.grades.ScaledNum { micros5: 69i64 * W10_GRADE_SCALE + 99_999i64 }), .None, owner_id, s.vtime,
+    ) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:grade_pct", "ok", "$e"),
+    }
+    let _ = s.ui.grades.update_raw_grade(
+        s.ui.courses, s.ui.users, gi_hidden.id, s1,
+        .Some(lms.grades.ScaledNum { micros5: 40i64 * W10_GRADE_SCALE }), .None, owner_id, s.vtime,
+    ) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:grade_hidden", "ok", "$e"),
+    }
+
+    // Create module contexts in RBAC.
+    let cm_manual_ctx = 101i64
+    let cm_date_ctx = 102i64
+    let cm_nested_ctx = 103i64
+    let cm_hidden_ctx = 104i64
+    let cm_pass_ctx = 105i64
+    let cm_auto_ctx = 106i64
+    let _ = s.ui.rbac.add_context(cm_manual_ctx, .Module, 1i64, .Some(c1_ctx)) catch { e => return progress_dst_fail_trace(mut s, last_snap, "setup:ctx1", "ok", "$e") }
+    let _ = s.ui.rbac.add_context(cm_date_ctx, .Module, 2i64, .Some(c1_ctx)) catch { e => return progress_dst_fail_trace(mut s, last_snap, "setup:ctx2", "ok", "$e") }
+    let _ = s.ui.rbac.add_context(cm_nested_ctx, .Module, 3i64, .Some(c1_ctx)) catch { e => return progress_dst_fail_trace(mut s, last_snap, "setup:ctx3", "ok", "$e") }
+    let _ = s.ui.rbac.add_context(cm_hidden_ctx, .Module, 4i64, .Some(c1_ctx)) catch { e => return progress_dst_fail_trace(mut s, last_snap, "setup:ctx4", "ok", "$e") }
+    let _ = s.ui.rbac.add_context(cm_pass_ctx, .Module, 5i64, .Some(c1_ctx)) catch { e => return progress_dst_fail_trace(mut s, last_snap, "setup:ctx5", "ok", "$e") }
+    let _ = s.ui.rbac.add_context(cm_auto_ctx, .Module, 6i64, .Some(c1_ctx)) catch { e => return progress_dst_fail_trace(mut s, last_snap, "setup:ctx6", "ok", "$e") }
+
+    // Create course modules.
+    let cm_manual = s.ui.store.add_course_module(
+        s.ui.courses,
+        lms.progress.NewCourseModule.basic(c1_id, cm_manual_ctx, "Intro Manual", 1i64, .Manual),
+    ) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:cm_manual", "ok", "$e"),
+    }
+    let date_tree = lms.progress.AvailNode {
+        op: .And,
+        show_all: true,
+        showc: [true],
+        children: [.Leaf(.Date { direction: .From, timestamp: gate_ts })],
+    }
+    let cm_date = s.ui.store.add_course_module(
+        s.ui.courses,
+        lms.progress.NewCourseModule {
+            course_id: c1_id,
+            context_id: cm_date_ctx,
+            name: "Gated Date Activity",
+            sortorder: 2i64,
+            grouping_id: 0i64,
+            tracking: .Manual,
+            require_view: false,
+            require_grade: false,
+            completion_passgrade: false,
+            grade_item_id: .None,
+            availability: .Some(date_tree),
+        },
+    ) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:cm_date", "ok", "$e"),
+    }
+    let nested_tree = lms.progress.AvailNode {
+        op: .And,
+        show_all: true,
+        showc: [true, true, true, true, true],
+        children: [
+            .Leaf(.Date { direction: .From, timestamp: gate_ts }),
+            .Leaf(.Grade { item_id: gi_pct.id, min: .Some(lms.grades.ScaledNum { micros5: 70i64 * W10_GRADE_SCALE }), max: .None }),
+            .Leaf(.Group { group_id: .Some(grp_a.id) }),
+            .Leaf(.Grouping { grouping_id: grping.id, use_activity_grouping: false }),
+            .Group(lms.progress.AvailNode {
+                op: .NotOr,
+                show_all: true,
+                showc: [true],
+                children: [
+                    .Leaf(.Profile { field: .Standard(.Department), op: .IsNotEmpty, value: .None }),
+                ],
+            }),
+        ],
+    }
+    let cm_nested = s.ui.store.add_course_module(
+        s.ui.courses,
+        lms.progress.NewCourseModule {
+            course_id: c1_id,
+            context_id: cm_nested_ctx,
+            name: "Nested Gate Activity",
+            sortorder: 3i64,
+            grouping_id: grping.id,
+            tracking: .Automatic,
+            require_view: true,
+            require_grade: false,
+            completion_passgrade: false,
+            grade_item_id: .None,
+            availability: .Some(nested_tree),
+        },
+    ) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:cm_nested", "ok", "$e"),
+    }
+    let hidden_tree = lms.progress.AvailNode {
+        op: .And,
+        show_all: false,
+        showc: [false],
+        children: [.Leaf(.Group { group_id: .Some(grp_secret.id) })],
+    }
+    let cm_hidden = s.ui.store.add_course_module(
+        s.ui.courses,
+        lms.progress.NewCourseModule {
+            course_id: c1_id,
+            context_id: cm_hidden_ctx,
+            name: "Hidden Secret Activity",
+            sortorder: 4i64,
+            grouping_id: 0i64,
+            tracking: .Manual,
+            require_view: false,
+            require_grade: false,
+            completion_passgrade: false,
+            grade_item_id: .Some(gi_hidden.id),
+            availability: .Some(hidden_tree),
+        },
+    ) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:cm_hidden", "ok", "$e"),
+    }
+    let cm_pass = s.ui.store.add_course_module(
+        s.ui.courses,
+        lms.progress.NewCourseModule {
+            course_id: c1_id,
+            context_id: cm_pass_ctx,
+            name: "Passgrade Exam",
+            sortorder: 5i64,
+            grouping_id: 0i64,
+            tracking: .Automatic,
+            require_view: false,
+            require_grade: true,
+            completion_passgrade: true,
+            grade_item_id: .Some(gi_hidden.id),
+            availability: .None,
+        },
+    ) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:cm_pass", "ok", "$e"),
+    }
+    let cm_auto = s.ui.store.add_course_module(
+        s.ui.courses,
+        lms.progress.NewCourseModule {
+            course_id: c1_id,
+            context_id: cm_auto_ctx,
+            name: "Auto Grade Activity",
+            sortorder: 6i64,
+            grouping_id: 0i64,
+            tracking: .Automatic,
+            require_view: false,
+            require_grade: true,
+            completion_passgrade: false,
+            grade_item_id: .Some(gi_pct.id),
+            availability: .None,
+        },
+    ) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:cm_auto", "ok", "$e"),
+    }
+    // Temporary module exercising `set_module_availability` + `mark_module_deleting`.
+    let cm_tmp_ctx = 107i64
+    let _ = s.ui.rbac.add_context(cm_tmp_ctx, .Module, 7i64, .Some(c1_ctx)) catch { e => return progress_dst_fail_trace(mut s, last_snap, "setup:ctx7", "ok", "$e") }
+    let cm_tmp = s.ui.store.add_course_module(
+        s.ui.courses,
+        lms.progress.NewCourseModule.basic(c1_id, cm_tmp_ctx, "Deleting Temp Activity", 7i64, .Manual),
+    ) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:cm_tmp", "ok", "$e"),
+    }
+    let _ = s.ui.store.set_module_availability(cm_tmp.id, .Some(lms.progress.AvailNode.empty())) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:cm_tmp_avail", "ok", "$e"),
+    }
+    s.ui.store.mark_module_deleting(cm_tmp.id) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:cm_tmp_del", "ok", "$e"),
+    }
+    s.oracle.tracked_cm_ids = [cm_manual.id, cm_date.id, cm_nested.id, cm_hidden.id, cm_pass.id, cm_auto.id]
+
+    // Course self-completion criterion + competency framework/template/plan.
+    s.ui.store.set_course_completion_overall_method(c1_id, .Any)
+    let _ = s.ui.store.add_course_criterion(
+        s.ui.courses,
+        lms.progress.CourseCompletionCriterion {
+            id: 0i64,
+            course_id: c1_id,
+            criterion_type: .r#Self,
+            module_instance: 0i64,
+            timeend: 0i64,
+            enrolperiod: 0i64,
+            gradepass: .None,
+            role_id: 0i64,
+            course_instance: 0i64,
+        },
+    ) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:self_crit", "ok", "$e"),
+    }
+
+    let scale_cfg = lms.progress.ScaleConfig {
+        scale_id: 1i64,
+        values: [
+            lms.progress.ScaleValueConfig { value: 1i64, scaledefault: false, proficient: false },
+            lms.progress.ScaleValueConfig { value: 2i64, scaledefault: true, proficient: true },
+        ],
+    }
+    let fw = s.ui.store.create_framework("W10FW", "fw_$base_id", lms.auth.SYSTEM_CONTEXT_ID, scale_cfg, true) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:fw", "ok", "$e"),
+    }
+    let comp = s.ui.store.create_competency(fw.id, "Comp1", "comp_$base_id", .None, .None, .Complete) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:comp", "ok", "$e"),
+    }
+    let comp_child = s.ui.store.create_competency(fw.id, "CompChild", "compc_$base_id", .None, .None, .Evidence) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:comp_child", "ok", "$e"),
+    }
+    let comp_child_rep = s.ui.store.reparent_competency(comp_child.id, .Some(comp.id)) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:reparent", "ok", "$e"),
+    }
+    if comp_child_rep.parent_id != .Some(comp.id) {
+        return progress_dst_fail_trace(mut s, last_snap, "setup:reparent_check", "Some(comp.id)", "mismatch")
+    }
+    s.ui.store.set_course_comp_setting(c1_id, true)
+    let _ = s.ui.store.link_module_competency(cm_date.id, comp.id, .Complete, false) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:mod_comp", "ok", "$e"),
+    }
+    let plan_s1 = s.ui.store.create_plan(s1, "Alice Plan", gate_ts + 300i64, s.vtime) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:plan_s1", "ok", "$e"),
+    }
+    s.ui.store.add_plan_competency(plan_s1.id, comp.id) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:add_plan_comp", "ok", "$e"),
+    }
+    s.oracle.primary_plan_id = plan_s1.id
+
+    let tpl = s.ui.store.create_template(lms.progress.NewTemplateInput {
+        shortname: "TPL_$base_id",
+        description: "Cohort template",
+        context_id: lms.auth.SYSTEM_CONTEXT_ID,
+        visible: true,
+        duedate: 0i64,
+        recreate_unlinked: false,
+    }) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:tpl", "ok", "$e"),
+    }
+    s.ui.store.link_template_competency(tpl.id, comp.id) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:tpl_comp", "ok", "$e"),
+    }
+    s.ui.store.link_template_cohort(tpl.id, cohort.id) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:tpl_coh", "ok", "$e"),
+    }
+    let tpl_plans = s.ui.store.create_plans_from_template_cohort(s.ui.courses, tpl.id, cohort.id, s.vtime) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:tpl_sync", "ok", "$e"),
+    }
+    for tp in tpl_plans {
+        s.oracle.template_plan_ids.push(tp.id)
+    }
+
+    // Create badges: activity badge (cm_date), manual badge, and expired badge.
+    let badge_act = s.ui.store.create_badge(
+        s.ui.courses,
+        lms.progress.NewBadge {
+            name: "DateGateBadge",
+            description: "Earned after date gate",
+            issuername: "W10Academy",
+            badge_type: .Course,
+            course_id: .Some(c1_id),
+            context_id: c1_ctx,
+            expiry: lms.progress.ExpiryInput { fixed_date: .None, relative_period: .Some(5000i64) },
+            message_template: "Hi %firstname% %lastname%! Earned %badgename%.",
+            messagesubject: "Badge Earned",
+        },
+        s.vtime,
+    ) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:badge_act", "ok", "$e"),
+    }
+    let _ = s.ui.store.add_badge_criterion(lms.progress.NewBadgeCriterion {
+        badge_id: badge_act.id,
+        criterion_type: .Activity,
+        method: .All,
+        target_ids: [cm_date.id],
+        profile_fields: [],
+        issuer_role_id: .None,
+        min_date: 0i64,
+    }) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:badge_act_crit", "ok", "$e"),
+    }
+    let _ = s.ui.store.enable_badge(badge_act.id, s.vtime) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:badge_act_en", "ok", "$e"),
+    }
+
+    let badge_man = s.ui.store.create_badge(
+        s.ui.courses,
+        lms.progress.NewBadge {
+            name: "ManualBadge",
+            description: "Manual award lifecycle",
+            issuername: "W10Academy",
+            badge_type: .Course,
+            course_id: .Some(c1_id),
+            context_id: c1_ctx,
+            expiry: lms.progress.ExpiryInput { fixed_date: .None, relative_period: .None },
+            message_template: "Awarded to %firstname% %lastname% for %badgename%.",
+            messagesubject: "Manual Badge",
+        },
+        s.vtime,
+    ) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:badge_man", "ok", "$e"),
+    }
+    let _ = s.ui.store.add_badge_criterion(lms.progress.NewBadgeCriterion {
+        badge_id: badge_man.id,
+        criterion_type: .Manual,
+        method: .Any,
+        target_ids: [],
+        profile_fields: [],
+        issuer_role_id: .Some(W10_TEACHER_ROLE_ID),
+        min_date: 0i64,
+    }) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:badge_man_crit", "ok", "$e"),
+    }
+    let _ = s.ui.store.enable_badge(badge_man.id, s.vtime) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:badge_man_en", "ok", "$e"),
+    }
+
+    let badge_exp = s.ui.store.create_badge(
+        s.ui.courses,
+        lms.progress.NewBadge {
+            name: "ExpiredBadge",
+            description: "Already expired",
+            issuername: "W10Academy",
+            badge_type: .Course,
+            course_id: .Some(c1_id),
+            context_id: c1_ctx,
+            expiry: lms.progress.ExpiryInput { fixed_date: .Some(gate_ts - 50i64), relative_period: .None },
+            message_template: "Expired %badgename%",
+            messagesubject: "Expired",
+        },
+        s.vtime,
+    ) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:badge_exp", "ok", "$e"),
+    }
+    let _ = s.ui.store.add_badge_criterion(lms.progress.NewBadgeCriterion {
+        badge_id: badge_exp.id,
+        criterion_type: .Activity,
+        method: .All,
+        target_ids: [cm_manual.id],
+        profile_fields: [],
+        issuer_role_id: .None,
+        min_date: 0i64,
+    }) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:badge_exp_crit", "ok", "$e"),
+    }
+    let _ = s.ui.store.enable_badge(badge_exp.id, s.vtime) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "setup:badge_exp_en", "ok", "$e"),
+    }
+    s.oracle.expired_badge_ids.push(badge_exp.id)
+
+    // Wire UI to course1 + student1.
+    s.ui.set_actor(.Student, s1)
+    s.ui.select_course(.Some(c1_id), c1_ctx)
+    s.ui.select_cm(.Some(cm_date.id))
+    s.ui.select_plan(.Some(plan_s1.id))
+    s.ui.select_badge(.Some(badge_act.id))
+    progress_dst_sync_and_step(mut s)
+
+    // ------------------------------------------------------------------------
+    // Step 1: premature_access_attempt_blocked (nested AND/OR/NOT + exact 128-bit grade)
+    // ------------------------------------------------------------------------
+    progress_dst_set_vtime(mut s, gate_ts - 10i64)
+    let fl1 = progress_checks_all_true()
+    let fb1 = progress_dst_current_focus_key(s)
+    // Student begins c1: timestarted is set once and not overwritten on repeat; reaggregate advances.
+    let cc_start1 = s.ui.store.mark_course_in_progress(c1_id, s1, s.vtime) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "step1:in_progress_1", "ok", "$e"),
+    }
+    let cc_start2 = s.ui.store.mark_course_in_progress(c1_id, s1, s.vtime + 1i64) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "step1:in_progress_2", "ok", "$e"),
+    }
+    if cc_start1.timestarted != s.vtime ||
+        cc_start2.timestarted != s.vtime ||
+        cc_start2.reaggregate != s.vtime + 1i64 {
+        fl1.completion_ok = false
+    }
+    s.ui.select_cm(.Some(cm_nested.id))
+    progress_dst_sync_and_step(mut s)
+    s.oracle.access_expectations = [
+        AccessExpectation { cm_id: cm_date.id, user_id: s1, is_guest: false, expect_available: false },
+        AccessExpectation { cm_id: cm_nested.id, user_id: s1, is_guest: false, expect_available: false },
+        AccessExpectation { cm_id: cm_nested.id, user_id: guest_id, is_guest: true, expect_available: false },
+    ]
+    let mt_blocked: Result<lms.progress.CourseModuleCompletion, lms.progress.ProgressError> = try {
+        s.ui.store.update_manual_completion(
+            s.ui.users, s.ui.rbac, s.ui.courses, s.ui.enrol, s.ui.grades,
+            lms.progress.ManualToggleInput {
+                cm_id: cm_date.id, actor_id: s1, subject_user_id: s1, actor_role: .Student,
+                mark_complete: true, now: s.vtime, is_guest: false,
+            },
+        )?
+    }
+    if mt_blocked != .Err(.AvailabilityBlocked) {
+        fl1.access_ok = false
+    }
+    let mv_nested: Result<lms.progress.CourseModuleCompletion, lms.progress.ProgressError> = try {
+        s.ui.store.mark_viewed(
+            s.ui.users, s.ui.rbac, s.ui.courses, s.ui.enrol, s.ui.grades,
+            cm_nested.id, s1, .Student, s.vtime, false,
+        )?
+    }
+    if mv_nested != .Err(.AvailabilityBlocked) {
+        fl1.access_ok = false
+    }
+    let (ok1, snap1, d1, e1, o1) = progress_dst_finish_step(
+        mut s, progress_dst_role_actor(s.ui.role), "nested_availability_and_69_99999_blocked",
+        lms.ui.progress.KEY_EXPLAIN_TOGGLE, "api",
+        progress_dst_step_input(lms.ui.progress.KEY_EXPLAIN_TOGGLE, "ManualAndViewBlocked", "student"),
+        "premature_access_attempt_blocked", fb1, "blocked_before_boundary", fl1,
+    )
+    last_snap = snap1
+    if !ok1 { return progress_dst_fail_trace(mut s, last_snap, d1, e1, o1) }
+
+    // ------------------------------------------------------------------------
+    // Step 2: hidden_condition_or_grade_leak_blocked (totally_hidden + CompleteFailHidden normalized)
+    // ------------------------------------------------------------------------
+    progress_dst_advance(mut s, 1i64)
+    let fl2 = progress_checks_all_true()
+    let fb2 = progress_dst_current_focus_key(s)
+    s.ui.select_cm(.Some(cm_hidden.id))
+    progress_dst_sync_and_step(mut s)
+    let hidden_perms = s.ui.perms()
+    if !hidden_perms.is_totally_hidden ||
+        lms.ui.progress.control_visible(s.scene, lms.ui.progress.KEY_ACTIVITY_OPEN) ||
+        lms.ui.progress.control_visible(s.scene, lms.ui.progress.KEY_EXPLAIN_TOGGLE) ||
+        !lms.ui.progress.control_visible(s.scene, lms.ui.progress.KEY_COURSE_SELF_COMPLETE) ||
+        !lms.ui.progress.control_visible(s.scene, lms.ui.progress.KEY_PLAN_REQUEST_REVIEW) {
+        fl2.no_leak_ok = false
+    }
+    // Confirm hidden failing grade is normalized to Incomplete(0) on completion_passgrade activity.
+    let pass_cmc = s.ui.store.update_activity_completion_from_grade(
+        s.ui.courses, s.ui.grades, cm_pass.id, s1, s.vtime,
+    ) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "step2:pass_grade_norm", "ok", "$e"),
+    }
+    if pass_cmc.completionstate != .Incomplete {
+        fl2.completion_ok = false
+    }
+    // Trigger course-level self-complete while viewing totally_hidden activity!
+    progress_dst_activate_control(mut s, lms.ui.progress.KEY_COURSE_SELF_COMPLETE)
+    if s.ui.course_self_complete_count != 1u64 {
+        fl2.role_ui_ok = false
+    }
+    let (ok2, snap2, d2, e2, o2) = progress_dst_finish_step(
+        mut s, progress_dst_role_actor(s.ui.role), "totally_hidden_and_fail_hidden_normalized",
+        lms.ui.progress.KEY_COURSE_SELF_COMPLETE, "keyboard",
+        progress_dst_step_input(lms.ui.progress.KEY_COURSE_SELF_COMPLETE, "CourseSelfComplete", "student"),
+        "hidden_condition_or_grade_leak_blocked", fb2, "activity_suppressed_course_intact", fl2,
+    )
+    last_snap = snap2
+    if !ok2 { return progress_dst_fail_trace(mut s, last_snap, d2, e2, o2) }
+
+    // ------------------------------------------------------------------------
+    // Step 3: completion_repeat_at_date_boundary (t - 1: blocked + retry dedup)
+    // ------------------------------------------------------------------------
+    progress_dst_set_vtime(mut s, gate_ts - 1i64)
+    let fl3 = progress_checks_all_true()
+    let fb3 = progress_dst_current_focus_key(s)
+    s.ui.select_cm(.Some(cm_date.id))
+    progress_dst_sync_and_step(mut s)
+    let seq_tm1 = s.ui.store.alloc_eval_seq()
+    let ev_tm1 = lms.progress.make_event_id("course_module_completion_updated", cm_date_ctx, cm_date.id, s1, seq_tm1)
+    let out_tm1 = lms.progress.dispatch_cm_completion_event(
+        mut s.ui.store, mut s.ui.bus, s.ui.users, s.ui.rbac, s.ui.courses, s.ui.grades,
+        ev_tm1, cm_date.id, s1, .Complete, s.vtime,
+    ) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "step3:tm1_dispatch", "ok", "$e"),
+    }
+    let out_tm1_retry = lms.progress.dispatch_cm_completion_event(
+        mut s.ui.store, mut s.ui.bus, s.ui.users, s.ui.rbac, s.ui.courses, s.ui.grades,
+        ev_tm1, cm_date.id, s1, .Complete, s.vtime,
+    ) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "step3:tm1_retry", "ok", "$e"),
+    }
+    if out_tm1.deduplicated || !out_tm1.badges_awarded.is_empty() || !out_tm1_retry.deduplicated {
+        fl3.access_ok = false
+    }
+    let (ok3, snap3, d3, e3, o3) = progress_dst_finish_step(
+        mut s, progress_dst_role_actor(s.ui.role), "date_boundary_t_minus_1_blocked_and_deduped",
+        lms.ui.progress.KEY_ACTIVITY_OPEN, "event",
+        progress_dst_step_input(lms.ui.progress.KEY_ACTIVITY_OPEN, "DateBoundaryTm1", "student"),
+        "completion_repeat_at_date_boundary", fb3, "tm1_no_premature_badge", fl3,
+    )
+    last_snap = snap3
+    if !ok3 { return progress_dst_fail_trace(mut s, last_snap, d3, e3, o3) }
+
+    // ------------------------------------------------------------------------
+    // Step 4: completion_repeat_at_date_boundary (t: new eval_seq -> accessible & issued once)
+    // ------------------------------------------------------------------------
+    progress_dst_set_vtime(mut s, gate_ts)
+    let fl4 = progress_checks_all_true()
+    let fb4 = progress_dst_current_focus_key(s)
+    s.oracle.access_expectations = [
+        AccessExpectation { cm_id: cm_date.id, user_id: s1, is_guest: false, expect_available: true },
+        AccessExpectation { cm_id: cm_nested.id, user_id: s1, is_guest: false, expect_available: false },
+        AccessExpectation { cm_id: cm_nested.id, user_id: guest_id, is_guest: true, expect_available: false },
+    ]
+    progress_dst_sync_and_step(mut s)
+    progress_dst_activate_control(mut s, lms.ui.progress.KEY_MANUAL_TOGGLE)
+    let seq_t = s.ui.store.alloc_eval_seq()
+    let ev_t = lms.progress.make_event_id("course_module_completion_updated", cm_date_ctx, cm_date.id, s1, seq_t)
+    let out_t = lms.progress.dispatch_cm_completion_event(
+        mut s.ui.store, mut s.ui.bus, s.ui.users, s.ui.rbac, s.ui.courses, s.ui.grades,
+        ev_t, cm_date.id, s1, .Complete, s.vtime,
+    ) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "step4:t_dispatch", "ok", "$e"),
+    }
+    if out_t.deduplicated || !s.ui.store.is_badge_issued(badge_act.id, s1) {
+        fl4.badge_dedup_ok = false
+    }
+    // Check pushratingstouserplans pushed rating grade 2 (default proficient) to Alice's user_comps.
+    s.oracle.push_rating_checks.push(PushRatingCheck {
+        user_id: s1,
+        course_id: c1_id,
+        competency_id: comp.id,
+        expect_pushed_to_plan: true,
+        expected_grade: 2i64,
+    })
+    let (ok4, snap4, d4, e4, o4) = progress_dst_finish_step(
+        mut s, progress_dst_role_actor(s.ui.role), "date_boundary_t_accessible_and_issued_once",
+        lms.ui.progress.KEY_MANUAL_TOGGLE, "keyboard",
+        progress_dst_step_input(lms.ui.progress.KEY_MANUAL_TOGGLE, "ManualToggleAtT", "student"),
+        "completion_repeat_at_date_boundary", fb4, "issued_once_at_t", fl4,
+    )
+    last_snap = snap4
+    if !ok4 { return progress_dst_fail_trace(mut s, last_snap, d4, e4, o4) }
+
+    // ------------------------------------------------------------------------
+    // Step 5: duplicate_badge_or_competency_event_deduped (t + 1: retry dedup + new eval_seq no-op)
+    // ------------------------------------------------------------------------
+    progress_dst_set_vtime(mut s, gate_ts + 1i64)
+    let fl5 = progress_checks_all_true()
+    let fb5 = progress_dst_current_focus_key(s)
+    let prev_msgs = s.ui.store.badge_message_queue.len()
+    let out_tp1_retry = lms.progress.dispatch_cm_completion_event(
+        mut s.ui.store, mut s.ui.bus, s.ui.users, s.ui.rbac, s.ui.courses, s.ui.grades,
+        ev_t, cm_date.id, s1, .Complete, s.vtime,
+    ) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "step5:tp1_retry", "ok", "$e"),
+    }
+    let seq_tp1 = s.ui.store.alloc_eval_seq()
+    let ev_tp1 = lms.progress.make_event_id("course_module_completion_updated", cm_date_ctx, cm_date.id, s1, seq_tp1)
+    let out_tp1_new = lms.progress.dispatch_cm_completion_event(
+        mut s.ui.store, mut s.ui.bus, s.ui.users, s.ui.rbac, s.ui.courses, s.ui.grades,
+        ev_tp1, cm_date.id, s1, .Complete, s.vtime,
+    ) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "step5:tp1_new", "ok", "$e"),
+    }
+    if !out_tp1_retry.deduplicated ||
+        out_tp1_new.deduplicated ||
+        !out_tp1_new.badges_awarded.is_empty() ||
+        s.ui.store.badge_message_queue.len() != prev_msgs {
+        fl5.badge_dedup_ok = false
+    }
+    let (ok5, snap5, d5, e5, o5) = progress_dst_finish_step(
+        mut s, progress_dst_role_actor(s.ui.role), "duplicate_event_retry_and_new_seq_noop",
+        lms.ui.progress.KEY_ROOT, "event",
+        progress_dst_step_input(lms.ui.progress.KEY_ROOT, "DateBoundaryTp1", "student"),
+        "duplicate_badge_or_competency_event_deduped", fb5, "zero_duplicate_awards", fl5,
+    )
+    last_snap = snap5
+    if !ok5 { return progress_dst_fail_trace(mut s, last_snap, d5, e5, o5) }
+
+    // ------------------------------------------------------------------------
+    // Step 6: completion_override_hold_and_passgrade (MDL-87084 + override hold)
+    // ------------------------------------------------------------------------
+    progress_dst_advance(mut s, 5i64)
+    let fl6 = progress_checks_all_true()
+    let fb6 = progress_dst_current_focus_key(s)
+    s.ui.set_actor(.Teacher, owner_id)
+    s.ui.set_subject_user(s1)
+    s.ui.select_cm(.Some(cm_pass.id))
+    s.ui.pending_override_state = .Complete
+    progress_dst_sync_and_step(mut s)
+    // Bare Complete(1) on completion_passgrade activity MUST be rejected and leave in_flight = false.
+    progress_dst_activate_control(mut s, lms.ui.progress.KEY_COMPLETION_OVERRIDE)
+    if s.ui.in_flight || s.ui.completion_override_count != 0u64 {
+        fl6.completion_ok = false
+    }
+    // Explicit CompletePass(2) succeeds on completion_passgrade activity AND holds across recompute (W10-A fix).
+    s.ui.pending_override_state = .CompletePass
+    progress_dst_activate_control(mut s, lms.ui.progress.KEY_COMPLETION_OVERRIDE)
+    if s.ui.completion_override_count != 1u64 {
+        fl6.completion_ok = false
+    }
+    s.oracle.override_holds.push(OverrideHoldSnap {
+        cm_id: cm_pass.id,
+        user_id: s1,
+        state: .CompletePass,
+    })
+    let recomputed_pass = s.ui.store.update_activity_completion_from_grade(
+        s.ui.courses, s.ui.grades, cm_pass.id, s1, s.vtime,
+    ) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "step6:recompute_pass", "ok", "$e"),
+    }
+    if recomputed_pass.completionstate != .CompletePass || recomputed_pass.overrideby.is_none() {
+        fl6.completion_ok = false
+    }
+    // On automatic non-passgrade activity, override to Complete(1) also holds across automatic recompute.
+    let ov_auto = s.ui.store.override_activity_completion(
+        s.ui.users, s.ui.rbac, s.ui.courses, s.ui.grades,
+        cm_auto.id, s1, owner_id, .Teacher, .Complete, s.vtime,
+    ) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "step6:ov_auto", "ok", "$e"),
+    }
+    if ov_auto.completionstate != .Complete || ov_auto.overrideby.is_none() {
+        fl6.completion_ok = false
+    }
+    s.oracle.override_holds.push(OverrideHoldSnap {
+        cm_id: cm_auto.id,
+        user_id: s1,
+        state: .Complete,
+    })
+    let recomputed = s.ui.store.update_activity_completion_from_grade(
+        s.ui.courses, s.ui.grades, cm_auto.id, s1, s.vtime,
+    ) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "step6:recompute", "ok", "$e"),
+    }
+    if recomputed.completionstate != .Complete || recomputed.overrideby.is_none() {
+        fl6.completion_ok = false
+    }
+    progress_dst_sync_and_step(mut s)
+    let (ok6, snap6, d6, e6, o6) = progress_dst_finish_step(
+        mut s, progress_dst_role_actor(s.ui.role), "mdl87084_reject_and_override_hold",
+        lms.ui.progress.KEY_COMPLETION_OVERRIDE, "keyboard",
+        progress_dst_step_input(lms.ui.progress.KEY_COMPLETION_OVERRIDE, "OverridePassgrade", "teacher"),
+        "completion_override_hold_and_passgrade", fb6, "override_held_mdl87084_ok", fl6,
+    )
+    last_snap = snap6
+    if !ok6 { return progress_dst_fail_trace(mut s, last_snap, d6, e6, o6) }
+
+    // ------------------------------------------------------------------------
+    // Step 7: badge_revoke_and_plan_reopen_lifecycle (same-vtime issue->revoke->reissue + plan complete->reopen)
+    // ------------------------------------------------------------------------
+    progress_dst_advance(mut s, 5i64)
+    let fl7 = progress_checks_all_true()
+    let fb7 = progress_dst_current_focus_key(s)
+    let issued_1 = s.ui.store.process_manual_award(
+        s.ui.users, s.ui.rbac,
+        lms.progress.ManualAwardInput {
+            badge_id: badge_man.id, recipient_id: s1, issuer_id: owner_id, issuer_role_id: W10_TEACHER_ROLE_ID, now: s.vtime,
+        },
+    ) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "step7:award1", "ok", "$e"),
+    }
+    s.ui.store.process_manual_revoke(
+        s.ui.users, s.ui.rbac, badge_man.id, s1, owner_id, "reissue test", s.vtime,
+    ) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "step7:revoke1", "ok", "$e"),
+    }
+    let badge_after_rev = s.ui.store.badges.lookup(badge_man.id)
+    if badge_after_rev is .Some(b) {
+        if b.status != .ActiveLocked {
+            fl7.revoke_expiry_ok = false
+        }
+    } else {
+        fl7.revoke_expiry_ok = false
+    }
+    let issued_2 = s.ui.store.process_manual_award(
+        s.ui.users, s.ui.rbac,
+        lms.progress.ManualAwardInput {
+            badge_id: badge_man.id, recipient_id: s1, issuer_id: owner_id, issuer_role_id: W10_TEACHER_ROLE_ID, now: s.vtime,
+        },
+    ) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "step7:award2", "ok", "$e"),
+    }
+    match (issued_1, issued_2) {
+        (.Some(i1), .Some(i2)) => {
+            if i1.id == i2.id || i1.uniquehash == i2.uniquehash {
+                fl7.badge_dedup_ok = false
+            }
+        }
+        _ => {
+            fl7.badge_dedup_ok = false
+        }
+    }
+    let _ = s.ui.store.run_badges_message_task(s.vtime)
+    // Plan complete -> reopen (duedate <= now + 600 resets duedate = 0 and deletes archived snapshots).
+    let _ = s.ui.store.complete_plan(plan_s1.id, s.vtime) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "step7:plan_complete", "ok", "$e"),
+    }
+    let reopened = s.ui.store.reopen_plan(plan_s1.id, s.vtime) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "step7:plan_reopen", "ok", "$e"),
+    }
+    if reopened.status != .Active || reopened.duedate != 0i64 {
+        fl7.comp_plan_ok = false
+    }
+    // Check archived snapshots deleted for plan_s1.
+    for ucpk in s.ui.store.user_comp_plans.keys_view().to_vec() {
+        if ucpk.plan_id == plan_s1.id {
+            fl7.comp_plan_ok = false
+        }
+    }
+    s.ui.select_badge(.Some(badge_man.id))
+    progress_dst_sync_and_step(mut s)
+    let (ok7, snap7, d7, e7, o7) = progress_dst_finish_step(
+        mut s, progress_dst_role_actor(s.ui.role), "same_vtime_reissue_and_plan_reopen",
+        lms.ui.progress.KEY_BADGE_REVOKE, "api",
+        progress_dst_step_input(lms.ui.progress.KEY_BADGE_REVOKE, "RevokeReissuePlanReopen", "teacher"),
+        "badge_revoke_and_plan_reopen_lifecycle", fb7, "active_locked_and_duedate_reset", fl7,
+    )
+    last_snap = snap7
+    if !ok7 { return progress_dst_fail_trace(mut s, last_snap, d7, e7, o7) }
+
+    // ------------------------------------------------------------------------
+    // Step 8: unauthorized_or_cross_user_access_blocked
+    // (non-owner Teacher, unenrolled Student, Guest, SITEID, DeletionPending, staff MANUAL_TOGGLE, accessallgroups under !group)
+    // ------------------------------------------------------------------------
+    progress_dst_advance(mut s, 5i64)
+    let fl8 = progress_checks_all_true()
+    let fb8 = progress_dst_current_focus_key(s)
+    // Staff attempting MANUAL_TOGGLE on another user MUST fail with AccessDenied.
+    let staff_mt: Result<lms.progress.CourseModuleCompletion, lms.progress.ProgressError> = try {
+        s.ui.store.update_manual_completion(
+            s.ui.users, s.ui.rbac, s.ui.courses, s.ui.enrol, s.ui.grades,
+            lms.progress.ManualToggleInput {
+                cm_id: cm_manual.id, actor_id: owner_id, subject_user_id: s1, actor_role: .Teacher,
+                mark_complete: true, now: s.vtime, is_guest: false,
+            },
+        )?
+    }
+    if staff_mt != .Err(.AccessDenied) {
+        fl8.role_ui_ok = false
+        s.oracle.acl_checks_ok = false
+    }
+    // accessallgroups bypasses `!group` for Teacher even when owner is NOT in the group.
+    let neg_grp_tree = lms.progress.AvailNode {
+        op: .NotAnd,
+        show_all: true,
+        showc: [],
+        children: [.Leaf(.Group { group_id: .Some(grp_secret.id) })],
+    }
+    let neg_grp_ok = lms.progress.evaluate_availability(
+        s.ui.store, s.ui.users, s.ui.rbac, s.ui.courses, s.ui.grades,
+        lms.progress.AvailContext {
+            course_id: c1_id,
+            context_id: c1_ctx,
+            cm_id: cm_manual.id,
+            activity_grouping_id: 0i64,
+            user_id: owner_id,
+            now: s.vtime,
+            mode: .Lax,
+            is_guest: false,
+        },
+        .Some(neg_grp_tree),
+    ) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "step8:neg_grp", "ok", "$e"),
+    }
+    if !neg_grp_ok.available {
+        fl8.access_ok = false
+    }
+    // SITEID and DeletionPending rejected by add_course_module.
+    let site_res: Result<lms.progress.CourseModuleDef, lms.progress.ProgressError> = try {
+        s.ui.store.add_course_module(
+            s.ui.courses,
+            lms.progress.NewCourseModule.basic(s.oracle.site_id, lms.auth.SYSTEM_CONTEXT_ID, "Bad", 1i64, .Manual),
+        )?
+    }
+    let del_res: Result<lms.progress.CourseModuleDef, lms.progress.ProgressError> = try {
+        s.ui.store.add_course_module(
+            s.ui.courses,
+            lms.progress.NewCourseModule.basic(s.oracle.deleting_course_id, s.oracle.deleting_course_ctx_id, "Bad", 1i64, .Manual),
+        )?
+    }
+    if site_res != .Err(.SiteCourseForbidden) || del_res != .Err(.CourseDeletionInProgress) {
+        fl8.role_ui_ok = false
+        s.oracle.acl_checks_ok = false
+    }
+    // Unenrolled outsider, non-owner Teacher, and Guest see 0 allowed actions.
+    s.ui.set_actor(.Student, outsider)
+    s.ui.select_course(.Some(c1_id), c1_ctx)
+    s.ui.select_cm(.Some(cm_manual.id))
+    progress_dst_sync_and_step(mut s)
+    if lms.ui.progress.control_visible(s.scene, lms.ui.progress.KEY_MANUAL_TOGGLE) {
+        fl8.role_ui_ok = false
+    }
+    s.ui.set_actor(.Teacher, other_teacher_id)
+    progress_dst_sync_and_step(mut s)
+    if !lms.ui.progress.required_actions(s.ui.perms(), s.ui.role).is_empty() {
+        fl8.role_ui_ok = false
+    }
+    s.ui.set_actor(.Guest, guest_id)
+    progress_dst_sync_and_step(mut s)
+    if !lms.ui.progress.required_actions(s.ui.perms(), s.ui.role).is_empty() {
+        fl8.role_ui_ok = false
+    }
+    let (ok8, snap8, d8, e8, o8) = progress_dst_finish_step(
+        mut s, progress_dst_role_actor(s.ui.role), "unauthorized_roles_site_del_and_cross_user_blocked",
+        lms.ui.progress.KEY_ROOT, "api",
+        progress_dst_step_input(lms.ui.progress.KEY_ROOT, "AclSweep", "guest"),
+        "unauthorized_or_cross_user_access_blocked", fb8, "all_unauthorized_blocked", fl8,
+    )
+    last_snap = snap8
+    if !ok8 { return progress_dst_fail_trace(mut s, last_snap, d8, e8, o8) }
+
+    // ------------------------------------------------------------------------
+    // Step 9: Template-based plan review rejection & expired badge cron check
+    // ------------------------------------------------------------------------
+    progress_dst_advance(mut s, 5i64)
+    let fl9 = progress_checks_all_true()
+    let fb9 = progress_dst_current_focus_key(s)
+    if !s.oracle.template_plan_ids.is_empty() {
+        let tpid = s.oracle.template_plan_ids[0]
+        let rr: Result<lms.progress.CompetencyPlan, lms.progress.ProgressError> = try {
+            s.ui.store.plan_request_review(tpid, s1, s.vtime)?
+        }
+        if rr != .Err(.InvalidTransition) {
+            fl9.comp_plan_ok = false
+        }
+    }
+    let _ = s.ui.store.run_badges_cron_task_with_grades(s.ui.users, s.ui.rbac, s.ui.courses, s.ui.grades, s.vtime) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "step9:cron_grades", "ok", "$e"),
+    }
+    let _ = s.ui.store.run_badges_cron_task(s.ui.users, s.ui.rbac, s.ui.courses, s.vtime) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "step9:cron", "ok", "$e"),
+    }
+    if s.ui.store.is_badge_issued(badge_exp.id, s1) {
+        fl9.revoke_expiry_ok = false
+    }
+    // Check MDL-87859 award message for s1 never leaks s2's name.
+    let _ = s.ui.store.run_badges_message_task(s.vtime)
+    if s.ui.users.get(s1) is .Some(u1) {
+        let rendered = lms.progress.render_badge_award_message(badge_act, u1)
+        if !rendered.contains(u1.firstname) || rendered.contains("SecretUser_$base_id") {
+            fl9.no_leak_ok = false
+        }
+    }
+    // Check daily + regular completion tasks run cleanly.
+    let _ = s.ui.store.run_completion_daily_task(s.ui.courses, s.ui.enrol, s.ui.users, s.vtime) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "step9:daily", "ok", "$e"),
+    }
+    let _ = s.ui.store.run_completion_regular_task(s.ui.courses, s.ui.enrol, s.ui.users, s.ui.rbac, s.ui.grades, s.vtime) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "step9:regular", "ok", "$e"),
+    }
+    // Reset UI to student1 on cm_date.
+    s.ui.set_actor(.Student, s1)
+    s.ui.select_cm(.Some(cm_date.id))
+    progress_dst_sync_and_step(mut s)
+    let (ok9, snap9, d9, e9, o9) = progress_dst_finish_step(
+        mut s, progress_dst_role_actor(s.ui.role), "template_plan_guard_and_expired_badge_cron",
+        lms.ui.progress.KEY_ROOT, "task",
+        progress_dst_step_input(lms.ui.progress.KEY_ROOT, "CronAndPlanGuard", "student"),
+        "none", fb9, "template_guard_and_expiry_ok", fl9,
+    )
+    last_snap = snap9
+    if !ok9 { return progress_dst_fail_trace(mut s, last_snap, d9, e9, o9) }
+
+    // ------------------------------------------------------------------------
+    // Step 10: User evidence, full non-template plan review SM, template unlink, MDL-86332 clear_criteria
+    // ------------------------------------------------------------------------
+    progress_dst_advance(mut s, 5i64)
+    let fl10 = progress_checks_all_true()
+    let fb10 = progress_dst_current_focus_key(s)
+    // User evidence -> link competency -> request review.
+    let ue = s.ui.store.create_user_evidence(s1, "Prior Work", "Portfolio proof", "https://example.org/p", s.vtime) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "step10:create_ue", "ok", "$e"),
+    }
+    s.ui.store.link_user_evidence_competency(ue.id, comp_child.id) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "step10:link_ue", "ok", "$e"),
+    }
+    let ue_rev_cnt = s.ui.store.request_review_of_user_evidence_linked_competencies(ue.id, s.vtime) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "step10:req_ue", "ok", "$e"),
+    }
+    if ue_rev_cnt != 1u64 {
+        fl10.comp_plan_ok = false
+    }
+    // Non-template plan review SM: Draft -> WaitingForReview -> InReview -> Draft -> Active -> Draft.
+    let plan_rev = s.ui.store.create_plan(s1, "Review Lifecycle Plan", 0i64, s.vtime) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "step10:plan_rev", "ok", "$e"),
+    }
+    let p_wr = s.ui.store.plan_request_review(plan_rev.id, s1, s.vtime) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "step10:plan_req", "ok", "$e"),
+    }
+    let p_ir = s.ui.store.plan_start_review(plan_rev.id, owner_id, s.vtime) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "step10:plan_start", "ok", "$e"),
+    }
+    let p_stop = s.ui.store.plan_stop_review(plan_rev.id, s.vtime) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "step10:plan_stop", "ok", "$e"),
+    }
+    let p_act = s.ui.store.approve_plan(plan_rev.id, s.vtime) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "step10:plan_app", "ok", "$e"),
+    }
+    let p_un = s.ui.store.unapprove_plan(plan_rev.id, s.vtime) catch {
+        e => return progress_dst_fail_trace(mut s, last_snap, "step10:plan_unapp", "ok", "$e"),
+    }
+    if p_wr.status != .WaitingForReview ||
+        p_ir.status != .InReview ||
+        p_stop.status != .Draft ||
+        p_act.status != .Active ||
+        p_un.status != .Draft {
+        fl10.comp_plan_ok = false
+    }
+    // Unlink template plan while preserving orig_template_id.
+    if !s.oracle.template_plan_ids.is_empty() {
+        let tpid = s.oracle.template_plan_ids[0]
+        let unlinked = s.ui.store.unlink_plan_from_template(tpid, s.vtime) catch {
+            e => return progress_dst_fail_trace(mut s, last_snap, "step10:unlink", "ok", "$e"),
+        }
+        if unlinked.template_id.is_some() || unlinked.orig_template_id != .Some(tpl.id) {
+            fl10.comp_plan_ok = false
+        }
+        s.oracle.template_plan_ids = []
+    }
+    // MDL-86332: clear_criteria with IncludeReferencingCourses cascades to referencing Course criterion on c1.
+    if s.ui.courses.get_course(c1_id) is .Some(c1_rec) {
+        let aux_base = lms.courses.NewCourse.basic(c1_rec.category_id, owner_id, "Aux Crit Course", "AUX-W10-$base_id")
+        let c_aux = s.ui.courses.create_course(
+            lms.courses.NewCourse {
+                category_id: aux_base.category_id,
+                owner_id: aux_base.owner_id,
+                fullname: aux_base.fullname,
+                shortname: aux_base.shortname.clone(),
+                idnumber: aux_base.shortname,
+                summary: "",
+                format: aux_base.format,
+                num_sections: aux_base.num_sections,
+                startdate: s.vtime - 100i64,
+                enddate: 0i64,
+                visible: true,
+                showgrades: true,
+                newsitems: aux_base.newsitems,
+                downloadcontent: false,
+                groupmode: aux_base.groupmode,
+                groupmodeforce: false,
+                defaultgroupingid: 0i64,
+                lang: "",
+                theme: "",
+                enablecompletion: true,
+                originalcourseid: 0i64,
+            },
+            .Admin,
+            s.vtime,
+        ) catch {
+            e => return progress_dst_fail_trace(mut s, last_snap, "step10:c_aux", "ok", "$e"),
+        }
+        let _ = s.ui.store.add_course_criterion(
+            s.ui.courses,
+            lms.progress.CourseCompletionCriterion {
+                id: 0i64,
+                course_id: c_aux.id,
+                criterion_type: .r#Self,
+                module_instance: 0i64,
+                timeend: 0i64,
+                enrolperiod: 0i64,
+                gradepass: .None,
+                role_id: 0i64,
+                course_instance: 0i64,
+            },
+        ) catch {
+            e => return progress_dst_fail_trace(mut s, last_snap, "step10:aux_crit", "ok", "$e"),
+        }
+        let _ = s.ui.store.add_course_criterion(
+            s.ui.courses,
+            lms.progress.CourseCompletionCriterion {
+                id: 0i64,
+                course_id: c1_id,
+                criterion_type: .Course,
+                module_instance: 0i64,
+                timeend: 0i64,
+                enrolperiod: 0i64,
+                gradepass: .None,
+                role_id: 0i64,
+                course_instance: c_aux.id,
+            },
+        ) catch {
+            e => return progress_dst_fail_trace(mut s, last_snap, "step10:ref_crit", "ok", "$e"),
+        }
+        let removed_cnt = s.ui.store.clear_criteria(c_aux.id, .IncludeReferencingCourses)
+        if removed_cnt != 2u64 {
+            fl10.completion_ok = false
+        }
+    }
+    let (ok10, snap10, d10, e10, o10) = progress_dst_finish_step(
+        mut s, progress_dst_role_actor(s.ui.role), "competency_evidence_plan_sm_unlink_and_clear_criteria",
+        lms.ui.progress.KEY_ROOT, "api",
+        progress_dst_step_input(lms.ui.progress.KEY_ROOT, "PlanSmAndClearCriteria", "student"),
+        "none", fb10, "plan_sm_ue_and_mdl86332_ok", fl10,
+    )
+    last_snap = snap10
+    if !ok10 { return progress_dst_fail_trace(mut s, last_snap, d10, e10, o10) }
+
+    // ------------------------------------------------------------------------
+    // Seed-varied randomized iterations (3..7 ops) for high sweep entropy
+    // ------------------------------------------------------------------------
+    let extra_iters: u64 = 3u64 + rng.below(5u64)
+    for iter in 0u64..extra_iters {
+        let dt = 2i64 + rng.below(15u64).to_i64()
+        progress_dst_advance(mut s, dt)
+        let fb = progress_dst_current_focus_key(s)
+        let fl = progress_checks_all_true()
+        let op = rng.below(4u64)
+
+        if op == 0u64 {
+            s.ui.set_actor(.Student, s1)
+            s.ui.select_cm(.Some(cm_manual.id))
+            progress_dst_sync_and_step(mut s)
+            progress_dst_activate_control(mut s, lms.ui.progress.KEY_MANUAL_TOGGLE)
+            let (ok, snap, div, exp_m, obs_m) = progress_dst_finish_step(
+                mut s, progress_dst_role_actor(s.ui.role), "rand_manual_toggle_ui",
+                lms.ui.progress.KEY_MANUAL_TOGGLE, "keyboard",
+                progress_dst_step_input(lms.ui.progress.KEY_MANUAL_TOGGLE, "RandToggle_$iter", "student"),
+                "none", fb, "manual_toggled", fl,
+            )
+            last_snap = snap
+            if !ok { return progress_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m) }
+        } else if op == 1u64 {
+            s.ui.set_actor(.Student, s1)
+            s.ui.select_cm(.Some(cm_date.id))
+            progress_dst_sync_and_step(mut s)
+            progress_dst_activate_control(mut s, lms.ui.progress.KEY_EXPLAIN_TOGGLE)
+            let (ok, snap, div, exp_m, obs_m) = progress_dst_finish_step(
+                mut s, progress_dst_role_actor(s.ui.role), "rand_explain_toggle_ui",
+                lms.ui.progress.KEY_EXPLAIN_TOGGLE, "keyboard",
+                progress_dst_step_input(lms.ui.progress.KEY_EXPLAIN_TOGGLE, "RandExplain_$iter", "student"),
+                "none", fb, "explain_toggled", fl,
+            )
+            last_snap = snap
+            if !ok { return progress_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m) }
+        } else if op == 2u64 {
+            let seq = s.ui.store.alloc_eval_seq()
+            let eid = lms.progress.make_event_id("course_module_completion_updated", cm_date_ctx, cm_date.id, s1, seq)
+            let _ = lms.progress.dispatch_cm_completion_event(
+                mut s.ui.store, mut s.ui.bus, s.ui.users, s.ui.rbac, s.ui.courses, s.ui.grades,
+                eid, cm_date.id, s1, .Complete, s.vtime,
+            ) catch {
+                e => return progress_dst_fail_trace(mut s, last_snap, "rand:dispatch", "ok", "$e"),
+            }
+            let (ok, snap, div, exp_m, obs_m) = progress_dst_finish_step(
+                mut s, progress_dst_role_actor(s.ui.role), "rand_badge_event_noop",
+                lms.ui.progress.KEY_ROOT, "event",
+                progress_dst_step_input(lms.ui.progress.KEY_ROOT, "RandEvent_$iter", lms.ui_model.role_name(s.ui.role)),
+                "duplicate_badge_or_competency_event_deduped", fb, "idempotent_event", fl,
+            )
+            last_snap = snap
+            if !ok { return progress_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m) }
+        } else {
+            s.ui.set_actor(.Teacher, owner_id)
+            s.ui.set_subject_user(s2)
+            s.ui.select_cm(.Some(cm_manual.id))
+            progress_dst_sync_and_step(mut s)
+            let (ok, snap, div, exp_m, obs_m) = progress_dst_finish_step(
+                mut s, progress_dst_role_actor(s.ui.role), "rand_teacher_switch_subject",
+                lms.ui.progress.KEY_ACTIVITY_OPEN, "api",
+                progress_dst_step_input(lms.ui.progress.KEY_ACTIVITY_OPEN, "RandTeacher_$iter", "teacher"),
+                "none", fb, "teacher_isolated_view", fl,
+            )
+            last_snap = snap
+            if !ok { return progress_dst_fail_trace(mut s, last_snap, div, exp_m, obs_m) }
+        }
+    }
+
+    // Post-run checks: all 7 mandatory fault markers hit and step budget respected.
+    let (all_faults, missing_fault) = progress_dst_has_all_mandatory_faults(s.faults_hit.view_of())
+    if !all_faults {
+        return progress_dst_fail_trace(mut s, last_snap, "post:mandatory_fault_missing", missing_fault, "missing")
+    }
+    if s.step == 0u64 || s.step > DST_W10_STEP_BUDGET {
+        return progress_dst_fail_trace(mut s, last_snap, "post:step_budget", "1..=$DST_W10_STEP_BUDGET", "${s.step}")
+    }
+
+    let ok_v = ProgressDstVerdict {
+        status: "PASS",
+        first_divergence: "",
+        expected: "",
+        observed: "ok",
+    }
+    s.trace.push(progress_dst_write_summary(s, last_snap.state_digest, ok_v))
+    s.trace
+}
+
+/// Run the W10 Availability/Completion/Badges/UI DST simulation for `seed`, returning a canonical
+/// JSONL trace conforming to `docs/DST_PROTOCOL.md` and `docs/WAVE10_PLAN.md` (`w10-jsonl-1`).
+pub fn simulate_progress_jsonl(seed: i64) -> str {
+    simulate_progress_jsonl_with_rev(seed, DST_W10_REVISION)
+}
+
+/// Run the W10 DST simulation with an explicit revision tag.
+pub fn simulate_progress_jsonl_with_rev(seed: i64, revision: str) -> str {
+    simulate_progress_inner(seed, revision)
+}
+
+/// Run a multi-seed sweep (`start_seed .. start_seed + count`), executing each seed twice
+/// and verifying byte-identical JSONL determinism, PASS status, and unique digest count.
+pub fn run_progress_sweep(start_seed: i64, count: u64) -> ProgressSweepSummary {
+    let digests: Vec<str> = Vec.with_capacity<str>(count)
+    let seen_digests: Set<str> = Set.new()
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+    let deterministic = true
+    let first_error = ""
+
+    for offset in 0u64..count {
+        let seed = start_seed + offset.to_i64()
+        let first = simulate_progress_jsonl(seed)
+        let second = simulate_progress_jsonl(seed)
+        if first != second {
+            deterministic = false
+            failed += 1u64
+            if first_error.is_empty() {
+                first_error = "nondeterminism profile=progress-ui seed=$seed"
+            }
+        } else if !first.contains("\"status\":\"PASS\"") || first.contains("\"status\":\"FAIL\"") {
+            failed += 1u64
+            if first_error.is_empty() {
+                first_error = "failed profile=progress-ui seed=$seed"
+            }
+        } else {
+            passed += 1u64
+            let tag = progress_dst_blake3_tag(first)
+            let _ = seen_digests.insert(tag.clone())
+            digests.push(move tag)
+        }
+    }
+
+    ProgressSweepSummary {
+        start_seed,
+        count,
+        passed,
+        failed,
+        unique_digests: seen_digests.len(),
+        deterministic,
+        digests: move digests,
+        first_error,
+    }
+}
+
+/// Public dispatcher for `main.blood` CLI integration:
+/// - `mode == "w10-sweep"`: runs 100 seeds (`seed .. seed + 100`) x 2 runs, checks byte-identical
+///   determinism and >= 90 unique digests, and emits TSV `seed\tdigest` + `PASS ...` (or `FAIL ...`).
+/// - `mode == "w10"`: emits canonical `w10-jsonl-1` JSONL trace for `seed`.
+/// - any other mode: fail-closed `FAIL unknown progress DST mode '...'`.
+pub fn dst_run_progress_mode(mode: str, seed: i64) -> str {
+    if mode == "w10-sweep" {
+        let sum = run_progress_sweep(seed, DST_W10_SWEEP_COUNT)
+        let out = "seed\tdigest\n"
+        for i in 0u64..sum.digests.len() {
+            let s = seed + i.to_i64()
+            out.push("$s\t${sum.digests[i]}\n")
+        }
+        if !sum.deterministic || sum.failed > 0u64 {
+            out.push("FAIL ${sum.first_error}\n")
+        } else if sum.unique_digests < DST_W10_MIN_UNIQUE_DIGESTS {
+            out.push("FAIL unique_digests=${sum.unique_digests} < $DST_W10_MIN_UNIQUE_DIGESTS\n")
+        } else {
+            out.push("PASS profile=progress-ui passed=${sum.passed} unique=${sum.unique_digests} deterministic=true\n")
+        }
+        return out
+    }
+    if mode == "w10" {
+        return simulate_progress_jsonl(seed)
+    }
+    "FAIL unknown progress DST mode '$mode'\n"
+}

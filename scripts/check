@@ -76,3 +76,9 @@ if [[ -f docs/evidence/w9-replay.tsv ]]; then
     cmp docs/evidence/w9-replay.tsv build/w9-replay.tsv
     echo "PASS: W9 100 seeds Grades/Rubrics/UI DST baseline match"
 fi
+if [[ -f docs/evidence/w10-replay.tsv ]]; then
+    DST_MODE=w10-sweep DST_SEED=1 ./build/dst > build/w10-raw.tsv
+    { printf "seed\tdigest\n"; awk -F'\t' 'NR>1 && NF==2 {print $1"\t"$2}' build/w10-raw.tsv; } > build/w10-replay.tsv
+    cmp docs/evidence/w10-replay.tsv build/w10-replay.tsv
+    echo "PASS: W10 100 seeds Availability/Completion/Badges/UI DST baseline match"
+fi

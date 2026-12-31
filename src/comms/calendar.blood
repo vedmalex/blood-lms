@@ -1,0 +1,1265 @@
+namespace lms.comms
+
+// ============================================================================
+// calendartype_gregorian (1900..=2050) and DST-aware conversion helpers
+// ============================================================================
+
+priv fn cal_days_from_civil(year: i32, month: u8, day: u8) -> i64 {
+    let m: i64 = month.to_i64()
+    let d: i64 = day.to_i64()
+    let y: i64 = year.to_i64() - (if m <= 2i64 { 1i64 } else { 0i64 })
+    let era: i64 = (if y >= 0i64 { y } else { y - 399i64 }) / 400i64
+    let yoe: i64 = y - era * 400i64
+    let mp: i64 = m + (if m > 2i64 { -3i64 } else { 9i64 })
+    let doy: i64 = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+priv fn cal_civil_from_days(z_in: i64) -> (i32, u8, u8) {
+    let z: i64 = z_in + 719468i64
+    let era: i64 = (if z >= 0i64 { z } else { z - 146096i64 }) / 146097i64
+    let doe: i64 = z - era * 146097i64
+    let yoe: i64 = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y0: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let d: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m: i64 = mp + (if mp < 10i64 { 3i64 } else { -9i64 })
+    let y: i64 = y0 + (if m <= 2i64 { 1i64 } else { 0i64 })
+    (y.to_i32(), m.to_u8(), d.to_u8())
+}
+
+priv fn floor_div_i64(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0i64 && ((r > 0i64) != (b > 0i64)) {
+        q - 1i64
+    } else {
+        q
+    }
+}
+
+priv fn floor_mod_i64(a: i64, b: i64) -> i64 {
+    a - floor_div_i64(a, b) * b
+}
+
+priv fn validate_calendar_year(year: i32) fails { CommsError } {
+    if year < CALENDAR_MIN_YEAR || year > CALENDAR_MAX_YEAR {
+        fail CommsError.InvalidYear
+    }
+}
+
+pub fn gregorian_is_valid_date(year: i32, month: u8, day: u8) -> bool {
+    if year < CALENDAR_MIN_YEAR || year > CALENDAR_MAX_YEAR {
+        return false
+    }
+    if month < 1u8 || month > 12u8 {
+        return false
+    }
+    let max_d = lms.ui_model.days_in_month(year, month)
+    day >= 1u8 && day <= max_d
+}
+
+pub fn gregorian_days_in_month(year: i32, month: u8) -> u8 fails { CommsError } {
+    validate_calendar_year(year)?
+    if month < 1u8 || month > 12u8 {
+        fail CommsError.InvalidInput
+    }
+    lms.ui_model.days_in_month(year, month)
+}
+
+pub fn gregorian_is_leap_year(year: i32) -> bool fails { CommsError } {
+    validate_calendar_year(year)?
+    lms.ui_model.is_leap_year(year)
+}
+
+pub fn local_to_unix_ts(
+    tz: lms.ui_model.TimeZone,
+    dt: lms.ui_model.LocalDateTime,
+) -> i64 fails { CommsError } {
+    validate_calendar_year(dt.year)?
+    if !gregorian_is_valid_date(dt.year, dt.month, dt.day) {
+        fail CommsError.InvalidInput
+    }
+    if dt.hour > 23u8 || dt.minute > 59u8 || dt.fold > 1u8 {
+        fail CommsError.InvalidInput
+    }
+    let offset_min = lms.ui_model.resolve_utc_offset_minutes(tz, dt) catch {
+        lms.ui_model.TzError.DstNonExistentLocalTime => fail CommsError.DstNonExistentLocalTime,
+        lms.ui_model.TzError.InvalidDateTime => fail CommsError.InvalidInput,
+    }
+    let days = cal_days_from_civil(dt.year, dt.month, dt.day)
+    let local_secs = days * DAY_SECS + dt.hour.to_i64() * 3600i64 + dt.minute.to_i64() * 60i64
+    local_secs - offset_min * 60i64
+}
+
+priv fn unix_ts_to_utc_local(ts: i64) -> (lms.ui_model.LocalDateTime, i64) {
+    let days = floor_div_i64(ts, DAY_SECS)
+    let sod = floor_mod_i64(ts, DAY_SECS)
+    let (year, month, day) = cal_civil_from_days(days)
+    let hour = (sod / 3600i64).to_u8()
+    let minute = ((sod % 3600i64) / 60i64).to_u8()
+    let sec = sod % 60i64
+    (
+        lms.ui_model.LocalDateTime {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            fold: 0u8,
+        },
+        sec,
+    )
+}
+
+pub fn unix_ts_to_local(
+    tz: lms.ui_model.TimeZone,
+    ts: i64,
+) -> lms.ui_model.LocalDateTime fails { CommsError } {
+    let (utc_dt, _) = unix_ts_to_utc_local(ts)
+    validate_calendar_year(utc_dt.year)?
+    match tz {
+        lms.ui_model.TimeZone.Utc => utc_dt,
+        lms.ui_model.TimeZone.EuropeMoscow => {
+            let (dt, _) = unix_ts_to_utc_local(ts + 180i64 * 60i64)
+            validate_calendar_year(dt.year)?
+            dt
+        }
+        lms.ui_model.TimeZone.AmericaNewYork => {
+            // Try EDT (-240m) and EST (-300m); prefer fold=0 (EDT) when ambiguous.
+            let (edt_dt, _) = unix_ts_to_utc_local(ts - 240i64 * 60i64)
+            let (est_dt, _) = unix_ts_to_utc_local(ts - 300i64 * 60i64)
+            let edt_probe = lms.ui_model.LocalDateTime {
+                year: edt_dt.year,
+                month: edt_dt.month,
+                day: edt_dt.day,
+                hour: edt_dt.hour,
+                minute: edt_dt.minute,
+                fold: 0u8,
+            }
+            let edt_ok: bool = try {
+                let off = lms.ui_model.resolve_utc_offset_minutes(tz, edt_probe)?
+                off == -240i64
+            } catch {
+                lms.ui_model.TzError.DstNonExistentLocalTime => false,
+                lms.ui_model.TzError.InvalidDateTime => false,
+            }
+            if edt_ok {
+                validate_calendar_year(edt_probe.year)?
+                return edt_probe
+            }
+            let est_probe = lms.ui_model.LocalDateTime {
+                year: est_dt.year,
+                month: est_dt.month,
+                day: est_dt.day,
+                hour: est_dt.hour,
+                minute: est_dt.minute,
+                fold: 1u8,
+            }
+            let est_off = lms.ui_model.resolve_utc_offset_minutes(tz, est_probe) catch {
+                lms.ui_model.TzError.DstNonExistentLocalTime => {
+                    // Fallback to EDT offset
+                    validate_calendar_year(edt_probe.year)?
+                    return edt_probe
+                }
+                lms.ui_model.TzError.InvalidDateTime => fail CommsError.InvalidInput,
+            }
+            let _ = est_off
+            validate_calendar_year(est_probe.year)?
+            lms.ui_model.LocalDateTime {
+                year: est_probe.year,
+                month: est_probe.month,
+                day: est_probe.day,
+                hour: est_probe.hour,
+                minute: est_probe.minute,
+                fold: 1u8,
+            }
+        }
+    }
+}
+
+pub fn add_local_days(
+    dt: lms.ui_model.LocalDateTime,
+    delta_days: i64,
+) -> lms.ui_model.LocalDateTime fails { CommsError } {
+    validate_calendar_year(dt.year)?
+    if !gregorian_is_valid_date(dt.year, dt.month, dt.day) {
+        fail CommsError.InvalidInput
+    }
+    let days = cal_days_from_civil(dt.year, dt.month, dt.day)
+    let new_days = saturating_add_i64(days, delta_days)
+    let (year, month, day) = cal_civil_from_days(new_days)
+    validate_calendar_year(year)?
+    lms.ui_model.LocalDateTime {
+        year,
+        month,
+        day,
+        hour: dt.hour,
+        minute: dt.minute,
+        fold: 0u8,
+    }
+}
+
+priv fn add_local_minutes(
+    dt: lms.ui_model.LocalDateTime,
+    delta_minutes: i64,
+) -> lms.ui_model.LocalDateTime fails { CommsError } {
+    let base_days = cal_days_from_civil(dt.year, dt.month, dt.day)
+    let total_min = base_days * 1440i64 + dt.hour.to_i64() * 60i64 + dt.minute.to_i64() + delta_minutes
+    let new_days = floor_div_i64(total_min, 1440i64)
+    let mod_min = floor_mod_i64(total_min, 1440i64)
+    let (year, month, day) = cal_civil_from_days(new_days)
+    validate_calendar_year(year)?
+    lms.ui_model.LocalDateTime {
+        year,
+        month,
+        day,
+        hour: (mod_min / 60i64).to_u8(),
+        minute: (mod_min % 60i64).to_u8(),
+        fold: 0u8,
+    }
+}
+
+priv fn resolve_occurrence_ts(
+    tz: lms.ui_model.TimeZone,
+    dt: lms.ui_model.LocalDateTime,
+    sec: i64,
+) -> (i64, u8) fails { CommsError } {
+    let fold0 = lms.ui_model.LocalDateTime {
+        year: dt.year,
+        month: dt.month,
+        day: dt.day,
+        hour: dt.hour,
+        minute: dt.minute,
+        fold: 0u8,
+    }
+    let off_res: Result<i64, lms.ui_model.TzError> = try {
+        .Ok(lms.ui_model.resolve_utc_offset_minutes(tz, fold0)?)
+    } catch {
+        lms.ui_model.TzError.DstNonExistentLocalTime => .Err(lms.ui_model.TzError.DstNonExistentLocalTime),
+        lms.ui_model.TzError.InvalidDateTime => .Err(lms.ui_model.TzError.InvalidDateTime),
+    }
+    match off_res {
+        .Ok(off_min) => {
+            let days = cal_days_from_civil(fold0.year, fold0.month, fold0.day)
+            let local_secs = days * DAY_SECS + fold0.hour.to_i64() * 3600i64 + fold0.minute.to_i64() * 60i64 + sec
+            (local_secs - off_min * 60i64, 0u8)
+        }
+        .Err(lms.ui_model.TzError.DstNonExistentLocalTime) => {
+            // Shift a repeated occurrence hitting spring-forward 02:xx forward by +1 hour (03:xx).
+            let shifted = add_local_minutes(fold0, 60i64)?
+            let off_min = lms.ui_model.resolve_utc_offset_minutes(tz, shifted) catch {
+                _ => fail CommsError.DstNonExistentLocalTime,
+            }
+            let days = cal_days_from_civil(shifted.year, shifted.month, shifted.day)
+            let local_secs = days * DAY_SECS + shifted.hour.to_i64() * 3600i64 + shifted.minute.to_i64() * 60i64 + sec
+            (local_secs - off_min * 60i64, 0u8)
+        }
+        .Err(lms.ui_model.TzError.InvalidDateTime) => fail CommsError.InvalidInput,
+    }
+}
+
+priv fn compare_events_order(a: CalendarEvent, b: CalendarEvent) -> Ordering {
+    if a.timestart < b.timestart {
+        Ordering.Less
+    } else if a.timestart > b.timestart {
+        Ordering.Greater
+    } else if a.id < b.id {
+        Ordering.Less
+    } else if a.id > b.id {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn vec_contains_i64(xs: [i64], target: i64) -> bool {
+    for i in 0u64..xs.len {
+        if xs[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn role_of_user(
+    rbac: lms.auth.RbacStore,
+    users: lms.auth.UserStore,
+    actor_id: i64,
+    context_id: i64,
+) -> lms.ui_model.Role {
+    if rbac.has_capability(users, actor_id, CAP_CALENDAR_MANAGE, lms.auth.SYSTEM_CONTEXT_ID) {
+        lms.ui_model.Role.Admin
+    } else if rbac.has_capability(users, actor_id, CAP_CALENDAR_MANAGE, context_id) ||
+        rbac.has_capability(users, actor_id, CAP_CALENDAR_MANAGE_GROUP, context_id) {
+        lms.ui_model.Role.Teacher
+    } else if users.is_active(actor_id) {
+        lms.ui_model.Role.Student
+    } else {
+        lms.ui_model.Role.Guest
+    }
+}
+
+priv fn is_course_visible_via_rbac(
+    courses: lms.courses.CourseStore,
+    rbac: lms.auth.RbacStore,
+    users: lms.auth.UserStore,
+    enrol: lms.enrol.EnrolStore,
+    course_id: i64,
+    actor_id: i64,
+) -> bool {
+    let .Some(course) = courses.get_course(course_id) else {
+        return false
+    }
+    if course.deletioninprogress {
+        return false
+    }
+    let ctx = enrol.get_course_context(course_id) ?? lms.auth.SYSTEM_CONTEXT_ID
+    let role = role_of_user(rbac, users, actor_id, ctx)
+    courses.is_course_visible_to(course_id, actor_id, role)
+}
+
+// ============================================================================
+// Calendar permissions & visibility
+// ============================================================================
+
+pub fn can_view_event(
+    store: CommsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    enrol: lms.enrol.EnrolStore,
+    event_id: i64,
+    actor_id: i64,
+    now: i64,
+) -> bool {
+    let _ = store
+    let .Some(ev) = store.events.lookup(event_id) else {
+        return false
+    }
+    let has_sys_manage = rbac.has_capability(users, actor_id, CAP_CALENDAR_MANAGE, lms.auth.SYSTEM_CONTEXT_ID)
+    if !ev.visible && !has_sys_manage {
+        return false
+    }
+    match ev.event_type {
+        CalendarEventType.Site => {
+            ev.visible || has_sys_manage
+        }
+        CalendarEventType.Category => {
+            if has_sys_manage {
+                return true
+            }
+            if courses.get_category(ev.category_id) is .None {
+                return false
+            }
+            courses.is_category_effectively_visible(ev.category_id)
+        }
+        CalendarEventType.Course | CalendarEventType.ModuleAction => {
+            let .Some(course) = courses.get_course(ev.course_id) else {
+                return false
+            }
+            if course.deletioninprogress {
+                return false
+            }
+            let ctx = enrol.get_course_context(ev.course_id) ?? lms.auth.SYSTEM_CONTEXT_ID
+            let can_manage_course_cal = has_sys_manage ||
+                rbac.has_capability(users, actor_id, CAP_CALENDAR_MANAGE, ctx)
+            if can_manage_course_cal {
+                return true
+            }
+            if !is_course_visible_via_rbac(courses, rbac, users, enrol, ev.course_id, actor_id) {
+                return false
+            }
+            if !enrol.is_enrolled(courses, users, ev.course_id, actor_id, true, now) {
+                return false
+            }
+            if ev.group_id > 0i64 {
+                if rbac.has_capability(users, actor_id, CAP_SITE_ACCESS_ALL_GROUPS, ctx) {
+                    return true
+                }
+                return courses.is_group_member(ev.group_id, actor_id)
+            }
+            true
+        }
+        CalendarEventType.Group => {
+            let .Some(course) = courses.get_course(ev.course_id) else {
+                return false
+            }
+            if course.deletioninprogress {
+                return false
+            }
+            let ctx = enrol.get_course_context(ev.course_id) ?? lms.auth.SYSTEM_CONTEXT_ID
+            if has_sys_manage || rbac.has_capability(users, actor_id, CAP_CALENDAR_MANAGE, ctx) {
+                return true
+            }
+            if rbac.has_capability(users, actor_id, CAP_CALENDAR_MANAGE_GROUP, ctx) {
+                if rbac.has_capability(users, actor_id, CAP_SITE_ACCESS_ALL_GROUPS, ctx) ||
+                    courses.is_group_member(ev.group_id, actor_id) {
+                    return true
+                }
+                return false
+            }
+            if !is_course_visible_via_rbac(courses, rbac, users, enrol, ev.course_id, actor_id) {
+                return false
+            }
+            enrol.is_enrolled(courses, users, ev.course_id, actor_id, true, now) &&
+                courses.is_group_member(ev.group_id, actor_id)
+        }
+        CalendarEventType.User => {
+            if actor_id <= 0i64 || !users.is_active(actor_id) {
+                return false
+            }
+            ev.user_id == actor_id || has_sys_manage
+        }
+    }
+}
+
+pub fn can_edit_event(
+    store: CommsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    enrol: lms.enrol.EnrolStore,
+    event_id: i64,
+    actor_id: i64,
+) -> bool {
+    let .Some(ev) = store.events.lookup(event_id) else {
+        return false
+    }
+    if !ev.component.is_empty() || ev.subscription_id > 0i64 {
+        return false
+    }
+    if !users.is_active(actor_id) {
+        return false
+    }
+    let has_sys_manage = rbac.has_capability(users, actor_id, CAP_CALENDAR_MANAGE, lms.auth.SYSTEM_CONTEXT_ID)
+    match ev.event_type {
+        CalendarEventType.Site => has_sys_manage,
+        CalendarEventType.Category => has_sys_manage,
+        CalendarEventType.Course => {
+            let ctx = enrol.get_course_context(ev.course_id) ?? return false
+            has_sys_manage || rbac.has_capability(users, actor_id, CAP_CALENDAR_MANAGE, ctx)
+        }
+        CalendarEventType.Group => {
+            let ctx = enrol.get_course_context(ev.course_id) ?? return false
+            if has_sys_manage || rbac.has_capability(users, actor_id, CAP_CALENDAR_MANAGE, ctx) {
+                return true
+            }
+            if rbac.has_capability(users, actor_id, CAP_CALENDAR_MANAGE_GROUP, ctx) {
+                return rbac.has_capability(users, actor_id, CAP_SITE_ACCESS_ALL_GROUPS, ctx) ||
+                    courses.is_group_member(ev.group_id, actor_id)
+            }
+            false
+        }
+        CalendarEventType.User => {
+            has_sys_manage ||
+                (ev.user_id == actor_id &&
+                    rbac.has_capability(users, actor_id, CAP_CALENDAR_MANAGE_OWN, lms.auth.SYSTEM_CONTEXT_ID))
+        }
+        CalendarEventType.ModuleAction => false,
+    }
+}
+
+pub fn can_delete_event(
+    store: CommsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    enrol: lms.enrol.EnrolStore,
+    event_id: i64,
+    actor_id: i64,
+) -> bool {
+    can_edit_event(store, users, rbac, courses, enrol, event_id, actor_id)
+}
+
+// ============================================================================
+// Create / Update / Delete / Query Calendar Events
+// ============================================================================
+
+priv fn can_manage_event_scope(
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    enrol: lms.enrol.EnrolStore,
+    event_type: CalendarEventType,
+    course_id: i64,
+    category_id: i64,
+    group_id: i64,
+    owner_user_id: i64,
+    actor_id: i64,
+) -> bool {
+    if !users.is_active(actor_id) {
+        return false
+    }
+    let has_sys_manage = rbac.has_capability(users, actor_id, CAP_CALENDAR_MANAGE, lms.auth.SYSTEM_CONTEXT_ID)
+    match event_type {
+        CalendarEventType.Site => has_sys_manage,
+        CalendarEventType.Category => {
+            courses.get_category(category_id).is_some() && has_sys_manage
+        }
+        CalendarEventType.Course | CalendarEventType.ModuleAction => {
+            let .Some(course) = courses.get_course(course_id) else {
+                return false
+            }
+            if course.deletioninprogress {
+                return false
+            }
+            if group_id > 0i64 {
+                let .Some(grp) = courses.get_group(group_id) else {
+                    return false
+                }
+                if grp.course_id != course_id {
+                    return false
+                }
+            }
+            let ctx = enrol.get_course_context(course_id) ?? return false
+            has_sys_manage || rbac.has_capability(users, actor_id, CAP_CALENDAR_MANAGE, ctx)
+        }
+        CalendarEventType.Group => {
+            let .Some(course) = courses.get_course(course_id) else {
+                return false
+            }
+            if course.deletioninprogress {
+                return false
+            }
+            let .Some(grp) = courses.get_group(group_id) else {
+                return false
+            }
+            if grp.course_id != course_id {
+                return false
+            }
+            let ctx = enrol.get_course_context(course_id) ?? return false
+            if has_sys_manage || rbac.has_capability(users, actor_id, CAP_CALENDAR_MANAGE, ctx) {
+                return true
+            }
+            if rbac.has_capability(users, actor_id, CAP_CALENDAR_MANAGE_GROUP, ctx) {
+                return rbac.has_capability(users, actor_id, CAP_SITE_ACCESS_ALL_GROUPS, ctx) ||
+                    courses.is_group_member(group_id, actor_id)
+            }
+            false
+        }
+        CalendarEventType.User => {
+            has_sys_manage ||
+                (owner_user_id == actor_id &&
+                    rbac.has_capability(users, actor_id, CAP_CALENDAR_MANAGE_OWN, lms.auth.SYSTEM_CONTEXT_ID))
+        }
+    }
+}
+
+priv fn can_create_event_input(
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    enrol: lms.enrol.EnrolStore,
+    input: NewCalendarEvent,
+    actor_id: i64,
+) -> bool {
+    can_manage_event_scope(
+        users,
+        rbac,
+        courses,
+        enrol,
+        input.event_type,
+        input.course_id,
+        input.category_id,
+        input.group_id,
+        input.user_id,
+        actor_id,
+    )
+}
+
+pub fn CommsStore.create_event(
+    mut store: CommsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    enrol: lms.enrol.EnrolStore,
+    input: NewCalendarEvent,
+    actor_id: i64,
+    now: i64,
+) -> Vec<CalendarEvent> fails { CommsError } {
+    let clean_name = input.name.trim()
+    if clean_name.is_empty() || has_control_char(clean_name) || input.timeduration < 0i64 {
+        fail CommsError.InvalidInput
+    }
+    if input.repeats > MAX_REPEAT_COUNT {
+        fail CommsError.TooManyRepeats
+    }
+    if !can_create_event_input(users, rbac, courses, enrol, input, actor_id) {
+        fail CommsError.AccessDenied
+    }
+
+    // Validate start timestamp against calendartype_gregorian (1900..=2050) and DST rules.
+    let base_dt = unix_ts_to_local(input.tz, input.timestart)?
+    let (_, base_sec) = unix_ts_to_utc_local(input.timestart)
+    let _ = local_to_unix_ts(input.tz, base_dt)?
+
+    let desc_san = lms.content.sanitize_markup(input.description)
+    let total_occurrences: u64 = if input.repeats == 0u64 { 1u64 } else { input.repeats }
+
+    let parent_id = store.next_event_id
+    let repeat_id: i64 = if total_occurrences > 1u64 { parent_id } else { 0i64 }
+    let created: Vec<CalendarEvent> = []
+
+    for i in 0u64..total_occurrences {
+        let occ_dt = if i == 0u64 {
+            base_dt
+        } else {
+            add_local_days(base_dt, (i * 7u64).to_i64())?
+        }
+        let (occ_ts, occ_fold) = if i == 0u64 {
+            (input.timestart, 0u8)
+        } else {
+            resolve_occurrence_ts(input.tz, occ_dt, base_sec)?
+        }
+        let eid = store.next_event_id
+        store.next_event_id = saturating_add_i64(store.next_event_id, 1i64)
+        let ev = CalendarEvent {
+            id: eid,
+            name: clean_name.clone(),
+            description_sanitized: desc_san.clone(),
+            event_type: input.event_type,
+            course_id: input.course_id,
+            category_id: input.category_id,
+            group_id: input.group_id,
+            user_id: input.user_id,
+            modulename: input.modulename.clone(),
+            instance_id: input.instance_id,
+            component: input.component.clone(),
+            subscription_id: input.subscription_id,
+            uuid: input.uuid.clone(),
+            timestart: occ_ts,
+            timeduration: input.timeduration,
+            repeat_id,
+            visible: input.visible,
+            fold: occ_fold,
+            timemodified: now,
+        }
+        store.events.insert(eid, ev.clone())
+        let ev_id = make_event_id("calendar_event_created", input.course_id, eid, actor_id, store.next_event_seq)
+        let _ = record_comms_event(mut store, ev_id, event_calendar_event_created(), "event:$eid", now)
+        created.push(move ev)
+    }
+
+    created
+}
+
+/// Explicitly create a calendar event directly from a local wall-clock date/time,
+/// rejecting `spring_forward` non-existent hours (`02:00..02:59` in `America/New_York`).
+pub fn CommsStore.create_event_local(
+    mut store: CommsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    enrol: lms.enrol.EnrolStore,
+    input: NewCalendarEvent,
+    start_local: lms.ui_model.LocalDateTime,
+    actor_id: i64,
+    now: i64,
+) -> Vec<CalendarEvent> fails { CommsError } {
+    let ts = local_to_unix_ts(input.tz, start_local)?
+    let resolved_input = NewCalendarEvent {
+        name: input.name.clone(),
+        description: input.description.clone(),
+        event_type: input.event_type,
+        course_id: input.course_id,
+        category_id: input.category_id,
+        group_id: input.group_id,
+        user_id: input.user_id,
+        modulename: input.modulename.clone(),
+        instance_id: input.instance_id,
+        component: input.component.clone(),
+        subscription_id: input.subscription_id,
+        uuid: input.uuid.clone(),
+        timestart: ts,
+        timeduration: input.timeduration,
+        repeats: input.repeats,
+        visible: input.visible,
+        tz: input.tz,
+    }
+    store.create_event(users, rbac, courses, enrol, resolved_input, actor_id, now)?
+}
+
+pub fn CommsStore.update_event(
+    mut store: CommsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    enrol: lms.enrol.EnrolStore,
+    event_id: i64,
+    patch: UpdateCalendarEvent,
+    actor_id: i64,
+    now: i64,
+) -> Vec<CalendarEvent> fails { CommsError } {
+    let .Some(existing) = store.events.lookup(event_id) else {
+        fail CommsError.NotFound
+    }
+    if !can_edit_event(store, users, rbac, courses, enrol, event_id, actor_id) {
+        fail CommsError.AccessDenied
+    }
+    let clean_name = patch.name.trim()
+    if clean_name.is_empty() || has_control_char(clean_name) || patch.timeduration < 0i64 {
+        fail CommsError.InvalidInput
+    }
+    // Validate target (course_id, group_id) against existing event_type and actor permissions.
+    match existing.event_type {
+        CalendarEventType.Site | CalendarEventType.Category | CalendarEventType.User => {
+            if patch.course_id != 0i64 || patch.group_id != 0i64 {
+                fail CommsError.InvalidInput
+            }
+        }
+        CalendarEventType.Course => {
+            if patch.course_id <= 0i64 || patch.group_id < 0i64 {
+                fail CommsError.InvalidInput
+            }
+            if courses.get_course(patch.course_id) is .None {
+                fail CommsError.NotFound
+            }
+            if patch.group_id > 0i64 {
+                let .Some(grp) = courses.get_group(patch.group_id) else {
+                    fail CommsError.NotFound
+                }
+                if grp.course_id != patch.course_id {
+                    fail CommsError.InvalidInput
+                }
+            }
+        }
+        CalendarEventType.Group => {
+            if patch.course_id <= 0i64 || patch.group_id <= 0i64 {
+                fail CommsError.InvalidInput
+            }
+            if courses.get_course(patch.course_id) is .None {
+                fail CommsError.NotFound
+            }
+            let .Some(grp) = courses.get_group(patch.group_id) else {
+                fail CommsError.NotFound
+            }
+            if grp.course_id != patch.course_id {
+                fail CommsError.InvalidInput
+            }
+        }
+        CalendarEventType.ModuleAction => fail CommsError.AccessDenied,
+    }
+    if patch.course_id != existing.course_id || patch.group_id != existing.group_id {
+        if !can_manage_event_scope(
+            users,
+            rbac,
+            courses,
+            enrol,
+            existing.event_type,
+            patch.course_id,
+            existing.category_id,
+            patch.group_id,
+            existing.user_id,
+            actor_id,
+        ) {
+            fail CommsError.AccessDenied
+        }
+    }
+    let desc_san = lms.content.sanitize_markup(patch.description)
+
+    // Compute local delta (days + minutes) for LocalTimePreserve across DST transitions.
+    let old_local = unix_ts_to_local(patch.tz, existing.timestart)?
+    let new_local = unix_ts_to_local(patch.tz, patch.timestart)?
+    let _ = local_to_unix_ts(patch.tz, new_local)?
+    let (_, new_sec) = unix_ts_to_utc_local(patch.timestart)
+
+    let old_total_min = cal_days_from_civil(old_local.year, old_local.month, old_local.day) * 1440i64 +
+        old_local.hour.to_i64() * 60i64 +
+        old_local.minute.to_i64()
+    let new_total_min = cal_days_from_civil(new_local.year, new_local.month, new_local.day) * 1440i64 +
+        new_local.hour.to_i64() * 60i64 +
+        new_local.minute.to_i64()
+    let delta_minutes = new_total_min - old_total_min
+
+    let targets: Vec<i64> = []
+    if patch.edit_all_repeats && existing.repeat_id > 0i64 {
+        let keys = store.events.keys_view().to_vec()
+        keys.sort()
+        for eid in keys {
+            if store.events.lookup(eid) is .Some(ev) {
+                if ev.repeat_id == existing.repeat_id {
+                    targets.push(eid)
+                }
+            }
+        }
+    } else {
+        targets.push(event_id)
+    }
+
+    let updated_list: Vec<CalendarEvent> = []
+    for eid in targets {
+        if store.events.lookup(eid) is .Some(ev) {
+            let (new_ts, new_fold) = if eid == event_id {
+                (patch.timestart, 0u8)
+            } else {
+                let ev_local = unix_ts_to_local(patch.tz, ev.timestart)?
+                let shifted_local = add_local_minutes(ev_local, delta_minutes)?
+                resolve_occurrence_ts(patch.tz, shifted_local, new_sec)?
+            }
+            let upd = CalendarEvent {
+                id: ev.id,
+                name: clean_name.clone(),
+                description_sanitized: desc_san.clone(),
+                event_type: ev.event_type,
+                course_id: patch.course_id,
+                category_id: ev.category_id,
+                group_id: patch.group_id,
+                user_id: ev.user_id,
+                modulename: ev.modulename,
+                instance_id: ev.instance_id,
+                component: ev.component,
+                subscription_id: ev.subscription_id,
+                uuid: ev.uuid,
+                timestart: new_ts,
+                timeduration: patch.timeduration,
+                repeat_id: ev.repeat_id,
+                visible: patch.visible,
+                fold: new_fold,
+                timemodified: now,
+            }
+            store.events.insert(eid, upd.clone())
+            let ev_id = make_event_id("calendar_event_updated", upd.course_id, eid, actor_id, store.next_event_seq)
+            let _ = record_comms_event(mut store, ev_id, event_calendar_event_updated(), "event:$eid", now)
+            updated_list.push(move upd)
+        }
+    }
+    updated_list
+}
+
+pub fn CommsStore.delete_event(
+    mut store: CommsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    enrol: lms.enrol.EnrolStore,
+    event_id: i64,
+    delete_all_repeats: bool,
+    actor_id: i64,
+    now: i64,
+) -> u64 fails { CommsError } {
+    let .Some(existing) = store.events.lookup(event_id) else {
+        fail CommsError.NotFound
+    }
+    if !can_delete_event(store, users, rbac, courses, enrol, event_id, actor_id) {
+        fail CommsError.AccessDenied
+    }
+
+    if delete_all_repeats && existing.repeat_id > 0i64 {
+        let rep_id = existing.repeat_id
+        let to_del: Vec<i64> = []
+        let keys = store.events.keys_view().to_vec()
+        keys.sort()
+        for eid in keys {
+            if store.events.lookup(eid) is .Some(ev) {
+                if ev.repeat_id == rep_id {
+                    to_del.push(eid)
+                }
+            }
+        }
+        let count: u64 = 0u64
+        for eid in to_del {
+            if store.events.remove(eid) is .Some(removed) {
+                count += 1u64
+                let ev_id = make_event_id("calendar_event_deleted", removed.course_id, eid, actor_id, store.next_event_seq)
+                let _ = record_comms_event(mut store, ev_id, event_calendar_event_deleted(), "event:$eid", now)
+            }
+        }
+        return count
+    }
+
+    let rep_id = existing.repeat_id
+    let _ = store.events.remove(event_id)
+    let del_ev_id = make_event_id("calendar_event_deleted", existing.course_id, event_id, actor_id, store.next_event_seq)
+    let _ = record_comms_event(mut store, del_ev_id, event_calendar_event_deleted(), "event:$event_id", now)
+
+    // Promote the next event (lowest id ASC) when the repeat parent is deleted.
+    if rep_id == event_id {
+        let remaining: Vec<i64> = []
+        let keys = store.events.keys_view().to_vec()
+        keys.sort()
+        for eid in keys {
+            if store.events.lookup(eid) is .Some(ev) {
+                if ev.repeat_id == rep_id {
+                    remaining.push(eid)
+                }
+            }
+        }
+        if remaining.len() > 0u64 {
+            let new_parent_id = remaining[0]
+            for eid in remaining {
+                if store.events.lookup(eid) is .Some(ev) {
+                    let promoted = CalendarEvent {
+                        id: ev.id,
+                        name: ev.name,
+                        description_sanitized: ev.description_sanitized,
+                        event_type: ev.event_type,
+                        course_id: ev.course_id,
+                        category_id: ev.category_id,
+                        group_id: ev.group_id,
+                        user_id: ev.user_id,
+                        modulename: ev.modulename,
+                        instance_id: ev.instance_id,
+                        component: ev.component,
+                        subscription_id: ev.subscription_id,
+                        uuid: ev.uuid,
+                        timestart: ev.timestart,
+                        timeduration: ev.timeduration,
+                        repeat_id: new_parent_id,
+                        visible: ev.visible,
+                        fold: ev.fold,
+                        timemodified: now,
+                    }
+                    store.events.insert(eid, move promoted)
+                    let upd_id = make_event_id("calendar_event_updated", ev.course_id, eid, actor_id, store.next_event_seq)
+                    let _ = record_comms_event(mut store, upd_id, event_calendar_event_updated(), "event:$eid:repeat:$new_parent_id", now)
+                }
+            }
+        }
+    }
+
+    1u64
+}
+
+pub fn CommsStore.query_events(
+    store: CommsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    enrol: lms.enrol.EnrolStore,
+    filter: CalendarQueryFilter,
+    actor_id: i64,
+    now: i64,
+) -> Vec<CalendarEvent> {
+    // Fail-closed on empty filter: never dump all calendar events.
+    let has_any_scope = filter.include_site ||
+        filter.include_user_events ||
+        !filter.course_ids.is_empty() ||
+        !filter.category_ids.is_empty() ||
+        !filter.group_ids.is_empty()
+    if !has_any_scope {
+        return []
+    }
+
+    let out: Vec<CalendarEvent> = []
+    let keys = store.events.keys_view().to_vec()
+    keys.sort()
+    for eid in keys {
+        if store.events.lookup(eid) is .Some(ev) {
+            if filter.timestart_min > 0i64 && ev.timestart < filter.timestart_min {
+                continue
+            }
+            if filter.timestart_max > 0i64 && ev.timestart > filter.timestart_max {
+                continue
+            }
+            let scope_match = match ev.event_type {
+                CalendarEventType.Site => filter.include_site,
+                CalendarEventType.Category => vec_contains_i64(filter.category_ids.view_of(), ev.category_id),
+                CalendarEventType.Course | CalendarEventType.ModuleAction => {
+                    vec_contains_i64(filter.course_ids.view_of(), ev.course_id)
+                }
+                CalendarEventType.Group => {
+                    vec_contains_i64(filter.group_ids.view_of(), ev.group_id) ||
+                        vec_contains_i64(filter.course_ids.view_of(), ev.course_id)
+                }
+                CalendarEventType.User => filter.include_user_events && ev.user_id == actor_id,
+            }
+            if scope_match && can_view_event(store, users, rbac, courses, enrol, eid, actor_id, now) {
+                out.push(move ev)
+            }
+        }
+    }
+    out.sort_by(compare_events_order)
+    out
+}
+
+// ============================================================================
+// iCal Subscriptions, cron task & export (MDL-74915)
+// ============================================================================
+
+pub fn CommsStore.add_subscription(
+    mut store: CommsStore,
+    sub_in: EventSubscription,
+    actor_id: i64,
+    now: i64,
+) -> EventSubscription fails { CommsError } {
+    let clean_name = sub_in.name.trim()
+    let clean_url = sub_in.url.trim()
+    if clean_name.is_empty() || clean_url.is_empty() || has_control_char(clean_name) || has_control_char(clean_url) {
+        fail CommsError.InvalidInput
+    }
+    if sub_in.pollinterval < 0i64 {
+        fail CommsError.InvalidInput
+    }
+    let id = store.next_subscription_id
+    store.next_subscription_id = saturating_add_i64(store.next_subscription_id, 1i64)
+    let sub = EventSubscription {
+        id,
+        name: clean_name,
+        url: clean_url,
+        category_id: sub_in.category_id,
+        course_id: sub_in.course_id,
+        group_id: sub_in.group_id,
+        user_id: sub_in.user_id,
+        event_type: sub_in.event_type,
+        pollinterval: sub_in.pollinterval,
+        lastupdated: sub_in.lastupdated,
+        prune_mode: sub_in.prune_mode,
+        tz: sub_in.tz,
+    }
+    store.subscriptions.insert(id, sub.clone())
+    let ev_id = make_event_id("calendar_subscription_created", sub.course_id, id, actor_id, store.next_event_seq)
+    let _ = record_comms_event(mut store, ev_id, event_calendar_subscription_created(), "sub:$id", now)
+    sub
+}
+
+pub fn CommsStore.set_subscription_feed(
+    mut store: CommsStore,
+    subscription_id: i64,
+    items: Vec<IncomingCalEvent>,
+) fails { CommsError } {
+    if !store.subscriptions.contains(subscription_id) {
+        fail CommsError.NotFound
+    }
+    store.subscription_feeds.insert(subscription_id, items.clone())
+}
+
+pub fn CommsStore.run_calendar_cron_task(
+    mut store: CommsStore,
+    now: i64,
+) -> CalendarCronSummary {
+    let polled: u64 = 0u64
+    let created: u64 = 0u64
+    let updated: u64 = 0u64
+    let pruned: u64 = 0u64
+
+    let sub_ids = store.subscriptions.keys_view().to_vec()
+    sub_ids.sort()
+    for sid in sub_ids {
+        let .Some(sub) = store.subscriptions.lookup(sid) else {
+            continue
+        }
+        // Moodle contract: pollinterval > 0 && lastupdated + pollinterval < now
+        if sub.pollinterval <= 0i64 || saturating_add_i64(sub.lastupdated, sub.pollinterval) >= now {
+            continue
+        }
+        polled += 1u64
+        let incoming: Vec<IncomingCalEvent> = match store.subscription_feeds.lookup(sid) {
+            .Some(list) => list,
+            .None => [],
+        }
+
+        // Map existing (uuid -> event_id) for this subscription
+        let existing_by_uuid: Map<str, i64> = Map.new()
+        let old_uuids: Vec<str> = []
+        let e_keys = store.events.keys_view().to_vec()
+        e_keys.sort()
+        for eid in e_keys {
+            if store.events.lookup(eid) is .Some(ev) {
+                if ev.subscription_id == sid && !ev.uuid.is_empty() {
+                    existing_by_uuid.insert(ev.uuid.clone(), eid)
+                    old_uuids.push(ev.uuid.clone())
+                }
+            }
+        }
+
+        let incoming_uuids: Set<str> = Set.new()
+        for item in incoming {
+            let uuid = item.uuid.trim()
+            if uuid.is_empty() {
+                continue
+            }
+            let _ = incoming_uuids.insert(uuid.clone())
+
+            // Moodle all-day quirk: timeduration == DAY_SECS at local 00:00:00 -> 0
+            let norm_duration = if item.timeduration == DAY_SECS {
+                let (_, sec) = unix_ts_to_utc_local(item.timestart)
+                let local_res: Option<lms.ui_model.LocalDateTime> = try {
+                    .Some(unix_ts_to_local(sub.tz, item.timestart)?)
+                } catch {
+                    CommsError.InvalidYear | CommsError.InvalidInput | CommsError.DstNonExistentLocalTime => .None,
+                    other => {
+                        let _ = other
+                        .None
+                    }
+                }
+                match local_res {
+                    .Some(dt) => {
+                        if dt.hour == 0u8 && dt.minute == 0u8 && sec == 0i64 { 0i64 } else { item.timeduration }
+                    }
+                    .None => item.timeduration,
+                }
+            } else {
+                item.timeduration
+            }
+
+            let desc_san = lms.content.sanitize_markup(item.description)
+            if existing_by_uuid.lookup(uuid) is .Some(eid) {
+                if store.events.lookup(eid) is .Some(ev) {
+                    let upd = CalendarEvent {
+                        id: ev.id,
+                        name: item.name.trim(),
+                        description_sanitized: desc_san,
+                        event_type: ev.event_type,
+                        course_id: ev.course_id,
+                        category_id: ev.category_id,
+                        group_id: ev.group_id,
+                        user_id: ev.user_id,
+                        modulename: ev.modulename,
+                        instance_id: ev.instance_id,
+                        component: ev.component,
+                        subscription_id: sid,
+                        uuid: uuid.clone(),
+                        timestart: item.timestart,
+                        timeduration: norm_duration,
+                        repeat_id: ev.repeat_id,
+                        visible: item.visible,
+                        fold: 0u8,
+                        timemodified: now,
+                    }
+                    store.events.insert(eid, move upd)
+                    updated += 1u64
+                }
+            } else {
+                let eid = store.next_event_id
+                store.next_event_id = saturating_add_i64(store.next_event_id, 1i64)
+                let ev = CalendarEvent {
+                    id: eid,
+                    name: item.name.trim(),
+                    description_sanitized: desc_san,
+                    event_type: sub.event_type,
+                    course_id: sub.course_id,
+                    category_id: sub.category_id,
+                    group_id: sub.group_id,
+                    user_id: sub.user_id,
+                    modulename: "",
+                    instance_id: 0i64,
+                    component: "",
+                    subscription_id: sid,
+                    uuid: uuid.clone(),
+                    timestart: item.timestart,
+                    timeduration: norm_duration,
+                    repeat_id: 0i64,
+                    visible: item.visible,
+                    fold: 0u8,
+                    timemodified: now,
+                }
+                store.events.insert(eid, move ev)
+                existing_by_uuid.insert(uuid.clone(), eid)
+                created += 1u64
+            }
+        }
+
+        let should_prune = match sub.prune_mode {
+            SyncPruneMode.MoodleCountHeuristic => old_uuids.len() > incoming_uuids.len(),
+            SyncPruneMode.StrictDiff => true,
+        }
+        if should_prune {
+            for old_u in old_uuids {
+                if !incoming_uuids.contains(old_u) {
+                    if existing_by_uuid.lookup(old_u) is .Some(eid) {
+                        if store.events.remove(eid) is .Some(_) {
+                            pruned += 1u64
+                        }
+                    }
+                }
+            }
+        }
+
+        store.subscriptions.insert(
+            sid,
+            EventSubscription {
+                id: sub.id,
+                name: sub.name,
+                url: sub.url,
+                category_id: sub.category_id,
+                course_id: sub.course_id,
+                group_id: sub.group_id,
+                user_id: sub.user_id,
+                event_type: sub.event_type,
+                pollinterval: sub.pollinterval,
+                lastupdated: now,
+                prune_mode: sub.prune_mode,
+                tz: sub.tz,
+            },
+        )
+        let ev_id = make_event_id("calendar_subscription_updated", sub.course_id, sid, sub.user_id, store.next_event_seq)
+        let _ = record_comms_event(mut store, ev_id, event_calendar_subscription_updated(), "sub:$sid", now)
+    }
+
+    CalendarCronSummary {
+        subscriptions_polled: polled,
+        events_created: created,
+        events_updated: updated,
+        events_pruned: pruned,
+    }
+}
+
+pub fn get_calendar_export_token(
+    store: CommsStore,
+    users: lms.auth.UserStore,
+    user_id: i64,
+) -> str fails { CommsError } {
+    if !store.config.enable_calendar_export {
+        fail CommsError.CalendarExportDisabled
+    }
+    if !users.is_active(user_id) {
+        fail CommsError.UserNotActive
+    }
+    let payload = "cal-export:$user_id:${store.config.export_salt}"
+    let digest = std.hash.blake3(std.bytes.of_str(payload).view_of())
+    std.enc.hex_32(digest)
+}
+
+/// MDL-74915: export only events visible to the token owner with active enrolment
+/// and current group intersection.
+pub fn export_calendar_events(
+    store: CommsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    enrol: lms.enrol.EnrolStore,
+    user_id: i64,
+    token: str,
+    now: i64,
+) -> Vec<CalendarEvent> fails { CommsError } {
+    let expected = get_calendar_export_token(store, users, user_id)?
+    if token != expected {
+        fail CommsError.AccessDenied
+    }
+    let out: Vec<CalendarEvent> = []
+    let keys = store.events.keys_view().to_vec()
+    keys.sort()
+    for eid in keys {
+        if store.events.lookup(eid) is .Some(ev) {
+            let include = match ev.event_type {
+                CalendarEventType.Site => ev.visible,
+                CalendarEventType.Category => {
+                    courses.get_category(ev.category_id).is_some() &&
+                        courses.is_category_effectively_visible(ev.category_id) &&
+                        ev.visible
+                }
+                CalendarEventType.Course | CalendarEventType.ModuleAction => {
+                    ev.visible &&
+                        is_course_visible_via_rbac(courses, rbac, users, enrol, ev.course_id, user_id) &&
+                        enrol.is_enrolled(courses, users, ev.course_id, user_id, true, now) &&
+                        (ev.group_id <= 0i64 || courses.is_group_member(ev.group_id, user_id))
+                }
+                CalendarEventType.Group => {
+                    ev.visible &&
+                        is_course_visible_via_rbac(courses, rbac, users, enrol, ev.course_id, user_id) &&
+                        enrol.is_enrolled(courses, users, ev.course_id, user_id, true, now) &&
+                        courses.is_group_member(ev.group_id, user_id)
+                }
+                CalendarEventType.User => ev.user_id == user_id && ev.visible,
+            }
+            if include {
+                out.push(move ev)
+            }
+        }
+    }
+    out.sort_by(compare_events_order)
+    out
+}

@@ -8,6 +8,7 @@ clang --version
 mkdir -p build
 blood check
 blood lint
+export BLOOD_TEST_TIMEOUT_MS="${BLOOD_TEST_TIMEOUT_MS:-120000}"
 blood test --engine native 2>&1 | tee build/tests.log
 awk '
   /^ok listed=[0-9]+ picked=[0-9]+ executed=[1-9][0-9]* passed=[1-9][0-9]* failed=0 skipped=0 refused=0$/ {
@@ -81,4 +82,10 @@ if [[ -f docs/evidence/w10-replay.tsv ]]; then
     { printf "seed\tdigest\n"; awk -F'\t' 'NR>1 && NF==2 {print $1"\t"$2}' build/w10-raw.tsv; } > build/w10-replay.tsv
     cmp docs/evidence/w10-replay.tsv build/w10-replay.tsv
     echo "PASS: W10 100 seeds Availability/Completion/Badges/UI DST baseline match"
+fi
+if [[ -f docs/evidence/w11-replay.tsv ]]; then
+    DST_MODE=w11-sweep DST_SEED=1 ./build/dst > build/w11-raw.tsv
+    { printf "seed\tdigest\n"; awk -F'\t' 'NR>1 && NF==2 {print $1"\t"$2}' build/w11-raw.tsv; } > build/w11-replay.tsv
+    cmp docs/evidence/w11-replay.tsv build/w11-replay.tsv
+    echo "PASS: W11 100 seeds Calendar/Messages/Comms/UI DST baseline match"
 fi

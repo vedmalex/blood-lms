@@ -1,0 +1,607 @@
+namespace lms.comms
+
+// ============================================================================
+// Communication services (communication, customlink, matrix)
+// ============================================================================
+
+priv fn is_valid_custom_link_url(url: str) -> bool {
+    let trimmed = url.trim()
+    if trimmed.is_empty() || trimmed.len() > 255u64 || has_control_char(trimmed) {
+        return false
+    }
+    let lower = std.text.ascii_lower_str(trimmed)
+    (lower.starts_with("https://") && trimmed.len() > 8u64) ||
+        (lower.starts_with("http://") && trimmed.len() > 7u64)
+}
+
+pub fn matrix_power_level(
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    user_id: i64,
+    course_context_id: i64,
+    is_site_admin: bool,
+) -> i64 {
+    if is_site_admin {
+        return MATRIX_POWER_SITE_ADMIN
+    }
+    if rbac.has_capability(users, user_id, CAP_MATRIX_MODERATOR, course_context_id) {
+        return MATRIX_POWER_MOODLE_MODERATOR
+    }
+    if rbac.has_capability(users, user_id, CAP_COURSE_CONFIGURE_COMM, course_context_id) {
+        return MATRIX_POWER_MODERATOR
+    }
+    MATRIX_POWER_DEFAULT
+}
+
+priv fn can_configure_comm(
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    enrol: lms.enrol.EnrolStore,
+    course_id: i64,
+    actor_id: i64,
+) -> bool {
+    if !users.is_active(actor_id) {
+        return false
+    }
+    if rbac.has_capability(users, actor_id, CAP_COURSE_CONFIGURE_COMM, lms.auth.SYSTEM_CONTEXT_ID) {
+        return true
+    }
+    let .Some(course) = courses.get_course(course_id) else {
+        return false
+    }
+    if course.deletioninprogress {
+        return false
+    }
+    if course.owner_id == actor_id && actor_id > 0i64 {
+        return true
+    }
+    if enrol.get_course_context(course_id) is .Some(ctx) {
+        return rbac.has_capability(users, actor_id, CAP_COURSE_CONFIGURE_COMM, ctx)
+    }
+    false
+}
+
+priv fn collect_room_target_users(
+    courses: lms.courses.CourseStore,
+    users: lms.auth.UserStore,
+    enrol: lms.enrol.EnrolStore,
+    course_id: i64,
+    group_id: i64,
+    now: i64,
+) -> Vec<i64> {
+    let parts = enrol.list_course_participants(courses, users, course_id, now)
+    let seen: Set<i64> = Set.new()
+    for p in parts {
+        if p.is_active {
+            let in_group = group_id <= 0i64 || courses.is_group_member(group_id, p.user_id)
+            if in_group {
+                let _ = seen.insert(p.user_id)
+            }
+        }
+    }
+    let out = seen.items_view().to_vec()
+    out.sort()
+    out
+}
+
+priv fn sync_single_comm_instance(
+    mut store: CommsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    enrol: lms.enrol.EnrolStore,
+    comm_id: i64,
+    now: i64,
+) -> (u64, u64) {
+    let .Some(inst) = store.comm_instances.lookup(comm_id) else {
+        return (0u64, 0u64)
+    }
+    if !inst.active || inst.provider == CommProvider.r#None {
+        return (0u64, 0u64)
+    }
+    let targets = collect_room_target_users(courses, users, enrol, inst.course_id, inst.group_id, now)
+    let target_set: Set<i64> = Set.new()
+    for uid in targets {
+        let _ = target_set.insert(uid)
+    }
+    let ctx = enrol.get_course_context(inst.course_id) ?? lms.auth.SYSTEM_CONTEXT_ID
+
+    let existing_by_user: Map<i64, i64> = Map.new()
+    let ckeys = store.comm_users.keys_view().to_vec()
+    ckeys.sort()
+    let marked_deleted: u64 = 0u64
+    for cuid in ckeys {
+        if store.comm_users.lookup(cuid) is .Some(cu) {
+            if cu.comm_id == comm_id {
+                existing_by_user.insert(cu.user_id, cuid)
+                if !target_set.contains(cu.user_id) && !cu.deleted {
+                    store.comm_users.insert(
+                        cuid,
+                        CommUserSync {
+                            id: cu.id,
+                            comm_id: cu.comm_id,
+                            user_id: cu.user_id,
+                            room_user_id: cu.room_user_id,
+                            power_level: MATRIX_POWER_DEFAULT,
+                            deleted: true,
+                            synced: true,
+                            timemodified: now,
+                        },
+                    )
+                    marked_deleted += 1u64
+                }
+            }
+        }
+    }
+
+    let added_or_restored: u64 = 0u64
+    for uid in targets {
+        let plevel = if inst.provider == CommProvider.Matrix {
+            let is_sys_admin = store.get_profile(uid).is_site_admin
+            matrix_power_level(users, rbac, uid, ctx, is_sys_admin)
+        } else {
+            MATRIX_POWER_DEFAULT
+        }
+        if existing_by_user.lookup(uid) is .Some(cuid) {
+            if store.comm_users.lookup(cuid) is .Some(cu) {
+                store.comm_users.insert(
+                    cuid,
+                    CommUserSync {
+                        id: cu.id,
+                        comm_id: cu.comm_id,
+                        user_id: cu.user_id,
+                        room_user_id: cu.room_user_id,
+                        power_level: plevel,
+                        deleted: false,
+                        synced: true,
+                        timemodified: now,
+                    },
+                )
+                if cu.deleted {
+                    added_or_restored += 1u64
+                }
+            }
+        } else {
+            let cuid = store.next_comm_user_id
+            store.next_comm_user_id = saturating_add_i64(store.next_comm_user_id, 1i64)
+            store.comm_users.insert(
+                cuid,
+                CommUserSync {
+                    id: cuid,
+                    comm_id,
+                    user_id: uid,
+                    room_user_id: "@user_$uid:lms.local",
+                    power_level: plevel,
+                    deleted: false,
+                    synced: true,
+                    timemodified: now,
+                },
+            )
+            added_or_restored += 1u64
+        }
+    }
+    (added_or_restored, marked_deleted)
+}
+
+pub fn CommsStore.configure_communication(
+    mut store: CommsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    enrol: lms.enrol.EnrolStore,
+    course_id: i64,
+    group_id: i64,
+    provider: CommProvider,
+    room_name: str,
+    custom_url: str,
+    actor_id: i64,
+    now: i64,
+) -> CommInstance fails { CommsError } {
+    if !can_configure_comm(users, rbac, courses, enrol, course_id, actor_id) {
+        fail CommsError.AccessDenied
+    }
+    let clean_name = room_name.trim()
+    let clean_url = custom_url.trim()
+    if has_control_char(clean_name) {
+        fail CommsError.InvalidInput
+    }
+    if provider == CommProvider.CustomLink && !is_valid_custom_link_url(clean_url) {
+        fail CommsError.InvalidUrl
+    }
+
+    // Deactivate previous active rooms for (course_id, group_id) and mark their users deleted = true.
+    let ckeys = store.comm_instances.keys_view().to_vec()
+    ckeys.sort()
+    for cid in ckeys {
+        if store.comm_instances.lookup(cid) is .Some(old) {
+            if old.course_id == course_id && old.group_id == group_id && old.active {
+                store.comm_instances.insert(
+                    cid,
+                    CommInstance {
+                        id: old.id,
+                        course_id: old.course_id,
+                        group_id: old.group_id,
+                        provider: old.provider,
+                        room_name: old.room_name,
+                        custom_url: old.custom_url,
+                        active: false,
+                        timecreated: old.timecreated,
+                        timemodified: now,
+                    },
+                )
+                let ukeys = store.comm_users.keys_view().to_vec()
+                for cuid in ukeys {
+                    if store.comm_users.lookup(cuid) is .Some(cu) {
+                        if cu.comm_id == cid && !cu.deleted {
+                            store.comm_users.insert(
+                                cuid,
+                                CommUserSync {
+                                    id: cu.id,
+                                    comm_id: cu.comm_id,
+                                    user_id: cu.user_id,
+                                    room_user_id: cu.room_user_id,
+                                    power_level: MATRIX_POWER_DEFAULT,
+                                    deleted: true,
+                                    synced: true,
+                                    timemodified: now,
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let id = store.next_comm_id
+    store.next_comm_id = saturating_add_i64(store.next_comm_id, 1i64)
+    let is_active = provider != CommProvider.r#None
+    let inst = CommInstance {
+        id,
+        course_id,
+        group_id,
+        provider,
+        room_name: clean_name,
+        custom_url: if provider == CommProvider.CustomLink { clean_url } else { "" },
+        active: is_active,
+        timecreated: now,
+        timemodified: now,
+    }
+    store.comm_instances.insert(id, inst.clone())
+
+    if is_active {
+        let _ = sync_single_comm_instance(mut store, users, rbac, courses, enrol, id, now)
+    }
+    inst
+}
+
+pub fn CommsStore.sync_room_membership(
+    mut store: CommsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    enrol: lms.enrol.EnrolStore,
+    course_id: i64,
+    group_id: i64,
+    now: i64,
+) -> (u64, u64) {
+    let total_added: u64 = 0u64
+    let total_deleted: u64 = 0u64
+    let ckeys = store.comm_instances.keys_view().to_vec()
+    ckeys.sort()
+    for cid in ckeys {
+        if store.comm_instances.lookup(cid) is .Some(inst) {
+            if inst.active && inst.course_id == course_id && (group_id <= 0i64 || inst.group_id == group_id || inst.group_id == 0i64) {
+                let (a, d) = sync_single_comm_instance(mut store, users, rbac, courses, enrol, cid, now)
+                total_added += a
+                total_deleted += d
+            }
+        }
+    }
+    (total_added, total_deleted)
+}
+
+pub fn CommsStore.run_synchronise_providers_task(
+    mut store: CommsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    enrol: lms.enrol.EnrolStore,
+    now: i64,
+) -> (u64, u64) {
+    let total_added: u64 = 0u64
+    let total_deleted: u64 = 0u64
+    let ckeys = store.comm_instances.keys_view().to_vec()
+    ckeys.sort()
+    for cid in ckeys {
+        if store.comm_instances.lookup(cid) is .Some(inst) {
+            if inst.active && inst.provider != CommProvider.r#None {
+                let (a, d) = sync_single_comm_instance(mut store, users, rbac, courses, enrol, cid, now)
+                total_added += a
+                total_deleted += d
+            }
+        }
+    }
+    (total_added, total_deleted)
+}
+
+// ============================================================================
+// SMS (smsgateway_aws, smsgateway_modica)
+// ============================================================================
+
+pub fn format_sms_number(raw: str, country_code: str) -> str fails { CommsError } {
+    let buf = std.bytes.Bytes.new()
+    let n = raw.len()
+    for i in 0u64..n {
+        let b = raw.byte(i)
+        if b == 32u8 || b == 40u8 || b == 41u8 || b == 45u8 {
+            continue
+        }
+        buf.push_byte(b)
+    }
+    let cleaned = buf.to_str() ?? ""
+    if cleaned.is_empty() {
+        fail CommsError.InvalidInput
+    }
+    if cleaned.starts_with("+") {
+        let rest = cleaned[1u64..cleaned.len()].clone()
+        if !is_all_ascii_digits(rest) {
+            fail CommsError.InvalidInput
+        }
+        return cleaned
+    }
+    let stripped = if cleaned.starts_with("0") && cleaned.len() > 1u64 {
+        cleaned[1u64..cleaned.len()].clone()
+    } else {
+        cleaned
+    }
+    if !is_all_ascii_digits(stripped) {
+        fail CommsError.InvalidInput
+    }
+    let cc = country_code.trim()
+    let cc_digits = if cc.starts_with("+") {
+        cc[1u64..cc.len()].clone()
+    } else {
+        cc
+    }
+    if cc_digits.is_empty() || !is_all_ascii_digits(cc_digits) {
+        fail CommsError.InvalidInput
+    }
+    "+$cc_digits$stripped"
+}
+
+pub fn mask_phone_number(formatted: str) -> str {
+    let n = formatted.len()
+    if n <= 4u64 {
+        return "****"
+    }
+    let tail = formatted[(n - 4u64)..n].clone()
+    "***$tail"
+}
+
+priv fn utf8_char_count(s: str) -> u64 {
+    let count: u64 = 0u64
+    let n = s.len()
+    for i in 0u64..n {
+        if (s.byte(i) & 0xC0u8) != 0x80u8 {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn matches_ascii_prefix_ci(s: str, pos: u64, prefix: str) -> bool {
+    let plen = prefix.len()
+    if pos + plen > s.len() {
+        return false
+    }
+    for k in 0u64..plen {
+        if ascii_lower_byte(s.byte(pos + k)) != prefix.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn strip_http_urls(content: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = content.len()
+    let i: u64 = 0u64
+    while i < n {
+        let is_https = matches_ascii_prefix_ci(content, i, "https://")
+        let is_http = matches_ascii_prefix_ci(content, i, "http://")
+        if is_https || is_http {
+            while i < n && content.byte(i) > 32u8 {
+                i += 1u64
+            }
+        } else {
+            out.push_byte(content.byte(i))
+            i += 1u64
+        }
+    }
+    (out.to_str() ?? "").trim()
+}
+
+pub fn CommsStore.register_sms_gateway(
+    mut store: CommsStore,
+    name: str,
+    gateway_type: str,
+    priority: i64,
+    enabled: bool,
+    country_code: str,
+) -> SmsGateway fails { CommsError } {
+    let clean_name = name.trim()
+    let clean_type = std.text.ascii_lower_str(gateway_type.trim())
+    if clean_name.is_empty() || (clean_type != "aws" && clean_type != "modica") {
+        fail CommsError.InvalidInput
+    }
+    let id = store.next_sms_gateway_id
+    store.next_sms_gateway_id = saturating_add_i64(store.next_sms_gateway_id, 1i64)
+    let gw = SmsGateway {
+        id,
+        name: clean_name,
+        gateway_type: clean_type,
+        priority,
+        enabled,
+        country_code: country_code.trim(),
+        config_valid: true,
+    }
+    store.sms_gateways.insert(id, gw.clone())
+    gw
+}
+
+pub fn CommsStore.set_gateway_status(
+    mut store: CommsStore,
+    gateway_id: i64,
+    enabled: bool,
+) -> SmsGateway fails { CommsError } {
+    if store.sms_pre_hook_blocked_gateways.contains(gateway_id) {
+        fail CommsError.PreHookBlocked
+    }
+    let .Some(gw) = store.sms_gateways.lookup(gateway_id) else {
+        fail CommsError.NotFound
+    }
+    let upd = SmsGateway {
+        id: gw.id,
+        name: gw.name,
+        gateway_type: gw.gateway_type,
+        priority: gw.priority,
+        enabled,
+        country_code: gw.country_code,
+        config_valid: gw.config_valid,
+    }
+    store.sms_gateways.insert(gateway_id, upd.clone())
+    upd
+}
+
+pub fn CommsStore.delete_gateway(
+    mut store: CommsStore,
+    gateway_id: i64,
+) fails { CommsError } {
+    if store.sms_pre_hook_blocked_gateways.contains(gateway_id) {
+        fail CommsError.PreHookBlocked
+    }
+    if store.sms_gateways.remove(gateway_id) is .None {
+        fail CommsError.NotFound
+    }
+}
+
+/// Fail-closed gateway selection: only `enabled == true` gateways are eligible
+/// (even when `preferred_gateway_id > 0`). Picks highest priority, breaking ties
+/// deterministically by ascending `gateway.id`.
+pub fn select_sms_gateway(store: CommsStore, preferred_gateway_id: i64) -> Option<SmsGateway> {
+    if preferred_gateway_id > 0i64 {
+        if store.sms_gateways.lookup(preferred_gateway_id) is .Some(gw) {
+            if gw.enabled && gw.config_valid {
+                return .Some(gw)
+            }
+        }
+        return .None
+    }
+    let best: Option<SmsGateway> = .None
+    let keys = store.sms_gateways.keys_view().to_vec()
+    keys.sort()
+    for gid in keys {
+        if store.sms_gateways.lookup(gid) is .Some(gw) {
+            if gw.enabled && gw.config_valid {
+                match best {
+                    .None => {
+                        best = .Some(gw)
+                    }
+                    .Some(cur) => {
+                        if gw.priority > cur.priority ||
+                            (gw.priority == cur.priority && gw.id < cur.id) {
+                            best = .Some(gw)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+pub fn CommsStore.send_sms(
+    mut store: CommsStore,
+    req: SendSmsRequest,
+    now: i64,
+) -> SmsMessage fails { CommsError } {
+    // Both send_sms and send_sms_message reject is_sensitive && is_async.
+    if req.is_sensitive && req.is_async {
+        fail CommsError.InvalidInput
+    }
+    let formatted = format_sms_number(req.recipient_phone, req.country_code)?
+    let masked = mask_phone_number(formatted)
+
+    // Length limit 480 UTF-8 characters: strip URLs first; if still > 480 -> MessageOverSize.
+    let eff_content = if utf8_char_count(req.content) > SMS_MESSAGE_LENGTH_LIMIT {
+        strip_http_urls(req.content)
+    } else {
+        req.content.clone()
+    }
+
+    let id = store.next_sms_message_id
+    store.next_sms_message_id = saturating_add_i64(store.next_sms_message_id, 1i64)
+
+    if utf8_char_count(eff_content) > SMS_MESSAGE_LENGTH_LIMIT {
+        let msg = SmsMessage {
+            id,
+            recipient_masked: masked,
+            content: if req.is_sensitive { "" } else { eff_content },
+            status: SmsStatus.MessageOverSize,
+            gateway_id: 0i64,
+            is_sensitive: req.is_sensitive,
+            is_async: req.is_async,
+            timecreated: now,
+        }
+        store.sms_messages.push(msg.clone())
+        return msg
+    }
+
+    let .Some(gw) = select_sms_gateway(store, req.gateway_id) else {
+        let msg = SmsMessage {
+            id,
+            recipient_masked: masked,
+            content: if req.is_sensitive { "" } else { eff_content },
+            status: SmsStatus.GatewayNotAvailable,
+            gateway_id: 0i64,
+            is_sensitive: req.is_sensitive,
+            is_async: req.is_async,
+            timecreated: now,
+        }
+        store.sms_messages.push(msg.clone())
+        return msg
+    }
+
+    let stored_content = if req.is_sensitive { "" } else { eff_content }
+    let msg = SmsMessage {
+        id,
+        recipient_masked: masked,
+        content: stored_content,
+        status: SmsStatus.Sent,
+        gateway_id: gw.id,
+        is_sensitive: req.is_sensitive,
+        is_async: req.is_async,
+        timecreated: now,
+    }
+    store.sms_messages.push(msg.clone())
+    msg
+}
+
+/// Alternate entry point mirroring Moodle `sms\manager::send_message`.
+/// Enforces the exact same `is_sensitive && is_async` guard!
+pub fn CommsStore.send_sms_message(
+    mut store: CommsStore,
+    req: SendSmsRequest,
+    now: i64,
+) -> SmsMessage fails { CommsError } {
+    if req.is_sensitive && req.is_async {
+        fail CommsError.InvalidInput
+    }
+    store.send_sms(req, now)?
+}

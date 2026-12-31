@@ -1,0 +1,2285 @@
+namespace lms
+
+pub const DST_W11_FORMAT_VERSION: str = "w11-jsonl-1"
+pub const DST_W11_BLOOD_VERSION: str = "0.0.28"
+pub const DST_W11_MOODLE_VERSION: str = "2026100502.02"
+pub const DST_W11_PROFILE: str = "comms-ui"
+pub const DST_W11_REVISION: str = "716b58d"
+pub const DST_W11_SCENARIO: str = "w11-comms-ui-dst"
+pub const DST_W11_FONTS: str = "outline-deterministic-v1"
+pub const DST_W11_ACTOR_BUDGET: u64 = 4u64
+pub const DST_W11_STEP_BUDGET: u64 = 64u64
+pub const DST_W11_SWEEP_COUNT: u64 = 100u64
+pub const DST_W11_MIN_UNIQUE_DIGESTS: u64 = 90u64
+
+priv const W11_ROLE_ADMIN_ID: i64 = 1i64
+priv const W11_ROLE_TEACHER_ID: i64 = 2i64
+priv const W11_ROLE_STUDENT_ID: i64 = 3i64
+
+pub struct CommsSweepSummary {
+    pub start_seed: i64,
+    pub count: u64,
+    pub passed: u64,
+    pub failed: u64,
+    pub unique_digests: u64,
+    pub deterministic: bool,
+    pub digests: Vec<str>,
+    pub first_error: str,
+}
+
+priv struct CommsDstFixture {
+    base_id: i64,
+    init_now: i64,
+    viewport_w: u64,
+    viewport_h: u64,
+    viewport_wf: f32,
+    viewport_hf: f32,
+    scale: f64,
+    scale_f32: f32,
+    theme: str,
+    locale_enum: lms.ui_model.Locale,
+    locale: str,
+    motion_enum: lms.ui_model.MotionPref,
+    motion: str,
+    fixture_hash: str,
+}
+
+priv struct CommsDstStepInput {
+    key: str,
+    msg: str,
+    role: str,
+}
+
+@derive(Copy)
+priv struct CommsDstInvariants {
+    calendar_recurrence_and_visibility_valid: bool,
+    comm_room_membership_synced: bool,
+    no_duplicate_delivery_or_event: bool,
+    preferences_and_channels_enforced: bool,
+    privacy_notes_blog_rss_enforced: bool,
+    recipients_match_verified_permissions: bool,
+    role_and_ui_actions_enforced: bool,
+}
+
+priv fn CommsDstInvariants.all_ok(inv: CommsDstInvariants) -> bool {
+    inv.calendar_recurrence_and_visibility_valid &&
+        inv.comm_room_membership_synced &&
+        inv.no_duplicate_delivery_or_event &&
+        inv.preferences_and_channels_enforced &&
+        inv.privacy_notes_blog_rss_enforced &&
+        inv.recipients_match_verified_permissions &&
+        inv.role_and_ui_actions_enforced
+}
+
+@derive(Copy)
+priv struct CommsStepCheckFlags {
+    recipients_ok: bool,
+    dedup_ok: bool,
+    prefs_channels_ok: bool,
+    calendar_ok: bool,
+    privacy_ok: bool,
+    comm_sync_ok: bool,
+    role_ui_ok: bool,
+}
+
+priv fn comms_checks_all_true() -> CommsStepCheckFlags {
+    CommsStepCheckFlags {
+        recipients_ok: true,
+        dedup_ok: true,
+        prefs_channels_ok: true,
+        calendar_ok: true,
+        privacy_ok: true,
+        comm_sync_ok: true,
+        role_ui_ok: true,
+    }
+}
+
+priv struct CommsDstSnapshot {
+    comm_active_users: u64,
+    deliveries_count: u64,
+    events_count: u64,
+    notes_count: u64,
+    sms_count: u64,
+    view: str,
+    state_digest: str,
+}
+
+priv struct CommsDstVerdict {
+    status: str,
+    first_divergence: str,
+    expected: str,
+    observed: str,
+}
+
+priv struct LeakToken {
+    owner_id: i64,
+    token: str,
+}
+
+priv struct CommsDstOracle {
+    admin_id: i64,
+    owner_id: i64,
+    other_teacher_id: i64,
+    student1_id: i64,
+    student2_id: i64,
+    student3_id: i64,
+    guest_id: i64,
+    site_id: i64,
+    course_id: i64,
+    hidden_course_id: i64,
+    course_ctx_id: i64,
+    hidden_ctx_id: i64,
+    group1_id: i64,
+    group2_id: i64,
+    conv_group_id: i64,
+    conv_ind_id: i64,
+    sub_id: i64,
+    gw_aws_id: i64,
+    gw_modica_id: i64,
+    deactivated_comm_ids: Vec<i64>,
+    foreign_event_tokens: Vec<LeakToken>,
+    personal_note_tokens: Vec<LeakToken>,
+    draft_blog_tokens: Vec<LeakToken>,
+    check_orphans_cleaned: bool,
+    acl_checks_ok: bool,
+}
+
+priv struct CommsDstState {
+    seed: i64,
+    revision: str,
+    fixture: CommsDstFixture,
+    ui: lms.ui.comms.CommsUiState,
+    scene: ui.Scene<lms.ui.comms.CommsUiMsg>,
+    shell: ui.FakeShell,
+    oracle: CommsDstOracle,
+    vtime: i64,
+    step: u64,
+    delivery_order: u64,
+    faults_hit: Vec<str>,
+    trace: str,
+}
+
+priv struct CommsDstStepMeta {
+    actor: u64,
+    action: str,
+    control_key: str,
+    input_kind: str,
+    fault: str,
+    focus_before: str,
+    focus_after: str,
+    observed: str,
+}
+
+// ============================================================================
+// Hashing, fixture & scene helpers
+// ============================================================================
+
+priv fn comms_dst_blake3_tag(input: str) -> str {
+    let digest = std.hash.blake3(std.bytes.of_str(input).view_of())
+    "blake3:${std.enc.hex_32(digest)}"
+}
+
+priv fn comms_dst_build_fixture(seed: i64, mut rng: std.rand.Rng) -> CommsDstFixture {
+    let base_id = rng.range_i64(1000i64, 99999i64)
+    let init_now = 1_700_000_000i64 + rng.range_i64(0i64, 86400i64)
+
+    let vp_idx = rng.below(3u64)
+    let (viewport_w, viewport_h, viewport_wf, viewport_hf): (u64, u64, f32, f32) = if vp_idx == 0u64 {
+        (800u64, 600u64, 800.0, 600.0)
+    } else if vp_idx == 1u64 {
+        (960u64, 640u64, 960.0, 640.0)
+    } else {
+        (1024u64, 768u64, 1024.0, 768.0)
+    }
+    let scale_idx = rng.below(2u64)
+    let (scale, scale_f32): (f64, f32) = if scale_idx == 0u64 {
+        (1.0, 1.0)
+    } else {
+        (2.0, 2.0)
+    }
+
+    let themes = ["light", "dark", "high_contrast"]
+    let theme = themes[rng.below(themes.len())].clone()
+
+    let loc_idx = rng.below(3u64)
+    let locale_enum = if loc_idx == 0u64 {
+        lms.ui_model.Locale.En
+    } else if loc_idx == 1u64 {
+        lms.ui_model.Locale.Ru
+    } else {
+        lms.ui_model.Locale.Ar
+    }
+    let locale = lms.ui_model.locale_code(locale_enum)
+
+    let mot_idx = rng.below(3u64)
+    let motion_enum = if mot_idx == 0u64 {
+        lms.ui_model.MotionPref.Full
+    } else if mot_idx == 1u64 {
+        lms.ui_model.MotionPref.Reduced
+    } else {
+        lms.ui_model.MotionPref.Instant
+    }
+    let motion = lms.ui_model.motion_name(motion_enum)
+
+    let canonical = "moodle=$DST_W11_MOODLE_VERSION|profile=$DST_W11_PROFILE|seed=$seed|base=$base_id|now=$init_now|vp=${viewport_w}x${viewport_h}|sc=$scale|th=$theme|loc=$locale|mot=$motion"
+    let fixture_hash = comms_dst_blake3_tag(canonical)
+
+    CommsDstFixture {
+        base_id,
+        init_now,
+        viewport_w,
+        viewport_h,
+        viewport_wf,
+        viewport_hf,
+        scale,
+        scale_f32,
+        theme,
+        locale_enum,
+        locale,
+        motion_enum,
+        motion,
+        fixture_hash,
+    }
+}
+
+priv struct CommsDstUserSpec {
+    username: str,
+    firstname: str,
+    lastname: str,
+    email: str,
+}
+
+priv fn comms_dst_mk_user(
+    mut users: lms.auth.UserStore,
+    spec: CommsDstUserSpec,
+    now: i64,
+) -> i64 fails { lms.comms.CommsError } {
+    let u = users.create_user(
+        lms.auth.NewUser {
+            username: spec.username.clone(),
+            email: spec.email.clone(),
+            firstname: spec.firstname.clone(),
+            lastname: spec.lastname.clone(),
+            password_hash: "h_${spec.username}",
+            auth_plugin: "manual",
+        },
+        now,
+    ) catch {
+        _ => fail lms.comms.CommsError.AccessDenied,
+    }
+    u.id
+}
+
+priv fn comms_dst_step_scene(mut s: CommsDstState) {
+    s.scene.invalidate()
+    let _ = s.scene.step_with(s.ui, mut s.shell, ui.OutlineText {}, lms.ui.comms.draw)
+}
+
+priv fn comms_dst_current_focus_key(s: CommsDstState) -> str {
+    let k = lms.ui.comms.control_key_from_id(s.scene.focused())
+    if k.is_empty() {
+        s.ui.focus_key.clone()
+    } else {
+        k
+    }
+}
+
+priv fn comms_dst_activate_control(mut s: CommsDstState, action_key: str) {
+    s.scene.input_with(
+        mut s.ui,
+        .Activate { id: lms.ui.comms.control_id(action_key) },
+        lms.ui.comms.draw,
+        lms.ui.comms.on,
+    )
+    comms_dst_step_scene(mut s)
+}
+
+priv fn comms_dst_record_fault(mut s: CommsDstState, marker: str) {
+    if !s.faults_hit.contains(marker) {
+        s.faults_hit.push(marker.clone())
+        s.faults_hit.sort()
+    }
+}
+
+priv fn comms_dst_advance(mut s: CommsDstState, dt: i64) {
+    s.step += 1u64
+    s.vtime += dt
+    s.ui.now = s.vtime
+    s.delivery_order += 1u64
+}
+
+priv fn comms_dst_step_input(key: str, msg: str, role: str) -> CommsDstStepInput {
+    CommsDstStepInput {
+        key: key.clone(),
+        msg: msg.clone(),
+        role: role.clone(),
+    }
+}
+
+priv fn comms_dst_role_actor(role: lms.ui_model.Role) -> u64 {
+    match role {
+        .Admin => 0u64,
+        .Teacher => 1u64,
+        .Student => 2u64,
+        .Guest => 3u64,
+    }
+}
+
+priv fn comms_dst_count_active_comm_users(s: CommsDstState) -> u64 {
+    let count: u64 = 0u64
+    let keys = s.ui.store.comm_users.keys_view().to_vec()
+    for cuid in keys {
+        if s.ui.store.comm_users.lookup(cuid) is .Some(cu) {
+            if !cu.deleted {
+                if s.ui.store.comm_instances.lookup(cu.comm_id) is .Some(inst) {
+                    if inst.active {
+                        count += 1u64
+                    }
+                }
+            }
+        }
+    }
+    count
+}
+
+priv fn comms_dst_compute_state_digest(
+    s: CommsDstState,
+    comm_active_users: u64,
+    deliveries_count: u64,
+    events_count: u64,
+    notes_count: u64,
+    sms_count: u64,
+) -> str {
+    let del_parts: Vec<str> = []
+    for i in 0u64..s.ui.store.deliveries.len() {
+        let d = s.ui.store.deliveries[i].clone()
+        del_parts.push("${d.delivery_id}:${d.recipient_id}:${d.status}:${d.attempts};")
+    }
+    del_parts.sort()
+    let del_acc = ""
+    for p in del_parts {
+        del_acc.push(p)
+    }
+
+    let ev_keys = s.ui.store.events.keys_view().to_vec()
+    ev_keys.sort()
+    let ev_acc = ""
+    for eid in ev_keys {
+        if s.ui.store.events.lookup(eid) is .Some(ev) {
+            ev_acc.push("$eid:${ev.repeat_id}:${ev.timestart}:${ev.timeduration}:${ev.fold};")
+        }
+    }
+
+    let cu_keys = s.ui.store.comm_users.keys_view().to_vec()
+    cu_keys.sort()
+    let cu_acc = ""
+    for cuid in cu_keys {
+        if s.ui.store.comm_users.lookup(cuid) is .Some(cu) {
+            cu_acc.push("${cu.comm_id}:${cu.user_id}:${if cu.deleted { "D" } else { "A" }}:${cu.power_level};")
+        }
+    }
+
+    let buf = "base=${s.fixture.base_id}|vtime=${s.vtime}|step=${s.step}|deliv=${s.delivery_order}|view=${lms.ui.comms.view_name(s.ui.view)}|role=${lms.ui_model.role_name(s.ui.role)}|loc=${s.fixture.locale}|mot=${s.fixture.motion}|cu=$comm_active_users|dc=$deliveries_count|ec=$events_count|nc=$notes_count|sc=$sms_count|dispatched=${s.ui.store.dispatched_events.len()}|msgs=${s.ui.store.messages.len()}|blogs=${s.ui.store.blog_entries.len()}|cmts=${s.ui.store.comments.len()}|pop=${s.ui.store.popup_notifications.len()}|ts=${s.ui.tab_switch_count}|ecr=${s.ui.event_create_count}|edl=${s.ui.event_delete_count}|sp=${s.ui.subscription_poll_count}|ms=${s.ui.message_send_count}|mr=${s.ui.message_retry_count}|bt=${s.ui.block_toggle_count}|sop=${s.ui.social_post_count}|rf=${s.ui.rss_fetch_count}|pt=${s.ui.pref_toggle_count}|cc=${s.ui.comm_configure_count}|sgt=${s.ui.sms_gateway_toggle_count}|da=${s.ui.double_activate_blocked_count}|rd=${s.ui.role_denied_count}|blk=${s.ui.blocked_count}|foc=${comms_dst_current_focus_key(s)}|a11y=${s.scene.a11y_count()}|$del_acc|$ev_acc|$cu_acc"
+    comms_dst_blake3_tag(buf)
+}
+
+// ============================================================================
+// 7 Independent Step Invariants
+// ============================================================================
+
+priv fn comms_dst_has_transient_leak(ui_s: lms.ui.comms.CommsUiState) -> bool {
+    !ui_s.last_calendar_summary.is_empty() ||
+        !ui_s.last_chat_summary.is_empty() ||
+        !ui_s.last_delivery_summary.is_empty() ||
+        !ui_s.last_channels_summary.is_empty() ||
+        !ui_s.last_social_summary.is_empty() ||
+        !ui_s.last_rss_summary.is_empty()
+}
+
+priv fn comms_dst_has_course_msg_any_user(
+    s: CommsDstState,
+    sender_id: i64,
+    recipient_id: i64,
+) -> bool {
+    let ca = s.ui.enrol.get_users_courses(s.ui.courses, s.ui.users, sender_id, true, s.vtime)
+    let cb = s.ui.enrol.get_users_courses(s.ui.courses, s.ui.users, recipient_id, true, s.vtime)
+    let b_set: Set<i64> = Set.new()
+    for c in cb {
+        let _ = b_set.insert(c.id)
+    }
+    for c in ca {
+        if b_set.contains(c.id) {
+            if s.ui.enrol.get_course_context(c.id) is .Some(ctx) {
+                if s.ui.rbac.has_capability(s.ui.users, sender_id, lms.comms.CAP_SITE_MESSAGE_ANY_USER, ctx) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn comms_dst_check_invariants(
+    mut s: CommsDstState,
+    control_key: str,
+    flags: CommsStepCheckFlags,
+) -> (CommsDstInvariants, CommsDstSnapshot, str, str, str) {
+    let recipients_ok = flags.recipients_ok
+    let dedup_ok = flags.dedup_ok
+    let prefs_channels_ok = flags.prefs_channels_ok
+    let calendar_ok = flags.calendar_ok
+    let privacy_ok = flags.privacy_ok
+    let comm_sync_ok = flags.comm_sync_ok
+    let role_ui_ok = flags.role_ui_ok
+
+    let n_del = s.ui.store.deliveries.len()
+    let seen_dids: Set<str> = Set.new()
+    for i in 0u64..n_del {
+        let d = s.ui.store.deliveries[i].clone()
+        // 2. Unique delivery_id across store.deliveries
+        if !seen_dids.insert(d.delivery_id.clone()) {
+            dedup_ok = false
+        }
+
+        if d.status == .Delivered {
+            // 1. recipients_match_verified_permissions
+            if !s.ui.users.is_active(d.recipient_id) {
+                recipients_ok = false
+            }
+            if d.conversation_id > 0i64 {
+                match s.ui.store.conversations.lookup(d.conversation_id) {
+                    .Some(conv) => {
+                        if !conv.enabled {
+                            recipients_ok = false
+                        }
+                        if conv.conv_type == .Group {
+                            let is_mem = false
+                            for mid in s.ui.store.list_conversation_members(conv.id) {
+                                if mid == d.recipient_id {
+                                    is_mem = true
+                                }
+                            }
+                            if !is_mem {
+                                recipients_ok = false
+                            }
+                            if conv.course_id > 0i64 {
+                                if !s.ui.enrol.is_enrolled(s.ui.courses, s.ui.users, conv.course_id, d.recipient_id, true, d.updated_at) {
+                                    recipients_ok = false
+                                }
+                                if conv.group_id > 0i64 && !s.ui.courses.is_group_member(conv.group_id, d.recipient_id) {
+                                    recipients_ok = false
+                                }
+                            }
+                        } else if conv.conv_type == .Individual {
+                            if d.sender_id > 0i64 && d.sender_id != d.recipient_id {
+                                if s.ui.store.is_blocked(d.recipient_id, d.sender_id) &&
+                                    !comms_dst_has_course_msg_any_user(s, d.sender_id, d.recipient_id) {
+                                    recipients_ok = false
+                                }
+                            }
+                        }
+                    }
+                    .None => {
+                        recipients_ok = false
+                    }
+                }
+            } else if d.course_id > 0i64 {
+                if !s.ui.enrol.is_enrolled(s.ui.courses, s.ui.users, d.course_id, d.recipient_id, true, d.updated_at) {
+                    recipients_ok = false
+                }
+                if d.group_id > 0i64 && !s.ui.courses.is_group_member(d.group_id, d.recipient_id) {
+                    recipients_ok = false
+                }
+            }
+
+            // 3. preferences_and_channels_enforced
+            if d.permitted == .Disallowed {
+                prefs_channels_ok = false
+            }
+            if d.updated_at == s.vtime {
+                if d.conversation_id > 0i64 && s.ui.store.is_conversation_muted(d.recipient_id, d.conversation_id) {
+                    prefs_channels_ok = false
+                }
+                if d.permitted != .Forced {
+                    let prof = s.ui.store.get_profile(d.recipient_id)
+                    if d.processor == .Email && prof.emailstop {
+                        prefs_channels_ok = false
+                    }
+                    if !s.ui.store.get_channel_pref(d.recipient_id, d.processor, d.provider_name) {
+                        prefs_channels_ok = false
+                    }
+                }
+                if d.processor == .Sms {
+                    let prof = s.ui.store.get_profile(d.recipient_id)
+                    if s.ui.store.config.no_sms_ever || prof.phone2.trim().is_empty() {
+                        prefs_channels_ok = false
+                    }
+                }
+            }
+        }
+    }
+
+    // 2 (cont). Unique event_id in store.dispatched_events
+    let seen_eids: Set<str> = Set.new()
+    for i in 0u64..s.ui.store.dispatched_events.len() {
+        let ev = s.ui.store.dispatched_events[i].clone()
+        if !seen_eids.insert(ev.event_id.clone()) {
+            dedup_ok = false
+        }
+    }
+
+    // 3 (cont). SMS Sent rows created at current vtime must reference an enabled, valid gateway.
+    for i in 0u64..s.ui.store.sms_messages.len() {
+        let sm = s.ui.store.sms_messages[i].clone()
+        if sm.status == .Sent && sm.timecreated == s.vtime {
+            match s.ui.store.sms_gateways.lookup(sm.gateway_id) {
+                .Some(gw) => {
+                    if !gw.enabled || !gw.config_valid {
+                        prefs_channels_ok = false
+                    }
+                }
+                .None => {
+                    prefs_channels_ok = false
+                }
+            }
+        }
+        // 5. Sensitive SMS content must ALWAYS be empty.
+        if sm.is_sensitive && !sm.content.is_empty() {
+            privacy_ok = false
+        }
+    }
+
+    // 4. calendar_recurrence_and_visibility_valid
+    let ekeys = s.ui.store.events.keys_view().to_vec()
+    for eid in ekeys {
+        if s.ui.store.events.lookup(eid) is .Some(ev) {
+            if ev.repeat_id > 0i64 && !s.ui.store.events.contains(ev.repeat_id) {
+                calendar_ok = false
+            }
+            let dt_ok: bool = try {
+                let dt = lms.comms.unix_ts_to_local(.Utc, ev.timestart)?
+                lms.comms.gregorian_is_valid_date(dt.year, dt.month, dt.day)
+            } catch {
+                lms.comms.CommsError.InvalidYear
+                | lms.comms.CommsError.InvalidInput
+                | lms.comms.CommsError.DstNonExistentLocalTime => false,
+                err => {
+                    let _ = err
+                    false
+                }
+            }
+            if !dt_ok {
+                calendar_ok = false
+            }
+        }
+    }
+    let has_sys_cal_mgr = s.ui.rbac.has_capability(s.ui.users, s.ui.actor_id, lms.comms.CAP_CALENDAR_MANAGE, lms.auth.SYSTEM_CONTEXT_ID)
+    if !has_sys_cal_mgr {
+        for ft in s.oracle.foreign_event_tokens {
+            if ft.owner_id != s.ui.actor_id && !ft.token.is_empty() {
+                if s.ui.last_calendar_summary.contains(ft.token) {
+                    calendar_ok = false
+                }
+            }
+        }
+    }
+
+    // 5 (cont). privacy_notes_blog_rss_enforced
+    for nt in s.oracle.personal_note_tokens {
+        if nt.owner_id != s.ui.actor_id && !nt.token.is_empty() {
+            if s.ui.last_social_summary.contains(nt.token) ||
+                s.ui.last_rss_summary.contains(nt.token) {
+                privacy_ok = false
+            }
+        }
+    }
+    let can_view_drafts = s.ui.rbac.has_capability(s.ui.users, s.ui.actor_id, lms.comms.CAP_BLOG_VIEW_DRAFTS, lms.auth.SYSTEM_CONTEXT_ID) ||
+        s.ui.rbac.has_capability(s.ui.users, s.ui.actor_id, lms.comms.CAP_BLOG_MANAGE_ENTRIES, lms.auth.SYSTEM_CONTEXT_ID)
+    if !can_view_drafts {
+        for bt in s.oracle.draft_blog_tokens {
+            if bt.owner_id != s.ui.actor_id && !bt.token.is_empty() {
+                if s.ui.last_social_summary.contains(bt.token) ||
+                    s.ui.last_rss_summary.contains(bt.token) {
+                    privacy_ok = false
+                }
+            }
+        }
+    }
+
+    // 6. comm_room_membership_synced
+    let ckeys = s.ui.store.comm_users.keys_view().to_vec()
+    for cuid in ckeys {
+        if s.ui.store.comm_users.lookup(cuid) is .Some(cu) {
+            if !cu.deleted {
+                if s.oracle.deactivated_comm_ids.contains(cu.comm_id) {
+                    comm_sync_ok = false
+                }
+                match s.ui.store.comm_instances.lookup(cu.comm_id) {
+                    .Some(inst) => {
+                        if !inst.active || inst.provider == .r#None {
+                            comm_sync_ok = false
+                        }
+                        if !s.ui.enrol.is_enrolled(s.ui.courses, s.ui.users, inst.course_id, cu.user_id, true, s.vtime) {
+                            comm_sync_ok = false
+                        }
+                        if inst.group_id > 0i64 && !s.ui.courses.is_group_member(inst.group_id, cu.user_id) {
+                            comm_sync_ok = false
+                        }
+                    }
+                    .None => {
+                        comm_sync_ok = false
+                    }
+                }
+            }
+        }
+    }
+    if s.oracle.check_orphans_cleaned {
+        for aid in s.ui.store.blog_associations.keys_view().to_vec() {
+            if s.ui.store.blog_associations.lookup(aid) is .Some(assoc) {
+                if s.ui.rbac.get_context(assoc.context_id) is .None {
+                    comm_sync_ok = false
+                }
+            }
+        }
+        for adid in s.ui.store.airnotifier_devices.keys_view().to_vec() {
+            if s.ui.store.airnotifier_devices.lookup(adid) is .Some(ad) {
+                if !s.ui.store.user_devices.contains(ad.user_device_id) {
+                    comm_sync_ok = false
+                }
+            }
+        }
+    }
+
+    // 7. role_and_ui_actions_enforced
+    if !s.oracle.acl_checks_ok {
+        role_ui_ok = false
+    }
+    if s.ui.in_flight {
+        role_ui_ok = false
+    }
+    let perms = s.ui.perms()
+    if !perms.actor_valid && comms_dst_has_transient_leak(s.ui) {
+        role_ui_ok = false
+    }
+    if !perms.can_manage_sms_gateway &&
+        (s.ui.last_channels_summary.contains("gw#") || s.ui.last_channels_summary.contains("sms#")) {
+        role_ui_ok = false
+    }
+    let req = lms.ui.comms.required_actions(s.ui)
+    let forb = lms.ui.comms.forbidden_actions(s.ui)
+    if req.len() + forb.len() != lms.ui.comms.all_action_keys().len() {
+        role_ui_ok = false
+    }
+    for k in req {
+        if !lms.ui.comms.control_visible(s.scene, k) ||
+            !lms.ui.comms.control_enabled(s.scene, k) ||
+            lms.ui.comms.a11y_role_for(k).is_empty() ||
+            lms.ui.comms.a11y_name_for(k).is_empty() {
+            role_ui_ok = false
+        }
+    }
+    for k in forb {
+        if lms.ui.comms.control_visible(s.scene, k) ||
+            lms.ui.comms.control_enabled(s.scene, k) {
+            role_ui_ok = false
+        }
+    }
+    if s.scene.a11y_count() == 0u64 ||
+        lms.ui.comms.control_key_path(control_key).is_empty() ||
+        lms.ui.comms.a11y_role_for(control_key).is_empty() ||
+        lms.ui.comms.a11y_name_for(control_key).is_empty() {
+        role_ui_ok = false
+    }
+
+    let inv = CommsDstInvariants {
+        calendar_recurrence_and_visibility_valid: calendar_ok,
+        comm_room_membership_synced: comm_sync_ok,
+        no_duplicate_delivery_or_event: dedup_ok,
+        preferences_and_channels_enforced: prefs_channels_ok,
+        privacy_notes_blog_rss_enforced: privacy_ok,
+        recipients_match_verified_permissions: recipients_ok,
+        role_and_ui_actions_enforced: role_ui_ok,
+    }
+
+    let comm_active_users = comms_dst_count_active_comm_users(s)
+    let deliveries_count = s.ui.store.deliveries.len()
+    let events_count = s.ui.store.events.len()
+    let notes_count = s.ui.store.notes.len()
+    let sms_count = s.ui.store.sms_messages.len()
+    let snap = CommsDstSnapshot {
+        comm_active_users,
+        deliveries_count,
+        events_count,
+        notes_count,
+        sms_count,
+        view: lms.ui.comms.view_name(s.ui.view),
+        state_digest: comms_dst_compute_state_digest(
+            s,
+            comm_active_users,
+            deliveries_count,
+            events_count,
+            notes_count,
+            sms_count,
+        ),
+    }
+
+    let first_div = ""
+    let exp_msg = ""
+    let obs_msg = "ok"
+    if !recipients_ok {
+        first_div = "invariant:recipients_match_verified_permissions"
+        exp_msg = "all delivered messages pass active user, enrol, group, and block checks"
+        obs_msg = "delivered item violated recipient permission or group membership"
+    } else if !dedup_ok {
+        first_div = "invariant:no_duplicate_delivery_or_event"
+        exp_msg = "unique delivery_id across deliveries and unique event_id across dispatched_events"
+        obs_msg = "duplicate delivery_id or event_id detected"
+    } else if !prefs_channels_ok {
+        first_div = "invariant:preferences_and_channels_enforced"
+        exp_msg = "muted, disallowed, emailstop (non-forced), no_sms_ever, and disabled SMS gateways never deliver"
+        obs_msg = "preference, mute, emailstop, or disabled SMS gateway violation detected"
+    } else if !calendar_ok {
+        first_div = "invariant:calendar_recurrence_and_visibility_valid"
+        exp_msg = "valid Gregorian dates (1900..=2050), intact repeat_id, no foreign event leak"
+        obs_msg = "orphaned repeat_id, invalid date, or foreign calendar event leak detected"
+    } else if !privacy_ok {
+        first_div = "invariant:privacy_notes_blog_rss_enforced"
+        exp_msg = "Personal notes author-only, Draft blogs hidden, sensitive SMS content empty"
+        obs_msg = "privacy leak in notes/blogs/RSS or non-empty sensitive SMS content detected"
+    } else if !comm_sync_ok {
+        first_div = "invariant:comm_room_membership_synced"
+        exp_msg = "active CommUserSync matches current enrol/group, deactivated rooms deleted, orphans pruned"
+        obs_msg = "stale CommUserSync or unpruned orphaned blog_association/airnotifier device detected"
+    } else if !role_ui_ok {
+        first_div = "invariant:role_and_ui_actions_enforced"
+        exp_msg = "all 14 wf_w11_* actions match live ui.Scene with a11y, clean in_flight, and no Guest buffer leak"
+        obs_msg = "UI_ACTIONS mismatch, stale in_flight, Guest leak, or ACL violation detected"
+    }
+
+    (inv, snap, first_div, exp_msg, obs_msg)
+}
+
+// ============================================================================
+// Canonical w11-jsonl-1 Serialization (std.json.Writer, sorted keys)
+// ============================================================================
+
+priv fn comms_dst_write_header(s: CommsDstState) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("actor_budget", DST_W11_ACTOR_BUDGET)
+    w.field_str("blood_version", DST_W11_BLOOD_VERSION)
+    w.field_str("fixture_hash", s.fixture.fixture_hash)
+    w.field_str("fonts", DST_W11_FONTS)
+    w.field_str("format_version", DST_W11_FORMAT_VERSION)
+    w.field_str("locale", s.fixture.locale)
+    w.field_str("moodle_version", DST_W11_MOODLE_VERSION)
+    w.field_str("motion", s.fixture.motion)
+    w.field_str("profile", DST_W11_PROFILE)
+    w.field_str("record", "header")
+    w.field_str("revision", s.revision)
+    w.field_f64("scale", s.fixture.scale)
+    w.field_str("scenario", DST_W11_SCENARIO)
+    w.field_i64("seed", s.seed)
+    w.field_u64("step_budget", DST_W11_STEP_BUDGET)
+    w.field_str("theme", s.fixture.theme)
+    w.field_u64("viewport_h", s.fixture.viewport_h)
+    w.field_u64("viewport_w", s.fixture.viewport_w)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn comms_dst_write_step(
+    s: CommsDstState,
+    meta: CommsDstStepMeta,
+    inp: CommsDstStepInput,
+    inv: CommsDstInvariants,
+    snap: CommsDstSnapshot,
+) -> str {
+    let a11y_name = lms.ui.comms.a11y_name_for(meta.control_key)
+    let a11y_role = lms.ui.comms.a11y_role_for(meta.control_key)
+    let action_enabled = lms.ui.comms.control_enabled(s.scene, meta.control_key)
+    let action_visible = lms.ui.comms.control_visible(s.scene, meta.control_key)
+    let key_path = lms.ui.comms.control_key_path(meta.control_key)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("a11y_name", a11y_name)
+    w.field_str("a11y_role", a11y_role)
+    w.field_str("action", meta.action)
+    w.field_bool("action_enabled", action_enabled)
+    w.field_bool("action_visible", action_visible)
+    w.field_u64("actor", meta.actor)
+    w.field_u64("delivery_order", s.delivery_order)
+    w.field_str("fault", meta.fault)
+    w.field_str("focus_after", meta.focus_after)
+    w.field_str("focus_before", meta.focus_before)
+    w.field_object("input") { mut iw =>
+        iw.field_str("key", inp.key)
+        iw.field_str("msg", inp.msg)
+        iw.field_str("role", inp.role)
+    }
+    w.field_str("input_kind", meta.input_kind)
+    w.field_object("invariants") { mut ivw =>
+        ivw.field_bool("calendar_recurrence_and_visibility_valid", inv.calendar_recurrence_and_visibility_valid)
+        ivw.field_bool("comm_room_membership_synced", inv.comm_room_membership_synced)
+        ivw.field_bool("no_duplicate_delivery_or_event", inv.no_duplicate_delivery_or_event)
+        ivw.field_bool("preferences_and_channels_enforced", inv.preferences_and_channels_enforced)
+        ivw.field_bool("privacy_notes_blog_rss_enforced", inv.privacy_notes_blog_rss_enforced)
+        ivw.field_bool("recipients_match_verified_permissions", inv.recipients_match_verified_permissions)
+        ivw.field_bool("role_and_ui_actions_enforced", inv.role_and_ui_actions_enforced)
+    }
+    w.field_str("key_path", key_path)
+    w.field_str("observed", meta.observed)
+    w.field_str("record", "step")
+    w.field_object("state") { mut sw =>
+        sw.field_u64("comm_active_users", snap.comm_active_users)
+        sw.field_u64("deliveries_count", snap.deliveries_count)
+        sw.field_u64("events_count", snap.events_count)
+        sw.field_u64("notes_count", snap.notes_count)
+        sw.field_u64("sms_count", snap.sms_count)
+        sw.field_str("view", snap.view)
+    }
+    w.field_u64("step", s.step)
+    w.field_i64("vtime", s.vtime)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn comms_dst_write_summary(
+    s: CommsDstState,
+    state_digest: str,
+    verdict: CommsDstVerdict,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("expected", verdict.expected)
+    w.field_array("faults_hit") { mut fw =>
+        for i in 0u64..s.faults_hit.len() {
+            fw.str(s.faults_hit[i])
+        }
+    }
+    w.field_str("first_divergence", verdict.first_divergence)
+    w.field_str("observed", verdict.observed)
+    w.field_str("record", "summary")
+    w.field_str("replay_cmd", "DST_MODE=w11 DST_SEED=${s.seed} ./scripts/dst")
+    w.field_i64("seed", s.seed)
+    w.field_str("state_digest", state_digest)
+    w.field_str("status", verdict.status)
+    w.field_u64("steps", s.step)
+    w.field_i64("vtime", s.vtime)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn comms_dst_finish_step(
+    mut s: CommsDstState,
+    actor: u64,
+    action: str,
+    control_key: str,
+    input_kind: str,
+    inp: CommsDstStepInput,
+    fault: str,
+    focus_before: str,
+    observed: str,
+    flags: CommsStepCheckFlags,
+) -> (bool, CommsDstSnapshot, str, str, str) {
+    if fault != "none" {
+        comms_dst_record_fault(mut s, fault)
+    }
+    let focus_after = comms_dst_current_focus_key(s)
+    let (inv, snap, div, exp_m, obs_m) = comms_dst_check_invariants(mut s, control_key, flags)
+    let meta = CommsDstStepMeta {
+        actor,
+        action: action.clone(),
+        control_key: control_key.clone(),
+        input_kind: input_kind.clone(),
+        fault: fault.clone(),
+        focus_before: focus_before.clone(),
+        focus_after,
+        observed: observed.clone(),
+    }
+    s.trace.push(comms_dst_write_step(s, meta, inp, inv, snap))
+    if !inv.all_ok() {
+        return (false, snap, div, exp_m, obs_m)
+    }
+    (true, snap, "", "", "ok")
+}
+
+priv fn comms_dst_fail_trace(
+    mut s: CommsDstState,
+    snap: CommsDstSnapshot,
+    div: str,
+    exp_m: str,
+    obs_m: str,
+) -> str {
+    let v = CommsDstVerdict {
+        status: "FAIL",
+        first_divergence: div.clone(),
+        expected: exp_m.clone(),
+        observed: obs_m.clone(),
+    }
+    s.trace.push(comms_dst_write_summary(s, snap.state_digest, v))
+    s.trace.clone()
+}
+
+priv fn comms_dst_has_all_mandatory_faults(hits: [str]) -> (bool, str) {
+    let required = [
+        "blocked_or_muted_or_disallowed_skipped",
+        "dst_repeat_calendar_boundary",
+        "duplicate_delivery_and_event_deduped",
+        "group_change_during_delivery_retry",
+        "privacy_personal_note_or_draft_leak_blocked",
+        "sms_sensitive_and_gateway_fail_closed",
+        "unauthorized_or_cross_user_ui_blocked",
+    ]
+    for req in required {
+        let present = false
+        for h in hits {
+            if h == req {
+                present = true
+            }
+        }
+        if !present {
+            return (false, req.clone())
+        }
+    }
+    (true, "")
+}
+
+// ============================================================================
+// State Initialization & Real Store Wiring
+// ============================================================================
+
+priv fn comms_dst_init_state(seed: i64, revision: str) -> (CommsDstState, std.rand.Rng) fails { lms.comms.CommsError } {
+    let rng = std.rand.seeded(seed.to_u64())
+    let fixture = comms_dst_build_fixture(seed, mut rng)
+    let vtime = fixture.init_now
+    let bid = fixture.base_id
+
+    let users = lms.auth.UserStore.new()
+    let admin_id = comms_dst_mk_user(mut users, CommsDstUserSpec { username: "admin_$bid", firstname: "Ada", lastname: "Admin", email: "admin@example.org" }, vtime)?
+    let owner_id = comms_dst_mk_user(mut users, CommsDstUserSpec { username: "owner_$bid", firstname: "Tessa", lastname: "Owner", email: "owner@example.org" }, vtime)?
+    let other_teacher_id = comms_dst_mk_user(mut users, CommsDstUserSpec { username: "other_$bid", firstname: "Owen", lastname: "Other", email: "other@example.org" }, vtime)?
+    let student1_id = comms_dst_mk_user(mut users, CommsDstUserSpec { username: "stud1_$bid", firstname: "Alice", lastname: "One", email: "s1@example.org" }, vtime)?
+    let student2_id = comms_dst_mk_user(mut users, CommsDstUserSpec { username: "stud2_$bid", firstname: "Bob", lastname: "Two", email: "s2@example.org" }, vtime)?
+    let student3_id = comms_dst_mk_user(mut users, CommsDstUserSpec { username: "stud3_$bid", firstname: "Cara", lastname: "Three", email: "s3@example.org" }, vtime)?
+    let guest_id = comms_dst_mk_user(mut users, CommsDstUserSpec { username: "guest_$bid", firstname: "Gary", lastname: "Guest", email: "guest@example.org" }, vtime)?
+    let _ = users.set_status(guest_id, .Suspended, vtime) catch {
+        _ => fail lms.comms.CommsError.AccessDenied,
+    }
+
+    let rbac = lms.auth.RbacStore.new()
+    lms.comms.register_comms_capabilities(mut rbac) catch {
+        _ => fail lms.comms.CommsError.AccessDenied,
+    }
+    let _ = rbac.create_role(W11_ROLE_ADMIN_ID, "admin", "Admin") catch {
+        _ => fail lms.comms.CommsError.AccessDenied,
+    }
+    let _ = rbac.create_role(W11_ROLE_TEACHER_ID, "teacher", "Teacher") catch {
+        _ => fail lms.comms.CommsError.AccessDenied,
+    }
+    let _ = rbac.create_role(W11_ROLE_STUDENT_ID, "student", "Student") catch {
+        _ => fail lms.comms.CommsError.AccessDenied,
+    }
+
+    for cap in lms.comms.comms_capabilities() {
+        rbac.set_role_permission(W11_ROLE_ADMIN_ID, cap, .Allow) catch {
+            _ => fail lms.comms.CommsError.AccessDenied,
+        }
+    }
+    rbac.assign_role(admin_id, W11_ROLE_ADMIN_ID, lms.auth.SYSTEM_CONTEXT_ID) catch {
+        _ => fail lms.comms.CommsError.AccessDenied,
+    }
+
+    let teacher_caps = [
+        lms.comms.CAP_CALENDAR_MANAGE,
+        lms.comms.CAP_CALENDAR_MANAGE_GROUP,
+        lms.comms.CAP_CALENDAR_MANAGE_OWN,
+        lms.comms.CAP_SITE_SEND_MESSAGE,
+        lms.comms.CAP_SITE_ACCESS_ALL_GROUPS,
+        lms.comms.CAP_USER_EDIT_OWN_MESSAGE_PROFILE,
+        lms.comms.CAP_COURSE_CONFIGURE_COMM,
+        lms.comms.CAP_MATRIX_MODERATOR,
+        lms.comms.CAP_COMMENT_VIEW,
+        lms.comms.CAP_COMMENT_POST,
+        lms.comms.CAP_COMMENT_DELETE,
+        lms.comms.CAP_BLOG_VIEW,
+        lms.comms.CAP_BLOG_CREATE,
+        lms.comms.CAP_BLOG_MANAGE_EXTERNAL,
+        lms.comms.CAP_NOTES_VIEW,
+        lms.comms.CAP_NOTES_MANAGE,
+    ]
+    for cap in teacher_caps {
+        rbac.set_role_permission(W11_ROLE_TEACHER_ID, cap, .Allow) catch {
+            _ => fail lms.comms.CommsError.AccessDenied,
+        }
+    }
+
+    let student_caps = [
+        lms.comms.CAP_CALENDAR_MANAGE_OWN,
+        lms.comms.CAP_SITE_SEND_MESSAGE,
+        lms.comms.CAP_USER_EDIT_OWN_MESSAGE_PROFILE,
+        lms.comms.CAP_COMMENT_VIEW,
+        lms.comms.CAP_COMMENT_POST,
+        lms.comms.CAP_BLOG_VIEW,
+        lms.comms.CAP_BLOG_CREATE,
+    ]
+    for cap in student_caps {
+        rbac.set_role_permission(W11_ROLE_STUDENT_ID, cap, .Allow) catch {
+            _ => fail lms.comms.CommsError.AccessDenied,
+        }
+    }
+
+    let courses = lms.courses.CourseStore.new()
+    let cat = courses.create_category(lms.courses.NewCategory.basic("W11 Science"), .Admin, vtime) catch {
+        _ => fail lms.comms.CommsError.InvalidInput,
+    }
+    let site = courses.create_course(lms.courses.NewCourse.basic(cat.id, admin_id, "Site Home", "SITE_$bid"), .Admin, vtime) catch {
+        _ => fail lms.comms.CommsError.InvalidInput,
+    }
+    let course = courses.create_course(lms.courses.NewCourse.basic(cat.id, owner_id, "Physics W11", "PHY_$bid"), .Admin, vtime) catch {
+        _ => fail lms.comms.CommsError.InvalidInput,
+    }
+    let h_base = lms.courses.NewCourse.basic(cat.id, owner_id, "Hidden W11", "HID_$bid")
+    let hidden_course = courses.create_course(lms.courses.NewCourse { visible: false, ..h_base }, .Admin, vtime) catch {
+        _ => fail lms.comms.CommsError.InvalidInput,
+    }
+
+    let course_ctx_id = 10i64
+    let hidden_ctx_id = 11i64
+    let _ = rbac.add_context(course_ctx_id, .Course, course.id, .Some(lms.auth.SYSTEM_CONTEXT_ID)) catch {
+        _ => fail lms.comms.CommsError.AccessDenied,
+    }
+    let _ = rbac.add_context(hidden_ctx_id, .Course, hidden_course.id, .Some(lms.auth.SYSTEM_CONTEXT_ID)) catch {
+        _ => fail lms.comms.CommsError.AccessDenied,
+    }
+    rbac.assign_role(owner_id, W11_ROLE_TEACHER_ID, course_ctx_id) catch {
+        _ => fail lms.comms.CommsError.AccessDenied,
+    }
+    rbac.assign_role(owner_id, W11_ROLE_TEACHER_ID, lms.auth.SYSTEM_CONTEXT_ID) catch {
+        _ => fail lms.comms.CommsError.AccessDenied,
+    }
+    rbac.assign_role(other_teacher_id, W11_ROLE_TEACHER_ID, course_ctx_id) catch {
+        _ => fail lms.comms.CommsError.AccessDenied,
+    }
+    rbac.assign_role(other_teacher_id, W11_ROLE_TEACHER_ID, lms.auth.SYSTEM_CONTEXT_ID) catch {
+        _ => fail lms.comms.CommsError.AccessDenied,
+    }
+    rbac.assign_role(student1_id, W11_ROLE_STUDENT_ID, course_ctx_id) catch {
+        _ => fail lms.comms.CommsError.AccessDenied,
+    }
+    rbac.assign_role(student1_id, W11_ROLE_STUDENT_ID, lms.auth.SYSTEM_CONTEXT_ID) catch {
+        _ => fail lms.comms.CommsError.AccessDenied,
+    }
+    rbac.assign_role(student2_id, W11_ROLE_STUDENT_ID, course_ctx_id) catch {
+        _ => fail lms.comms.CommsError.AccessDenied,
+    }
+    rbac.assign_role(student2_id, W11_ROLE_STUDENT_ID, lms.auth.SYSTEM_CONTEXT_ID) catch {
+        _ => fail lms.comms.CommsError.AccessDenied,
+    }
+    rbac.assign_role(student3_id, W11_ROLE_STUDENT_ID, course_ctx_id) catch {
+        _ => fail lms.comms.CommsError.AccessDenied,
+    }
+    rbac.assign_role(student3_id, W11_ROLE_STUDENT_ID, lms.auth.SYSTEM_CONTEXT_ID) catch {
+        _ => fail lms.comms.CommsError.AccessDenied,
+    }
+
+    let enrol = lms.enrol.EnrolStore.new()
+    enrol.register_course_context(course.id, course_ctx_id) catch {
+        _ => fail lms.comms.CommsError.AccessDenied,
+    }
+    enrol.register_course_context(hidden_course.id, hidden_ctx_id) catch {
+        _ => fail lms.comms.CommsError.AccessDenied,
+    }
+    let inst = enrol.add_instance(courses, lms.enrol.NewEnrolInstance.basic(.Manual, course.id, W11_ROLE_STUDENT_ID), owner_id, .Teacher, vtime) catch {
+        _ => fail lms.comms.CommsError.AccessDenied,
+    }
+    let spec = lms.enrol.EnrolUpdateSpec { status: .Active, timestart: vtime - 1000i64, timeend: 0i64 }
+    let _ = enrol.manual_enrol_user(courses, users, mut rbac, inst.id, owner_id, spec, admin_id, .Admin, vtime) catch {
+        _ => fail lms.comms.CommsError.AccessDenied,
+    }
+    let _ = enrol.manual_enrol_user(courses, users, mut rbac, inst.id, student1_id, spec, admin_id, .Admin, vtime) catch {
+        _ => fail lms.comms.CommsError.AccessDenied,
+    }
+    let _ = enrol.manual_enrol_user(courses, users, mut rbac, inst.id, student2_id, spec, admin_id, .Admin, vtime) catch {
+        _ => fail lms.comms.CommsError.AccessDenied,
+    }
+    let _ = enrol.manual_enrol_user(courses, users, mut rbac, inst.id, student3_id, spec, admin_id, .Admin, vtime) catch {
+        _ => fail lms.comms.CommsError.AccessDenied,
+    }
+    let h_inst = enrol.add_instance(courses, lms.enrol.NewEnrolInstance.basic(.Manual, hidden_course.id, W11_ROLE_STUDENT_ID), owner_id, .Teacher, vtime) catch {
+        _ => fail lms.comms.CommsError.AccessDenied,
+    }
+    let _ = enrol.manual_enrol_user(courses, users, mut rbac, h_inst.id, student1_id, spec, admin_id, .Admin, vtime) catch {
+        _ => fail lms.comms.CommsError.AccessDenied,
+    }
+
+    let g1 = courses.create_group(
+        lms.courses.NewGroup {
+            course_id: course.id,
+            name: "Group A $bid",
+            idnumber: "GA_$bid",
+            description: "alpha",
+            visibility: .Members,
+            participation: true,
+        },
+        owner_id, .Teacher, vtime,
+    ) catch {
+        _ => fail lms.comms.CommsError.InvalidInput,
+    }
+    let g2 = courses.create_group(
+        lms.courses.NewGroup {
+            course_id: course.id,
+            name: "Group B $bid",
+            idnumber: "GB_$bid",
+            description: "beta",
+            visibility: .Members,
+            participation: true,
+        },
+        owner_id, .Teacher, vtime,
+    ) catch {
+        _ => fail lms.comms.CommsError.InvalidInput,
+    }
+    let _ = courses.add_group_member(g1.id, owner_id, owner_id, .Teacher, vtime) catch {
+        _ => fail lms.comms.CommsError.AccessDenied,
+    }
+    let _ = courses.add_group_member(g1.id, student1_id, owner_id, .Teacher, vtime) catch {
+        _ => fail lms.comms.CommsError.AccessDenied,
+    }
+    let _ = courses.add_group_member(g1.id, student2_id, owner_id, .Teacher, vtime) catch {
+        _ => fail lms.comms.CommsError.AccessDenied,
+    }
+    let _ = courses.add_group_member(g2.id, student3_id, owner_id, .Teacher, vtime) catch {
+        _ => fail lms.comms.CommsError.AccessDenied,
+    }
+
+    let store = lms.comms.CommsStore.new()
+    let bus = lms.core.EventBus.new()
+    lms.comms.register_comms_observers(mut bus)
+
+    let conv_g = store.create_conversation(.Group, "Lab Group A", course.id, g1.id, [owner_id, student1_id, student2_id], vtime)?
+    let conv_i = store.create_conversation(.Individual, "DM S1-S2", 0i64, 0i64, [student1_id, student2_id], vtime)?
+
+    let sub = store.add_subscription(
+        lms.comms.EventSubscription {
+            id: 0i64,
+            name: "Course iCal $bid",
+            url: "https://example.org/cal_$bid.ics",
+            category_id: 0i64,
+            course_id: course.id,
+            group_id: 0i64,
+            user_id: owner_id,
+            event_type: .Course,
+            pollinterval: 60i64,
+            lastupdated: 0i64,
+            prune_mode: .StrictDiff,
+            tz: .Utc,
+        },
+        owner_id,
+        vtime,
+    )?
+
+    let gw_aws = store.register_sms_gateway("AWS Primary", "aws", 50i64, true, "1")?
+    let gw_modica = store.register_sms_gateway("Modica Backup", "modica", 50i64, true, "1")?
+    store.set_phone2(student1_id, "(555) 123-4567")
+    store.set_site_admin(admin_id, true)
+
+    let ui_state = lms.ui.comms.CommsUiState.with_stores(
+        .Admin,
+        admin_id,
+        move store,
+        move bus,
+        move users,
+        move rbac,
+        move courses,
+        move enrol,
+        vtime,
+    )
+    ui_state.locale = fixture.locale_enum
+    ui_state.motion = fixture.motion_enum
+    ui_state.select_course(.Some(course.id), course_ctx_id)
+    ui_state.selected_subscription_id = .Some(sub.id)
+    ui_state.selected_conv_id = .Some(conv_g.id)
+    ui_state.selected_sms_gateway_id = gw_aws.id
+
+    let scene = ui.Scene.open<lms.ui.comms.CommsUiMsg>(256u64, fixture.viewport_wf, fixture.viewport_hf)
+    scene.set_pixel_scale(fixture.scale_f32)
+    lms.ui.comms.sync_motion_pref(mut scene, ui_state.motion)
+    let shell = ui.FakeShell {}
+
+    let oracle = CommsDstOracle {
+        admin_id,
+        owner_id,
+        other_teacher_id,
+        student1_id,
+        student2_id,
+        student3_id,
+        guest_id,
+        site_id: site.id,
+        course_id: course.id,
+        hidden_course_id: hidden_course.id,
+        course_ctx_id,
+        hidden_ctx_id,
+        group1_id: g1.id,
+        group2_id: g2.id,
+        conv_group_id: conv_g.id,
+        conv_ind_id: conv_i.id,
+        sub_id: sub.id,
+        gw_aws_id: gw_aws.id,
+        gw_modica_id: gw_modica.id,
+        deactivated_comm_ids: [],
+        foreign_event_tokens: [],
+        personal_note_tokens: [],
+        draft_blog_tokens: [],
+        check_orphans_cleaned: false,
+        acl_checks_ok: true,
+    }
+
+    let st = CommsDstState {
+        seed,
+        revision: revision.clone(),
+        fixture,
+        ui: ui_state,
+        scene,
+        shell,
+        oracle,
+        vtime,
+        step: 0u64,
+        delivery_order: 0u64,
+        faults_hit: [],
+        trace: "",
+    }
+    (st, rng)
+}
+
+// ============================================================================
+// Main DST Scenario Runner
+// ============================================================================
+
+priv fn simulate_comms_inner(seed: i64, revision: str) -> str {
+    let (s, rng) = comms_dst_init_state(seed, revision) catch {
+        e => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("expected", "init_ok")
+            w.field_array("faults_hit") { mut _ => {} }
+            w.field_str("first_divergence", "init:failed")
+            w.field_str("observed", "$e")
+            w.field_str("record", "summary")
+            w.field_str("replay_cmd", "DST_MODE=w11 DST_SEED=$seed ./scripts/dst")
+            w.field_i64("seed", seed)
+            w.field_str("state_digest", comms_dst_blake3_tag("init_fail:$seed"))
+            w.field_str("status", "FAIL")
+            w.field_u64("steps", 0u64)
+            w.field_i64("vtime", 0i64)
+            w.end_object()
+            w.newline()
+            return w.finish()
+        }
+    }
+
+    s.trace.push(comms_dst_write_header(s))
+    let bid = s.fixture.base_id
+    let owner_id = s.oracle.owner_id
+    let other_t = s.oracle.other_teacher_id
+    let s1 = s.oracle.student1_id
+    let s2 = s.oracle.student2_id
+    let s3 = s.oracle.student3_id
+    let guest_id = s.oracle.guest_id
+    let cid = s.oracle.course_id
+    let c_ctx = s.oracle.course_ctx_id
+    let hid_cid = s.oracle.hidden_course_id
+    let g1 = s.oracle.group1_id
+    let conv_g = s.oracle.conv_group_id
+    let sub_id = s.oracle.sub_id
+    let gw_aws = s.oracle.gw_aws_id
+    let gw_modica = s.oracle.gw_modica_id
+    let admin_id = s.oracle.admin_id
+
+    let last_snap = CommsDstSnapshot {
+        comm_active_users: 0u64,
+        deliveries_count: 0u64,
+        events_count: 0u64,
+        notes_count: 0u64,
+        sms_count: 0u64,
+        view: "CalendarView",
+        state_digest: comms_dst_blake3_tag("empty:$seed"),
+    }
+
+    // ------------------------------------------------------------------------
+    // Step 1: Group change during delivery retry + CommUserSync (CustomLink->Matrix)
+    // ------------------------------------------------------------------------
+    comms_dst_advance(mut s, 10i64)
+    let fl1 = comms_checks_all_true()
+    s.ui.set_actor(.Teacher, owner_id)
+    s.ui.view = .ChannelPrefsView
+    s.ui.pending_comm_group_id = g1
+    s.ui.pending_comm_provider = .CustomLink
+    s.ui.pending_comm_room_name = "Room A"
+    s.ui.pending_comm_url = "https://chat.example.org/g1_$bid"
+    comms_dst_step_scene(mut s)
+    let fb1 = comms_dst_current_focus_key(s)
+    comms_dst_activate_control(mut s, lms.ui.comms.KEY_COMM_CONFIGURE)
+    if s.ui.comm_configure_count != 1u64 {
+        fl1.comm_sync_ok = false
+    }
+    let old_comm_id = 1i64
+    // Switch provider CustomLink -> Matrix: old room becomes inactive and its CommUserSync rows deleted=true.
+    s.ui.pending_comm_provider = .Matrix
+    s.ui.pending_comm_room_name = "Matrix Room A"
+    comms_dst_activate_control(mut s, lms.ui.comms.KEY_COMM_CONFIGURE)
+    if s.ui.store.comm_instances.lookup(old_comm_id) is .Some(old_inst) {
+        if old_inst.active {
+            fl1.comm_sync_ok = false
+        }
+    }
+    s.oracle.deactivated_comm_ids.push(old_comm_id)
+    // Send group message at t0 to [owner, s1, s2] via UI.
+    comms_dst_activate_control(mut s, lms.ui.comms.KEY_TAB_CHAT)
+    s.ui.selected_conv_id = .Some(conv_g)
+    s.ui.pending_message_prefix = "grp_t0_$bid"
+    s.ui.pending_message_body = "Hello group at t0 #$bid"
+    comms_dst_step_scene(mut s)
+    comms_dst_activate_control(mut s, lms.ui.comms.KEY_MESSAGE_SEND)
+    // t1: Remove s2 from group g1 -> sync, then add s3 to group g1 -> sync (no retroactive t0 delivery).
+    let _ = s.ui.courses.remove_group_member(g1, s2, owner_id, .Teacher) catch {
+        e => return comms_dst_fail_trace(mut s, last_snap, "step1:rm_s2", "ok", "$e"),
+    }
+    let (_, del_cnt) = lms.comms.handle_group_membership_changed(
+        mut s.ui.store, s.ui.users, s.ui.rbac, s.ui.courses, s.ui.enrol, cid, g1, s2, s.vtime,
+    )
+    let _ = s.ui.courses.add_group_member(g1, s3, owner_id, .Teacher, s.vtime) catch {
+        e => return comms_dst_fail_trace(mut s, last_snap, "step1:add_s3", "ok", "$e"),
+    }
+    let (add_cnt, _) = lms.comms.handle_group_membership_changed(
+        mut s.ui.store, s.ui.users, s.ui.rbac, s.ui.courses, s.ui.enrol, cid, g1, s3, s.vtime,
+    )
+    if del_cnt == 0u64 || add_cnt == 0u64 {
+        fl1.comm_sync_ok = false
+    }
+    let _ = s.ui.store.run_synchronise_providers_task(s.ui.users, s.ui.rbac, s.ui.courses, s.ui.enrol, s.vtime)
+    // Verify explicit is_site_admin profile flag governs Matrix power level 90 vs moderator 51.
+    let admin_pl = lms.comms.matrix_power_level(
+        s.ui.users, s.ui.rbac, admin_id, c_ctx, s.ui.store.get_profile(admin_id).is_site_admin,
+    )
+    let owner_pl = lms.comms.matrix_power_level(
+        s.ui.users, s.ui.rbac, owner_id, c_ctx, s.ui.store.get_profile(owner_id).is_site_admin,
+    )
+    if admin_pl != lms.comms.MATRIX_POWER_SITE_ADMIN || owner_pl != lms.comms.MATRIX_POWER_MOODLE_MODERATOR {
+        fl1.comm_sync_ok = false
+    }
+    // Retry t0 email delivery for removed s2 via UI: MUST become SkippedRevokedPermission.
+    let did_s2_email = "grp_t0_$bid:email:$s2"
+    let did_s1_email = "grp_t0_$bid:email:$s1"
+    s.ui.selected_delivery_id = did_s2_email.clone()
+    comms_dst_step_scene(mut s)
+    comms_dst_activate_control(mut s, lms.ui.comms.KEY_MESSAGE_RETRY_DELIVER)
+    let (_, _) = s.ui.store.run_send_email_task(s.ui.users, s.ui.rbac, s.ui.courses, s.ui.enrol, s.vtime)
+    // Verify s2 got 0 deliveries, s3 got 0 retroactive t0 deliveries, s1 got Delivered.
+    let s2_t0_delivered = false
+    let s2_t0_revoked = false
+    let s3_t0_any = false
+    let s1_t0_delivered = false
+    for i in 0u64..s.ui.store.deliveries.len() {
+        let d = s.ui.store.deliveries[i].clone()
+        if d.delivery_id == did_s2_email {
+            if d.status == .Delivered { s2_t0_delivered = true }
+            if d.status == .SkippedRevokedPermission { s2_t0_revoked = true }
+        }
+        if d.delivery_id == did_s1_email && d.status == .Delivered {
+            s1_t0_delivered = true
+        }
+        if d.recipient_id == s3 && d.delivery_id.starts_with("grp_t0_$bid") {
+            s3_t0_any = true
+        }
+    }
+    if s2_t0_delivered || !s2_t0_revoked || s3_t0_any || !s1_t0_delivered {
+        fl1.recipients_ok = false
+    }
+    // t2: New group message MUST reach newly added s3, NOT removed s2.
+    s.ui.pending_message_prefix = "grp_t2_$bid"
+    s.ui.pending_message_body = "Hello group at t2 #$bid"
+    comms_dst_activate_control(mut s, lms.ui.comms.KEY_MESSAGE_SEND)
+    let (_, _) = s.ui.store.run_send_email_task(s.ui.users, s.ui.rbac, s.ui.courses, s.ui.enrol, s.vtime)
+    let s3_t2_delivered = false
+    let s2_t2_any = false
+    for i in 0u64..s.ui.store.deliveries.len() {
+        let d = s.ui.store.deliveries[i].clone()
+        if d.delivery_id == "grp_t2_$bid:email:$s3" && d.status == .Delivered {
+            s3_t2_delivered = true
+        }
+        if d.recipient_id == s2 && d.delivery_id.starts_with("grp_t2_$bid") {
+            s2_t2_any = true
+        }
+    }
+    if !s3_t2_delivered || s2_t2_any {
+        fl1.recipients_ok = false
+    }
+    // Re-add s2 to g1 is NOT done here; keep s2 removed so later checks stay strict.
+    comms_dst_step_scene(mut s)
+    let (ok1, snap1, d1, e1, o1) = comms_dst_finish_step(
+        mut s, comms_dst_role_actor(s.ui.role), "group_change_retry_and_comm_switch",
+        lms.ui.comms.KEY_MESSAGE_RETRY_DELIVER, "keyboard",
+        comms_dst_step_input(lms.ui.comms.KEY_MESSAGE_RETRY_DELIVER, "MessageRetryDeliver", "teacher"),
+        "group_change_during_delivery_retry", fb1, "revoked_s2_synced_s3_matrix_active", fl1,
+    )
+    last_snap = snap1
+    if !ok1 { return comms_dst_fail_trace(mut s, last_snap, d1, e1, o1) }
+
+    // ------------------------------------------------------------------------
+    // Step 2: Duplicate delivery_id and duplicate event_id idempotent dedup
+    // ------------------------------------------------------------------------
+    comms_dst_advance(mut s, 5i64)
+    let fl2 = comms_checks_all_true()
+    let fb2 = comms_dst_current_focus_key(s)
+    let before_del_len = s.ui.store.deliveries.len()
+    let dup_did = "grp_t0_$bid:email:$s1"
+    let inserted_dup = s.ui.store.enqueue_direct_delivery(lms.comms.DeliveryItem {
+        delivery_id: dup_did,
+        conversation_id: conv_g,
+        message_id: 1i64,
+        notification_id: 0i64,
+        sender_id: owner_id,
+        recipient_id: s1,
+        course_id: cid,
+        group_id: g1,
+        processor: .Email,
+        provider_name: "instantmessage",
+        permitted: .Permitted,
+        status: .Pending,
+        attempts: 0u64,
+        created_at: s.vtime,
+        updated_at: s.vtime,
+    })
+    if inserted_dup || s.ui.store.deliveries.len() != before_del_len {
+        fl2.dedup_ok = false
+    }
+    let eid = lms.comms.make_event_id("group_message_sent", cid, 1i64, owner_id, 9001u64)
+    let dr1 = lms.comms.dispatch_comms_event(mut s.ui.store, mut s.ui.bus, eid.clone(), lms.comms.event_group_message_sent(), "p1", s.vtime)
+    let dr2 = lms.comms.dispatch_comms_event(mut s.ui.store, mut s.ui.bus, eid.clone(), lms.comms.event_group_message_sent(), "p1", s.vtime)
+    if dr1.deduplicated || !dr2.deduplicated || !s.ui.store.has_dispatched_event(eid) {
+        fl2.dedup_ok = false
+    }
+    // Check on_message_viewed removes queued email item and records event.
+    let _ = s.ui.store.on_message_viewed(s1, 1i64, s.vtime)
+    comms_dst_step_scene(mut s)
+    let (ok2, snap2, d2, e2, o2) = comms_dst_finish_step(
+        mut s, comms_dst_role_actor(s.ui.role), "duplicate_delivery_and_event_dedup",
+        lms.ui.comms.KEY_ROOT, "event",
+        comms_dst_step_input(lms.ui.comms.KEY_ROOT, "DedupEvent", "teacher"),
+        "duplicate_delivery_and_event_deduped", fb2, "idempotent_noop", fl2,
+    )
+    last_snap = snap2
+    if !ok2 { return comms_dst_fail_trace(mut s, last_snap, d2, e2, o2) }
+
+    // ------------------------------------------------------------------------
+    // Step 3: Blocked, muted (even Forced!), Disallowed, and emailstop skipped
+    // ------------------------------------------------------------------------
+    comms_dst_advance(mut s, 5i64)
+    let fl3 = comms_checks_all_true()
+    s.ui.set_actor(.Student, s1)
+    s.ui.view = .ChatView
+    s.ui.target_user_id = s2
+    comms_dst_step_scene(mut s)
+    let fb3 = comms_dst_current_focus_key(s)
+    // s1 blocks s2 via UI USER_BLOCK_TOGGLE.
+    comms_dst_activate_control(mut s, lms.ui.comms.KEY_USER_BLOCK_TOGGLE)
+    if !s.ui.store.is_blocked(s1, s2) {
+        fl3.prefs_channels_ok = false
+    }
+    // Verify can_contact_user denies blocked sender s2 -> s1 (without course messageanyuser),
+    // and exercise set_message_privacy.
+    s.ui.store.set_message_privacy(s2, .OnlyContacts)
+    let can_s2_s1 = lms.comms.can_contact_user(s.ui.store, s.ui.users, s.ui.rbac, s.ui.courses, s.ui.enrol, s2, s1, s.vtime)
+    if can_s2_s1 {
+        fl3.recipients_ok = false
+    }
+    // Mute conv_g for s1 (with unblocked sender owner_id) and test Forced delivery MUST still be SkippedMuted.
+    s.ui.store.mute_conversation(s1, conv_g)
+    let muted_did = "muted_forced_$bid"
+    let _ = s.ui.store.enqueue_direct_delivery(lms.comms.DeliveryItem {
+        delivery_id: muted_did.clone(),
+        conversation_id: conv_g,
+        message_id: 0i64,
+        notification_id: 0i64,
+        sender_id: owner_id,
+        recipient_id: s1,
+        course_id: cid,
+        group_id: g1,
+        processor: .Email,
+        provider_name: "forced_alert",
+        permitted: .Forced,
+        status: .Pending,
+        attempts: 0u64,
+        created_at: s.vtime,
+        updated_at: s.vtime,
+    })
+    let muted_out = s.ui.store.retry_delivery(s.ui.users, s.ui.rbac, s.ui.courses, s.ui.enrol, muted_did, s.vtime) catch {
+        e => return comms_dst_fail_trace(mut s, last_snap, "step3:muted", "ok", "$e"),
+    }
+    s.ui.store.unmute_conversation(s1, conv_g)
+    // Blocked delivery check (unmuted on direct notification)
+    let blk_did = "blk_direct_$bid"
+    let _ = s.ui.store.enqueue_direct_delivery(lms.comms.DeliveryItem {
+        delivery_id: blk_did.clone(),
+        conversation_id: 0i64,
+        message_id: 0i64,
+        notification_id: 0i64,
+        sender_id: s2,
+        recipient_id: s1,
+        course_id: 0i64,
+        group_id: 0i64,
+        processor: .Popup,
+        provider_name: "notifications",
+        permitted: .Permitted,
+        status: .Pending,
+        attempts: 0u64,
+        created_at: s.vtime,
+        updated_at: s.vtime,
+    })
+    let blk_out = s.ui.store.retry_delivery(s.ui.users, s.ui.rbac, s.ui.courses, s.ui.enrol, blk_did, s.vtime) catch {
+        e => return comms_dst_fail_trace(mut s, last_snap, "step3:blocked", "ok", "$e"),
+    }
+    // Disallowed + emailstop check.
+    s.ui.store.set_emailstop(s3, true)
+    let es_did = "emailstop_$bid"
+    let _ = s.ui.store.enqueue_direct_delivery(lms.comms.DeliveryItem {
+        delivery_id: es_did.clone(),
+        conversation_id: 0i64,
+        message_id: 0i64,
+        notification_id: 0i64,
+        sender_id: owner_id,
+        recipient_id: s3,
+        course_id: cid,
+        group_id: 0i64,
+        processor: .Email,
+        provider_name: "instantmessage",
+        permitted: .Permitted,
+        status: .Pending,
+        attempts: 0u64,
+        created_at: s.vtime,
+        updated_at: s.vtime,
+    })
+    let es_out = s.ui.store.retry_delivery(s.ui.users, s.ui.rbac, s.ui.courses, s.ui.enrol, es_did, s.vtime) catch {
+        e => return comms_dst_fail_trace(mut s, last_snap, "step3:emailstop", "ok", "$e"),
+    }
+    let dis_did = "disallowed_$bid"
+    let _ = s.ui.store.enqueue_direct_delivery(lms.comms.DeliveryItem {
+        delivery_id: dis_did.clone(),
+        conversation_id: 0i64,
+        message_id: 0i64,
+        notification_id: 0i64,
+        sender_id: owner_id,
+        recipient_id: s1,
+        course_id: cid,
+        group_id: 0i64,
+        processor: .Email,
+        provider_name: "blocked_notice",
+        permitted: .Disallowed,
+        status: .Pending,
+        attempts: 0u64,
+        created_at: s.vtime,
+        updated_at: s.vtime,
+    })
+    let dis_out = s.ui.store.retry_delivery(s.ui.users, s.ui.rbac, s.ui.courses, s.ui.enrol, dis_did, s.vtime) catch {
+        e => return comms_dst_fail_trace(mut s, last_snap, "step3:disallowed", "ok", "$e"),
+    }
+    if muted_out != .SkippedMuted || blk_out != .SkippedBlocked || es_out != .SkippedEmailStop || dis_out != .SkippedDisallowed {
+        fl3.prefs_channels_ok = false
+    }
+    // Pref toggle via UI on ChannelPrefsView.
+    comms_dst_activate_control(mut s, lms.ui.comms.KEY_TAB_CHANNELS)
+    s.ui.pending_pref_user_id = s1
+    s.ui.pending_pref_processor = .Email
+    s.ui.pending_pref_provider = "instantmessage"
+    comms_dst_step_scene(mut s)
+    comms_dst_activate_control(mut s, lms.ui.comms.KEY_PREF_TOGGLE)
+    // Contact request & notification read lifecycle.
+    let req_c = s.ui.store.create_contact_request(s.ui.users, s1, s3, s.vtime) catch {
+        e => return comms_dst_fail_trace(mut s, last_snap, "step3:contact_req", "ok", "$e"),
+    }
+    s.ui.store.confirm_contact_request(req_c.id, s3, s.vtime) catch {
+        e => return comms_dst_fail_trace(mut s, last_snap, "step3:contact_ok", "ok", "$e"),
+    }
+    let notif = s.ui.store.send_notification(
+        s.ui.users, s.ui.rbac, s.ui.courses, s.ui.enrol,
+        lms.comms.NewNotification {
+            user_id_from: owner_id,
+            user_id_to: s1,
+            subject: "Alert",
+            fullmessage: "Quiz opens soon",
+            component: "mod_quiz",
+            eventtype: "notifications",
+            course_id: cid,
+            group_id: 0i64,
+            delivery_id: "notif_$bid",
+            anonymous: false,
+        },
+        s.vtime,
+    ) catch {
+        e => return comms_dst_fail_trace(mut s, last_snap, "step3:notif", "ok", "$e"),
+    }
+    s.ui.store.mark_notification_read(notif.id, s1, s.vtime) catch {
+        e => return comms_dst_fail_trace(mut s, last_snap, "step3:notif_read", "ok", "$e"),
+    }
+    comms_dst_step_scene(mut s)
+    let (ok3, snap3, d3, e3, o3) = comms_dst_finish_step(
+        mut s, comms_dst_role_actor(s.ui.role), "blocked_muted_disallowed_emailstop_skipped",
+        lms.ui.comms.KEY_PREF_TOGGLE, "keyboard",
+        comms_dst_step_input(lms.ui.comms.KEY_PREF_TOGGLE, "PrefToggle", "student"),
+        "blocked_or_muted_or_disallowed_skipped", fb3, "all_skips_enforced", fl3,
+    )
+    last_snap = snap3
+    if !ok3 { return comms_dst_fail_trace(mut s, last_snap, d3, e3, o3) }
+
+    // ------------------------------------------------------------------------
+    // Step 4: DST repeat calendar boundary + parent delete promotion + cron DAY_SECS
+    // ------------------------------------------------------------------------
+    comms_dst_advance(mut s, 5i64)
+    let fl4 = comms_checks_all_true()
+    s.ui.set_actor(.Teacher, owner_id)
+    s.ui.view = .CalendarView
+    s.ui.pending_event_name = "DST Lecture $bid"
+    s.ui.pending_event_desc = "Weekly DST test"
+    s.ui.pending_event_type = .Course
+    s.ui.pending_event_group_id = 0i64
+    s.ui.pending_event_tz = .AmericaNewYork
+    s.ui.pending_event_start_local = lms.ui_model.LocalDateTime {
+        year: 2026, month: 3u8, day: 1u8, hour: 2u8, minute: 30u8, fold: 0u8,
+    }
+    s.ui.pending_event_duration = 3600i64
+    s.ui.pending_event_repeats = 3u64
+    comms_dst_step_scene(mut s)
+    let fb4 = comms_dst_current_focus_key(s)
+    // Create repeating series spanning spring_forward (2026-03-08 02:30 -> shifted to 03:30).
+    comms_dst_activate_control(mut s, lms.ui.comms.KEY_EVENT_CREATE_REPEAT)
+    let parent_ev_id = s.ui.selected_event_id ?? 0i64
+    if parent_ev_id <= 0i64 {
+        fl4.calendar_ok = false
+    }
+    // Reject direct creation inside non-existent spring_forward hour, and verify
+    // Gregorian helpers, Moodle event mappings, and fail-closed query_events.
+    let sf_base = lms.comms.NewCalendarEvent.basic("Bad SF", .Course, owner_id, 0i64)
+    let sf_res: Result<Vec<lms.comms.CalendarEvent>, lms.comms.CommsError> = try {
+        s.ui.store.create_event_local(
+            s.ui.users, s.ui.rbac, s.ui.courses, s.ui.enrol,
+            lms.comms.NewCalendarEvent { course_id: cid, timeduration: 600i64, repeats: 1u64, tz: .AmericaNewYork, ..sf_base },
+            lms.ui_model.LocalDateTime { year: 2026, month: 3u8, day: 8u8, hour: 2u8, minute: 30u8, fold: 0u8 },
+            owner_id, s.vtime,
+        )?
+    }
+    let sf_rejected = match sf_res {
+        .Err(.DstNonExistentLocalTime) => true,
+        .Ok(_) | .Err(_) => false,
+    }
+    let leap_2024 = lms.comms.gregorian_is_leap_year(2024) catch {
+        e => return comms_dst_fail_trace(mut s, last_snap, "step4:leap", "ok", "$e"),
+    }
+    let feb_2024 = lms.comms.gregorian_days_in_month(2024, 2u8) catch {
+        e => return comms_dst_fail_trace(mut s, last_snap, "step4:feb", "ok", "$e"),
+    }
+    let empty_q = s.ui.store.query_events(s.ui.users, s.ui.rbac, s.ui.courses, s.ui.enrol, lms.comms.CalendarQueryFilter.empty(), s1, s.vtime)
+    if !sf_rejected || !leap_2024 || feb_2024 != 29u8 || !empty_q.is_empty() ||
+        lms.comms.calendar_event_moodle_type(.Course) != 0i64 ||
+        lms.comms.calendar_event_moodle_eventtype(.Course) != "course" {
+        fl4.calendar_ok = false
+    }
+    // Fall-back repeating series crossing 2026-11-01 01:30 must keep fold == 0u8.
+    let fb_series = s.ui.store.create_event_local(
+        s.ui.users, s.ui.rbac, s.ui.courses, s.ui.enrol,
+        lms.comms.NewCalendarEvent {
+            name: "FB Series $bid", description: "", event_type: .Course, course_id: cid,
+            category_id: 0i64, group_id: 0i64, user_id: owner_id, modulename: "",
+            instance_id: 0i64, component: "", subscription_id: 0i64, uuid: "",
+            timestart: 0i64, timeduration: 1800i64, repeats: 2u64, visible: true, tz: .AmericaNewYork,
+        },
+        lms.ui_model.LocalDateTime { year: 2026, month: 10u8, day: 25u8, hour: 1u8, minute: 30u8, fold: 0u8 },
+        owner_id, s.vtime,
+    ) catch {
+        e => return comms_dst_fail_trace(mut s, last_snap, "step4:fb_series", "ok", "$e"),
+    }
+    if fb_series.len() != 2u64 || fb_series[1].fold != 0u8 {
+        fl4.calendar_ok = false
+    }
+    // Delete parent event via UI -> next ascending id MUST be promoted to new repeat_id.
+    comms_dst_activate_control(mut s, lms.ui.comms.KEY_EVENT_DELETE_SINGLE)
+    if s.ui.store.events.contains(parent_ev_id) {
+        fl4.calendar_ok = false
+    }
+    // Update series LocalTimePreserve check.
+    let _ = s.ui.store.update_event(
+        s.ui.users, s.ui.rbac, s.ui.courses, s.ui.enrol,
+        fb_series[0].id,
+        lms.comms.UpdateCalendarEvent {
+            name: "FB Series Updated $bid",
+            description: "upd",
+            course_id: cid,
+            group_id: 0i64,
+            timestart: fb_series[0].timestart,
+            timeduration: 2400i64,
+            visible: true,
+            edit_all_repeats: true,
+            tz: .AmericaNewYork,
+        },
+        owner_id, s.vtime,
+    ) catch {
+        e => return comms_dst_fail_trace(mut s, last_snap, "step4:update_series", "ok", "$e"),
+    }
+    // Foreign User event & hidden course event must not leak to student1.
+    let f_ev_name = "OWNER_PRIVATE_EV_$bid"
+    let f_ev_list = s.ui.store.create_event_local(
+        s.ui.users, s.ui.rbac, s.ui.courses, s.ui.enrol,
+        lms.comms.NewCalendarEvent {
+            name: f_ev_name.clone(), description: "priv", event_type: .User, course_id: 0i64,
+            category_id: 0i64, group_id: 0i64, user_id: owner_id, modulename: "",
+            instance_id: 0i64, component: "", subscription_id: 0i64, uuid: "",
+            timestart: 0i64, timeduration: 600i64, repeats: 1u64, visible: true, tz: .Utc,
+        },
+        lms.ui_model.LocalDateTime { year: 2026, month: 4u8, day: 1u8, hour: 9u8, minute: 0u8, fold: 0u8 },
+        owner_id, s.vtime,
+    ) catch {
+        e => return comms_dst_fail_trace(mut s, last_snap, "step4:foreign_ev", "ok", "$e"),
+    }
+    let _ = f_ev_list
+    s.oracle.foreign_event_tokens.push(LeakToken { owner_id, token: f_ev_name })
+    // Calendar cron task with DAY_SECS at 00:00:00 -> normalized to timeduration = 0.
+    let midnight_ts = lms.comms.local_to_unix_ts(.Utc, lms.ui_model.LocalDateTime {
+        year: 2026, month: 5u8, day: 10u8, hour: 0u8, minute: 0u8, fold: 0u8,
+    }) catch {
+        e => return comms_dst_fail_trace(mut s, last_snap, "step4:midnight", "ok", "$e"),
+    }
+    s.ui.store.set_subscription_feed(sub_id, [
+        lms.comms.IncomingCalEvent {
+            uuid: "allday-$bid",
+            name: "Holiday $bid",
+            description: "all day",
+            timestart: midnight_ts,
+            timeduration: lms.comms.DAY_SECS,
+            visible: true,
+        },
+    ]) catch {
+        e => return comms_dst_fail_trace(mut s, last_snap, "step4:sub_feed", "ok", "$e"),
+    }
+    comms_dst_activate_control(mut s, lms.ui.comms.KEY_SUBSCRIPTION_POLL)
+    let found_allday_zero = false
+    for eid in s.ui.store.events.keys_view().to_vec() {
+        if s.ui.store.events.lookup(eid) is .Some(ev) {
+            if ev.uuid == "allday-$bid" && ev.timeduration == 0i64 {
+                found_allday_zero = true
+            }
+        }
+    }
+    if !found_allday_zero {
+        fl4.calendar_ok = false
+    }
+    // Export calendar check (MDL-74915).
+    let cal_tok = lms.comms.get_calendar_export_token(s.ui.store, s.ui.users, s1) catch {
+        e => return comms_dst_fail_trace(mut s, last_snap, "step4:cal_tok", "ok", "$e"),
+    }
+    let exported = lms.comms.export_calendar_events(s.ui.store, s.ui.users, s.ui.rbac, s.ui.courses, s.ui.enrol, s1, cal_tok, s.vtime) catch {
+        e => return comms_dst_fail_trace(mut s, last_snap, "step4:cal_exp", "ok", "$e"),
+    }
+    for ev in exported {
+        if ev.course_id == hid_cid || (ev.event_type == .User && ev.user_id != s1) {
+            fl4.calendar_ok = false
+        }
+    }
+    comms_dst_step_scene(mut s)
+    let (ok4, snap4, d4, e4, o4) = comms_dst_finish_step(
+        mut s, comms_dst_role_actor(s.ui.role), "dst_repeat_parent_promote_and_cron",
+        lms.ui.comms.KEY_SUBSCRIPTION_POLL, "keyboard",
+        comms_dst_step_input(lms.ui.comms.KEY_SUBSCRIPTION_POLL, "SubscriptionPoll", "teacher"),
+        "dst_repeat_calendar_boundary", fb4, "dst_ok_allday_zero_export_filtered", fl4,
+    )
+    last_snap = snap4
+    if !ok4 { return comms_dst_fail_trace(mut s, last_snap, d4, e4, o4) }
+
+    // ------------------------------------------------------------------------
+    // Step 5: Privacy — Personal note (author!=subject), Draft blog, legacy RSS, orphan cleanup
+    // ------------------------------------------------------------------------
+    comms_dst_advance(mut s, 5i64)
+    let fl5 = comms_checks_all_true()
+    s.ui.set_actor(.Teacher, owner_id)
+    s.ui.view = .ChatView
+    // Personal note about student1 written by owner_id.
+    let priv_note_txt = "SECRET_PERSONAL_NOTE_$bid"
+    s.ui.pending_social_kind = .Note
+    s.ui.pending_note_subject_user_id = s1
+    s.ui.pending_note_course_id = cid
+    s.ui.pending_note_content = priv_note_txt.clone()
+    s.ui.pending_note_state = .Personal
+    comms_dst_step_scene(mut s)
+    let fb5 = comms_dst_current_focus_key(s)
+    comms_dst_activate_control(mut s, lms.ui.comms.KEY_SOCIAL_POST)
+    s.oracle.personal_note_tokens.push(LeakToken { owner_id, token: priv_note_txt.clone() })
+    // Verify neither subject (s1) nor other_teacher can view Personal note.
+    let p_note_id: i64 = 0i64
+    for nid in s.ui.store.notes.keys_view().to_vec() {
+        if s.ui.store.notes.lookup(nid) is .Some(n) {
+            if n.content_sanitized.contains(priv_note_txt) {
+                p_note_id = nid
+            }
+        }
+    }
+    if p_note_id <= 0i64 ||
+        lms.comms.can_view_note(s.ui.store, s.ui.users, s.ui.rbac, s.ui.enrol, p_note_id, s1) ||
+        lms.comms.can_view_note(s.ui.store, s.ui.users, s.ui.rbac, s.ui.enrol, p_note_id, other_t) ||
+        !lms.comms.can_view_note(s.ui.store, s.ui.users, s.ui.rbac, s.ui.enrol, p_note_id, owner_id) {
+        fl5.privacy_ok = false
+    }
+    // Verify non-author (other_teacher) cannot delete Personal note; create & delete disposable Site note by admin.
+    let del_personal_res: Result<(), lms.comms.CommsError> = try {
+        s.ui.store.delete_note(s.ui.users, s.ui.rbac, s.ui.enrol, p_note_id, other_t, s.vtime)?
+    }
+    let del_personal_blocked = match del_personal_res {
+        .Err(.AccessDenied) => true,
+        .Ok(_) | .Err(_) => false,
+    }
+    if !del_personal_blocked {
+        fl5.privacy_ok = false
+    }
+    // Site note check (Admin with SITEID=1).
+    let site_note = s.ui.store.create_note(s.ui.users, s.ui.rbac, s.ui.courses, s.ui.enrol, s1, lms.comms.SITEID, "Site note $bid", .Site, admin_id, s.vtime) catch {
+        e => return comms_dst_fail_trace(mut s, last_snap, "step5:site_note", "ok", "$e"),
+    }
+    s.ui.store.delete_note(s.ui.users, s.ui.rbac, s.ui.enrol, site_note.id, admin_id, s.vtime) catch {
+        e => return comms_dst_fail_trace(mut s, last_snap, "step5:del_site_note", "ok", "$e"),
+    }
+    // Draft blog entry by owner_id MUST be hidden from student1 and RSS.
+    let draft_title = "SECRET_DRAFT_BLOG_$bid"
+    let draft_b = s.ui.store.create_blog_entry(s.ui.users, s.ui.rbac, cid, draft_title.clone(), "hidden draft", .Draft, owner_id, s.vtime) catch {
+        e => return comms_dst_fail_trace(mut s, last_snap, "step5:draft_blog", "ok", "$e"),
+    }
+    let pub_b = s.ui.store.create_blog_entry(s.ui.users, s.ui.rbac, cid, "Public Blog $bid", "open", .Public, owner_id, s.vtime) catch {
+        e => return comms_dst_fail_trace(mut s, last_snap, "step5:pub_blog", "ok", "$e"),
+    }
+    s.oracle.draft_blog_tokens.push(LeakToken { owner_id, token: draft_title.clone() })
+    // Comment on Public blog works, comment on Draft blog by s1 fails.
+    let cmt = s.ui.store.add_comment(s.ui.users, s.ui.rbac, c_ctx, .BlogEntry, pub_b.id, "Great post", s1, s.vtime) catch {
+        e => return comms_dst_fail_trace(mut s, last_snap, "step5:comment", "ok", "$e"),
+    }
+    s.ui.store.delete_comment(s.ui.users, s.ui.rbac, cmt.id, s1, s.vtime) catch {
+        e => return comms_dst_fail_trace(mut s, last_snap, "step5:del_comment", "ok", "$e"),
+    }
+    // Orphaned blog_association (missing context 99999) + external blog sync.
+    let _ = s.ui.store.add_blog_association(pub_b.id, 99999i64, s.vtime) catch {
+        e => return comms_dst_fail_trace(mut s, last_snap, "step5:orphan_assoc", "ok", "$e"),
+    }
+    let _ = s.ui.store.add_blog_external(s.ui.users, s.ui.rbac, owner_id, "Ext $bid", "https://example.org/rss.xml", ["ExtPost_$bid"], s.vtime) catch {
+        e => return comms_dst_fail_trace(mut s, last_snap, "step5:ext_blog", "ok", "$e"),
+    }
+    let blog_sum = s.ui.store.run_blog_cron_task(s.ui.rbac, s.vtime)
+    if blog_sum.associations_pruned != 1u64 || blog_sum.externals_fetched != 1u64 {
+        fl5.comm_sync_ok = false
+    }
+    // MDL-87795: orphaned airnotifier device cleanup.
+    let (ud, _) = s.ui.store.register_user_device(s1, "moodle.app", "push_$bid", s.vtime) catch {
+        e => return comms_dst_fail_trace(mut s, last_snap, "step5:reg_dev", "ok", "$e"),
+    }
+    let _ = s.ui.store.remove_user_device(ud.id, s1)
+    let ad_cleaned = s.ui.store.run_airnotifier_cleanup_task()
+    if ad_cleaned != 1u64 {
+        fl5.comm_sync_ok = false
+    }
+    s.oracle.check_orphans_cleaned = true
+
+    // Legacy 1.9 numeric RSS token MUST be rejected with LegacyRssTokenRejected.
+    let legacy_res: Result<Vec<lms.comms.RssFeedItem>, lms.comms.CommsError> = try {
+        lms.comms.get_rss_feed(s.ui.store, s.ui.users, s.ui.rbac, s.ui.courses, s.ui.enrol, c_ctx, "12345", "blog", 0i64, s.vtime)?
+    }
+    let legacy_rejected = match legacy_res {
+        .Err(.LegacyRssTokenRejected) => true,
+        .Ok(_) | .Err(_) => false,
+    }
+    if !legacy_rejected {
+        fl5.privacy_ok = false
+    }
+    // Issue & revoke token for s2, then issue valid RSS token for s1 (returns Public blog, never Draft blog).
+    let _ = s.ui.store.issue_rss_token(s.ui.users, s2) catch {
+        e => return comms_dst_fail_trace(mut s, last_snap, "step5:rss_tok_s2", "ok", "$e"),
+    }
+    if !s.ui.store.revoke_rss_token(s2) {
+        fl5.privacy_ok = false
+    }
+    let tok_s1 = s.ui.store.issue_rss_token(s.ui.users, s1) catch {
+        e => return comms_dst_fail_trace(mut s, last_snap, "step5:rss_tok", "ok", "$e"),
+    }
+    s.ui.set_actor(.Student, s1)
+    s.ui.pending_rss_context_id = c_ctx
+    s.ui.pending_rss_token = tok_s1
+    s.ui.pending_rss_component = "blog"
+    s.ui.pending_rss_item_id = 0i64
+    comms_dst_step_scene(mut s)
+    comms_dst_activate_control(mut s, lms.ui.comms.KEY_RSS_FETCH)
+    if s.ui.last_rss_summary.contains(draft_title) || !s.ui.last_rss_summary.contains("Public Blog $bid") {
+        fl5.privacy_ok = false
+    }
+    let _ = draft_b
+    comms_dst_step_scene(mut s)
+    let (ok5, snap5, d5, e5, o5) = comms_dst_finish_step(
+        mut s, comms_dst_role_actor(s.ui.role), "privacy_notes_draft_rss_and_orphan_cleanup",
+        lms.ui.comms.KEY_RSS_FETCH, "keyboard",
+        comms_dst_step_input(lms.ui.comms.KEY_RSS_FETCH, "RssFetch", "student"),
+        "privacy_personal_note_or_draft_leak_blocked", fb5, "isolated_notes_drafts_rss_orphans_cleaned", fl5,
+    )
+    last_snap = snap5
+    if !ok5 { return comms_dst_fail_trace(mut s, last_snap, d5, e5, o5) }
+
+    // ------------------------------------------------------------------------
+    // Step 6a: SMS sensitive redaction (UTF-8 Cyrillic) & equal-priority tie-break
+    // Committed BEFORE advancing vtime or disabling AWS so invariant #3 verifies both SMS rows!
+    // ------------------------------------------------------------------------
+    comms_dst_advance(mut s, 5i64)
+    let fl6a = comms_checks_all_true()
+    let fb6a = comms_dst_current_focus_key(s)
+    // Equal priority 50 -> ascending gateway id selects AWS (id < Modica id).
+    let sms_sens = s.ui.store.send_sms(lms.comms.SendSmsRequest {
+        recipient_phone: "(555) 987-6543",
+        content: "Код доступа ОТП-991122-$bid",
+        country_code: "1",
+        gateway_id: 0i64,
+        is_sensitive: true,
+        is_async: false,
+    }, s.vtime) catch {
+        e => return comms_dst_fail_trace(mut s, last_snap, "step6a:sms_sens", "ok", "$e"),
+    }
+    if sms_sens.status != .Sent || sms_sens.gateway_id != gw_aws || !sms_sens.content.is_empty() || !sms_sens.recipient_masked.ends_with("6543") {
+        fl6a.privacy_ok = false
+        fl6a.prefs_channels_ok = false
+    }
+    // Exercise message_sms wrapper for s1 (who has phone2 set).
+    let msg_sms = s.ui.store.send_message_sms(s.ui.users, s1, "Course reminder $bid", s.vtime) catch {
+        e => return comms_dst_fail_trace(mut s, last_snap, "step6a:msg_sms", "ok", "$e"),
+    }
+    if msg_sms.status != .Sent || msg_sms.gateway_id != gw_aws {
+        fl6a.prefs_channels_ok = false
+    }
+    comms_dst_step_scene(mut s)
+    let (ok6a, snap6a, d6a, e6a, o6a) = comms_dst_finish_step(
+        mut s, comms_dst_role_actor(s.ui.role), "sms_sensitive_tiebreak",
+        lms.ui.comms.KEY_ROOT, "api",
+        comms_dst_step_input(lms.ui.comms.KEY_ROOT, "SmsSensitiveTiebreak", lms.ui_model.role_name(s.ui.role)),
+        "none", fb6a, "both_sms_verified_via_enabled_aws", fl6a,
+    )
+    last_snap = snap6a
+    if !ok6a { return comms_dst_fail_trace(mut s, last_snap, d6a, e6a, o6a) }
+
+    // ------------------------------------------------------------------------
+    // Step 6b: SMS async-sensitive reject, UI gateway toggle & fail-closed last gateway
+    // ------------------------------------------------------------------------
+    comms_dst_advance(mut s, 5i64)
+    let fl6b = comms_checks_all_true()
+    // Reject is_sensitive && is_async in BOTH send_sms and send_sms_message.
+    let async_res1: Result<lms.comms.SmsMessage, lms.comms.CommsError> = try {
+        s.ui.store.send_sms(lms.comms.SendSmsRequest {
+            recipient_phone: "5551112222", content: "secret", country_code: "1",
+            gateway_id: 0i64, is_sensitive: true, is_async: true,
+        }, s.vtime)?
+    }
+    let async_rej1 = match async_res1 {
+        .Err(.InvalidInput) => true,
+        .Ok(_) | .Err(_) => false,
+    }
+    let async_res2: Result<lms.comms.SmsMessage, lms.comms.CommsError> = try {
+        s.ui.store.send_sms_message(lms.comms.SendSmsRequest {
+            recipient_phone: "5551112222", content: "secret", country_code: "1",
+            gateway_id: 0i64, is_sensitive: true, is_async: true,
+        }, s.vtime)?
+    }
+    let async_rej2 = match async_res2 {
+        .Err(.InvalidInput) => true,
+        .Ok(_) | .Err(_) => false,
+    }
+    if !async_rej1 || !async_rej2 {
+        fl6b.privacy_ok = false
+    }
+    // Admin disables AWS via UI -> Modica remains active; disabling Modica via UI is blocked by last-gateway guard.
+    s.ui.set_actor(.Admin, admin_id)
+    s.ui.view = .ChannelPrefsView
+    s.ui.selected_sms_gateway_id = gw_aws
+    comms_dst_step_scene(mut s)
+    let fb6b = comms_dst_current_focus_key(s)
+    comms_dst_activate_control(mut s, lms.ui.comms.KEY_SMS_GATEWAY_TOGGLE)
+    s.ui.selected_sms_gateway_id = gw_modica
+    comms_dst_step_scene(mut s)
+    comms_dst_activate_control(mut s, lms.ui.comms.KEY_SMS_GATEWAY_TOGGLE)
+    if s.ui.last_error != "no_enabled_sms_gateway_remaining" {
+        fl6b.prefs_channels_ok = false
+    }
+    // Store-level disabling of last gateway -> send_sms returns GatewayNotAvailable (fail-closed).
+    let _ = s.ui.store.set_gateway_status(gw_modica, false) catch {
+        e => return comms_dst_fail_trace(mut s, last_snap, "step6b:dis_modica", "ok", "$e"),
+    }
+    let sms_none = s.ui.store.send_sms(lms.comms.SendSmsRequest {
+        recipient_phone: "5551112222", content: "ping", country_code: "1",
+        gateway_id: 0i64, is_sensitive: false, is_async: false,
+    }, s.vtime) catch {
+        e => return comms_dst_fail_trace(mut s, last_snap, "step6b:sms_none", "ok", "$e"),
+    }
+    if sms_none.status != .GatewayNotAvailable {
+        fl6b.prefs_channels_ok = false
+    }
+    // Re-enable Modica for subsequent randomized iterations.
+    let _ = s.ui.store.set_gateway_status(gw_modica, true) catch {
+        e => return comms_dst_fail_trace(mut s, last_snap, "step6b:en_modica", "ok", "$e"),
+    }
+    comms_dst_step_scene(mut s)
+    let (ok6b, snap6b, d6b, e6b, o6b) = comms_dst_finish_step(
+        mut s, comms_dst_role_actor(s.ui.role), "sms_gateway_toggle_fail_closed",
+        lms.ui.comms.KEY_SMS_GATEWAY_TOGGLE, "keyboard",
+        comms_dst_step_input(lms.ui.comms.KEY_SMS_GATEWAY_TOGGLE, "SmsGatewayToggle", "admin"),
+        "sms_sensitive_and_gateway_fail_closed", fb6b, "sensitive_cleared_gateway_fail_closed", fl6b,
+    )
+    last_snap = snap6b
+    if !ok6b { return comms_dst_fail_trace(mut s, last_snap, d6b, e6b, o6b) }
+
+    // ------------------------------------------------------------------------
+    // Step 7: Guest / non-owner Teacher blocked & DoubleActivateGuard error reset
+    // ------------------------------------------------------------------------
+    comms_dst_advance(mut s, 5i64)
+    let fl7 = comms_checks_all_true()
+    // Non-owner Teacher cannot configure comm or toggle SMS gateway.
+    s.ui.set_actor(.Teacher, other_t)
+    s.ui.view = .ChannelPrefsView
+    comms_dst_step_scene(mut s)
+    let fb7 = comms_dst_current_focus_key(s)
+    if lms.ui.comms.control_enabled(s.scene, lms.ui.comms.KEY_COMM_CONFIGURE) ||
+        lms.ui.comms.control_enabled(s.scene, lms.ui.comms.KEY_SMS_GATEWAY_TOGGLE) {
+        s.oracle.acl_checks_ok = false
+        fl7.role_ui_ok = false
+    }
+    // Guest has ALL 14 wf_w11_* disabled/hidden and ZERO transient leaks.
+    s.ui.set_actor(.Guest, guest_id)
+    comms_dst_step_scene(mut s)
+    for k in lms.ui.comms.all_action_keys() {
+        if lms.ui.comms.control_visible(s.scene, k) || lms.ui.comms.control_enabled(s.scene, k) {
+            s.oracle.acl_checks_ok = false
+            fl7.role_ui_ok = false
+        }
+    }
+    // DoubleActivateGuard blocks re-entrant msg and resets cleanly.
+    s.ui.set_actor(.Student, s1)
+    s.ui.view = .CalendarView
+    s.ui.update(.BeginGuardedAction)
+    if !s.ui.in_flight {
+        fl7.role_ui_ok = false
+    }
+    s.ui.update(.TabChat)
+    if s.ui.double_activate_blocked_count == 0u64 || s.ui.view != .CalendarView {
+        fl7.role_ui_ok = false
+    }
+    s.ui.update(.CompleteGuardedAction)
+    if s.ui.in_flight {
+        fl7.role_ui_ok = false
+    }
+    comms_dst_step_scene(mut s)
+    let (ok7, snap7, d7, e7, o7) = comms_dst_finish_step(
+        mut s, comms_dst_role_actor(s.ui.role), "unauthorized_guest_other_teacher_and_guard",
+        lms.ui.comms.KEY_ROOT, "keyboard",
+        comms_dst_step_input(lms.ui.comms.KEY_ROOT, "GuardReset", "student"),
+        "unauthorized_or_cross_user_ui_blocked", fb7, "acl_and_double_activate_ok", fl7,
+    )
+    last_snap = snap7
+    if !ok7 { return comms_dst_fail_trace(mut s, last_snap, d7, e7, o7) }
+
+    // ------------------------------------------------------------------------
+    // Seed-varied randomized iterations (3..7 ops) for >= 90 unique digests / 100 seeds
+    // ------------------------------------------------------------------------
+    let extra_iters: u64 = 3u64 + rng.below(5u64)
+    for iter in 0u64..extra_iters {
+        let dt = 3i64 + rng.below(19u64).to_i64()
+        comms_dst_advance(mut s, dt)
+        let fb = comms_dst_current_focus_key(s)
+        let fl = comms_checks_all_true()
+        let op = rng.below(4u64)
+
+        if op == 0u64 {
+            s.ui.set_actor(.Student, s1)
+            s.ui.view = .ChatView
+            s.ui.selected_conv_id = .Some(conv_g)
+            s.ui.pending_message_prefix = "rand_msg_${bid}_$iter"
+            s.ui.pending_message_body = "Ping $iter from seed $seed"
+            comms_dst_step_scene(mut s)
+            comms_dst_activate_control(mut s, lms.ui.comms.KEY_MESSAGE_SEND)
+            let (ok, snap, div, em, om) = comms_dst_finish_step(
+                mut s, comms_dst_role_actor(s.ui.role), "rand_send_group_msg",
+                lms.ui.comms.KEY_MESSAGE_SEND, "keyboard",
+                comms_dst_step_input(lms.ui.comms.KEY_MESSAGE_SEND, "RandMsg_$iter", "student"),
+                "none", fb, "group_msg_sent", fl,
+            )
+            last_snap = snap
+            if !ok { return comms_dst_fail_trace(mut s, last_snap, div, em, om) }
+        } else if op == 1u64 {
+            s.ui.set_actor(.Teacher, owner_id)
+            s.ui.view = .CalendarView
+            s.ui.pending_event_name = "Rand Event ${bid}_$iter"
+            s.ui.pending_event_type = .Course
+            s.ui.pending_event_group_id = 0i64
+            s.ui.pending_event_tz = .Utc
+            s.ui.pending_event_start_local = lms.ui_model.LocalDateTime {
+                year: 2026,
+                month: (6u8 + (iter % 5u64).to_u8()),
+                day: (1u8 + rng.below(20u64).to_u8()),
+                hour: (8u8 + rng.below(10u64).to_u8()),
+                minute: 0u8,
+                fold: 0u8,
+            }
+            s.ui.pending_event_repeats = 1u64
+            comms_dst_step_scene(mut s)
+            comms_dst_activate_control(mut s, lms.ui.comms.KEY_EVENT_CREATE_REPEAT)
+            let (ok, snap, div, em, om) = comms_dst_finish_step(
+                mut s, comms_dst_role_actor(s.ui.role), "rand_create_calendar_event",
+                lms.ui.comms.KEY_EVENT_CREATE_REPEAT, "keyboard",
+                comms_dst_step_input(lms.ui.comms.KEY_EVENT_CREATE_REPEAT, "RandEv_$iter", "teacher"),
+                "none", fb, "event_created", fl,
+            )
+            last_snap = snap
+            if !ok { return comms_dst_fail_trace(mut s, last_snap, div, em, om) }
+        } else if op == 2u64 {
+            s.ui.set_actor(.Student, s1)
+            s.ui.view = .ChatView
+            comms_dst_step_scene(mut s)
+            comms_dst_activate_control(mut s, lms.ui.comms.KEY_TAB_CHANNELS)
+            s.ui.pending_pref_user_id = s1
+            s.ui.pending_pref_processor = .Email
+            s.ui.pending_pref_provider = "instantmessage"
+            comms_dst_step_scene(mut s)
+            comms_dst_activate_control(mut s, lms.ui.comms.KEY_PREF_TOGGLE)
+            let (ok, snap, div, em, om) = comms_dst_finish_step(
+                mut s, comms_dst_role_actor(s.ui.role), "rand_pref_toggle",
+                lms.ui.comms.KEY_PREF_TOGGLE, "keyboard",
+                comms_dst_step_input(lms.ui.comms.KEY_PREF_TOGGLE, "RandPref_$iter", "student"),
+                "none", fb, "pref_toggled", fl,
+            )
+            last_snap = snap
+            if !ok { return comms_dst_fail_trace(mut s, last_snap, div, em, om) }
+        } else {
+            s.ui.set_actor(.Admin, admin_id)
+            s.ui.view = .ChannelPrefsView
+            let _ = s.ui.store.send_sms(lms.comms.SendSmsRequest {
+                recipient_phone: "55522233${(10u64 + iter)}",
+                content: "Rand SMS $iter",
+                country_code: "1",
+                gateway_id: 0i64,
+                is_sensitive: false,
+                is_async: false,
+            }, s.vtime) catch {
+                e => return comms_dst_fail_trace(mut s, last_snap, "rand:sms", "ok", "$e"),
+            }
+            comms_dst_step_scene(mut s)
+            let (ok, snap, div, em, om) = comms_dst_finish_step(
+                mut s, comms_dst_role_actor(s.ui.role), "rand_sms_dispatch",
+                lms.ui.comms.KEY_ROOT, "api",
+                comms_dst_step_input(lms.ui.comms.KEY_ROOT, "RandSms_$iter", "admin"),
+                "none", fb, "sms_sent_via_enabled_gw", fl,
+            )
+            last_snap = snap
+            if !ok { return comms_dst_fail_trace(mut s, last_snap, div, em, om) }
+        }
+    }
+
+    // Post-run checks: all 7 mandatory fault markers hit and step budget respected.
+    let (all_faults, missing_fault) = comms_dst_has_all_mandatory_faults(s.faults_hit.view_of())
+    if !all_faults {
+        return comms_dst_fail_trace(mut s, last_snap, "post:mandatory_fault_missing", missing_fault, "missing")
+    }
+    if s.step == 0u64 || s.step > DST_W11_STEP_BUDGET {
+        return comms_dst_fail_trace(mut s, last_snap, "post:step_budget", "1..=$DST_W11_STEP_BUDGET", "${s.step}")
+    }
+
+    let ok_v = CommsDstVerdict {
+        status: "PASS",
+        first_divergence: "",
+        expected: "",
+        observed: "ok",
+    }
+    s.trace.push(comms_dst_write_summary(s, last_snap.state_digest, ok_v))
+    s.trace
+}
+
+/// Run the W11 Calendar/Messages/Comms/UI DST simulation for `seed`, returning a canonical
+/// JSONL trace conforming to `docs/DST_PROTOCOL.md` and `docs/WAVE11_PLAN.md` (`w11-jsonl-1`).
+pub fn simulate_comms_jsonl(seed: i64) -> str {
+    simulate_comms_jsonl_with_rev(seed, DST_W11_REVISION)
+}
+
+/// Run the W11 DST simulation with an explicit revision tag.
+pub fn simulate_comms_jsonl_with_rev(seed: i64, revision: str) -> str {
+    simulate_comms_inner(seed, revision)
+}
+
+/// Run a multi-seed sweep (`start_seed .. start_seed + count`), executing each seed twice
+/// and verifying byte-identical JSONL determinism, PASS status, and unique digest count.
+pub fn run_comms_sweep(start_seed: i64, count: u64) -> CommsSweepSummary {
+    let digests: Vec<str> = Vec.with_capacity<str>(count)
+    let seen_digests: Set<str> = Set.new()
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+    let deterministic = true
+    let first_error = ""
+
+    for offset in 0u64..count {
+        let seed = start_seed + offset.to_i64()
+        let first = simulate_comms_jsonl(seed)
+        let second = simulate_comms_jsonl(seed)
+        if first != second {
+            deterministic = false
+            failed += 1u64
+            if first_error.is_empty() {
+                first_error = "nondeterminism profile=comms-ui seed=$seed"
+            }
+        } else if !first.contains("\"status\":\"PASS\"") || first.contains("\"status\":\"FAIL\"") {
+            failed += 1u64
+            if first_error.is_empty() {
+                first_error = "failed profile=comms-ui seed=$seed"
+            }
+        } else {
+            passed += 1u64
+            let tag = comms_dst_blake3_tag(first)
+            let _ = seen_digests.insert(tag.clone())
+            digests.push(move tag)
+        }
+    }
+
+    CommsSweepSummary {
+        start_seed,
+        count,
+        passed,
+        failed,
+        unique_digests: seen_digests.len(),
+        deterministic,
+        digests: move digests,
+        first_error,
+    }
+}
+
+/// Public dispatcher for `main.blood` CLI integration:
+/// - `mode == "w11-sweep"`: runs 100 seeds (`seed .. seed + 100`) x 2 runs, checks byte-identical
+///   determinism and >= 90 unique digests, and emits TSV `seed\tdigest` + `PASS ...` (or `FAIL ...`).
+/// - `mode == "w11"`: emits canonical `w11-jsonl-1` JSONL trace for `seed`.
+/// - any other mode: fail-closed `FAIL unknown comms DST mode '...'`.
+pub fn dst_run_comms_mode(mode: str, seed: i64) -> str {
+    if mode == "w11-sweep" {
+        let sum = run_comms_sweep(seed, DST_W11_SWEEP_COUNT)
+        let out = "seed\tdigest\n"
+        for i in 0u64..sum.digests.len() {
+            let s = seed + i.to_i64()
+            out.push("$s\t${sum.digests[i]}\n")
+        }
+        if !sum.deterministic || sum.failed > 0u64 {
+            out.push("FAIL ${sum.first_error}\n")
+        } else if sum.unique_digests < DST_W11_MIN_UNIQUE_DIGESTS {
+            out.push("FAIL unique_digests=${sum.unique_digests} < $DST_W11_MIN_UNIQUE_DIGESTS\n")
+        } else {
+            out.push("PASS profile=comms-ui passed=${sum.passed} unique=${sum.unique_digests} deterministic=true\n")
+        }
+        return out
+    }
+    if mode == "w11" {
+        return simulate_comms_jsonl(seed)
+    }
+    "FAIL unknown comms DST mode '$mode'\n"
+}

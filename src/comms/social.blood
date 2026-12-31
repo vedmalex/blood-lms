@@ -1,0 +1,775 @@
+namespace lms.comms
+
+// ============================================================================
+// Blog (module='blog')
+// ============================================================================
+
+pub fn can_view_blog_entry(
+    store: CommsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    entry_id: i64,
+    actor_id: i64,
+) -> bool {
+    if !store.config.enable_blogs {
+        return false
+    }
+    let .Some(entry) = store.blog_entries.lookup(entry_id) else {
+        return false
+    }
+    let is_active = users.is_active(actor_id)
+    if is_active && (entry.author_id == actor_id ||
+        rbac.has_capability(users, actor_id, CAP_BLOG_MANAGE_ENTRIES, lms.auth.SYSTEM_CONTEXT_ID)) {
+        return true
+    }
+    match entry.publish_state {
+        BlogPublishState.Draft => {
+            is_active && rbac.has_capability(users, actor_id, CAP_BLOG_VIEW_DRAFTS, lms.auth.SYSTEM_CONTEXT_ID)
+        }
+        BlogPublishState.Site => {
+            // Site blog entries are forbidden to guests / inactive users.
+            is_active &&
+                (rbac.has_capability(users, actor_id, CAP_BLOG_VIEW, lms.auth.SYSTEM_CONTEXT_ID) ||
+                    rbac.has_capability(users, actor_id, CAP_USER_READ_USER_BLOGS, lms.auth.SYSTEM_CONTEXT_ID))
+        }
+        BlogPublishState.Public => true,
+    }
+}
+
+pub fn blog_comment_permissions(
+    store: CommsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    entry_id: i64,
+    actor_id: i64,
+) -> bool {
+    if !users.is_active(actor_id) {
+        return false
+    }
+    can_view_blog_entry(store, users, rbac, entry_id, actor_id)
+}
+
+pub fn CommsStore.create_blog_entry(
+    mut store: CommsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    course_id: i64,
+    subject: str,
+    summary: str,
+    publish_state: BlogPublishState,
+    actor_id: i64,
+    now: i64,
+) -> BlogEntry fails { CommsError } {
+    if !store.config.enable_blogs {
+        fail CommsError.BlogsDisabled
+    }
+    if !users.is_active(actor_id) {
+        fail CommsError.AccessDenied
+    }
+    let can_create = rbac.has_capability(users, actor_id, CAP_BLOG_CREATE, lms.auth.SYSTEM_CONTEXT_ID) ||
+        rbac.has_capability(users, actor_id, CAP_BLOG_MANAGE_ENTRIES, lms.auth.SYSTEM_CONTEXT_ID)
+    if !can_create {
+        fail CommsError.AccessDenied
+    }
+    let clean_subj = subject.trim()
+    if clean_subj.is_empty() || has_control_char(clean_subj) {
+        fail CommsError.InvalidInput
+    }
+    let id = store.next_blog_id
+    store.next_blog_id = saturating_add_i64(store.next_blog_id, 1i64)
+    let entry = BlogEntry {
+        id,
+        author_id: actor_id,
+        course_id,
+        subject: clean_subj,
+        summary_sanitized: lms.content.sanitize_markup(summary),
+        publish_state,
+        external_id: 0i64,
+        created_at: now,
+        updated_at: now,
+    }
+    store.blog_entries.insert(id, entry.clone())
+    let ev_id = make_event_id("blog_entry_created", course_id, id, actor_id, store.next_event_seq)
+    let _ = record_comms_event(mut store, ev_id, event_blog_entry_created(), "blog:$id", now)
+    entry
+}
+
+pub fn CommsStore.update_blog_entry(
+    mut store: CommsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    entry_id: i64,
+    subject: str,
+    summary: str,
+    publish_state: BlogPublishState,
+    actor_id: i64,
+    now: i64,
+) -> BlogEntry fails { CommsError } {
+    if !store.config.enable_blogs {
+        fail CommsError.BlogsDisabled
+    }
+    let .Some(existing) = store.blog_entries.lookup(entry_id) else {
+        fail CommsError.NotFound
+    }
+    if !users.is_active(actor_id) {
+        fail CommsError.AccessDenied
+    }
+    let is_manager = rbac.has_capability(users, actor_id, CAP_BLOG_MANAGE_ENTRIES, lms.auth.SYSTEM_CONTEXT_ID)
+    if existing.author_id != actor_id && !is_manager {
+        fail CommsError.AccessDenied
+    }
+    let clean_subj = subject.trim()
+    if clean_subj.is_empty() || has_control_char(clean_subj) {
+        fail CommsError.InvalidInput
+    }
+    let upd = BlogEntry {
+        id: existing.id,
+        author_id: existing.author_id,
+        course_id: existing.course_id,
+        subject: clean_subj,
+        summary_sanitized: lms.content.sanitize_markup(summary),
+        publish_state,
+        external_id: existing.external_id,
+        created_at: existing.created_at,
+        updated_at: now,
+    }
+    store.blog_entries.insert(entry_id, upd.clone())
+    let ev_id = make_event_id("blog_entry_updated", upd.course_id, entry_id, actor_id, store.next_event_seq)
+    let _ = record_comms_event(mut store, ev_id, event_blog_entry_updated(), "blog:$entry_id", now)
+    upd
+}
+
+pub fn CommsStore.add_blog_association(
+    mut store: CommsStore,
+    blog_id: i64,
+    context_id: i64,
+    now: i64,
+) -> BlogAssociation fails { CommsError } {
+    if !store.config.use_blog_associations {
+        fail CommsError.BlogAssociationsDisabled
+    }
+    if !store.blog_entries.contains(blog_id) {
+        fail CommsError.NotFound
+    }
+    let id = store.next_blog_assoc_id
+    store.next_blog_assoc_id = saturating_add_i64(store.next_blog_assoc_id, 1i64)
+    let assoc = BlogAssociation {
+        id,
+        blog_id,
+        context_id,
+        timecreated: now,
+    }
+    store.blog_associations.insert(id, assoc)
+    let ev_id = make_event_id("blog_association_created", context_id, id, 0i64, store.next_event_seq)
+    let _ = record_comms_event(mut store, ev_id, event_blog_association_created(), "assoc:$id", now)
+    assoc
+}
+
+pub fn CommsStore.add_blog_external(
+    mut store: CommsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    user_id: i64,
+    name: str,
+    url: str,
+    pending_titles: Vec<str>,
+    now: i64,
+) -> BlogExternal fails { CommsError } {
+    if !store.config.use_external_blogs {
+        fail CommsError.ExternalBlogsDisabled
+    }
+    if !users.is_active(user_id) {
+        fail CommsError.AccessDenied
+    }
+    if !rbac.has_capability(users, user_id, CAP_BLOG_MANAGE_EXTERNAL, lms.auth.SYSTEM_CONTEXT_ID) {
+        fail CommsError.AccessDenied
+    }
+    let id = store.next_blog_ext_id
+    store.next_blog_ext_id = saturating_add_i64(store.next_blog_ext_id, 1i64)
+    let ext = BlogExternal {
+        id,
+        user_id,
+        name: name.trim(),
+        url: url.trim(),
+        timefetched: 0i64,
+        filtertags: "",
+        pending_titles: pending_titles.clone(),
+    }
+    store.blog_externals.insert(id, ext.clone())
+    let ev_id = make_event_id("blog_external_added", 0i64, id, user_id, store.next_event_seq)
+    let _ = record_comms_event(mut store, ev_id, event_blog_external_added(), "ext:$id", now)
+    ext
+}
+
+pub fn CommsStore.run_blog_cron_task(
+    mut store: CommsStore,
+    rbac: lms.auth.RbacStore,
+    now: i64,
+) -> BlogCronSummary {
+    let ext_fetched: u64 = 0u64
+    let entries_synced: u64 = 0u64
+    let pruned: u64 = 0u64
+
+    // 1. Sync external blogs when use_external_blogs is enabled.
+    if store.config.use_external_blogs {
+        let cutoff = saturating_add_i64(now, -store.config.external_blog_cron_time)
+        let ekeys = store.blog_externals.keys_view().to_vec()
+        ekeys.sort()
+        for eid in ekeys {
+            if store.blog_externals.lookup(eid) is .Some(ext) {
+                if ext.timefetched == 0i64 || ext.timefetched < cutoff {
+                    ext_fetched += 1u64
+                    for title in ext.pending_titles {
+                        let clean_t = title.trim()
+                        if !clean_t.is_empty() {
+                            let bid = store.next_blog_id
+                            store.next_blog_id = saturating_add_i64(store.next_blog_id, 1i64)
+                            store.blog_entries.insert(
+                                bid,
+                                BlogEntry {
+                                    id: bid,
+                                    author_id: ext.user_id,
+                                    course_id: 0i64,
+                                    subject: clean_t,
+                                    summary_sanitized: "",
+                                    publish_state: BlogPublishState.Site,
+                                    external_id: ext.id,
+                                    created_at: now,
+                                    updated_at: now,
+                                },
+                            )
+                            entries_synced += 1u64
+                        }
+                    }
+                    store.blog_externals.insert(
+                        eid,
+                        BlogExternal {
+                            id: ext.id,
+                            user_id: ext.user_id,
+                            name: ext.name,
+                            url: ext.url,
+                            timefetched: now,
+                            filtertags: ext.filtertags,
+                            pending_titles: [],
+                        },
+                    )
+                    let ev_id = make_event_id("blog_external_updated", 0i64, eid, ext.user_id, store.next_event_seq)
+                    let _ = record_comms_event(mut store, ev_id, event_blog_external_updated(), "ext:$eid", now)
+                }
+            }
+        }
+    }
+
+    // 2. Prune orphaned blog_association rows whose context_id is absent in RbacStore.
+    if store.config.use_blog_associations {
+        let to_prune: Vec<i64> = []
+        let akeys = store.blog_associations.keys_view().to_vec()
+        akeys.sort()
+        for aid in akeys {
+            if store.blog_associations.lookup(aid) is .Some(assoc) {
+                if rbac.get_context(assoc.context_id) is .None {
+                    to_prune.push(aid)
+                }
+            }
+        }
+        for aid in to_prune {
+            if store.blog_associations.remove(aid) is .Some(removed) {
+                pruned += 1u64
+                let ev_id = make_event_id("blog_association_deleted", removed.context_id, aid, 0i64, store.next_event_seq)
+                let _ = record_comms_event(mut store, ev_id, event_blog_association_deleted(), "assoc:$aid", now)
+            }
+        }
+    }
+
+    BlogCronSummary {
+        externals_fetched: ext_fetched,
+        entries_synced,
+        associations_pruned: pruned,
+    }
+}
+
+// ============================================================================
+// Comment
+// ============================================================================
+
+pub fn CommsStore.add_comment(
+    mut store: CommsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    context_id: i64,
+    area: CommentArea,
+    item_id: i64,
+    content: str,
+    actor_id: i64,
+    now: i64,
+) -> CommentRecord fails { CommsError } {
+    if !users.is_active(actor_id) {
+        fail CommsError.AccessDenied
+    }
+    if !rbac.has_capability(users, actor_id, CAP_COMMENT_POST, context_id) {
+        fail CommsError.AccessDenied
+    }
+    let clean = lms.content.sanitize_markup(content.trim())
+    if clean.is_empty() {
+        fail CommsError.InvalidInput
+    }
+    match area {
+        CommentArea.BlogEntry => {
+            if !blog_comment_permissions(store, users, rbac, item_id, actor_id) {
+                fail CommsError.AccessDenied
+            }
+        }
+        CommentArea.CompetencyPlan => {
+            let can_plan = rbac.has_capability(users, actor_id, CAP_COMP_PLAN_COMMENT, context_id) ||
+                rbac.has_capability(users, actor_id, CAP_COMP_PLAN_COMMENT_OWN, context_id)
+            if !can_plan {
+                fail CommsError.AccessDenied
+            }
+        }
+        CommentArea.UserCompetency => {
+            let can_uc = rbac.has_capability(users, actor_id, CAP_COMP_UC_COMMENT, context_id) ||
+                rbac.has_capability(users, actor_id, CAP_COMP_UC_COMMENT_OWN, context_id)
+            if !can_uc {
+                fail CommsError.AccessDenied
+            }
+        }
+        CommentArea.CourseModule => {}
+    }
+
+    let id = store.next_comment_id
+    store.next_comment_id = saturating_add_i64(store.next_comment_id, 1i64)
+    let rec = CommentRecord {
+        id,
+        context_id,
+        area,
+        item_id,
+        author_id: actor_id,
+        content_sanitized: clean,
+        timecreated: now,
+    }
+    store.comments.insert(id, rec.clone())
+    let ev_key = match area {
+        CommentArea.BlogEntry => event_blog_comment_created(),
+        CommentArea.CompetencyPlan | CommentArea.UserCompetency => event_competency_comment_created(),
+        CommentArea.CourseModule => event_comment_created(),
+    }
+    let ev_name = match area {
+        CommentArea.BlogEntry => "blog_comment_created",
+        CommentArea.CompetencyPlan | CommentArea.UserCompetency => "competency_comment_created",
+        CommentArea.CourseModule => "comment_created",
+    }
+    let ev_id = make_event_id(ev_name, context_id, id, actor_id, store.next_event_seq)
+    let _ = record_comms_event(mut store, ev_id, ev_key, "comment:$id", now)
+    rec
+}
+
+pub fn CommsStore.delete_comment(
+    mut store: CommsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    comment_id: i64,
+    actor_id: i64,
+    now: i64,
+) fails { CommsError } {
+    let .Some(c) = store.comments.lookup(comment_id) else {
+        fail CommsError.NotFound
+    }
+    if !users.is_active(actor_id) {
+        fail CommsError.AccessDenied
+    }
+    let can_del = rbac.has_capability(users, actor_id, CAP_COMMENT_DELETE, c.context_id) ||
+        (c.author_id == actor_id && rbac.has_capability(users, actor_id, CAP_COMMENT_POST, c.context_id))
+    if !can_del {
+        fail CommsError.AccessDenied
+    }
+    let _ = store.comments.remove(comment_id)
+    let ev_key = match c.area {
+        CommentArea.BlogEntry => event_blog_comment_deleted(),
+        CommentArea.CompetencyPlan | CommentArea.UserCompetency => event_competency_comment_deleted(),
+        CommentArea.CourseModule => event_comment_deleted(),
+    }
+    let ev_name = match c.area {
+        CommentArea.BlogEntry => "blog_comment_deleted",
+        CommentArea.CompetencyPlan | CommentArea.UserCompetency => "competency_comment_deleted",
+        CommentArea.CourseModule => "comment_deleted",
+    }
+    let ev_id = make_event_id(ev_name, c.context_id, comment_id, actor_id, store.next_event_seq)
+    let _ = record_comms_event(mut store, ev_id, ev_key, "comment:$comment_id", now)
+}
+
+// ============================================================================
+// Notes (module='notes') — explicit subject_user_id vs author_id + strict Personal isolation
+// ============================================================================
+
+priv fn note_context_id(
+    enrol: lms.enrol.EnrolStore,
+    course_id: i64,
+    state: NotePublishState,
+) -> Option<i64> {
+    match state {
+        NotePublishState.Site => {
+            if course_id == SITEID { .Some(lms.auth.SYSTEM_CONTEXT_ID) } else { .None }
+        }
+        NotePublishState.Course | NotePublishState.Personal => {
+            if course_id == SITEID || course_id <= 0i64 {
+                .None
+            } else {
+                enrol.get_course_context(course_id)
+            }
+        }
+    }
+}
+
+pub fn CommsStore.create_note(
+    mut store: CommsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    enrol: lms.enrol.EnrolStore,
+    subject_user_id: i64,
+    course_id: i64,
+    content: str,
+    publish_state: NotePublishState,
+    actor_id: i64,
+    now: i64,
+) -> NoteRecord fails { CommsError } {
+    if !store.config.enable_notes {
+        fail CommsError.NotesDisabled
+    }
+    if !users.is_active(actor_id) || subject_user_id <= 0i64 {
+        fail CommsError.AccessDenied
+    }
+    let clean = lms.content.sanitize_markup(content.trim())
+    if clean.is_empty() {
+        fail CommsError.InvalidInput
+    }
+    if publish_state != NotePublishState.Site {
+        if courses.get_course(course_id) is .None {
+            fail CommsError.NotFound
+        }
+    }
+    let .Some(ctx) = note_context_id(enrol, course_id, publish_state) else {
+        fail CommsError.InvalidInput
+    }
+    if !rbac.has_capability(users, actor_id, CAP_NOTES_MANAGE, ctx) {
+        fail CommsError.AccessDenied
+    }
+
+    let id = store.next_note_id
+    store.next_note_id = saturating_add_i64(store.next_note_id, 1i64)
+    let rec = NoteRecord {
+        id,
+        subject_user_id,
+        author_id: actor_id,
+        course_id,
+        content_sanitized: clean,
+        publish_state,
+        created_at: now,
+        updated_at: now,
+    }
+    store.notes.insert(id, rec.clone())
+    let ev_id = make_event_id("note_created", course_id, id, actor_id, store.next_event_seq)
+    let _ = record_comms_event(mut store, ev_id, event_note_created(), "note:$id", now)
+    rec
+}
+
+pub fn can_view_note(
+    store: CommsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    enrol: lms.enrol.EnrolStore,
+    note_id: i64,
+    actor_id: i64,
+) -> bool {
+    if !store.config.enable_notes || !users.is_active(actor_id) {
+        return false
+    }
+    let .Some(note) = store.notes.lookup(note_id) else {
+        return false
+    }
+    let .Some(ctx) = note_context_id(enrol, note.course_id, note.publish_state) else {
+        return false
+    }
+    if !rbac.has_capability(users, actor_id, CAP_NOTES_VIEW, ctx) &&
+        !rbac.has_capability(users, actor_id, CAP_NOTES_MANAGE, ctx) {
+        return false
+    }
+    match note.publish_state {
+        // Strict fail-closed author isolation: Personal notes NEVER leak to subject_user_id or other teachers!
+        NotePublishState.Personal => note.author_id == actor_id,
+        NotePublishState.Course => true,
+        NotePublishState.Site => true,
+    }
+}
+
+pub fn CommsStore.update_note(
+    mut store: CommsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    enrol: lms.enrol.EnrolStore,
+    note_id: i64,
+    content: str,
+    actor_id: i64,
+    now: i64,
+) -> NoteRecord fails { CommsError } {
+    if !store.config.enable_notes {
+        fail CommsError.NotesDisabled
+    }
+    let .Some(note) = store.notes.lookup(note_id) else {
+        fail CommsError.NotFound
+    }
+    if !users.is_active(actor_id) {
+        fail CommsError.AccessDenied
+    }
+    let .Some(ctx) = note_context_id(enrol, note.course_id, note.publish_state) else {
+        fail CommsError.InvalidInput
+    }
+    if !rbac.has_capability(users, actor_id, CAP_NOTES_MANAGE, ctx) {
+        fail CommsError.AccessDenied
+    }
+    if note.publish_state == NotePublishState.Personal && note.author_id != actor_id {
+        fail CommsError.AccessDenied
+    }
+    let clean = lms.content.sanitize_markup(content.trim())
+    if clean.is_empty() {
+        fail CommsError.InvalidInput
+    }
+    let upd = NoteRecord {
+        id: note.id,
+        subject_user_id: note.subject_user_id,
+        author_id: note.author_id,
+        course_id: note.course_id,
+        content_sanitized: clean,
+        publish_state: note.publish_state,
+        created_at: note.created_at,
+        updated_at: now,
+    }
+    store.notes.insert(note_id, upd.clone())
+    let ev_id = make_event_id("note_updated", upd.course_id, note_id, actor_id, store.next_event_seq)
+    let _ = record_comms_event(mut store, ev_id, event_note_updated(), "note:$note_id", now)
+    upd
+}
+
+pub fn CommsStore.delete_note(
+    mut store: CommsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    enrol: lms.enrol.EnrolStore,
+    note_id: i64,
+    actor_id: i64,
+    now: i64,
+) fails { CommsError } {
+    if !store.config.enable_notes {
+        fail CommsError.NotesDisabled
+    }
+    let .Some(note) = store.notes.lookup(note_id) else {
+        fail CommsError.NotFound
+    }
+    if !users.is_active(actor_id) {
+        fail CommsError.AccessDenied
+    }
+    let .Some(ctx) = note_context_id(enrol, note.course_id, note.publish_state) else {
+        fail CommsError.InvalidInput
+    }
+    if !rbac.has_capability(users, actor_id, CAP_NOTES_MANAGE, ctx) {
+        fail CommsError.AccessDenied
+    }
+    if note.publish_state == NotePublishState.Personal && note.author_id != actor_id {
+        fail CommsError.AccessDenied
+    }
+    let _ = store.notes.remove(note_id)
+    let ev_id = make_event_id("note_deleted", note.course_id, note_id, actor_id, store.next_event_seq)
+    let _ = record_comms_event(mut store, ev_id, event_note_deleted(), "note:$note_id", now)
+}
+
+pub fn CommsStore.list_visible_notes(
+    store: CommsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    enrol: lms.enrol.EnrolStore,
+    course_id: i64,
+    actor_id: i64,
+) -> Vec<NoteRecord> {
+    let out: Vec<NoteRecord> = []
+    let keys = store.notes.keys_view().to_vec()
+    keys.sort()
+    for nid in keys {
+        if store.notes.lookup(nid) is .Some(n) {
+            if n.course_id == course_id && can_view_note(store, users, rbac, enrol, nid, actor_id) {
+                out.push(move n)
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// RSS (issue/revoke token, get_rss_feed rejecting legacy Moodle 1.9 numeric tokens)
+// ============================================================================
+
+pub fn CommsStore.issue_rss_token(
+    mut store: CommsStore,
+    users: lms.auth.UserStore,
+    user_id: i64,
+) -> str fails { CommsError } {
+    if !store.config.enable_rss_feeds {
+        fail CommsError.RssDisabled
+    }
+    if !users.is_active(user_id) {
+        fail CommsError.UserNotActive
+    }
+    if store.rss_tokens.lookup(user_id) is .Some(old_tok) {
+        let _ = store.rss_token_index.remove(old_tok)
+    }
+    let payload = "rss-token:$user_id:${store.config.export_salt}"
+    let digest = std.hash.blake3(std.bytes.of_str(payload).view_of())
+    let tok = "r_${std.enc.hex_32(digest)}"
+    store.rss_tokens.insert(user_id, tok.clone())
+    store.rss_token_index.insert(tok.clone(), user_id)
+    let p = store.get_profile(user_id)
+    store.profiles.insert(
+        user_id,
+        CommsUserProfile {
+            user_id: p.user_id,
+            emailstop: p.emailstop,
+            phone2: p.phone2,
+            message_privacy: p.message_privacy,
+            timezone: p.timezone,
+            rss_token: tok.clone(),
+            is_site_admin: p.is_site_admin,
+        },
+    )
+    tok
+}
+
+pub fn CommsStore.revoke_rss_token(mut store: CommsStore, user_id: i64) -> bool {
+    let .Some(old_tok) = store.rss_tokens.remove(user_id) else {
+        return false
+    }
+    let _ = store.rss_token_index.remove(old_tok)
+    let p = store.get_profile(user_id)
+    store.profiles.insert(
+        user_id,
+        CommsUserProfile {
+            user_id: p.user_id,
+            emailstop: p.emailstop,
+            phone2: p.phone2,
+            message_privacy: p.message_privacy,
+            timezone: p.timezone,
+            rss_token: "",
+            is_site_admin: p.is_site_admin,
+        },
+    )
+    true
+}
+
+pub fn get_rss_feed(
+    store: CommsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    enrol: lms.enrol.EnrolStore,
+    context_id: i64,
+    token: str,
+    component: str,
+    item_id: i64,
+    now: i64,
+) -> Vec<RssFeedItem> fails { CommsError } {
+    if !store.config.enable_rss_feeds {
+        fail CommsError.RssDisabled
+    }
+    let clean_tok = token.trim()
+    if clean_tok.is_empty() {
+        fail CommsError.AccessDenied
+    }
+    // Explicitly reject legacy Moodle 1.9 numeric tokens (no guest redirect!).
+    if is_all_ascii_digits(clean_tok) {
+        fail CommsError.LegacyRssTokenRejected
+    }
+    let .Some(uid) = store.rss_token_index.lookup(clean_tok) else {
+        fail CommsError.AccessDenied
+    }
+    if !users.is_active(uid) {
+        fail CommsError.AccessDenied
+    }
+
+    if context_id <= 0i64 {
+        fail CommsError.NotFound
+    }
+    let .Some(ctx_node) = rbac.get_context(context_id) else {
+        fail CommsError.NotFound
+    }
+    if ctx_node.level == lms.auth.ContextLevel.Course && ctx_node.instance_id > 0i64 {
+        let .Some(course) = courses.get_course(ctx_node.instance_id) else {
+            fail CommsError.NotFound
+        }
+        if course.deletioninprogress {
+            fail CommsError.AccessDenied
+        }
+        let is_manager = store.get_profile(uid).is_site_admin ||
+            rbac.has_capability(users, uid, CAP_CALENDAR_MANAGE, lms.auth.SYSTEM_CONTEXT_ID) ||
+            rbac.has_capability(users, uid, CAP_CALENDAR_MANAGE, context_id) ||
+            rbac.has_capability(users, uid, CAP_BLOG_MANAGE_ENTRIES, lms.auth.SYSTEM_CONTEXT_ID)
+        let role = if is_manager {
+            lms.ui_model.Role.Admin
+        } else {
+            lms.ui_model.Role.Student
+        }
+        if !courses.is_course_visible_to(ctx_node.instance_id, uid, role) {
+            fail CommsError.AccessDenied
+        }
+        if !is_manager && !enrol.is_enrolled(courses, users, ctx_node.instance_id, uid, true, now) {
+            fail CommsError.AccessDenied
+        }
+    }
+    let comp = std.text.ascii_lower_str(component.trim())
+    let out: Vec<RssFeedItem> = []
+    match comp {
+        "blog" => {
+            let bkeys = store.blog_entries.keys_view().to_vec()
+            bkeys.sort()
+            for bid in bkeys {
+                if item_id > 0i64 && bid != item_id {
+                    continue
+                }
+                if store.blog_entries.lookup(bid) is .Some(entry) {
+                    if can_view_blog_entry(store, users, rbac, bid, uid) {
+                        out.push(RssFeedItem {
+                            id: entry.id,
+                            title: entry.subject,
+                            summary_sanitized: entry.summary_sanitized,
+                            link: "/blog/entry/$bid",
+                            author_id: entry.author_id,
+                            timemodified: entry.updated_at,
+                        })
+                    }
+                }
+            }
+        }
+        "calendar" => {
+            let ekeys = store.events.keys_view().to_vec()
+            ekeys.sort()
+            for eid in ekeys {
+                if item_id > 0i64 && eid != item_id {
+                    continue
+                }
+                if store.events.lookup(eid) is .Some(ev) {
+                    if can_view_event(store, users, rbac, courses, enrol, eid, uid, now) {
+                        out.push(RssFeedItem {
+                            id: ev.id,
+                            title: ev.name,
+                            summary_sanitized: ev.description_sanitized,
+                            link: "/calendar/event/$eid",
+                            author_id: ev.user_id,
+                            timemodified: ev.timemodified,
+                        })
+                    }
+                }
+            }
+        }
+        _ => {
+            fail CommsError.InvalidInput
+        }
+    }
+    out
+}

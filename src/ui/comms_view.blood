@@ -1,0 +1,2156 @@
+namespace lms.ui.comms
+
+pub const KEY_ROOT: str = "wf_w11_root"
+pub const KEY_TAB_CALENDAR: str = "wf_w11_tab_calendar"
+pub const KEY_TAB_CHAT: str = "wf_w11_tab_chat"
+pub const KEY_TAB_CHANNELS: str = "wf_w11_tab_channels"
+pub const KEY_EVENT_CREATE_REPEAT: str = "wf_w11_event_create_repeat"
+pub const KEY_EVENT_DELETE_SINGLE: str = "wf_w11_event_delete_single"
+pub const KEY_SUBSCRIPTION_POLL: str = "wf_w11_subscription_poll"
+pub const KEY_MESSAGE_SEND: str = "wf_w11_message_send"
+pub const KEY_MESSAGE_RETRY_DELIVER: str = "wf_w11_message_retry_deliver"
+pub const KEY_USER_BLOCK_TOGGLE: str = "wf_w11_user_block_toggle"
+pub const KEY_SOCIAL_POST: str = "wf_w11_social_post"
+pub const KEY_RSS_FETCH: str = "wf_w11_rss_fetch"
+pub const KEY_PREF_TOGGLE: str = "wf_w11_pref_toggle"
+pub const KEY_COMM_CONFIGURE: str = "wf_w11_comm_configure"
+pub const KEY_SMS_GATEWAY_TOGGLE: str = "wf_w11_sms_gateway_toggle"
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CommsUiStateKind {
+    CalendarView,
+    ChatView,
+    ChannelPrefsView,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SocialPostKind {
+    Blog,
+    Note,
+    Comment,
+}
+
+@derive(Copy, Eq, Show)
+pub enum CommsUiMsg {
+    TabCalendar,
+    TabChat,
+    TabChannels,
+    EventCreateRepeat,
+    EventDeleteSingle,
+    SubscriptionPoll,
+    MessageSend,
+    MessageRetryDeliver,
+    UserBlockToggle,
+    SocialPost,
+    RssFetch,
+    PrefToggle,
+    CommConfigure,
+    SmsGatewayToggle,
+    BeginGuardedAction,
+    CompleteGuardedAction,
+}
+
+/// 1:1 mirror of `orthogonal_flags` in `docs/domain/workflows/09-calendar-messages-comms.md`.
+@derive(Copy, Eq, Show)
+pub struct CommsUiPerms {
+    pub actor_valid: bool,
+    pub has_course: bool,
+    pub is_enrolled_in_course: bool,
+    pub can_manage_course: bool,
+    pub can_manage_calendar: bool,
+    pub has_selected_event: bool,
+    pub can_edit_selected_event: bool,
+    pub has_selected_subscription: bool,
+    pub is_calendar_scope_allowed: bool,
+    pub can_manage_selected_subscription: bool,
+    pub has_conversation: bool,
+    pub is_conversation_member: bool,
+    pub can_send_message: bool,
+    pub has_pending_delivery: bool,
+    pub can_retry_selected_delivery: bool,
+    pub has_target_user: bool,
+    pub can_configure_prefs: bool,
+    pub can_configure_comm: bool,
+    pub can_manage_sms_gateway: bool,
+    pub can_post_social: bool,
+    pub is_rss_enabled: bool,
+    pub in_flight: bool,
+}
+
+pub struct CommsUiState {
+    // Real stores
+    pub store: lms.comms.CommsStore,
+    pub bus: lms.core.EventBus,
+    pub users: lms.auth.UserStore,
+    pub rbac: lms.auth.RbacStore,
+    pub courses: lms.courses.CourseStore,
+    pub enrol: lms.enrol.EnrolStore,
+    // Actor, view & selection context
+    pub role: lms.ui_model.Role,
+    pub actor_id: i64,
+    pub active_course_id: Option<i64>,
+    pub course_ctx_id: i64,
+    pub selected_event_id: Option<i64>,
+    pub selected_subscription_id: Option<i64>,
+    pub selected_conv_id: Option<i64>,
+    pub selected_delivery_id: str,
+    pub target_user_id: i64,
+    pub selected_sms_gateway_id: i64,
+    pub view: CommsUiStateKind,
+    pub locale: lms.ui_model.Locale,
+    pub motion: lms.ui_model.MotionPref,
+    pub now: i64,
+    pub in_flight: bool,
+    pub guard: lms.ui_model.DoubleActivateGuard,
+    // Pending action inputs
+    pub pending_event_name: str,
+    pub pending_event_desc: str,
+    pub pending_event_type: lms.comms.CalendarEventType,
+    pub pending_event_group_id: i64,
+    pub pending_event_user_id: i64,
+    pub pending_event_start_local: lms.ui_model.LocalDateTime,
+    pub pending_event_tz: lms.ui_model.TimeZone,
+    pub pending_event_duration: i64,
+    pub pending_event_repeats: u64,
+    pub pending_message_body: str,
+    pub pending_message_prefix: str,
+    pub pending_social_kind: SocialPostKind,
+    pub pending_blog_subject: str,
+    pub pending_blog_summary: str,
+    pub pending_blog_state: lms.comms.BlogPublishState,
+    pub pending_note_subject_user_id: i64,
+    pub pending_note_course_id: i64,
+    pub pending_note_content: str,
+    pub pending_note_state: lms.comms.NotePublishState,
+    pub pending_comment_context_id: i64,
+    pub pending_comment_area: lms.comms.CommentArea,
+    pub pending_comment_item_id: i64,
+    pub pending_comment_content: str,
+    pub pending_rss_context_id: i64,
+    pub pending_rss_token: str,
+    pub pending_rss_component: str,
+    pub pending_rss_item_id: i64,
+    pub pending_pref_user_id: i64,
+    pub pending_pref_processor: lms.comms.MessageProcessorKind,
+    pub pending_pref_provider: str,
+    pub pending_comm_group_id: i64,
+    pub pending_comm_provider: lms.comms.CommProvider,
+    pub pending_comm_room_name: str,
+    pub pending_comm_url: str,
+    // Observed buffers
+    pub last_calendar_summary: str,
+    pub last_chat_summary: str,
+    pub last_delivery_summary: str,
+    pub last_channels_summary: str,
+    pub last_social_summary: str,
+    pub last_rss_summary: str,
+    pub last_error: str,
+    pub last_rendered_summary: str,
+    pub focus_key: str,
+    // Counters
+    pub tab_switch_count: u64,
+    pub event_create_count: u64,
+    pub event_delete_count: u64,
+    pub subscription_poll_count: u64,
+    pub message_send_count: u64,
+    pub message_retry_count: u64,
+    pub block_toggle_count: u64,
+    pub social_post_count: u64,
+    pub rss_fetch_count: u64,
+    pub pref_toggle_count: u64,
+    pub comm_configure_count: u64,
+    pub sms_gateway_toggle_count: u64,
+    pub double_activate_blocked_count: u64,
+    pub role_denied_count: u64,
+    pub blocked_count: u64,
+}
+
+pub fn all_action_keys() -> Vec<str> {
+    [
+        KEY_TAB_CALENDAR,
+        KEY_TAB_CHAT,
+        KEY_TAB_CHANNELS,
+        KEY_EVENT_CREATE_REPEAT,
+        KEY_EVENT_DELETE_SINGLE,
+        KEY_SUBSCRIPTION_POLL,
+        KEY_MESSAGE_SEND,
+        KEY_MESSAGE_RETRY_DELIVER,
+        KEY_USER_BLOCK_TOGGLE,
+        KEY_SOCIAL_POST,
+        KEY_RSS_FETCH,
+        KEY_PREF_TOGGLE,
+        KEY_COMM_CONFIGURE,
+        KEY_SMS_GATEWAY_TOGGLE,
+    ]
+}
+
+pub fn view_name(view: CommsUiStateKind) -> str {
+    match view {
+        .CalendarView => "CalendarView",
+        .ChatView => "ChatView",
+        .ChannelPrefsView => "ChannelPrefsView",
+    }
+}
+
+priv fn delivery_status_name(st: lms.comms.DeliveryStatus) -> str {
+    match st {
+        .Pending => "Pending",
+        .Delivered => "Delivered",
+        .SkippedRevokedPermission => "SkippedRevokedPermission",
+        .SkippedMuted => "SkippedMuted",
+        .SkippedBlocked => "SkippedBlocked",
+        .SkippedDisallowed => "SkippedDisallowed",
+        .SkippedEmailStop => "SkippedEmailStop",
+        .SkippedInactiveUser => "SkippedInactiveUser",
+        .SkippedNoPhone => "SkippedNoPhone",
+        .SkippedSmsDisabled => "SkippedSmsDisabled",
+        .Failed => "Failed",
+    }
+}
+
+priv fn comm_provider_name(p: lms.comms.CommProvider) -> str {
+    match p {
+        .r#None => "None",
+        .CustomLink => "CustomLink",
+        .Matrix => "Matrix",
+    }
+}
+
+priv fn sms_status_name(st: lms.comms.SmsStatus) -> str {
+    match st {
+        .Unknown => "Unknown",
+        .Sent => "Sent",
+        .GatewayNotAvailable => "GatewayNotAvailable",
+        .MessageOverSize => "MessageOverSize",
+        .InvalidNumber => "InvalidNumber",
+        .GatewayFailed => "GatewayFailed",
+    }
+}
+
+priv fn note_state_name(st: lms.comms.NotePublishState) -> str {
+    match st {
+        .Personal => "Personal",
+        .Course => "Course",
+        .Site => "Site",
+    }
+}
+
+priv fn blog_state_name(st: lms.comms.BlogPublishState) -> str {
+    match st {
+        .Draft => "Draft",
+        .Site => "Site",
+        .Public => "Public",
+    }
+}
+
+priv fn to_ui_motion_pref(pref: lms.ui_model.MotionPref) -> ui.MotionPref {
+    match pref {
+        .Full => .Full,
+        .Reduced => .Reduced,
+        .Instant => .Instant,
+    }
+}
+
+pub fn to_ui_direction(dir: lms.ui_model.Direction) -> ui.Direction {
+    match dir {
+        .Ltr => .LeftToRight,
+        .Rtl => .RightToLeft,
+    }
+}
+
+pub fn sync_motion_pref(mut w: ui.Scene<CommsUiMsg>, pref: lms.ui_model.MotionPref) {
+    w.prefer(to_ui_motion_pref(pref))
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_all_ascii_digits(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 {
+        return false
+    }
+    for i in 0u64..n {
+        if !is_ascii_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_actor_valid(users: lms.auth.UserStore, role: lms.ui_model.Role, actor_id: i64) -> bool {
+    actor_id > 0i64 && role != .Guest && users.is_active(actor_id)
+}
+
+priv fn is_course_manager(role: lms.ui_model.Role, actor_id: i64, owner_id: i64) -> bool {
+    actor_id > 0i64 && (role == .Admin || (role == .Teacher && owner_id > 0i64 && actor_id == owner_id))
+}
+
+priv fn course_accessible(
+    courses: lms.courses.CourseStore,
+    course_id: i64,
+    actor_id: i64,
+    role: lms.ui_model.Role,
+) -> Option<(lms.courses.Course, bool)> {
+    if course_id == lms.comms.SITEID || course_id <= 0i64 {
+        return .None
+    }
+    let .Some(course) = courses.get_course(course_id) else {
+        return .None
+    }
+    if course.deletioninprogress {
+        return .None
+    }
+    let can_m = is_course_manager(role, actor_id, course.owner_id)
+    if !can_m && !courses.is_course_visible_to(course_id, actor_id, role) {
+        return .None
+    }
+    .Some((move course, can_m))
+}
+
+priv fn is_conv_member_raw(store: lms.comms.CommsStore, conv_id: i64, user_id: i64) -> bool {
+    for uid in store.list_conversation_members(conv_id) {
+        if uid == user_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_group_conv_active_member(
+    store: lms.comms.CommsStore,
+    users: lms.auth.UserStore,
+    courses: lms.courses.CourseStore,
+    enrol: lms.enrol.EnrolStore,
+    conv: lms.comms.Conversation,
+    actor_id: i64,
+    now: i64,
+) -> bool {
+    if !is_conv_member_raw(store, conv.id, actor_id) {
+        return false
+    }
+    if conv.conv_type == .Group && conv.course_id > 0i64 {
+        if !enrol.is_enrolled(courses, users, conv.course_id, actor_id, true, now) {
+            return false
+        }
+        if conv.group_id > 0i64 && !courses.is_group_member(conv.group_id, actor_id) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_target_pending_delivery(
+    store: lms.comms.CommsStore,
+    selected_delivery_id: str,
+) -> Option<lms.comms.DeliveryItem> {
+    let trimmed = selected_delivery_id.trim()
+    let n = store.deliveries.len()
+    if !trimmed.is_empty() {
+        for i in 0u64..n {
+            let d = store.deliveries[i].clone()
+            if d.delivery_id == trimmed {
+                if d.status == .Pending {
+                    return .Some(move d)
+                }
+                return .None
+            }
+        }
+        return .None
+    }
+    for i in 0u64..n {
+        let d = store.deliveries[i].clone()
+        if d.status == .Pending {
+            return .Some(move d)
+        }
+    }
+    .None
+}
+
+priv fn can_actor_retry_delivery(
+    s: CommsUiState,
+    item: lms.comms.DeliveryItem,
+) -> bool {
+    if s.role == .Admin && s.rbac.has_capability(s.users, s.actor_id, lms.comms.CAP_SITE_MANAGE_ALL_MESSAGING, lms.auth.SYSTEM_CONTEXT_ID) {
+        return true
+    }
+    if item.sender_id == s.actor_id || item.recipient_id == s.actor_id {
+        return true
+    }
+    if item.conversation_id > 0i64 {
+        if s.store.conversations.lookup(item.conversation_id) is .Some(conv) {
+            return is_group_conv_active_member(s.store, s.users, s.courses, s.enrol, conv, s.actor_id, s.now)
+        }
+    }
+    false
+}
+
+priv fn can_view_delivery_row(
+    s: CommsUiState,
+    item: lms.comms.DeliveryItem,
+) -> bool {
+    can_actor_retry_delivery(s, item) ||
+        s.rbac.has_capability(s.users, s.actor_id, lms.comms.CAP_SITE_READ_ALL_MESSAGES, lms.auth.SYSTEM_CONTEXT_ID)
+}
+
+priv fn has_valid_rss_token(
+    store: lms.comms.CommsStore,
+    users: lms.auth.UserStore,
+    token: str,
+) -> bool {
+    let clean = token.trim()
+    if clean.is_empty() || is_all_ascii_digits(clean) {
+        return false
+    }
+    let .Some(uid) = store.rss_token_index.lookup(clean) else {
+        return false
+    }
+    users.is_active(uid)
+}
+
+priv fn resolve_note_context(
+    courses: lms.courses.CourseStore,
+    enrol: lms.enrol.EnrolStore,
+    course_id: i64,
+    state: lms.comms.NotePublishState,
+) -> Option<i64> {
+    match state {
+        .Site => {
+            if course_id == lms.comms.SITEID {
+                .Some(lms.auth.SYSTEM_CONTEXT_ID)
+            } else {
+                .None
+            }
+        }
+        .Course | .Personal => {
+            if course_id == lms.comms.SITEID || course_id <= 0i64 {
+                return .None
+            }
+            if courses.get_course(course_id) is .None {
+                return .None
+            }
+            enrol.get_course_context(course_id)
+        }
+    }
+}
+
+priv fn empty_perms(in_flight: bool) -> CommsUiPerms {
+    CommsUiPerms {
+        actor_valid: false,
+        has_course: false,
+        is_enrolled_in_course: false,
+        can_manage_course: false,
+        can_manage_calendar: false,
+        has_selected_event: false,
+        can_edit_selected_event: false,
+        has_selected_subscription: false,
+        is_calendar_scope_allowed: false,
+        can_manage_selected_subscription: false,
+        has_conversation: false,
+        is_conversation_member: false,
+        can_send_message: false,
+        has_pending_delivery: false,
+        can_retry_selected_delivery: false,
+        has_target_user: false,
+        can_configure_prefs: false,
+        can_configure_comm: false,
+        can_manage_sms_gateway: false,
+        can_post_social: false,
+        is_rss_enabled: false,
+        in_flight,
+    }
+}
+
+pub fn compute_perms(s: CommsUiState) -> CommsUiPerms {
+    let actor_valid = is_actor_valid(s.users, s.role, s.actor_id)
+    if !actor_valid {
+        return empty_perms(s.in_flight)
+    }
+
+    let eff_course_id = s.active_course_id ?? 0i64
+    let course_info: Option<(lms.courses.Course, bool)> = if eff_course_id > 0i64 {
+        course_accessible(s.courses, eff_course_id, s.actor_id, s.role)
+    } else {
+        .None
+    }
+    let (has_course, can_manage_course, course_cat_id) = match course_info {
+        .Some((c, cm)) => (true, cm, c.category_id),
+        .None => (false, false, 0i64),
+    }
+    let course_ctx = if s.course_ctx_id > 0i64 {
+        s.course_ctx_id
+    } else if eff_course_id > 0i64 {
+        s.enrol.get_course_context(eff_course_id) ?? lms.auth.SYSTEM_CONTEXT_ID
+    } else {
+        lms.auth.SYSTEM_CONTEXT_ID
+    }
+    let is_enrolled = has_course && s.enrol.is_enrolled(s.courses, s.users, eff_course_id, s.actor_id, true, s.now)
+
+    // Calendar flags
+    let has_sys_cal_manage = s.rbac.has_capability(s.users, s.actor_id, lms.comms.CAP_CALENDAR_MANAGE, lms.auth.SYSTEM_CONTEXT_ID)
+    let has_course_cal_manage = has_course && s.rbac.has_capability(s.users, s.actor_id, lms.comms.CAP_CALENDAR_MANAGE, course_ctx)
+    let has_course_cal_group = has_course && s.rbac.has_capability(s.users, s.actor_id, lms.comms.CAP_CALENDAR_MANAGE_GROUP, course_ctx)
+    let has_own_cal = s.rbac.has_capability(s.users, s.actor_id, lms.comms.CAP_CALENDAR_MANAGE_OWN, lms.auth.SYSTEM_CONTEXT_ID)
+    let can_manage_calendar = has_sys_cal_manage || has_course_cal_manage || has_course_cal_group || has_own_cal
+
+    let is_calendar_scope_allowed = match s.pending_event_type {
+        .Site => has_sys_cal_manage,
+        .Category => has_sys_cal_manage && s.courses.get_category(course_cat_id).is_some(),
+        .Course | .ModuleAction => has_course && (has_sys_cal_manage || has_course_cal_manage),
+        .Group => {
+            if !has_course {
+                false
+            } else {
+                match s.courses.get_group(s.pending_event_group_id) {
+                    .Some(grp) => {
+                        if grp.course_id != eff_course_id {
+                            false
+                        } else if has_sys_cal_manage || has_course_cal_manage {
+                            true
+                        } else if has_course_cal_group {
+                            s.rbac.has_capability(s.users, s.actor_id, lms.comms.CAP_SITE_ACCESS_ALL_GROUPS, course_ctx) ||
+                                s.courses.is_group_member(s.pending_event_group_id, s.actor_id)
+                        } else {
+                            false
+                        }
+                    }
+                    .None => false,
+                }
+            }
+        }
+        .User => has_sys_cal_manage || (s.pending_event_user_id == s.actor_id && has_own_cal),
+    }
+
+    let (has_selected_event, can_edit_selected_event) = match s.selected_event_id {
+        .Some(eid) => {
+            let can_v = lms.comms.can_view_event(s.store, s.users, s.rbac, s.courses, s.enrol, eid, s.actor_id, s.now)
+            let can_e = can_v && lms.comms.can_edit_event(s.store, s.users, s.rbac, s.courses, s.enrol, eid, s.actor_id)
+            (can_v, can_e)
+        }
+        .None => (false, false),
+    }
+
+    let (has_selected_subscription, can_manage_selected_subscription) = match s.selected_subscription_id {
+        .Some(sid) => {
+            match s.store.subscriptions.lookup(sid) {
+                .Some(sub) => {
+                    match sub.event_type {
+                        .Site | .Category => (true, has_sys_cal_manage),
+                        .User => {
+                            let own = sub.user_id == s.actor_id
+                            (own || has_sys_cal_manage, own || has_sys_cal_manage)
+                        }
+                        .Course | .Group | .ModuleAction => {
+                            let sub_info = course_accessible(s.courses, sub.course_id, s.actor_id, s.role)
+                            let (sub_vis, sub_mgr) = match sub_info {
+                                .Some((_, cm)) => (true, cm),
+                                .None => (false, false),
+                            }
+                            let sub_enr = sub_vis && s.enrol.is_enrolled(s.courses, s.users, sub.course_id, s.actor_id, true, s.now)
+                            let sub_ctx = s.enrol.get_course_context(sub.course_id) ?? lms.auth.SYSTEM_CONTEXT_ID
+                            let sub_cal_mgr = has_sys_cal_manage || sub_mgr ||
+                                s.rbac.has_capability(s.users, s.actor_id, lms.comms.CAP_CALENDAR_MANAGE, sub_ctx)
+                            (sub_cal_mgr || sub_enr, sub_cal_mgr)
+                        }
+                    }
+                }
+                .None => (false, false),
+            }
+        }
+        .None => (false, false),
+    }
+
+    // Messaging flags
+    let can_read_all = s.rbac.has_capability(s.users, s.actor_id, lms.comms.CAP_SITE_READ_ALL_MESSAGES, lms.auth.SYSTEM_CONTEXT_ID)
+    let (has_conversation, is_conversation_member, can_send_message) = match s.selected_conv_id {
+        .Some(cid) => {
+            match s.store.conversations.lookup(cid) {
+                .Some(conv) => {
+                    if !conv.enabled {
+                        (false, false, false)
+                    } else {
+                        let raw_mem = is_conv_member_raw(s.store, cid, s.actor_id)
+                        let has_c = raw_mem || can_read_all
+                        let act_mem = is_group_conv_active_member(s.store, s.users, s.courses, s.enrol, conv, s.actor_id, s.now)
+                        let has_send_cap = s.rbac.has_capability(s.users, s.actor_id, lms.comms.CAP_SITE_SEND_MESSAGE, lms.auth.SYSTEM_CONTEXT_ID)
+                        let contact_ok = if conv.conv_type == .Individual {
+                            let ok = true
+                            for mid in s.store.list_conversation_members(cid) {
+                                if mid != s.actor_id {
+                                    if !lms.comms.can_contact_user(s.store, s.users, s.rbac, s.courses, s.enrol, s.actor_id, mid, s.now) {
+                                        ok = false
+                                    }
+                                }
+                            }
+                            ok
+                        } else {
+                            true
+                        }
+                        (has_c, act_mem, has_c && act_mem && has_send_cap && contact_ok)
+                    }
+                }
+                .None => (false, false, false),
+            }
+        }
+        .None => (false, false, false),
+    }
+
+    let (has_pending_delivery, can_retry_selected_delivery) = match find_target_pending_delivery(s.store, s.selected_delivery_id) {
+        .Some(item) => (true, can_actor_retry_delivery(s, item)),
+        .None => (false, false),
+    }
+
+    let has_target_user = s.target_user_id > 0i64 && s.target_user_id != s.actor_id
+
+    // Channel prefs, comm & SMS flags
+    let can_configure_prefs = s.rbac.has_capability(s.users, s.actor_id, lms.comms.CAP_USER_EDIT_OWN_MESSAGE_PROFILE, lms.auth.SYSTEM_CONTEXT_ID) ||
+        s.rbac.has_capability(s.users, s.actor_id, lms.comms.CAP_USER_EDIT_MESSAGE_PROFILE, lms.auth.SYSTEM_CONTEXT_ID)
+    let can_configure_comm = can_manage_course && (
+        s.rbac.has_capability(s.users, s.actor_id, lms.comms.CAP_COURSE_CONFIGURE_COMM, course_ctx) ||
+            s.rbac.has_capability(s.users, s.actor_id, lms.comms.CAP_COURSE_CONFIGURE_COMM, lms.auth.SYSTEM_CONTEXT_ID)
+    )
+    let can_manage_sms_gateway = s.role == .Admin &&
+        s.rbac.has_capability(s.users, s.actor_id, lms.comms.CAP_SITE_MANAGE_ALL_MESSAGING, lms.auth.SYSTEM_CONTEXT_ID)
+
+    // Social flags strictly for pending_social_kind
+    let can_post_social = match s.pending_social_kind {
+        .Blog => {
+            s.store.config.enable_blogs && (
+                s.rbac.has_capability(s.users, s.actor_id, lms.comms.CAP_BLOG_CREATE, lms.auth.SYSTEM_CONTEXT_ID) ||
+                    s.rbac.has_capability(s.users, s.actor_id, lms.comms.CAP_BLOG_MANAGE_ENTRIES, lms.auth.SYSTEM_CONTEXT_ID)
+            )
+        }
+        .Note => {
+            if !s.store.config.enable_notes {
+                false
+            } else {
+                match resolve_note_context(s.courses, s.enrol, s.pending_note_course_id, s.pending_note_state) {
+                    .Some(nctx) => s.rbac.has_capability(s.users, s.actor_id, lms.comms.CAP_NOTES_MANAGE, nctx),
+                    .None => false,
+                }
+            }
+        }
+        .Comment => {
+            let cctx = if s.pending_comment_context_id > 0i64 {
+                s.pending_comment_context_id
+            } else {
+                course_ctx
+            }
+            if !s.rbac.has_capability(s.users, s.actor_id, lms.comms.CAP_COMMENT_POST, cctx) {
+                false
+            } else {
+                match s.pending_comment_area {
+                    .BlogEntry => lms.comms.blog_comment_permissions(s.store, s.users, s.rbac, s.pending_comment_item_id, s.actor_id),
+                    .CompetencyPlan => {
+                        s.rbac.has_capability(s.users, s.actor_id, lms.comms.CAP_COMP_PLAN_COMMENT, cctx) ||
+                            s.rbac.has_capability(s.users, s.actor_id, lms.comms.CAP_COMP_PLAN_COMMENT_OWN, cctx)
+                    }
+                    .UserCompetency => {
+                        s.rbac.has_capability(s.users, s.actor_id, lms.comms.CAP_COMP_UC_COMMENT, cctx) ||
+                            s.rbac.has_capability(s.users, s.actor_id, lms.comms.CAP_COMP_UC_COMMENT_OWN, cctx)
+                    }
+                    .CourseModule => true,
+                }
+            }
+        }
+    }
+
+    let is_rss_enabled = s.store.config.enable_rss_feeds && has_valid_rss_token(s.store, s.users, s.pending_rss_token)
+
+    CommsUiPerms {
+        actor_valid: true,
+        has_course,
+        is_enrolled_in_course: is_enrolled,
+        can_manage_course,
+        can_manage_calendar,
+        has_selected_event,
+        can_edit_selected_event,
+        has_selected_subscription,
+        is_calendar_scope_allowed,
+        can_manage_selected_subscription,
+        has_conversation,
+        is_conversation_member,
+        can_send_message,
+        has_pending_delivery,
+        can_retry_selected_delivery,
+        has_target_user,
+        can_configure_prefs,
+        can_configure_comm,
+        can_manage_sms_gateway,
+        can_post_social,
+        is_rss_enabled,
+        in_flight: s.in_flight,
+    }
+}
+
+/// Exact 1:1 guard check against `UI_ACTIONS` in `09-calendar-messages-comms.md`.
+pub fn action_allowed(
+    perms: CommsUiPerms,
+    view: CommsUiStateKind,
+    role: lms.ui_model.Role,
+    action_key: str,
+) -> bool {
+    if !perms.actor_valid || role == .Guest || perms.in_flight {
+        return false
+    }
+    match action_key {
+        "wf_w11_tab_calendar" | "wf_w11_tab_chat" | "wf_w11_tab_channels" => true,
+        "wf_w11_event_create_repeat" => {
+            view == .CalendarView && perms.can_manage_calendar && perms.is_calendar_scope_allowed
+        }
+        "wf_w11_event_delete_single" => {
+            view == .CalendarView && perms.has_selected_event && perms.can_edit_selected_event
+        }
+        "wf_w11_subscription_poll" => {
+            view == .CalendarView && perms.has_selected_subscription && perms.can_manage_selected_subscription
+        }
+        "wf_w11_message_send" => {
+            view == .ChatView && perms.has_conversation && perms.is_conversation_member && perms.can_send_message
+        }
+        "wf_w11_message_retry_deliver" => {
+            (view == .ChatView || view == .ChannelPrefsView) &&
+                perms.has_pending_delivery &&
+                perms.can_retry_selected_delivery
+        }
+        "wf_w11_user_block_toggle" => view == .ChatView && perms.has_target_user,
+        "wf_w11_social_post" => view == .ChatView && perms.can_post_social,
+        "wf_w11_rss_fetch" => view == .ChatView && perms.is_rss_enabled,
+        "wf_w11_pref_toggle" => view == .ChannelPrefsView && perms.can_configure_prefs,
+        "wf_w11_comm_configure" => {
+            view == .ChannelPrefsView && perms.has_course && perms.can_manage_course && perms.can_configure_comm
+        }
+        "wf_w11_sms_gateway_toggle" => {
+            view == .ChannelPrefsView && role == .Admin && perms.can_manage_sms_gateway
+        }
+        _ => false,
+    }
+}
+
+pub fn required_actions_for(
+    perms: CommsUiPerms,
+    view: CommsUiStateKind,
+    role: lms.ui_model.Role,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in all_action_keys() {
+        if action_allowed(perms, view, role, k) {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+pub fn forbidden_actions_for(
+    perms: CommsUiPerms,
+    view: CommsUiStateKind,
+    role: lms.ui_model.Role,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in all_action_keys() {
+        if !action_allowed(perms, view, role, k) {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+pub fn required_actions(state: CommsUiState) -> Vec<str> {
+    let perms = compute_perms(state)
+    required_actions_for(perms, state.view, state.role)
+}
+
+pub fn forbidden_actions(state: CommsUiState) -> Vec<str> {
+    let perms = compute_perms(state)
+    forbidden_actions_for(perms, state.view, state.role)
+}
+
+priv fn default_focus_key(
+    perms: CommsUiPerms,
+    view: CommsUiStateKind,
+    role: lms.ui_model.Role,
+) -> str {
+    for k in all_action_keys() {
+        if action_allowed(perms, view, role, k) {
+            return k.clone()
+        }
+    }
+    KEY_ROOT
+}
+
+priv fn clear_transient_buffers(mut s: CommsUiState) {
+    s.last_calendar_summary = ""
+    s.last_chat_summary = ""
+    s.last_delivery_summary = ""
+    s.last_channels_summary = ""
+    s.last_social_summary = ""
+    s.last_rss_summary = ""
+    s.last_error = ""
+    s.last_rendered_summary = ""
+}
+
+pub fn CommsUiState.with_stores(
+    role: lms.ui_model.Role,
+    actor_id: i64,
+    move store: lms.comms.CommsStore,
+    move bus: lms.core.EventBus,
+    move users: lms.auth.UserStore,
+    move rbac: lms.auth.RbacStore,
+    move courses: lms.courses.CourseStore,
+    move enrol: lms.enrol.EnrolStore,
+    now: i64,
+) -> CommsUiState {
+    CommsUiState {
+        store,
+        bus,
+        users,
+        rbac,
+        courses,
+        enrol,
+        role,
+        actor_id,
+        active_course_id: .None,
+        course_ctx_id: 0i64,
+        selected_event_id: .None,
+        selected_subscription_id: .None,
+        selected_conv_id: .None,
+        selected_delivery_id: "",
+        target_user_id: 0i64,
+        selected_sms_gateway_id: 0i64,
+        view: CommsUiStateKind.CalendarView,
+        locale: lms.ui_model.Locale.En,
+        motion: lms.ui_model.MotionPref.Full,
+        now,
+        in_flight: false,
+        guard: lms.ui_model.DoubleActivateGuard.new(),
+        pending_event_name: "",
+        pending_event_desc: "",
+        pending_event_type: lms.comms.CalendarEventType.Course,
+        pending_event_group_id: 0i64,
+        pending_event_user_id: actor_id,
+        pending_event_start_local: lms.ui_model.LocalDateTime {
+            year: 2026,
+            month: 3u8,
+            day: 1u8,
+            hour: 10u8,
+            minute: 0u8,
+            fold: 0u8,
+        },
+        pending_event_tz: lms.ui_model.TimeZone.AmericaNewYork,
+        pending_event_duration: 3600i64,
+        pending_event_repeats: 3u64,
+        pending_message_body: "",
+        pending_message_prefix: "",
+        pending_social_kind: SocialPostKind.Blog,
+        pending_blog_subject: "",
+        pending_blog_summary: "",
+        pending_blog_state: lms.comms.BlogPublishState.Public,
+        pending_note_subject_user_id: 0i64,
+        pending_note_course_id: 0i64,
+        pending_note_content: "",
+        pending_note_state: lms.comms.NotePublishState.Personal,
+        pending_comment_context_id: 0i64,
+        pending_comment_area: lms.comms.CommentArea.BlogEntry,
+        pending_comment_item_id: 0i64,
+        pending_comment_content: "",
+        pending_rss_context_id: lms.auth.SYSTEM_CONTEXT_ID,
+        pending_rss_token: "",
+        pending_rss_component: "blog",
+        pending_rss_item_id: 0i64,
+        pending_pref_user_id: actor_id,
+        pending_pref_processor: lms.comms.MessageProcessorKind.Email,
+        pending_pref_provider: "instantmessage",
+        pending_comm_group_id: 0i64,
+        pending_comm_provider: lms.comms.CommProvider.CustomLink,
+        pending_comm_room_name: "",
+        pending_comm_url: "",
+        last_calendar_summary: "",
+        last_chat_summary: "",
+        last_delivery_summary: "",
+        last_channels_summary: "",
+        last_social_summary: "",
+        last_rss_summary: "",
+        last_error: "",
+        last_rendered_summary: "",
+        focus_key: KEY_ROOT,
+        tab_switch_count: 0u64,
+        event_create_count: 0u64,
+        event_delete_count: 0u64,
+        subscription_poll_count: 0u64,
+        message_send_count: 0u64,
+        message_retry_count: 0u64,
+        block_toggle_count: 0u64,
+        social_post_count: 0u64,
+        rss_fetch_count: 0u64,
+        pref_toggle_count: 0u64,
+        comm_configure_count: 0u64,
+        sms_gateway_toggle_count: 0u64,
+        double_activate_blocked_count: 0u64,
+        role_denied_count: 0u64,
+        blocked_count: 0u64,
+    }
+}
+
+pub fn CommsUiState.new(role: lms.ui_model.Role, actor_id: i64, now: i64) -> CommsUiState {
+    CommsUiState.with_stores(
+        role,
+        actor_id,
+        lms.comms.CommsStore.new(),
+        lms.core.EventBus.new(),
+        lms.auth.UserStore.new(),
+        lms.auth.RbacStore.new(),
+        lms.courses.CourseStore.new(),
+        lms.enrol.EnrolStore.new(),
+        now,
+    )
+}
+
+pub fn CommsUiState.perms(s: CommsUiState) -> CommsUiPerms {
+    compute_perms(s)
+}
+
+pub fn CommsUiState.set_actor(mut s: CommsUiState, role: lms.ui_model.Role, actor_id: i64) {
+    s.role = role
+    s.actor_id = actor_id
+    s.pending_event_user_id = actor_id
+    s.pending_pref_user_id = actor_id
+    clear_transient_buffers(mut s)
+    s.focus_key = default_focus_key(compute_perms(s), s.view, s.role)
+}
+
+pub fn CommsUiState.select_course(mut s: CommsUiState, course_id: Option<i64>, course_ctx_id: i64) {
+    s.active_course_id = course_id
+    s.course_ctx_id = course_ctx_id
+    clear_transient_buffers(mut s)
+    s.focus_key = default_focus_key(compute_perms(s), s.view, s.role)
+}
+
+pub fn CommsUiState.set_in_flight(mut s: CommsUiState, value: bool) {
+    s.in_flight = value
+    if value {
+        let _ = s.guard.try_acquire("wf_w11_action")
+    } else {
+        s.guard.clear()
+    }
+    s.focus_key = default_focus_key(compute_perms(s), s.view, s.role)
+}
+
+pub fn control_id(action_key: str) -> ui.Id {
+    let root = ui.key(KEY_ROOT)
+    let scroll = root.child("comms_scroll")
+    match action_key {
+        "wf_w11_root" => root,
+        "wf_w11_tab_calendar" => scroll.child("nav_bar").child(KEY_TAB_CALENDAR),
+        "wf_w11_tab_chat" => scroll.child("nav_bar").child(KEY_TAB_CHAT),
+        "wf_w11_tab_channels" => scroll.child("nav_bar").child(KEY_TAB_CHANNELS),
+        "wf_w11_event_create_repeat" => scroll.child("calendar_actions").child(KEY_EVENT_CREATE_REPEAT),
+        "wf_w11_event_delete_single" => scroll.child("calendar_actions").child(KEY_EVENT_DELETE_SINGLE),
+        "wf_w11_subscription_poll" => scroll.child("calendar_actions").child(KEY_SUBSCRIPTION_POLL),
+        "wf_w11_message_send" => scroll.child("chat_actions").child(KEY_MESSAGE_SEND),
+        "wf_w11_message_retry_deliver" => scroll.child("delivery_actions").child(KEY_MESSAGE_RETRY_DELIVER),
+        "wf_w11_user_block_toggle" => scroll.child("chat_actions").child(KEY_USER_BLOCK_TOGGLE),
+        "wf_w11_social_post" => scroll.child("chat_actions").child(KEY_SOCIAL_POST),
+        "wf_w11_rss_fetch" => scroll.child("chat_actions").child(KEY_RSS_FETCH),
+        "wf_w11_pref_toggle" => scroll.child("channel_actions").child(KEY_PREF_TOGGLE),
+        "wf_w11_comm_configure" => scroll.child("channel_actions").child(KEY_COMM_CONFIGURE),
+        "wf_w11_sms_gateway_toggle" => scroll.child("channel_actions").child(KEY_SMS_GATEWAY_TOGGLE),
+        _ => ui.Id.none(),
+    }
+}
+
+pub fn control_key_path(action_key: str) -> str {
+    match action_key {
+        "wf_w11_root" => "wf_w11_root",
+        "wf_w11_tab_calendar" => "wf_w11_root/comms_scroll/nav_bar/wf_w11_tab_calendar",
+        "wf_w11_tab_chat" => "wf_w11_root/comms_scroll/nav_bar/wf_w11_tab_chat",
+        "wf_w11_tab_channels" => "wf_w11_root/comms_scroll/nav_bar/wf_w11_tab_channels",
+        "wf_w11_event_create_repeat" => "wf_w11_root/comms_scroll/calendar_actions/wf_w11_event_create_repeat",
+        "wf_w11_event_delete_single" => "wf_w11_root/comms_scroll/calendar_actions/wf_w11_event_delete_single",
+        "wf_w11_subscription_poll" => "wf_w11_root/comms_scroll/calendar_actions/wf_w11_subscription_poll",
+        "wf_w11_message_send" => "wf_w11_root/comms_scroll/chat_actions/wf_w11_message_send",
+        "wf_w11_message_retry_deliver" => "wf_w11_root/comms_scroll/delivery_actions/wf_w11_message_retry_deliver",
+        "wf_w11_user_block_toggle" => "wf_w11_root/comms_scroll/chat_actions/wf_w11_user_block_toggle",
+        "wf_w11_social_post" => "wf_w11_root/comms_scroll/chat_actions/wf_w11_social_post",
+        "wf_w11_rss_fetch" => "wf_w11_root/comms_scroll/chat_actions/wf_w11_rss_fetch",
+        "wf_w11_pref_toggle" => "wf_w11_root/comms_scroll/channel_actions/wf_w11_pref_toggle",
+        "wf_w11_comm_configure" => "wf_w11_root/comms_scroll/channel_actions/wf_w11_comm_configure",
+        "wf_w11_sms_gateway_toggle" => "wf_w11_root/comms_scroll/channel_actions/wf_w11_sms_gateway_toggle",
+        _ => "",
+    }
+}
+
+pub fn control_key_from_id(id: ui.Id) -> str {
+    if id == ui.Id.none() {
+        return ""
+    }
+    if control_id(KEY_ROOT) == id {
+        return KEY_ROOT
+    }
+    for k in all_action_keys() {
+        if control_id(k) == id {
+            return k.clone()
+        }
+    }
+    ""
+}
+
+pub fn a11y_role_for(action_key: str) -> str {
+    match action_key {
+        "wf_w11_root" => "region",
+        "wf_w11_tab_calendar"
+        | "wf_w11_tab_chat"
+        | "wf_w11_tab_channels"
+        | "wf_w11_event_create_repeat"
+        | "wf_w11_event_delete_single"
+        | "wf_w11_subscription_poll"
+        | "wf_w11_message_send"
+        | "wf_w11_message_retry_deliver"
+        | "wf_w11_user_block_toggle"
+        | "wf_w11_social_post"
+        | "wf_w11_rss_fetch"
+        | "wf_w11_pref_toggle"
+        | "wf_w11_comm_configure"
+        | "wf_w11_sms_gateway_toggle" => "button",
+        _ => "",
+    }
+}
+
+pub fn a11y_name_for(action_key: str) -> str {
+    match action_key {
+        "wf_w11_root" => "Calendar, messages, communication channels, social posts and RSS",
+        "wf_w11_tab_calendar" => "Calendar tab",
+        "wf_w11_tab_chat" => "Chat and social tab",
+        "wf_w11_tab_channels" => "Channel preferences tab",
+        "wf_w11_event_create_repeat" => "Create repeating calendar event",
+        "wf_w11_event_delete_single" => "Delete selected calendar event",
+        "wf_w11_subscription_poll" => "Poll iCal subscription",
+        "wf_w11_message_send" => "Send message",
+        "wf_w11_message_retry_deliver" => "Retry pending delivery",
+        "wf_w11_user_block_toggle" => "Block or unblock user",
+        "wf_w11_social_post" => "Post blog, note or comment",
+        "wf_w11_rss_fetch" => "Fetch RSS feed",
+        "wf_w11_pref_toggle" => "Toggle channel preference",
+        "wf_w11_comm_configure" => "Configure communication provider",
+        "wf_w11_sms_gateway_toggle" => "Toggle SMS gateway status",
+        _ => "",
+    }
+}
+
+pub fn localized_label(locale: lms.ui_model.Locale, action_key: str) -> str {
+    match locale {
+        .En => a11y_name_for(action_key),
+        .Ru => match action_key {
+            "wf_w11_root" => "Календарь, сообщения, каналы, публикации и RSS",
+            "wf_w11_tab_calendar" => "Календарь",
+            "wf_w11_tab_chat" => "Чат и публикации",
+            "wf_w11_tab_channels" => "Настройки каналов",
+            "wf_w11_event_create_repeat" => "Создать серию событий",
+            "wf_w11_event_delete_single" => "Удалить событие",
+            "wf_w11_subscription_poll" => "Обновить подписку iCal",
+            "wf_w11_message_send" => "Отправить сообщение",
+            "wf_w11_message_retry_deliver" => "Повторить доставку",
+            "wf_w11_user_block_toggle" => "Блокировка пользователя",
+            "wf_w11_social_post" => "Опубликовать",
+            "wf_w11_rss_fetch" => "Загрузить RSS",
+            "wf_w11_pref_toggle" => "Переключить канал",
+            "wf_w11_comm_configure" => "Настроить коммуникацию",
+            "wf_w11_sms_gateway_toggle" => "Переключить SMS-шлюз",
+            _ => "",
+        },
+        .Ar => match action_key {
+            "wf_w11_root" => "التقويم والرسائل والقنوات والمنشورات وخلاصات RSS",
+            "wf_w11_tab_calendar" => "التقويم",
+            "wf_w11_tab_chat" => "المحادثة والمنشورات",
+            "wf_w11_tab_channels" => "إعدادات القنوات",
+            "wf_w11_event_create_repeat" => "إنشاء سلسلة أحداث",
+            "wf_w11_event_delete_single" => "حذف الحدث",
+            "wf_w11_subscription_poll" => "تحديث اشتراك iCal",
+            "wf_w11_message_send" => "إرسال رسالة",
+            "wf_w11_message_retry_deliver" => "إعادة محاولة التسليم",
+            "wf_w11_user_block_toggle" => "حظر أو إلغاء حظر المستخدم",
+            "wf_w11_social_post" => "نشر",
+            "wf_w11_rss_fetch" => "جلب RSS",
+            "wf_w11_pref_toggle" => "تبديل تفضيل القناة",
+            "wf_w11_comm_configure" => "إعداد مزود التواصل",
+            "wf_w11_sms_gateway_toggle" => "تبديل بوابة الرسائل القصيرة",
+            _ => "",
+        },
+    }
+}
+
+pub fn control_visible(w: ui.Scene<CommsUiMsg>, action_key: str) -> bool {
+    let id = control_id(action_key)
+    if id == ui.Id.none() {
+        return false
+    }
+    w.rect_of(id).is_some()
+}
+
+pub fn control_enabled(w: ui.Scene<CommsUiMsg>, action_key: str) -> bool {
+    let id = control_id(action_key)
+    if id == ui.Id.none() {
+        return false
+    }
+    w.control(id).is_some()
+}
+
+priv fn comms_error_code(err: lms.comms.CommsError) -> str {
+    match err {
+        .NotFound => "not_found",
+        .AccessDenied => "access_denied",
+        .InvalidInput => "invalid_input",
+        .InvalidYear => "invalid_year",
+        .DstNonExistentLocalTime => "dst_non_existent_local_time",
+        .TooManyRepeats => "too_many_repeats",
+        .MessageTooLong => "message_too_long",
+        .MessageOverSize => "message_over_size",
+        .GatewayNotAvailable => "gateway_not_available",
+        .RssDisabled => "rss_disabled",
+        .LegacyRssTokenRejected => "legacy_rss_token_rejected",
+        .BlogsDisabled => "blogs_disabled",
+        .ExternalBlogsDisabled => "external_blogs_disabled",
+        .BlogAssociationsDisabled => "blog_associations_disabled",
+        .NotesDisabled => "notes_disabled",
+        .CalendarExportDisabled => "calendar_export_disabled",
+        .AlreadyExists => "already_exists",
+        .InvalidUrl => "invalid_url",
+        .UserNotActive => "user_not_active",
+        .PreHookBlocked => "pre_hook_blocked",
+        .DuplicateId => "duplicate_id",
+    }
+}
+
+priv fn record_comms_error(mut s: CommsUiState, err: lms.comms.CommsError) {
+    s.blocked_count += 1u64
+    s.last_error = comms_error_code(err)
+    if err == .AccessDenied || err == .LegacyRssTokenRejected {
+        s.role_denied_count += 1u64
+    }
+}
+
+priv fn finish_guarded(mut s: CommsUiState, key: str) {
+    s.guard.release(key)
+    s.in_flight = false
+}
+
+priv fn refresh_channels_summary(mut s: CommsUiState) {
+    let perms = compute_perms(s)
+    let parts: Vec<str> = []
+    let pref_uid = if s.pending_pref_user_id > 0i64 { s.pending_pref_user_id } else { s.actor_id }
+    let pref_on = s.store.get_channel_pref(pref_uid, s.pending_pref_processor, s.pending_pref_provider)
+    parts.push("pref[${s.pending_pref_provider}]=${if pref_on { "on" } else { "off" }}")
+
+    // Course-scoped room provider status only for course communication managers.
+    if perms.can_configure_comm {
+        let eff_cid = s.active_course_id ?? 0i64
+        let ckeys = s.store.comm_instances.keys_view().to_vec()
+        ckeys.sort()
+        for cid in ckeys {
+            if s.store.comm_instances.lookup(cid) is .Some(inst) {
+                if inst.course_id == eff_cid && inst.active {
+                    parts.push("comm#${inst.id}=${comm_provider_name(inst.provider)}")
+                }
+            }
+        }
+    }
+
+    // Gateways and global SMS audit are strictly Admin-only (can_manage_sms_gateway).
+    if perms.can_manage_sms_gateway {
+        let gkeys = s.store.sms_gateways.keys_view().to_vec()
+        gkeys.sort()
+        for gid in gkeys {
+            if s.store.sms_gateways.lookup(gid) is .Some(gw) {
+                parts.push("gw#$gid=${gw.gateway_type}:${if gw.enabled { "on" } else { "off" }}")
+            }
+        }
+
+        // Strict masking: sensitive SMS content is ALWAYS forced to "".
+        let m_len = s.store.sms_messages.len()
+        for i in 0u64..m_len {
+            let m = s.store.sms_messages[i].clone()
+            let safe_body = if m.is_sensitive { "" } else { m.content }
+            parts.push("sms#${m.id}=${m.recipient_masked}:${sms_status_name(m.status)}:$safe_body")
+        }
+    }
+    s.last_channels_summary = std.text.join(parts, "|")
+}
+
+priv fn refresh_summary(mut s: CommsUiState) {
+    let perms = compute_perms(s)
+    if !perms.actor_valid {
+        s.last_rendered_summary = "restricted"
+        return
+    }
+    s.last_rendered_summary = "view=${view_name(s.view)}|actor=${s.actor_id}|cal=${s.last_calendar_summary}|chat=${s.last_chat_summary}|del=${s.last_delivery_summary}|ch=${s.last_channels_summary}|soc=${s.last_social_summary}|rss=${s.last_rss_summary}"
+}
+
+priv fn count_enabled_sms_gateways(store: lms.comms.CommsStore) -> u64 {
+    let count = 0u64
+    let keys = store.sms_gateways.keys_view().to_vec()
+    for gid in keys {
+        if store.sms_gateways.lookup(gid) is .Some(gw) {
+            if gw.enabled {
+                count += 1u64
+            }
+        }
+    }
+    count
+}
+
+priv fn action_button(
+    mut v: ui.View<CommsUiMsg>,
+    locale: lms.ui_model.Locale,
+    key: str,
+    style: ui.StyleId,
+    msg: CommsUiMsg,
+) {
+    v.button_styled(key, localized_label(locale, key), style, msg)
+    v.describe_label(a11y_name_for(key))
+    v.on_click(msg)
+}
+
+pub fn draw(s: CommsUiState, mut v: ui.View<CommsUiMsg>) {
+    let dir = lms.ui_model.locale_direction(s.locale)
+    let ui_dir = to_ui_direction(dir)
+    let loc_code = lms.ui_model.locale_code(s.locale)
+
+    let bg = ui.Color.srgb(248u8, 250u8, 252u8, 1.0)
+    let panel_bg = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let row_bg = ui.Color.srgb(241u8, 245u8, 249u8, 1.0)
+    let fg = ui.Color.srgb(15u8, 23u8, 42u8, 1.0)
+    let muted = ui.Color.srgb(71u8, 85u8, 105u8, 1.0)
+    let err_color = ui.Color.srgb(185u8, 28u8, 28u8, 1.0)
+    let border = ui.Color.srgb(203u8, 213u8, 225u8, 1.0)
+    let btn_bg = ui.Color.srgb(226u8, 232u8, 240u8, 1.0)
+    let btn_hover = ui.Color.srgb(203u8, 213u8, 225u8, 1.0)
+    let btn_pressed = ui.Color.srgb(148u8, 163u8, 184u8, 1.0)
+    let primary_bg = ui.Color.srgb(37u8, 99u8, 235u8, 1.0)
+    let primary_hover = ui.Color.srgb(29u8, 78u8, 216u8, 1.0)
+    let primary_pressed = ui.Color.srgb(30u8, 64u8, 175u8, 1.0)
+    let primary_fg = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let danger_bg = ui.Color.srgb(220u8, 38u8, 38u8, 1.0)
+    let danger_hover = ui.Color.srgb(185u8, 28u8, 28u8, 1.0)
+    let danger_pressed = ui.Color.srgb(153u8, 27u8, 27u8, 1.0)
+
+    let root_style = v.style(ui.Style {
+        direction: ui_dir,
+        pad: ui.Insets { left: 12.0, top: 12.0, right: 12.0, bottom: 12.0, specified: true },
+        bg: .Some(bg),
+        color: .Some(fg),
+    })
+    let section_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0, specified: true },
+        radius: 6.0,
+        border_w: 1.0,
+        bg: .Some(panel_bg),
+        border: .Some(border),
+        color: .Some(fg),
+    })
+    let row_style = v.style(ui.Style {
+        pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0, specified: true },
+        radius: 4.0,
+        bg: .Some(row_bg),
+        color: .Some(fg),
+    })
+    let nav_style = v.style(ui.Style {
+        direction: ui_dir,
+        pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0, specified: true },
+        radius: 6.0,
+        border_w: 1.0,
+        bg: .Some(panel_bg),
+        border: .Some(border),
+        color: .Some(fg),
+    })
+    let text_style = v.style(ui.Style { color: .Some(fg) })
+    let muted_style = v.style(ui.Style { color: .Some(muted) })
+    let error_style = v.style(ui.Style { color: .Some(err_color) })
+    let btn_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true },
+        radius: 4.0,
+        border_w: 1.0,
+        bg: .Some(btn_bg),
+        hover_bg: .Some(btn_hover),
+        pressed_bg: .Some(btn_pressed),
+        border: .Some(border),
+        color: .Some(fg),
+    })
+    let primary_btn_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true },
+        radius: 4.0,
+        border_w: 1.0,
+        bg: .Some(primary_bg),
+        hover_bg: .Some(primary_hover),
+        pressed_bg: .Some(primary_pressed),
+        border: .Some(border),
+        color: .Some(primary_fg),
+    })
+    let danger_btn_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true },
+        radius: 4.0,
+        border_w: 1.0,
+        bg: .Some(danger_bg),
+        hover_bg: .Some(danger_hover),
+        pressed_bg: .Some(danger_pressed),
+        border: .Some(border),
+        color: .Some(primary_fg),
+    })
+
+    let perms = compute_perms(s)
+    let can_tab_cal = action_allowed(perms, s.view, s.role, KEY_TAB_CALENDAR)
+    let can_tab_chat = action_allowed(perms, s.view, s.role, KEY_TAB_CHAT)
+    let can_tab_ch = action_allowed(perms, s.view, s.role, KEY_TAB_CHANNELS)
+
+    let can_ev_create = action_allowed(perms, s.view, s.role, KEY_EVENT_CREATE_REPEAT)
+    let can_ev_del = action_allowed(perms, s.view, s.role, KEY_EVENT_DELETE_SINGLE)
+    let can_sub_poll = action_allowed(perms, s.view, s.role, KEY_SUBSCRIPTION_POLL)
+
+    let can_msg_send = action_allowed(perms, s.view, s.role, KEY_MESSAGE_SEND)
+    let can_msg_retry = action_allowed(perms, s.view, s.role, KEY_MESSAGE_RETRY_DELIVER)
+    let can_block = action_allowed(perms, s.view, s.role, KEY_USER_BLOCK_TOGGLE)
+    let can_social = action_allowed(perms, s.view, s.role, KEY_SOCIAL_POST)
+    let can_rss = action_allowed(perms, s.view, s.role, KEY_RSS_FETCH)
+
+    let can_pref = action_allowed(perms, s.view, s.role, KEY_PREF_TOGGLE)
+    let can_comm = action_allowed(perms, s.view, s.role, KEY_COMM_CONFIGURE)
+    let can_sms = action_allowed(perms, s.view, s.role, KEY_SMS_GATEWAY_TOGGLE)
+
+    v.col(KEY_ROOT, ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: root_style }) { mut v =>
+        v.describe_label(a11y_name_for(KEY_ROOT))
+        v.describe_locale(loc_code)
+
+        v.scroll("comms_scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+            v.col("header_section", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: section_style }) { mut v =>
+                let title = if perms.actor_valid {
+                    "Communications: ${view_name(s.view)}"
+                } else {
+                    "Communications: Read-Only"
+                }
+                v.text("comms_heading", title, text_style)
+                v.describe_heading()
+                v.describe_live_polite()
+
+                let inflight_txt = if s.in_flight { "yes" } else { "no" }
+                v.text(
+                    "comms_meta",
+                    "Role: ${lms.ui_model.role_name(s.role)} | Actor: ${s.actor_id} | InFlight: $inflight_txt | Locale: $loc_code (${lms.ui_model.direction_name(dir)}) | Motion: ${lms.ui_model.motion_name(s.motion)} | Blocked: ${s.blocked_count}",
+                    muted_style,
+                )
+                if perms.actor_valid && !s.last_error.is_empty() {
+                    v.text("comms_error", "Error: ${s.last_error}", error_style)
+                    v.describe_live_polite()
+                }
+            }
+
+            if !perms.actor_valid {
+                // Read-only banner with ALL 14 wf_w11_* disabled/hidden and ZERO private buffers rendered.
+                v.col("readonly_section", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: section_style }) { mut v =>
+                    v.text("readonly_notice", "Sign in with an active account to access calendar, chat, and channel settings.", muted_style)
+                }
+            } else {
+                // Nav bar (tabs)
+                if can_tab_cal || can_tab_chat || can_tab_ch {
+                    v.row("nav_bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: nav_style }) { mut v =>
+                        if can_tab_cal {
+                            let st = if s.view == .CalendarView { primary_btn_style } else { btn_style }
+                            action_button(mut v, s.locale, KEY_TAB_CALENDAR, st, .TabCalendar)
+                        }
+                        if can_tab_chat {
+                            let st = if s.view == .ChatView { primary_btn_style } else { btn_style }
+                            action_button(mut v, s.locale, KEY_TAB_CHAT, st, .TabChat)
+                        }
+                        if can_tab_ch {
+                            let st = if s.view == .ChannelPrefsView { primary_btn_style } else { btn_style }
+                            action_button(mut v, s.locale, KEY_TAB_CHANNELS, st, .TabChannels)
+                        }
+                    }
+                }
+
+                match s.view {
+                    .CalendarView => {
+                        if can_ev_create || can_ev_del || can_sub_poll {
+                            v.row("calendar_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: nav_style }) { mut v =>
+                                if can_ev_create {
+                                    action_button(mut v, s.locale, KEY_EVENT_CREATE_REPEAT, primary_btn_style, .EventCreateRepeat)
+                                }
+                                if can_ev_del {
+                                    action_button(mut v, s.locale, KEY_EVENT_DELETE_SINGLE, danger_btn_style, .EventDeleteSingle)
+                                }
+                                if can_sub_poll {
+                                    action_button(mut v, s.locale, KEY_SUBSCRIPTION_POLL, btn_style, .SubscriptionPoll)
+                                }
+                            }
+                        }
+
+                        v.col("calendar_events_section", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: section_style }) { mut v =>
+                            v.text("calendar_events_heading", "Visible Calendar Events", text_style)
+                            v.describe_heading()
+                            if !s.last_calendar_summary.is_empty() {
+                                v.text("calendar_summary", s.last_calendar_summary.clone(), muted_style)
+                            }
+                            let ekeys = s.store.events.keys_view().to_vec()
+                            ekeys.sort()
+                            let shown = 0u64
+                            for eid in ekeys {
+                                if lms.comms.can_view_event(s.store, s.users, s.rbac, s.courses, s.enrol, eid, s.actor_id, s.now) {
+                                    if s.store.events.lookup(eid) is .Some(ev) {
+                                        shown += 1u64
+                                        v.row("event_row_$eid", ui.Box { w: .Fill, h: .Hug, style: row_style }) { mut v =>
+                                            v.text(
+                                                "event_txt_$eid",
+                                                "Event #$eid: ${ev.name} | Start: ${ev.timestart} | Repeat: ${ev.repeat_id} | Fold: ${ev.fold}",
+                                                muted_style,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            if shown == 0u64 {
+                                v.text("calendar_empty", "No visible events.", muted_style)
+                            }
+                        }
+                    }
+                    .ChatView => {
+                        if can_msg_send || can_block || can_social || can_rss {
+                            v.row("chat_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: nav_style }) { mut v =>
+                                if can_msg_send {
+                                    action_button(mut v, s.locale, KEY_MESSAGE_SEND, primary_btn_style, .MessageSend)
+                                }
+                                if can_block {
+                                    action_button(mut v, s.locale, KEY_USER_BLOCK_TOGGLE, btn_style, .UserBlockToggle)
+                                }
+                                if can_social {
+                                    action_button(mut v, s.locale, KEY_SOCIAL_POST, primary_btn_style, .SocialPost)
+                                }
+                                if can_rss {
+                                    action_button(mut v, s.locale, KEY_RSS_FETCH, btn_style, .RssFetch)
+                                }
+                            }
+                        }
+                        if can_msg_retry {
+                            v.row("delivery_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: nav_style }) { mut v =>
+                                action_button(mut v, s.locale, KEY_MESSAGE_RETRY_DELIVER, primary_btn_style, .MessageRetryDeliver)
+                            }
+                        }
+
+                        v.col("chat_messages_section", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: section_style }) { mut v =>
+                            v.text("chat_heading", "Conversation & Deliveries", text_style)
+                            v.describe_heading()
+                            if !s.last_chat_summary.is_empty() {
+                                v.text("chat_summary", s.last_chat_summary.clone(), muted_style)
+                            }
+                            if !s.last_delivery_summary.is_empty() {
+                                v.text("delivery_summary", s.last_delivery_summary.clone(), muted_style)
+                            }
+                            if perms.has_conversation {
+                                if s.selected_conv_id is .Some(cid) {
+                                    let mkeys = s.store.messages.keys_view().to_vec()
+                                    mkeys.sort()
+                                    for mid in mkeys {
+                                        if s.store.messages.lookup(mid) is .Some(m) {
+                                            if m.conversation_id == cid && !m.deleted {
+                                                v.row("msg_row_$mid", ui.Box { w: .Fill, h: .Hug, style: row_style }) { mut v =>
+                                                    v.text("msg_txt_$mid", "From ${m.user_id_from}: ${m.fullmessage_sanitized}", muted_style)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let d_len = s.store.deliveries.len()
+                            for i in 0u64..d_len {
+                                let d = s.store.deliveries[i].clone()
+                                if can_view_delivery_row(s, d) {
+                                    v.row("del_row_$i", ui.Box { w: .Fill, h: .Hug, style: row_style }) { mut v =>
+                                        v.text("del_txt_$i", "${d.delivery_id} -> ${delivery_status_name(d.status)}", muted_style)
+                                    }
+                                }
+                            }
+                        }
+
+                        v.col("chat_social_section", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: section_style }) { mut v =>
+                            v.text("social_heading", "Blogs, Notes & RSS", text_style)
+                            v.describe_heading()
+                            if !s.last_social_summary.is_empty() {
+                                v.text("social_summary", s.last_social_summary.clone(), muted_style)
+                            }
+                            let bkeys = s.store.blog_entries.keys_view().to_vec()
+                            bkeys.sort()
+                            for bid in bkeys {
+                                if lms.comms.can_view_blog_entry(s.store, s.users, s.rbac, bid, s.actor_id) {
+                                    if s.store.blog_entries.lookup(bid) is .Some(b) {
+                                        v.row("blog_row_$bid", ui.Box { w: .Fill, h: .Hug, style: row_style }) { mut v =>
+                                            v.text("blog_txt_$bid", "[${blog_state_name(b.publish_state)}] ${b.subject}", muted_style)
+                                        }
+                                    }
+                                }
+                            }
+                            let nkeys = s.store.notes.keys_view().to_vec()
+                            nkeys.sort()
+                            for nid in nkeys {
+                                if s.store.notes.lookup(nid) is .Some(n) {
+                                    // Strict Personal isolation: NEVER show Personal note unless author_id == actor_id.
+                                    let personal_ok = n.publish_state != .Personal || n.author_id == s.actor_id
+                                    if personal_ok && lms.comms.can_view_note(s.store, s.users, s.rbac, s.enrol, nid, s.actor_id) {
+                                        v.row("note_row_$nid", ui.Box { w: .Fill, h: .Hug, style: row_style }) { mut v =>
+                                            v.text("note_txt_$nid", "[${note_state_name(n.publish_state)}] ${n.content_sanitized}", muted_style)
+                                        }
+                                    }
+                                }
+                            }
+                            if perms.is_rss_enabled && !s.last_rss_summary.is_empty() {
+                                v.text("rss_summary", s.last_rss_summary.clone(), muted_style)
+                            }
+                        }
+                    }
+                    .ChannelPrefsView => {
+                        if can_pref || can_comm || can_sms {
+                            v.row("channel_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: nav_style }) { mut v =>
+                                if can_pref {
+                                    action_button(mut v, s.locale, KEY_PREF_TOGGLE, btn_style, .PrefToggle)
+                                }
+                                if can_comm {
+                                    action_button(mut v, s.locale, KEY_COMM_CONFIGURE, primary_btn_style, .CommConfigure)
+                                }
+                                if can_sms {
+                                    action_button(mut v, s.locale, KEY_SMS_GATEWAY_TOGGLE, danger_btn_style, .SmsGatewayToggle)
+                                }
+                            }
+                        }
+                        if can_msg_retry {
+                            v.row("delivery_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: nav_style }) { mut v =>
+                                action_button(mut v, s.locale, KEY_MESSAGE_RETRY_DELIVER, primary_btn_style, .MessageRetryDeliver)
+                            }
+                        }
+
+                        v.col("channels_section", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: section_style }) { mut v =>
+                            let ch_heading = if perms.can_manage_sms_gateway {
+                                "Channels, Gateways & SMS Audit"
+                            } else {
+                                "Channel Preferences"
+                            }
+                            v.text("channels_heading", ch_heading, text_style)
+                            v.describe_heading()
+                            if !s.last_channels_summary.is_empty() {
+                                v.text("channels_summary", s.last_channels_summary.clone(), muted_style)
+                            }
+                            let own_pref_uid = if s.pending_pref_user_id > 0i64 && s.rbac.has_capability(s.users, s.actor_id, lms.comms.CAP_USER_EDIT_MESSAGE_PROFILE, lms.auth.SYSTEM_CONTEXT_ID) {
+                                s.pending_pref_user_id
+                            } else {
+                                s.actor_id
+                            }
+                            let own_pref_on = s.store.get_channel_pref(own_pref_uid, s.pending_pref_processor, s.pending_pref_provider)
+                            v.text(
+                                "own_pref_txt",
+                                "Preference [${s.pending_pref_provider}]: ${if own_pref_on { "on" } else { "off" }}",
+                                muted_style,
+                            )
+                            if perms.can_configure_comm {
+                                let eff_cid = s.active_course_id ?? 0i64
+                                let ckeys = s.store.comm_instances.keys_view().to_vec()
+                                ckeys.sort()
+                                for cid in ckeys {
+                                    if s.store.comm_instances.lookup(cid) is .Some(inst) {
+                                        if inst.course_id == eff_cid && inst.active {
+                                            v.row("comm_row_$cid", ui.Box { w: .Fill, h: .Hug, style: row_style }) { mut v =>
+                                                v.text(
+                                                    "comm_txt_$cid",
+                                                    "Course room #$cid: ${comm_provider_name(inst.provider)} (${inst.room_name})",
+                                                    muted_style,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            // Gateways & global SMS audit strictly restricted to Admin (can_manage_sms_gateway).
+                            if perms.can_manage_sms_gateway {
+                                let gkeys = s.store.sms_gateways.keys_view().to_vec()
+                                gkeys.sort()
+                                for gid in gkeys {
+                                    if s.store.sms_gateways.lookup(gid) is .Some(gw) {
+                                        v.row("gw_row_$gid", ui.Box { w: .Fill, h: .Hug, style: row_style }) { mut v =>
+                                            v.text(
+                                                "gw_txt_$gid",
+                                                "Gateway #$gid: ${gw.name} (${gw.gateway_type}) | Enabled: ${if gw.enabled { "yes" } else { "no" }}",
+                                                muted_style,
+                                            )
+                                        }
+                                    }
+                                }
+                                let sm_len = s.store.sms_messages.len()
+                                for i in 0u64..sm_len {
+                                    let m = s.store.sms_messages[i].clone()
+                                    let body = if m.is_sensitive { "" } else { m.content }
+                                    v.row("sms_row_$i", ui.Box { w: .Fill, h: .Hug, style: row_style }) { mut v =>
+                                        v.text(
+                                            "sms_txt_$i",
+                                            "SMS #${m.id}: ${m.recipient_masked} | ${sms_status_name(m.status)} | $body",
+                                            muted_style,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn CommsUiState.update(mut s: CommsUiState, move msg: CommsUiMsg) {
+    let _ = on(mut s, move msg, ui.Cmds.new<CommsUiMsg>())
+}
+
+pub fn on(
+    mut s: CommsUiState,
+    move msg: CommsUiMsg,
+    move cmds: ui.Cmds<CommsUiMsg>,
+) -> ui.Cmds<CommsUiMsg> {
+    match msg {
+        .BeginGuardedAction => {
+            s.set_in_flight(true)
+            return cmds
+        }
+        .CompleteGuardedAction => {
+            s.set_in_flight(false)
+            return cmds
+        }
+        _ => {}
+    }
+
+    if s.in_flight {
+        s.blocked_count += 1u64
+        s.double_activate_blocked_count += 1u64
+        s.guard.record_blocked()
+        s.last_error = "in_flight"
+        return cmds
+    }
+
+    let perms = compute_perms(s)
+    if !perms.actor_valid {
+        s.blocked_count += 1u64
+        s.role_denied_count += 1u64
+        s.last_error = "actor_invalid"
+        return cmds
+    }
+
+    let prev_view = s.view
+    let eff_course_id = if perms.has_course { s.active_course_id ?? 0i64 } else { 0i64 }
+    let guard_key = "wf_w11_action"
+
+    match msg {
+        .TabCalendar => {
+            guard_key = KEY_TAB_CALENDAR
+            if !action_allowed(perms, s.view, s.role, KEY_TAB_CALENDAR) {
+                s.blocked_count += 1u64
+                s.role_denied_count += 1u64
+                s.last_error = "action_forbidden"
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            s.view = .CalendarView
+            s.tab_switch_count += 1u64
+            s.last_error = ""
+            finish_guarded(mut s, guard_key)
+        }
+        .TabChat => {
+            guard_key = KEY_TAB_CHAT
+            if !action_allowed(perms, s.view, s.role, KEY_TAB_CHAT) {
+                s.blocked_count += 1u64
+                s.role_denied_count += 1u64
+                s.last_error = "action_forbidden"
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            s.view = .ChatView
+            s.tab_switch_count += 1u64
+            s.last_error = ""
+            finish_guarded(mut s, guard_key)
+        }
+        .TabChannels => {
+            guard_key = KEY_TAB_CHANNELS
+            if !action_allowed(perms, s.view, s.role, KEY_TAB_CHANNELS) {
+                s.blocked_count += 1u64
+                s.role_denied_count += 1u64
+                s.last_error = "action_forbidden"
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            s.view = .ChannelPrefsView
+            s.tab_switch_count += 1u64
+            s.last_error = ""
+            finish_guarded(mut s, guard_key)
+        }
+        .EventCreateRepeat => {
+            guard_key = KEY_EVENT_CREATE_REPEAT
+            if !action_allowed(perms, s.view, s.role, KEY_EVENT_CREATE_REPEAT) {
+                s.blocked_count += 1u64
+                s.role_denied_count += 1u64
+                s.last_error = "action_forbidden"
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let cat_id = match s.courses.get_course(eff_course_id) {
+                .Some(c) => c.category_id,
+                .None => 0i64,
+            }
+            let input = lms.comms.NewCalendarEvent {
+                name: s.pending_event_name.clone(),
+                description: s.pending_event_desc.clone(),
+                event_type: s.pending_event_type,
+                course_id: eff_course_id,
+                category_id: cat_id,
+                group_id: s.pending_event_group_id,
+                user_id: s.pending_event_user_id,
+                modulename: "",
+                instance_id: 0i64,
+                component: "",
+                subscription_id: 0i64,
+                uuid: "",
+                timestart: 0i64,
+                timeduration: s.pending_event_duration,
+                repeats: s.pending_event_repeats,
+                visible: true,
+                tz: s.pending_event_tz,
+            }
+            let res: Result<Vec<lms.comms.CalendarEvent>, lms.comms.CommsError> = try {
+                s.store.create_event_local(
+                    s.users,
+                    s.rbac,
+                    s.courses,
+                    s.enrol,
+                    input,
+                    s.pending_event_start_local,
+                    s.actor_id,
+                    s.now,
+                )?
+            }
+            match res {
+                .Ok(created) => {
+                    s.event_create_count += 1u64
+                    s.last_error = ""
+                    if !created.is_empty() {
+                        s.selected_event_id = .Some(created[0].id)
+                        s.last_calendar_summary = "created=${created.len()}|repeat_id=${created[0].repeat_id}"
+                    }
+                }
+                .Err(err) => record_comms_error(mut s, err),
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .EventDeleteSingle => {
+            guard_key = KEY_EVENT_DELETE_SINGLE
+            if !action_allowed(perms, s.view, s.role, KEY_EVENT_DELETE_SINGLE) {
+                s.blocked_count += 1u64
+                s.role_denied_count += 1u64
+                s.last_error = "action_forbidden"
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let .Some(eid) = s.selected_event_id else {
+                record_comms_error(mut s, .NotFound)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            let res: Result<u64, lms.comms.CommsError> = try {
+                s.store.delete_event(
+                    s.users,
+                    s.rbac,
+                    s.courses,
+                    s.enrol,
+                    eid,
+                    false,
+                    s.actor_id,
+                    s.now,
+                )?
+            }
+            match res {
+                .Ok(cnt) => {
+                    s.event_delete_count += 1u64
+                    s.selected_event_id = .None
+                    s.last_error = ""
+                    s.last_calendar_summary = "deleted=$cnt|id=$eid"
+                }
+                .Err(err) => record_comms_error(mut s, err),
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .SubscriptionPoll => {
+            guard_key = KEY_SUBSCRIPTION_POLL
+            if !action_allowed(perms, s.view, s.role, KEY_SUBSCRIPTION_POLL) {
+                s.blocked_count += 1u64
+                s.role_denied_count += 1u64
+                s.last_error = "action_forbidden"
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let summary = s.store.run_calendar_cron_task(s.now)
+            s.subscription_poll_count += 1u64
+            s.last_error = ""
+            s.last_calendar_summary = "polled=${summary.subscriptions_polled}|created=${summary.events_created}|updated=${summary.events_updated}|pruned=${summary.events_pruned}"
+            finish_guarded(mut s, guard_key)
+        }
+        .MessageSend => {
+            guard_key = KEY_MESSAGE_SEND
+            if !action_allowed(perms, s.view, s.role, KEY_MESSAGE_SEND) {
+                s.blocked_count += 1u64
+                s.role_denied_count += 1u64
+                s.last_error = "action_forbidden"
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let .Some(cid) = s.selected_conv_id else {
+                record_comms_error(mut s, .NotFound)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            let prefix = if s.pending_message_prefix.trim().is_empty() {
+                "ui-${s.actor_id}-${s.now}-${s.message_send_count + 1u64}"
+            } else {
+                s.pending_message_prefix.clone()
+            }
+            let res: Result<lms.comms.ChatMessage, lms.comms.CommsError> = try {
+                s.store.send_message_to_conversation(
+                    s.users,
+                    s.rbac,
+                    s.courses,
+                    s.enrol,
+                    cid,
+                    s.actor_id,
+                    s.pending_message_body.clone(),
+                    prefix,
+                    s.now,
+                )?
+            }
+            match res {
+                .Ok(cm) => {
+                    s.message_send_count += 1u64
+                    s.last_error = ""
+                    s.last_chat_summary = "msg=${cm.id}|conv=$cid|body=${cm.fullmessage_sanitized}"
+                }
+                .Err(err) => record_comms_error(mut s, err),
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .MessageRetryDeliver => {
+            guard_key = KEY_MESSAGE_RETRY_DELIVER
+            if !action_allowed(perms, s.view, s.role, KEY_MESSAGE_RETRY_DELIVER) {
+                s.blocked_count += 1u64
+                s.role_denied_count += 1u64
+                s.last_error = "action_forbidden"
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let .Some(item) = find_target_pending_delivery(s.store, s.selected_delivery_id) else {
+                record_comms_error(mut s, .NotFound)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            let did = item.delivery_id.clone()
+            let res: Result<lms.comms.DeliveryStatus, lms.comms.CommsError> = try {
+                s.store.retry_delivery(s.users, s.rbac, s.courses, s.enrol, did.clone(), s.now)?
+            }
+            match res {
+                .Ok(outcome) => {
+                    s.message_retry_count += 1u64
+                    s.last_error = ""
+                    s.last_delivery_summary = "delivery=$did|outcome=${delivery_status_name(outcome)}"
+                }
+                .Err(err) => record_comms_error(mut s, err),
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .UserBlockToggle => {
+            guard_key = KEY_USER_BLOCK_TOGGLE
+            if !action_allowed(perms, s.view, s.role, KEY_USER_BLOCK_TOGGLE) {
+                s.blocked_count += 1u64
+                s.role_denied_count += 1u64
+                s.last_error = "action_forbidden"
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            if s.store.is_blocked(s.actor_id, s.target_user_id) {
+                let _ = s.store.unblock_user(s.actor_id, s.target_user_id, s.now)
+                s.block_toggle_count += 1u64
+                s.last_error = ""
+                s.last_chat_summary = "unblocked=${s.target_user_id}"
+            } else {
+                let res: Result<(), lms.comms.CommsError> = try {
+                    s.store.block_user(s.actor_id, s.target_user_id, s.now)?
+                }
+                match res {
+                    .Ok(_) => {
+                        s.block_toggle_count += 1u64
+                        s.last_error = ""
+                        s.last_chat_summary = "blocked=${s.target_user_id}"
+                    }
+                    .Err(err) => record_comms_error(mut s, err),
+                }
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .SocialPost => {
+            guard_key = KEY_SOCIAL_POST
+            if !action_allowed(perms, s.view, s.role, KEY_SOCIAL_POST) {
+                s.blocked_count += 1u64
+                s.role_denied_count += 1u64
+                s.last_error = "action_forbidden"
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            match s.pending_social_kind {
+                .Blog => {
+                    let res: Result<lms.comms.BlogEntry, lms.comms.CommsError> = try {
+                        s.store.create_blog_entry(
+                            s.users,
+                            s.rbac,
+                            eff_course_id,
+                            s.pending_blog_subject.clone(),
+                            s.pending_blog_summary.clone(),
+                            s.pending_blog_state,
+                            s.actor_id,
+                            s.now,
+                        )?
+                    }
+                    match res {
+                        .Ok(entry) => {
+                            s.social_post_count += 1u64
+                            s.last_error = ""
+                            s.last_social_summary = "blog#${entry.id}[${blog_state_name(entry.publish_state)}]=${entry.subject}"
+                        }
+                        .Err(err) => record_comms_error(mut s, err),
+                    }
+                }
+                .Note => {
+                    let res: Result<lms.comms.NoteRecord, lms.comms.CommsError> = try {
+                        s.store.create_note(
+                            s.users,
+                            s.rbac,
+                            s.courses,
+                            s.enrol,
+                            s.pending_note_subject_user_id,
+                            s.pending_note_course_id,
+                            s.pending_note_content.clone(),
+                            s.pending_note_state,
+                            s.actor_id,
+                            s.now,
+                        )?
+                    }
+                    match res {
+                        .Ok(note) => {
+                            s.social_post_count += 1u64
+                            s.last_error = ""
+                            s.last_social_summary = "note#${note.id}[${note_state_name(note.publish_state)}]=${note.content_sanitized}"
+                        }
+                        .Err(err) => record_comms_error(mut s, err),
+                    }
+                }
+                .Comment => {
+                    let cctx = if s.pending_comment_context_id > 0i64 {
+                        s.pending_comment_context_id
+                    } else {
+                        s.course_ctx_id
+                    }
+                    let res: Result<lms.comms.CommentRecord, lms.comms.CommsError> = try {
+                        s.store.add_comment(
+                            s.users,
+                            s.rbac,
+                            cctx,
+                            s.pending_comment_area,
+                            s.pending_comment_item_id,
+                            s.pending_comment_content.clone(),
+                            s.actor_id,
+                            s.now,
+                        )?
+                    }
+                    match res {
+                        .Ok(c) => {
+                            s.social_post_count += 1u64
+                            s.last_error = ""
+                            s.last_social_summary = "comment#${c.id}=${c.content_sanitized}"
+                        }
+                        .Err(err) => record_comms_error(mut s, err),
+                    }
+                }
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .RssFetch => {
+            guard_key = KEY_RSS_FETCH
+            if !action_allowed(perms, s.view, s.role, KEY_RSS_FETCH) {
+                s.last_rss_summary = ""
+                s.blocked_count += 1u64
+                s.role_denied_count += 1u64
+                s.last_error = "action_forbidden"
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let res: Result<Vec<lms.comms.RssFeedItem>, lms.comms.CommsError> = try {
+                lms.comms.get_rss_feed(
+                    s.store,
+                    s.users,
+                    s.rbac,
+                    s.courses,
+                    s.enrol,
+                    s.pending_rss_context_id,
+                    s.pending_rss_token.clone(),
+                    s.pending_rss_component.clone(),
+                    s.pending_rss_item_id,
+                    s.now,
+                )?
+            }
+            match res {
+                .Ok(items) => {
+                    s.rss_fetch_count += 1u64
+                    s.last_error = ""
+                    let titles: Vec<str> = []
+                    for it in items {
+                        titles.push(it.title.clone())
+                    }
+                    s.last_rss_summary = "count=${items.len()}|${std.text.join(titles, ",")}"
+                }
+                .Err(err) => {
+                    s.last_rss_summary = ""
+                    record_comms_error(mut s, err)
+                }
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .PrefToggle => {
+            guard_key = KEY_PREF_TOGGLE
+            if !action_allowed(perms, s.view, s.role, KEY_PREF_TOGGLE) {
+                s.blocked_count += 1u64
+                s.role_denied_count += 1u64
+                s.last_error = "action_forbidden"
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let target_uid = if s.pending_pref_user_id > 0i64 { s.pending_pref_user_id } else { s.actor_id }
+            if target_uid != s.actor_id &&
+                !s.rbac.has_capability(s.users, s.actor_id, lms.comms.CAP_USER_EDIT_MESSAGE_PROFILE, lms.auth.SYSTEM_CONTEXT_ID) {
+                record_comms_error(mut s, .AccessDenied)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            let perm = s.store.get_provider_default(s.pending_pref_provider)
+            match perm {
+                .Forced => {
+                    s.blocked_count += 1u64
+                    s.last_error = "pref_forced"
+                }
+                .Disallowed => {
+                    s.blocked_count += 1u64
+                    s.last_error = "pref_disallowed"
+                }
+                .Permitted => {
+                    let cur = s.store.get_channel_pref(target_uid, s.pending_pref_processor, s.pending_pref_provider)
+                    s.store.set_channel_pref(target_uid, s.pending_pref_processor, s.pending_pref_provider, !cur)
+                    s.pref_toggle_count += 1u64
+                    s.last_error = ""
+                    refresh_channels_summary(mut s)
+                }
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .CommConfigure => {
+            guard_key = KEY_COMM_CONFIGURE
+            if !action_allowed(perms, s.view, s.role, KEY_COMM_CONFIGURE) {
+                s.blocked_count += 1u64
+                s.role_denied_count += 1u64
+                s.last_error = "action_forbidden"
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let res: Result<lms.comms.CommInstance, lms.comms.CommsError> = try {
+                s.store.configure_communication(
+                    s.users,
+                    s.rbac,
+                    s.courses,
+                    s.enrol,
+                    eff_course_id,
+                    s.pending_comm_group_id,
+                    s.pending_comm_provider,
+                    s.pending_comm_room_name.clone(),
+                    s.pending_comm_url.clone(),
+                    s.actor_id,
+                    s.now,
+                )?
+            }
+            match res {
+                .Ok(inst) => {
+                    s.comm_configure_count += 1u64
+                    s.last_error = ""
+                    s.last_channels_summary = "comm#${inst.id}|provider=${comm_provider_name(inst.provider)}|active=${if inst.active { "yes" } else { "no" }}"
+                }
+                .Err(err) => record_comms_error(mut s, err),
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .SmsGatewayToggle => {
+            guard_key = KEY_SMS_GATEWAY_TOGGLE
+            if !action_allowed(perms, s.view, s.role, KEY_SMS_GATEWAY_TOGGLE) {
+                s.blocked_count += 1u64
+                s.role_denied_count += 1u64
+                s.last_error = "action_forbidden"
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let .Some(gw) = s.store.sms_gateways.lookup(s.selected_sms_gateway_id) else {
+                record_comms_error(mut s, .NotFound)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            let target_enabled = !gw.enabled
+            // Pre-hook check runs before last-gateway guard so PreHookBlocked surfaces cleanly.
+            if s.store.sms_pre_hook_blocked_gateways.contains(gw.id) {
+                record_comms_error(mut s, .PreHookBlocked)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            if !target_enabled && count_enabled_sms_gateways(s.store) <= 1u64 {
+                s.blocked_count += 1u64
+                s.last_error = "no_enabled_sms_gateway_remaining"
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            let res: Result<lms.comms.SmsGateway, lms.comms.CommsError> = try {
+                s.store.set_gateway_status(gw.id, target_enabled)?
+            }
+            match res {
+                .Ok(_) => {
+                    s.sms_gateway_toggle_count += 1u64
+                    s.last_error = ""
+                    refresh_channels_summary(mut s)
+                }
+                .Err(err) => record_comms_error(mut s, err),
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .BeginGuardedAction | .CompleteGuardedAction => {}
+    }
+
+    refresh_summary(mut s)
+    if s.view != prev_view {
+        s.focus_key = default_focus_key(compute_perms(s), s.view, s.role)
+        let target = control_id(s.focus_key)
+        if target != ui.Id.none() {
+            cmds.focus(target)
+        }
+    }
+    cmds
+}

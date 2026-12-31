@@ -1,0 +1,89 @@
+namespace lms.comms
+
+pub const HANDLER_MESSAGE_EMAIL_VIEWED: str = "message_email_event_observer_message_viewed"
+pub const HANDLER_COMM_GROUP_SYNC: str = "core_communication_group_sync"
+pub const HANDLER_COMMS_AUDIT: str = "core_comms_audit_observer"
+
+/// Register all W11 observers on `lms.core.EventBus`.
+pub fn register_comms_observers(mut bus: lms.core.EventBus) {
+    let keys = comms_event_keys()
+    for k in keys {
+        bus.register(k, HANDLER_COMMS_AUDIT)
+    }
+    bus.register(event_message_viewed(), HANDLER_MESSAGE_EMAIL_VIEWED)
+    bus.register(event_group_message_sent(), HANDLER_COMM_GROUP_SYNC)
+}
+
+@derive(Eq, Show)
+pub struct CommsDispatchOutcome {
+    pub event_id: str,
+    pub deduplicated: bool,
+    pub handlers_invoked: Vec<str>,
+}
+
+/// Unified idempotent dispatch for W11 events via `lms.core.EventBus` + `CommsStore.dispatched_event_ids`.
+pub fn dispatch_comms_event(
+    mut store: CommsStore,
+    mut bus: lms.core.EventBus,
+    event_id: str,
+    key: lms.core.EventKey,
+    payload: str,
+    now: i64,
+) -> CommsDispatchOutcome {
+    let dr = bus.dispatch(event_id, key, payload)
+    if dr.deduplicated || store.dispatched_event_ids.contains(event_id) {
+        return CommsDispatchOutcome {
+            event_id: dr.event_id,
+            deduplicated: true,
+            handlers_invoked: [],
+        }
+    }
+    let _ = record_comms_event(mut store, event_id, key, payload, now)
+    CommsDispatchOutcome {
+        event_id: dr.event_id,
+        deduplicated: false,
+        handlers_invoked: dr.handlers_invoked,
+    }
+}
+
+/// Handles a group membership change or unenrolment in `(course_id, group_id)`:
+/// - synchronizes `CommUserSync` (marking removed users `deleted = true`, adding new active members);
+/// - synchronizes `message_conversation_members` for group-scoped conversations
+///   (WITHOUT retroactively enqueuing old message deliveries for newly added members!).
+pub fn handle_group_membership_changed(
+    mut store: CommsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    enrol: lms.enrol.EnrolStore,
+    course_id: i64,
+    group_id: i64,
+    user_id: i64,
+    now: i64,
+) -> (u64, u64) {
+    let (added, deleted) = store.sync_room_membership(users, rbac, courses, enrol, course_id, group_id, now)
+
+    let enrolled_active = enrol.is_enrolled(courses, users, course_id, user_id, true, now)
+    let in_group = group_id <= 0i64 || courses.is_group_member(group_id, user_id)
+    let should_be_member = enrolled_active && in_group
+
+    let ckeys = store.conversations.keys_view().to_vec()
+    ckeys.sort()
+    for cid in ckeys {
+        if store.conversations.lookup(cid) is .Some(conv) {
+            if conv.conv_type == ConversationType.Group &&
+                conv.course_id == course_id &&
+                conv.group_id == group_id {
+                if should_be_member {
+                    let _ = add_member_internal(mut store, cid, user_id, now)
+                } else {
+                    let _ = remove_member_internal(mut store, cid, user_id)
+                }
+            }
+        }
+    }
+
+    let action = if should_be_member { "join" } else { "leave" }
+    store.group_sync_log.push("course:$course_id:group:$group_id:user:$user_id:$action:at:$now")
+    (added, deleted)
+}

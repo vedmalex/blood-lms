@@ -1,0 +1,1393 @@
+namespace lms.comms
+
+pub const SITEID: i64 = 1i64
+pub const DAY_SECS: i64 = 86400i64
+pub const CALENDAR_MIN_YEAR: i32 = 1900
+pub const CALENDAR_MAX_YEAR: i32 = 2050
+pub const MESSAGE_MAX_LENGTH: u64 = 4096u64
+pub const SMS_MESSAGE_LENGTH_LIMIT: u64 = 480u64
+pub const MAX_REPEAT_COUNT: u64 = 260u64
+pub const EVENT_KIND_CLASS: str = "event-class"
+pub const COMMS_PLUGIN_VERSION: str = "2026100500"
+
+pub const MATRIX_POWER_DEFAULT: i64 = 0i64
+pub const MATRIX_POWER_MODERATOR: i64 = 50i64
+pub const MATRIX_POWER_MOODLE_MODERATOR: i64 = 51i64
+pub const MATRIX_POWER_SITE_ADMIN: i64 = 90i64
+pub const MATRIX_POWER_MAXIMUM: i64 = 100i64
+
+// ============================================================================
+// 34 W11 capabilities (WAVE11_PLAN.md)
+// ============================================================================
+
+// Calendar (3)
+pub const CAP_CALENDAR_MANAGE_OWN: str = "moodle/calendar:manageownentries"
+pub const CAP_CALENDAR_MANAGE_GROUP: str = "moodle/calendar:managegroupentries"
+pub const CAP_CALENDAR_MANAGE: str = "moodle/calendar:manageentries"
+
+// Message (11 + 1 plugin = 12)
+pub const CAP_SITE_READ_ALL_MESSAGES: str = "moodle/site:readallmessages"
+pub const CAP_SITE_MANAGE_ALL_MESSAGING: str = "moodle/site:manageallmessaging"
+pub const CAP_SITE_DELETE_ANY_MESSAGE: str = "moodle/site:deleteanymessage"
+pub const CAP_SITE_SEND_MESSAGE: str = "moodle/site:sendmessage"
+pub const CAP_SITE_SEND_ERROR_MESSAGE: str = "moodle/site:senderrormessage"
+pub const CAP_SITE_DELETE_OWN_MESSAGE: str = "moodle/site:deleteownmessage"
+pub const CAP_SITE_MESSAGE_ANY_USER: str = "moodle/site:messageanyuser"
+pub const CAP_USER_EDIT_MESSAGE_PROFILE: str = "moodle/user:editmessageprofile"
+pub const CAP_USER_EDIT_OWN_MESSAGE_PROFILE: str = "moodle/user:editownmessageprofile"
+pub const CAP_COURSE_EDIT_WELCOME_MESSAGE: str = "moodle/course:editcoursewelcomemessage"
+pub const CAP_BADGES_CONFIGURE_MESSAGES: str = "moodle/badges:configuremessages"
+pub const CAP_AIRNOTIFIER_MANAGE_DEVICE: str = "message/airnotifier:managedevice"
+
+// Communication (1 + 1 plugin = 2)
+pub const CAP_COURSE_CONFIGURE_COMM: str = "moodle/course:configurecoursecommunication"
+pub const CAP_MATRIX_MODERATOR: str = "communication/matrix:moderator"
+
+// Comment (3 + 4 competency = 7)
+pub const CAP_COMMENT_VIEW: str = "moodle/comment:view"
+pub const CAP_COMMENT_POST: str = "moodle/comment:post"
+pub const CAP_COMMENT_DELETE: str = "moodle/comment:delete"
+pub const CAP_COMP_PLAN_COMMENT: str = "moodle/competency:plancomment"
+pub const CAP_COMP_PLAN_COMMENT_OWN: str = "moodle/competency:plancommentown"
+pub const CAP_COMP_UC_COMMENT: str = "moodle/competency:usercompetencycomment"
+pub const CAP_COMP_UC_COMMENT_OWN: str = "moodle/competency:usercompetencycommentown"
+
+// Blog (7)
+pub const CAP_BLOG_VIEW: str = "moodle/blog:view"
+pub const CAP_BLOG_SEARCH: str = "moodle/blog:search"
+pub const CAP_BLOG_VIEW_DRAFTS: str = "moodle/blog:viewdrafts"
+pub const CAP_BLOG_CREATE: str = "moodle/blog:create"
+pub const CAP_BLOG_MANAGE_ENTRIES: str = "moodle/blog:manageentries"
+pub const CAP_BLOG_MANAGE_EXTERNAL: str = "moodle/blog:manageexternal"
+pub const CAP_USER_READ_USER_BLOGS: str = "moodle/user:readuserblogs"
+
+// Notes (2)
+pub const CAP_NOTES_VIEW: str = "moodle/notes:view"
+pub const CAP_NOTES_MANAGE: str = "moodle/notes:manage"
+
+// Cross-wave (1)
+pub const CAP_SITE_ACCESS_ALL_GROUPS: str = "moodle/site:accessallgroups"
+
+pub fn comms_capabilities() -> Vec<str> {
+    [
+        // Calendar (3)
+        CAP_CALENDAR_MANAGE_OWN,
+        CAP_CALENDAR_MANAGE_GROUP,
+        CAP_CALENDAR_MANAGE,
+        // Message (12)
+        CAP_SITE_READ_ALL_MESSAGES,
+        CAP_SITE_MANAGE_ALL_MESSAGING,
+        CAP_SITE_DELETE_ANY_MESSAGE,
+        CAP_SITE_SEND_MESSAGE,
+        CAP_SITE_SEND_ERROR_MESSAGE,
+        CAP_SITE_DELETE_OWN_MESSAGE,
+        CAP_SITE_MESSAGE_ANY_USER,
+        CAP_USER_EDIT_MESSAGE_PROFILE,
+        CAP_USER_EDIT_OWN_MESSAGE_PROFILE,
+        CAP_COURSE_EDIT_WELCOME_MESSAGE,
+        CAP_BADGES_CONFIGURE_MESSAGES,
+        CAP_AIRNOTIFIER_MANAGE_DEVICE,
+        // Communication (2)
+        CAP_COURSE_CONFIGURE_COMM,
+        CAP_MATRIX_MODERATOR,
+        // Comment (7)
+        CAP_COMMENT_VIEW,
+        CAP_COMMENT_POST,
+        CAP_COMMENT_DELETE,
+        CAP_COMP_PLAN_COMMENT,
+        CAP_COMP_PLAN_COMMENT_OWN,
+        CAP_COMP_UC_COMMENT,
+        CAP_COMP_UC_COMMENT_OWN,
+        // Blog (7)
+        CAP_BLOG_VIEW,
+        CAP_BLOG_SEARCH,
+        CAP_BLOG_VIEW_DRAFTS,
+        CAP_BLOG_CREATE,
+        CAP_BLOG_MANAGE_ENTRIES,
+        CAP_BLOG_MANAGE_EXTERNAL,
+        CAP_USER_READ_USER_BLOGS,
+        // Notes (2)
+        CAP_NOTES_VIEW,
+        CAP_NOTES_MANAGE,
+        // Cross-wave (1)
+        CAP_SITE_ACCESS_ALL_GROUPS,
+    ]
+}
+
+pub fn register_comms_capabilities(mut rbac: lms.auth.RbacStore) fails { lms.auth.AuthError } {
+    let caps = comms_capabilities()
+    for cap in caps {
+        rbac.register_capability(cap)?
+    }
+}
+
+// ============================================================================
+// 37 W11 EventKey constructors & canonical event_id
+// ============================================================================
+
+priv fn make_event_key(name: str, source: str) -> lms.core.EventKey {
+    lms.core.EventKey {
+        kind: EVENT_KIND_CLASS,
+        name: name.clone(),
+        source: source.clone(),
+    }
+}
+
+pub fn make_event_id(
+    event_name: str,
+    scope_id: i64,
+    entity_id: i64,
+    user_id: i64,
+    eval_seq: u64,
+) -> str {
+    "$event_name:$scope_id:$entity_id:$user_id:$eval_seq"
+}
+
+// Calendar (6)
+pub fn event_calendar_event_created() -> lms.core.EventKey {
+    make_event_key("calendar_event_created", "public/lib/classes/event/calendar_event_created.php")
+}
+
+pub fn event_calendar_event_deleted() -> lms.core.EventKey {
+    make_event_key("calendar_event_deleted", "public/lib/classes/event/calendar_event_deleted.php")
+}
+
+pub fn event_calendar_event_updated() -> lms.core.EventKey {
+    make_event_key("calendar_event_updated", "public/lib/classes/event/calendar_event_updated.php")
+}
+
+pub fn event_calendar_subscription_created() -> lms.core.EventKey {
+    make_event_key("calendar_subscription_created", "public/lib/classes/event/calendar_subscription_created.php")
+}
+
+pub fn event_calendar_subscription_deleted() -> lms.core.EventKey {
+    make_event_key("calendar_subscription_deleted", "public/lib/classes/event/calendar_subscription_deleted.php")
+}
+
+pub fn event_calendar_subscription_updated() -> lms.core.EventKey {
+    make_event_key("calendar_subscription_updated", "public/lib/classes/event/calendar_subscription_updated.php")
+}
+
+// Message (10)
+pub fn event_group_message_sent() -> lms.core.EventKey {
+    make_event_key("group_message_sent", "public/lib/classes/event/group_message_sent.php")
+}
+
+pub fn event_message_contact_added() -> lms.core.EventKey {
+    make_event_key("message_contact_added", "public/lib/classes/event/message_contact_added.php")
+}
+
+pub fn event_message_contact_removed() -> lms.core.EventKey {
+    make_event_key("message_contact_removed", "public/lib/classes/event/message_contact_removed.php")
+}
+
+pub fn event_message_deleted() -> lms.core.EventKey {
+    make_event_key("message_deleted", "public/lib/classes/event/message_deleted.php")
+}
+
+pub fn event_message_sent() -> lms.core.EventKey {
+    make_event_key("message_sent", "public/lib/classes/event/message_sent.php")
+}
+
+pub fn event_message_user_blocked() -> lms.core.EventKey {
+    make_event_key("message_user_blocked", "public/lib/classes/event/message_user_blocked.php")
+}
+
+pub fn event_message_user_unblocked() -> lms.core.EventKey {
+    make_event_key("message_user_unblocked", "public/lib/classes/event/message_user_unblocked.php")
+}
+
+pub fn event_message_viewed() -> lms.core.EventKey {
+    make_event_key("message_viewed", "public/lib/classes/event/message_viewed.php")
+}
+
+pub fn event_notification_sent() -> lms.core.EventKey {
+    make_event_key("notification_sent", "public/lib/classes/event/notification_sent.php")
+}
+
+pub fn event_notification_viewed() -> lms.core.EventKey {
+    make_event_key("notification_viewed", "public/lib/classes/event/notification_viewed.php")
+}
+
+// Comment (5)
+pub fn event_comment_created() -> lms.core.EventKey {
+    make_event_key("comment_created", "public/lib/classes/event/comment_created.php")
+}
+
+pub fn event_comment_deleted() -> lms.core.EventKey {
+    make_event_key("comment_deleted", "public/lib/classes/event/comment_deleted.php")
+}
+
+pub fn event_comments_viewed() -> lms.core.EventKey {
+    make_event_key("comments_viewed", "public/lib/classes/event/comments_viewed.php")
+}
+
+pub fn event_competency_comment_created() -> lms.core.EventKey {
+    make_event_key("competency_comment_created", "public/lib/classes/event/competency_comment_created.php")
+}
+
+pub fn event_competency_comment_deleted() -> lms.core.EventKey {
+    make_event_key("competency_comment_deleted", "public/lib/classes/event/competency_comment_deleted.php")
+}
+
+// Blog (12)
+pub fn event_blog_association_created() -> lms.core.EventKey {
+    make_event_key("blog_association_created", "public/lib/classes/event/blog_association_created.php")
+}
+
+pub fn event_blog_association_deleted() -> lms.core.EventKey {
+    make_event_key("blog_association_deleted", "public/lib/classes/event/blog_association_deleted.php")
+}
+
+pub fn event_blog_comment_created() -> lms.core.EventKey {
+    make_event_key("blog_comment_created", "public/lib/classes/event/blog_comment_created.php")
+}
+
+pub fn event_blog_comment_deleted() -> lms.core.EventKey {
+    make_event_key("blog_comment_deleted", "public/lib/classes/event/blog_comment_deleted.php")
+}
+
+pub fn event_blog_entries_viewed() -> lms.core.EventKey {
+    make_event_key("blog_entries_viewed", "public/lib/classes/event/blog_entries_viewed.php")
+}
+
+pub fn event_blog_entry_created() -> lms.core.EventKey {
+    make_event_key("blog_entry_created", "public/lib/classes/event/blog_entry_created.php")
+}
+
+pub fn event_blog_entry_deleted() -> lms.core.EventKey {
+    make_event_key("blog_entry_deleted", "public/lib/classes/event/blog_entry_deleted.php")
+}
+
+pub fn event_blog_entry_updated() -> lms.core.EventKey {
+    make_event_key("blog_entry_updated", "public/lib/classes/event/blog_entry_updated.php")
+}
+
+pub fn event_blog_external_added() -> lms.core.EventKey {
+    make_event_key("blog_external_added", "public/lib/classes/event/blog_external_added.php")
+}
+
+pub fn event_blog_external_removed() -> lms.core.EventKey {
+    make_event_key("blog_external_removed", "public/lib/classes/event/blog_external_removed.php")
+}
+
+pub fn event_blog_external_updated() -> lms.core.EventKey {
+    make_event_key("blog_external_updated", "public/lib/classes/event/blog_external_updated.php")
+}
+
+pub fn event_blog_external_viewed() -> lms.core.EventKey {
+    make_event_key("blog_external_viewed", "public/lib/classes/event/blog_external_viewed.php")
+}
+
+// Notes (4)
+pub fn event_note_created() -> lms.core.EventKey {
+    make_event_key("note_created", "public/lib/classes/event/note_created.php")
+}
+
+pub fn event_note_deleted() -> lms.core.EventKey {
+    make_event_key("note_deleted", "public/lib/classes/event/note_deleted.php")
+}
+
+pub fn event_note_updated() -> lms.core.EventKey {
+    make_event_key("note_updated", "public/lib/classes/event/note_updated.php")
+}
+
+pub fn event_notes_viewed() -> lms.core.EventKey {
+    make_event_key("notes_viewed", "public/lib/classes/event/notes_viewed.php")
+}
+
+pub fn comms_event_keys() -> Vec<lms.core.EventKey> {
+    [
+        // Calendar (6)
+        event_calendar_event_created(),
+        event_calendar_event_deleted(),
+        event_calendar_event_updated(),
+        event_calendar_subscription_created(),
+        event_calendar_subscription_deleted(),
+        event_calendar_subscription_updated(),
+        // Message (10)
+        event_group_message_sent(),
+        event_message_contact_added(),
+        event_message_contact_removed(),
+        event_message_deleted(),
+        event_message_sent(),
+        event_message_user_blocked(),
+        event_message_user_unblocked(),
+        event_message_viewed(),
+        event_notification_sent(),
+        event_notification_viewed(),
+        // Comment (5)
+        event_comment_created(),
+        event_comment_deleted(),
+        event_comments_viewed(),
+        event_competency_comment_created(),
+        event_competency_comment_deleted(),
+        // Blog (12)
+        event_blog_association_created(),
+        event_blog_association_deleted(),
+        event_blog_comment_created(),
+        event_blog_comment_deleted(),
+        event_blog_entries_viewed(),
+        event_blog_entry_created(),
+        event_blog_entry_deleted(),
+        event_blog_entry_updated(),
+        event_blog_external_added(),
+        event_blog_external_removed(),
+        event_blog_external_updated(),
+        event_blog_external_viewed(),
+        // Notes (4)
+        event_note_created(),
+        event_note_deleted(),
+        event_note_updated(),
+        event_notes_viewed(),
+    ]
+}
+
+// ============================================================================
+// Errors
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CommsError {
+    NotFound,
+    AccessDenied,
+    InvalidInput,
+    InvalidYear,
+    DstNonExistentLocalTime,
+    TooManyRepeats,
+    MessageTooLong,
+    MessageOverSize,
+    GatewayNotAvailable,
+    RssDisabled,
+    LegacyRssTokenRejected,
+    BlogsDisabled,
+    ExternalBlogsDisabled,
+    BlogAssociationsDisabled,
+    NotesDisabled,
+    CalendarExportDisabled,
+    AlreadyExists,
+    InvalidUrl,
+    UserNotActive,
+    PreHookBlocked,
+    DuplicateId,
+}
+
+// ============================================================================
+// Config & Profile
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct CommsConfig {
+    pub messaging_all_users: bool,
+    pub enable_calendar_export: bool,
+    pub enable_blogs: bool,
+    pub use_external_blogs: bool,
+    pub use_blog_associations: bool,
+    pub external_blog_cron_time: i64,
+    pub enable_notes: bool,
+    pub enable_rss_feeds: bool,
+    pub no_sms_ever: bool,
+    pub export_salt: str,
+    pub default_country_code: str,
+}
+
+pub fn CommsConfig.default() -> CommsConfig {
+    CommsConfig {
+        messaging_all_users: false,
+        enable_calendar_export: true,
+        enable_blogs: true,
+        use_external_blogs: true,
+        use_blog_associations: true,
+        external_blog_cron_time: 86400i64,
+        enable_notes: true,
+        enable_rss_feeds: true,
+        no_sms_ever: false,
+        export_salt: "blood-lms-cal-export-salt",
+        default_country_code: "1",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MessagePrivacy {
+    CourseMember,
+    OnlyContacts,
+    Site,
+}
+
+@derive(Eq, Show)
+pub struct CommsUserProfile {
+    pub user_id: i64,
+    pub emailstop: bool,
+    pub phone2: str,
+    pub message_privacy: MessagePrivacy,
+    pub timezone: lms.ui_model.TimeZone,
+    pub rss_token: str,
+    pub is_site_admin: bool,
+}
+
+pub fn CommsUserProfile.default_for(user_id: i64) -> CommsUserProfile {
+    CommsUserProfile {
+        user_id,
+        emailstop: false,
+        phone2: "",
+        message_privacy: MessagePrivacy.CourseMember,
+        timezone: lms.ui_model.TimeZone.Utc,
+        rss_token: "",
+        is_site_admin: false,
+    }
+}
+
+@derive(Eq, Show)
+pub struct DispatchedEventRecord {
+    pub seq: u64,
+    pub event_id: str,
+    pub key: lms.core.EventKey,
+    pub payload: str,
+    pub at: i64,
+}
+
+// ============================================================================
+// Calendar types
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CalendarEventType {
+    Site,
+    Course,
+    Category,
+    Group,
+    User,
+    ModuleAction,
+}
+
+pub fn calendar_event_moodle_type(t: CalendarEventType) -> i64 {
+    match t {
+        CalendarEventType.ModuleAction => 1i64,
+        _ => 0i64,
+    }
+}
+
+pub fn calendar_event_moodle_eventtype(t: CalendarEventType) -> str {
+    match t {
+        CalendarEventType.Site => "site",
+        CalendarEventType.Course => "course",
+        CalendarEventType.Category => "category",
+        CalendarEventType.Group => "group",
+        CalendarEventType.User => "user",
+        CalendarEventType.ModuleAction => "due",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SyncPruneMode {
+    MoodleCountHeuristic,
+    StrictDiff,
+}
+
+@derive(Eq, Show)
+pub struct CalendarEvent {
+    pub id: i64,
+    pub name: str,
+    pub description_sanitized: str,
+    pub event_type: CalendarEventType,
+    pub course_id: i64,
+    pub category_id: i64,
+    pub group_id: i64,
+    pub user_id: i64,
+    pub modulename: str,
+    pub instance_id: i64,
+    pub component: str,
+    pub subscription_id: i64,
+    pub uuid: str,
+    pub timestart: i64,
+    pub timeduration: i64,
+    pub repeat_id: i64,
+    pub visible: bool,
+    pub fold: u8,
+    pub timemodified: i64,
+}
+
+@derive(Eq, Show)
+pub struct NewCalendarEvent {
+    pub name: str,
+    pub description: str,
+    pub event_type: CalendarEventType,
+    pub course_id: i64,
+    pub category_id: i64,
+    pub group_id: i64,
+    pub user_id: i64,
+    pub modulename: str,
+    pub instance_id: i64,
+    pub component: str,
+    pub subscription_id: i64,
+    pub uuid: str,
+    pub timestart: i64,
+    pub timeduration: i64,
+    pub repeats: u64,
+    pub visible: bool,
+    pub tz: lms.ui_model.TimeZone,
+}
+
+pub fn NewCalendarEvent.basic(
+    name: str,
+    event_type: CalendarEventType,
+    user_id: i64,
+    timestart: i64,
+) -> NewCalendarEvent {
+    NewCalendarEvent {
+        name: name.clone(),
+        description: "",
+        event_type,
+        course_id: 0i64,
+        category_id: 0i64,
+        group_id: 0i64,
+        user_id,
+        modulename: "",
+        instance_id: 0i64,
+        component: "",
+        subscription_id: 0i64,
+        uuid: "",
+        timestart,
+        timeduration: 0i64,
+        repeats: 0u64,
+        visible: true,
+        tz: lms.ui_model.TimeZone.Utc,
+    }
+}
+
+@derive(Eq, Show)
+pub struct UpdateCalendarEvent {
+    pub name: str,
+    pub description: str,
+    pub course_id: i64,
+    pub group_id: i64,
+    pub timestart: i64,
+    pub timeduration: i64,
+    pub visible: bool,
+    pub edit_all_repeats: bool,
+    pub tz: lms.ui_model.TimeZone,
+}
+
+@derive(Eq, Show)
+pub struct CalendarQueryFilter {
+    pub include_site: bool,
+    pub course_ids: Vec<i64>,
+    pub category_ids: Vec<i64>,
+    pub group_ids: Vec<i64>,
+    pub include_user_events: bool,
+    pub timestart_min: i64,
+    pub timestart_max: i64,
+}
+
+pub fn CalendarQueryFilter.empty() -> CalendarQueryFilter {
+    CalendarQueryFilter {
+        include_site: false,
+        course_ids: [],
+        category_ids: [],
+        group_ids: [],
+        include_user_events: false,
+        timestart_min: 0i64,
+        timestart_max: 0i64,
+    }
+}
+
+@derive(Eq, Show)
+pub struct EventSubscription {
+    pub id: i64,
+    pub name: str,
+    pub url: str,
+    pub category_id: i64,
+    pub course_id: i64,
+    pub group_id: i64,
+    pub user_id: i64,
+    pub event_type: CalendarEventType,
+    pub pollinterval: i64,
+    pub lastupdated: i64,
+    pub prune_mode: SyncPruneMode,
+    pub tz: lms.ui_model.TimeZone,
+}
+
+@derive(Eq, Show)
+pub struct IncomingCalEvent {
+    pub uuid: str,
+    pub name: str,
+    pub description: str,
+    pub timestart: i64,
+    pub timeduration: i64,
+    pub visible: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CalendarCronSummary {
+    pub subscriptions_polled: u64,
+    pub events_created: u64,
+    pub events_updated: u64,
+    pub events_pruned: u64,
+}
+
+// ============================================================================
+// Messaging types
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ConversationType {
+    Individual,
+    Group,
+    r#Self,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MessageProcessorKind {
+    Popup,
+    Email,
+    Airnotifier,
+    Sms,
+}
+
+pub fn processor_kind_name(p: MessageProcessorKind) -> str {
+    match p {
+        MessageProcessorKind.Popup => "popup",
+        MessageProcessorKind.Email => "email",
+        MessageProcessorKind.Airnotifier => "airnotifier",
+        MessageProcessorKind.Sms => "sms",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MessagePermitted {
+    Disallowed,
+    Permitted,
+    Forced,
+}
+
+@derive(Eq, Show)
+pub struct Conversation {
+    pub id: i64,
+    pub conv_type: ConversationType,
+    pub name: str,
+    pub component: str,
+    pub item_type: str,
+    pub course_id: i64,
+    pub group_id: i64,
+    pub enabled: bool,
+    pub timecreated: i64,
+    pub timemodified: i64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ConversationMember {
+    pub id: i64,
+    pub conversation_id: i64,
+    pub user_id: i64,
+    pub timecreated: i64,
+}
+
+@derive(Eq, Show)
+pub struct ChatMessage {
+    pub id: i64,
+    pub conversation_id: i64,
+    pub user_id_from: i64,
+    pub subject: str,
+    pub fullmessage_sanitized: str,
+    pub timecreated: i64,
+    pub deleted: bool,
+}
+
+@derive(Eq, Show)
+pub struct NotificationRecord {
+    pub id: i64,
+    pub user_id_from: i64,
+    pub user_id_to: i64,
+    pub subject: str,
+    pub fullmessage_sanitized: str,
+    pub component: str,
+    pub eventtype: str,
+    pub course_id: i64,
+    pub group_id: i64,
+    pub timeread: i64,
+    pub timecreated: i64,
+    pub anonymous: bool,
+}
+
+@derive(Eq, Show)
+pub struct NewNotification {
+    pub user_id_from: i64,
+    pub user_id_to: i64,
+    pub subject: str,
+    pub fullmessage: str,
+    pub component: str,
+    pub eventtype: str,
+    pub course_id: i64,
+    pub group_id: i64,
+    pub delivery_id: str,
+    pub anonymous: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub struct PopupNotification {
+    pub id: i64,
+    pub notification_id: i64,
+    pub user_id_to: i64,
+    pub timeread: i64,
+    pub timecreated: i64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ContactRequest {
+    pub id: i64,
+    pub user_id: i64,
+    pub requested_user_id: i64,
+    pub timecreated: i64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct UserPair {
+    pub a: i64,
+    pub b: i64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct BlockedPair {
+    pub blocker_id: i64,
+    pub blocked_id: i64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct UserConvKey {
+    pub user_id: i64,
+    pub conversation_id: i64,
+}
+
+@derive(Eq, Hash, Show)
+pub struct UserChannelKey {
+    pub user_id: i64,
+    pub processor: MessageProcessorKind,
+    pub provider_name: str,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DeliveryStatus {
+    Pending,
+    Delivered,
+    SkippedRevokedPermission,
+    SkippedMuted,
+    SkippedBlocked,
+    SkippedDisallowed,
+    SkippedEmailStop,
+    SkippedInactiveUser,
+    SkippedNoPhone,
+    SkippedSmsDisabled,
+    Failed,
+}
+
+@derive(Eq, Show)
+pub struct DeliveryItem {
+    pub delivery_id: str,
+    pub conversation_id: i64,
+    pub message_id: i64,
+    pub notification_id: i64,
+    pub sender_id: i64,
+    pub recipient_id: i64,
+    pub course_id: i64,
+    pub group_id: i64,
+    pub processor: MessageProcessorKind,
+    pub provider_name: str,
+    pub permitted: MessagePermitted,
+    pub status: DeliveryStatus,
+    pub attempts: u64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+@derive(Eq, Show)
+pub struct DeliveryAudit {
+    pub seq: u64,
+    pub delivery_id: str,
+    pub recipient_id: i64,
+    pub processor: MessageProcessorKind,
+    pub outcome: DeliveryStatus,
+    pub reason: str,
+    pub at: i64,
+}
+
+@derive(Eq, Show)
+pub struct EmailQueueItem {
+    pub id: i64,
+    pub user_id_to: i64,
+    pub conversation_id: i64,
+    pub message_id: i64,
+    pub delivery_id: str,
+    pub timecreated: i64,
+}
+
+@derive(Eq, Show)
+pub struct UserDevice {
+    pub id: i64,
+    pub user_id: i64,
+    pub appid: str,
+    pub pushid: str,
+    pub timecreated: i64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct AirnotifierDevice {
+    pub id: i64,
+    pub user_device_id: i64,
+    pub enabled: bool,
+}
+
+// ============================================================================
+// Communication & SMS types
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CommProvider {
+    r#None,
+    CustomLink,
+    Matrix,
+}
+
+@derive(Eq, Show)
+pub struct CommInstance {
+    pub id: i64,
+    pub course_id: i64,
+    pub group_id: i64,
+    pub provider: CommProvider,
+    pub room_name: str,
+    pub custom_url: str,
+    pub active: bool,
+    pub timecreated: i64,
+    pub timemodified: i64,
+}
+
+@derive(Eq, Show)
+pub struct CommUserSync {
+    pub id: i64,
+    pub comm_id: i64,
+    pub user_id: i64,
+    pub room_user_id: str,
+    pub power_level: i64,
+    pub deleted: bool,
+    pub synced: bool,
+    pub timemodified: i64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SmsStatus {
+    Unknown,
+    Sent,
+    GatewayNotAvailable,
+    MessageOverSize,
+    InvalidNumber,
+    GatewayFailed,
+}
+
+@derive(Eq, Show)
+pub struct SmsGateway {
+    pub id: i64,
+    pub name: str,
+    pub gateway_type: str,
+    pub priority: i64,
+    pub enabled: bool,
+    pub country_code: str,
+    pub config_valid: bool,
+}
+
+@derive(Eq, Show)
+pub struct SmsMessage {
+    pub id: i64,
+    pub recipient_masked: str,
+    pub content: str,
+    pub status: SmsStatus,
+    pub gateway_id: i64,
+    pub is_sensitive: bool,
+    pub is_async: bool,
+    pub timecreated: i64,
+}
+
+@derive(Eq, Show)
+pub struct SendSmsRequest {
+    pub recipient_phone: str,
+    pub content: str,
+    pub country_code: str,
+    pub gateway_id: i64,
+    pub is_sensitive: bool,
+    pub is_async: bool,
+}
+
+// ============================================================================
+// Social types: comment, blog, notes, rss
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CommentArea {
+    BlogEntry,
+    CompetencyPlan,
+    UserCompetency,
+    CourseModule,
+}
+
+@derive(Eq, Show)
+pub struct CommentRecord {
+    pub id: i64,
+    pub context_id: i64,
+    pub area: CommentArea,
+    pub item_id: i64,
+    pub author_id: i64,
+    pub content_sanitized: str,
+    pub timecreated: i64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BlogPublishState {
+    Draft,
+    Site,
+    Public,
+}
+
+@derive(Eq, Show)
+pub struct BlogEntry {
+    pub id: i64,
+    pub author_id: i64,
+    pub course_id: i64,
+    pub subject: str,
+    pub summary_sanitized: str,
+    pub publish_state: BlogPublishState,
+    pub external_id: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct BlogAssociation {
+    pub id: i64,
+    pub blog_id: i64,
+    pub context_id: i64,
+    pub timecreated: i64,
+}
+
+@derive(Eq, Show)
+pub struct BlogExternal {
+    pub id: i64,
+    pub user_id: i64,
+    pub name: str,
+    pub url: str,
+    pub timefetched: i64,
+    pub filtertags: str,
+    pub pending_titles: Vec<str>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct BlogCronSummary {
+    pub externals_fetched: u64,
+    pub entries_synced: u64,
+    pub associations_pruned: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum NotePublishState {
+    Personal,
+    Course,
+    Site,
+}
+
+@derive(Eq, Show)
+pub struct NoteRecord {
+    pub id: i64,
+    pub subject_user_id: i64,
+    pub author_id: i64,
+    pub course_id: i64,
+    pub content_sanitized: str,
+    pub publish_state: NotePublishState,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+@derive(Eq, Show)
+pub struct RssFeedItem {
+    pub id: i64,
+    pub title: str,
+    pub summary_sanitized: str,
+    pub link: str,
+    pub author_id: i64,
+    pub timemodified: i64,
+}
+
+// ============================================================================
+// CommsStore
+// ============================================================================
+
+pub struct CommsStore {
+    pub config: CommsConfig,
+    pub profiles: Map<i64, CommsUserProfile>,
+    pub dispatched_event_ids: Set<str>,
+    pub dispatched_events: Vec<DispatchedEventRecord>,
+    pub events: Map<i64, CalendarEvent>,
+    pub subscriptions: Map<i64, EventSubscription>,
+    pub subscription_feeds: Map<i64, Vec<IncomingCalEvent>>,
+    pub conversations: Map<i64, Conversation>,
+    pub conv_members: Map<i64, ConversationMember>,
+    pub messages: Map<i64, ChatMessage>,
+    pub notifications: Map<i64, NotificationRecord>,
+    pub popup_notifications: Map<i64, PopupNotification>,
+    pub contacts: Set<UserPair>,
+    pub contact_requests: Map<i64, ContactRequest>,
+    pub blocked_users: Set<BlockedPair>,
+    pub muted_conversations: Set<UserConvKey>,
+    pub channel_prefs: Map<UserChannelKey, bool>,
+    pub provider_defaults: Map<str, MessagePermitted>,
+    pub deliveries: Vec<DeliveryItem>,
+    pub delivery_ids: Set<str>,
+    pub delivery_log: Vec<DeliveryAudit>,
+    pub email_queue: Vec<EmailQueueItem>,
+    pub user_devices: Map<i64, UserDevice>,
+    pub airnotifier_devices: Map<i64, AirnotifierDevice>,
+    pub comm_instances: Map<i64, CommInstance>,
+    pub comm_users: Map<i64, CommUserSync>,
+    pub sms_gateways: Map<i64, SmsGateway>,
+    pub sms_messages: Vec<SmsMessage>,
+    pub sms_pre_hook_blocked_gateways: Set<i64>,
+    pub comments: Map<i64, CommentRecord>,
+    pub blog_entries: Map<i64, BlogEntry>,
+    pub blog_associations: Map<i64, BlogAssociation>,
+    pub blog_externals: Map<i64, BlogExternal>,
+    pub notes: Map<i64, NoteRecord>,
+    pub rss_tokens: Map<i64, str>,
+    pub rss_token_index: Map<str, i64>,
+    pub prefix_message_ids: Map<str, i64>,
+    pub delivery_notification_ids: Map<str, i64>,
+    pub group_sync_log: Vec<str>,
+    pub next_event_id: i64,
+    pub next_subscription_id: i64,
+    pub next_conversation_id: i64,
+    pub next_conv_member_id: i64,
+    pub next_message_id: i64,
+    pub next_notification_id: i64,
+    pub next_popup_id: i64,
+    pub next_contact_request_id: i64,
+    pub next_email_queue_id: i64,
+    pub next_user_device_id: i64,
+    pub next_airnotifier_device_id: i64,
+    pub next_comm_id: i64,
+    pub next_comm_user_id: i64,
+    pub next_sms_gateway_id: i64,
+    pub next_sms_message_id: i64,
+    pub next_comment_id: i64,
+    pub next_blog_id: i64,
+    pub next_blog_assoc_id: i64,
+    pub next_blog_ext_id: i64,
+    pub next_note_id: i64,
+    pub next_audit_seq: u64,
+    pub next_event_seq: u64,
+}
+
+pub fn CommsStore.new() -> CommsStore {
+    let provider_defaults: Map<str, MessagePermitted> = Map.new()
+    provider_defaults.insert("instantmessage", MessagePermitted.Permitted)
+    provider_defaults.insert("notifications", MessagePermitted.Permitted)
+    provider_defaults.insert("forced_alert", MessagePermitted.Forced)
+    provider_defaults.insert("blocked_notice", MessagePermitted.Disallowed)
+
+    CommsStore {
+        config: CommsConfig.default(),
+        profiles: Map.new(),
+        dispatched_event_ids: Set.new(),
+        dispatched_events: [],
+        events: Map.new(),
+        subscriptions: Map.new(),
+        subscription_feeds: Map.new(),
+        conversations: Map.new(),
+        conv_members: Map.new(),
+        messages: Map.new(),
+        notifications: Map.new(),
+        popup_notifications: Map.new(),
+        contacts: Set.new(),
+        contact_requests: Map.new(),
+        blocked_users: Set.new(),
+        muted_conversations: Set.new(),
+        channel_prefs: Map.new(),
+        provider_defaults,
+        deliveries: [],
+        delivery_ids: Set.new(),
+        delivery_log: [],
+        email_queue: [],
+        user_devices: Map.new(),
+        airnotifier_devices: Map.new(),
+        comm_instances: Map.new(),
+        comm_users: Map.new(),
+        sms_gateways: Map.new(),
+        sms_messages: [],
+        sms_pre_hook_blocked_gateways: Set.new(),
+        comments: Map.new(),
+        blog_entries: Map.new(),
+        blog_associations: Map.new(),
+        blog_externals: Map.new(),
+        notes: Map.new(),
+        rss_tokens: Map.new(),
+        rss_token_index: Map.new(),
+        prefix_message_ids: Map.new(),
+        delivery_notification_ids: Map.new(),
+        group_sync_log: [],
+        next_event_id: 1i64,
+        next_subscription_id: 1i64,
+        next_conversation_id: 1i64,
+        next_conv_member_id: 1i64,
+        next_message_id: 1i64,
+        next_notification_id: 1i64,
+        next_popup_id: 1i64,
+        next_contact_request_id: 1i64,
+        next_email_queue_id: 1i64,
+        next_user_device_id: 1i64,
+        next_airnotifier_device_id: 1i64,
+        next_comm_id: 1i64,
+        next_comm_user_id: 1i64,
+        next_sms_gateway_id: 1i64,
+        next_sms_message_id: 1i64,
+        next_comment_id: 1i64,
+        next_blog_id: 1i64,
+        next_blog_assoc_id: 1i64,
+        next_blog_ext_id: 1i64,
+        next_note_id: 1i64,
+        next_audit_seq: 1u64,
+        next_event_seq: 1u64,
+    }
+}
+
+// ============================================================================
+// Internal helpers shared across lms.comms modules
+// ============================================================================
+
+priv fn has_control_char(s: str) -> bool {
+    let n = s.len()
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_all_ascii_digits(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 {
+        return false
+    }
+    for i in 0u64..n {
+        if !is_ascii_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn saturating_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a > std.i64.MAX - b {
+        std.i64.MAX
+    } else if b < 0i64 && a < std.i64.MIN - b {
+        std.i64.MIN
+    } else {
+        a + b
+    }
+}
+
+priv fn canonical_pair(a: i64, b: i64) -> UserPair {
+    if a <= b {
+        UserPair { a, b }
+    } else {
+        UserPair { a: b, b: a }
+    }
+}
+
+priv fn record_comms_event(
+    mut store: CommsStore,
+    event_id: str,
+    key: lms.core.EventKey,
+    payload: str,
+    at: i64,
+) -> bool {
+    if store.dispatched_event_ids.contains(event_id) {
+        return false
+    }
+    let _ = store.dispatched_event_ids.insert(event_id.clone())
+    let seq = store.next_event_seq
+    store.next_event_seq += 1u64
+    store.dispatched_events.push(DispatchedEventRecord {
+        seq,
+        event_id: event_id.clone(),
+        key: key.clone(),
+        payload: payload.clone(),
+        at,
+    })
+    true
+}
+
+priv fn append_delivery_audit(
+    mut store: CommsStore,
+    delivery_id: str,
+    recipient_id: i64,
+    processor: MessageProcessorKind,
+    outcome: DeliveryStatus,
+    reason: str,
+    at: i64,
+) {
+    let seq = store.next_audit_seq
+    store.next_audit_seq += 1u64
+    store.delivery_log.push(DeliveryAudit {
+        seq,
+        delivery_id: delivery_id.clone(),
+        recipient_id,
+        processor,
+        outcome,
+        reason: reason.clone(),
+        at,
+    })
+}
+
+pub fn CommsStore.get_profile(store: CommsStore, user_id: i64) -> CommsUserProfile {
+    match store.profiles.lookup(user_id) {
+        .Some(p) => p,
+        .None => CommsUserProfile.default_for(user_id),
+    }
+}
+
+pub fn CommsStore.set_profile(mut store: CommsStore, profile: CommsUserProfile) {
+    let uid = profile.user_id
+    store.profiles.insert(uid, profile.clone())
+}
+
+pub fn CommsStore.set_message_privacy(mut store: CommsStore, user_id: i64, privacy: MessagePrivacy) {
+    let p = store.get_profile(user_id)
+    store.profiles.insert(
+        user_id,
+        CommsUserProfile {
+            user_id: p.user_id,
+            emailstop: p.emailstop,
+            phone2: p.phone2,
+            message_privacy: privacy,
+            timezone: p.timezone,
+            rss_token: p.rss_token,
+            is_site_admin: p.is_site_admin,
+        },
+    )
+}
+
+pub fn CommsStore.set_emailstop(mut store: CommsStore, user_id: i64, stop: bool) {
+    let p = store.get_profile(user_id)
+    store.profiles.insert(
+        user_id,
+        CommsUserProfile {
+            user_id: p.user_id,
+            emailstop: stop,
+            phone2: p.phone2,
+            message_privacy: p.message_privacy,
+            timezone: p.timezone,
+            rss_token: p.rss_token,
+            is_site_admin: p.is_site_admin,
+        },
+    )
+}
+
+pub fn CommsStore.set_phone2(mut store: CommsStore, user_id: i64, phone2: str) {
+    let p = store.get_profile(user_id)
+    store.profiles.insert(
+        user_id,
+        CommsUserProfile {
+            user_id: p.user_id,
+            emailstop: p.emailstop,
+            phone2: phone2.trim(),
+            message_privacy: p.message_privacy,
+            timezone: p.timezone,
+            rss_token: p.rss_token,
+            is_site_admin: p.is_site_admin,
+        },
+    )
+}
+
+pub fn CommsStore.set_timezone(mut store: CommsStore, user_id: i64, tz: lms.ui_model.TimeZone) {
+    let p = store.get_profile(user_id)
+    store.profiles.insert(
+        user_id,
+        CommsUserProfile {
+            user_id: p.user_id,
+            emailstop: p.emailstop,
+            phone2: p.phone2,
+            message_privacy: p.message_privacy,
+            timezone: tz,
+            rss_token: p.rss_token,
+            is_site_admin: p.is_site_admin,
+        },
+    )
+}
+
+pub fn CommsStore.set_site_admin(mut store: CommsStore, user_id: i64, is_admin: bool) {
+    let p = store.get_profile(user_id)
+    store.profiles.insert(
+        user_id,
+        CommsUserProfile {
+            user_id: p.user_id,
+            emailstop: p.emailstop,
+            phone2: p.phone2,
+            message_privacy: p.message_privacy,
+            timezone: p.timezone,
+            rss_token: p.rss_token,
+            is_site_admin: is_admin,
+        },
+    )
+}
+
+pub fn CommsStore.set_channel_pref(
+    mut store: CommsStore,
+    user_id: i64,
+    processor: MessageProcessorKind,
+    provider_name: str,
+    enabled: bool,
+) {
+    store.channel_prefs.insert(
+        UserChannelKey {
+            user_id,
+            processor,
+            provider_name: provider_name.clone(),
+        },
+        enabled,
+    )
+}
+
+pub fn CommsStore.get_channel_pref(
+    store: CommsStore,
+    user_id: i64,
+    processor: MessageProcessorKind,
+    provider_name: str,
+) -> bool {
+    match store.channel_prefs.lookup(UserChannelKey {
+        user_id,
+        processor,
+        provider_name: provider_name.clone(),
+    }) {
+        .Some(v) => v,
+        .None => true,
+    }
+}
+
+pub fn CommsStore.set_provider_default(
+    mut store: CommsStore,
+    provider_name: str,
+    perm: MessagePermitted,
+) {
+    store.provider_defaults.insert(provider_name.clone(), perm)
+}
+
+pub fn CommsStore.get_provider_default(store: CommsStore, provider_name: str) -> MessagePermitted {
+    match store.provider_defaults.lookup(provider_name) {
+        .Some(v) => v,
+        .None => MessagePermitted.Permitted,
+    }
+}
+
+pub fn CommsStore.has_dispatched_event(store: CommsStore, event_id: str) -> bool {
+    store.dispatched_event_ids.contains(event_id)
+}

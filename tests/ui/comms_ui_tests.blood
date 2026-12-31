@@ -1,0 +1,1020 @@
+namespace lms.ui.comms
+
+priv const ROLE_ADMIN_ID: i64 = 1i64
+priv const ROLE_TEACHER_ID: i64 = 2i64
+priv const ROLE_STUDENT_ID: i64 = 3i64
+
+priv fn mk_user(
+    mut users: lms.auth.UserStore,
+    username: str,
+    firstname: str,
+    lastname: str,
+    email: str,
+    now: i64,
+) -> i64 fails { lms.auth.AuthError } {
+    let u = users.create_user(
+        lms.auth.NewUser {
+            username: username.clone(),
+            email: email.clone(),
+            firstname: firstname.clone(),
+            lastname: lastname.clone(),
+            password_hash: "h",
+            auth_plugin: "manual",
+        },
+        now,
+    )?
+    u.id
+}
+
+priv struct W11UiFixture {
+    pub state: CommsUiState,
+    pub admin_id: i64,
+    pub teacher_id: i64,
+    pub other_teacher_id: i64,
+    pub student1_id: i64,
+    pub student2_id: i64,
+    pub student3_id: i64,
+    pub guest_id: i64,
+    pub site_id: i64,
+    pub course_id: i64,
+    pub hidden_course_id: i64,
+    pub course_ctx: i64,
+    pub hidden_ctx: i64,
+    pub group1_id: i64,
+    pub group2_id: i64,
+    pub conv_group_id: i64,
+    pub sub_id: i64,
+    pub gw_aws_id: i64,
+    pub gw_modica_id: i64,
+    pub rss_token_s1: str,
+}
+
+priv fn build_fixture(
+    role: lms.ui_model.Role,
+    actor_kind: str,
+    now: i64,
+) -> W11UiFixture fails { lms.auth.AuthError, lms.courses.CourseError, lms.enrol.EnrolError, lms.comms.CommsError } {
+    let users = lms.auth.UserStore.new()
+    let admin_id = mk_user(mut users, "admin", "Ada", "Admin", "admin@example.org", 100i64)?
+    let teacher_id = mk_user(mut users, "teacher", "Tessa", "Owner", "t1@example.org", 100i64)?
+    let other_teacher_id = mk_user(mut users, "teacher2", "Owen", "Other", "t2@example.org", 100i64)?
+    let student1_id = mk_user(mut users, "student1", "Alice", "One", "s1@example.org", 100i64)?
+    let student2_id = mk_user(mut users, "student2", "Bob", "Two", "s2@example.org", 100i64)?
+    let student3_id = mk_user(mut users, "student3", "Cara", "Three", "s3@example.org", 100i64)?
+    let guest_id = mk_user(mut users, "guest", "Gary", "Guest", "guest@example.org", 100i64)?
+    let _ = users.set_status(guest_id, lms.auth.UserStatus.Suspended, 100i64)?
+
+    let rbac = lms.auth.RbacStore.new()
+    lms.comms.register_comms_capabilities(mut rbac)?
+    let _ = rbac.create_role(ROLE_ADMIN_ID, "admin", "Admin")?
+    let _ = rbac.create_role(ROLE_TEACHER_ID, "teacher", "Teacher")?
+    let _ = rbac.create_role(ROLE_STUDENT_ID, "student", "Student")?
+
+    for cap in lms.comms.comms_capabilities() {
+        rbac.set_role_permission(ROLE_ADMIN_ID, cap, .Allow)?
+    }
+    rbac.assign_role(admin_id, ROLE_ADMIN_ID, lms.auth.SYSTEM_CONTEXT_ID)?
+
+    // Teacher permissions
+    rbac.set_role_permission(ROLE_TEACHER_ID, lms.comms.CAP_CALENDAR_MANAGE, .Allow)?
+    rbac.set_role_permission(ROLE_TEACHER_ID, lms.comms.CAP_CALENDAR_MANAGE_GROUP, .Allow)?
+    rbac.set_role_permission(ROLE_TEACHER_ID, lms.comms.CAP_CALENDAR_MANAGE_OWN, .Allow)?
+    rbac.set_role_permission(ROLE_TEACHER_ID, lms.comms.CAP_SITE_SEND_MESSAGE, .Allow)?
+    rbac.set_role_permission(ROLE_TEACHER_ID, lms.comms.CAP_SITE_ACCESS_ALL_GROUPS, .Allow)?
+    rbac.set_role_permission(ROLE_TEACHER_ID, lms.comms.CAP_USER_EDIT_OWN_MESSAGE_PROFILE, .Allow)?
+    rbac.set_role_permission(ROLE_TEACHER_ID, lms.comms.CAP_COURSE_CONFIGURE_COMM, .Allow)?
+    rbac.set_role_permission(ROLE_TEACHER_ID, lms.comms.CAP_MATRIX_MODERATOR, .Allow)?
+    rbac.set_role_permission(ROLE_TEACHER_ID, lms.comms.CAP_COMMENT_VIEW, .Allow)?
+    rbac.set_role_permission(ROLE_TEACHER_ID, lms.comms.CAP_COMMENT_POST, .Allow)?
+    rbac.set_role_permission(ROLE_TEACHER_ID, lms.comms.CAP_COMMENT_DELETE, .Allow)?
+    rbac.set_role_permission(ROLE_TEACHER_ID, lms.comms.CAP_BLOG_VIEW, .Allow)?
+    rbac.set_role_permission(ROLE_TEACHER_ID, lms.comms.CAP_BLOG_CREATE, .Allow)?
+    rbac.set_role_permission(ROLE_TEACHER_ID, lms.comms.CAP_NOTES_VIEW, .Allow)?
+    rbac.set_role_permission(ROLE_TEACHER_ID, lms.comms.CAP_NOTES_MANAGE, .Allow)?
+
+    // Student permissions
+    rbac.set_role_permission(ROLE_STUDENT_ID, lms.comms.CAP_CALENDAR_MANAGE_OWN, .Allow)?
+    rbac.set_role_permission(ROLE_STUDENT_ID, lms.comms.CAP_SITE_SEND_MESSAGE, .Allow)?
+    rbac.set_role_permission(ROLE_STUDENT_ID, lms.comms.CAP_USER_EDIT_OWN_MESSAGE_PROFILE, .Allow)?
+    rbac.set_role_permission(ROLE_STUDENT_ID, lms.comms.CAP_COMMENT_VIEW, .Allow)?
+    rbac.set_role_permission(ROLE_STUDENT_ID, lms.comms.CAP_COMMENT_POST, .Allow)?
+    rbac.set_role_permission(ROLE_STUDENT_ID, lms.comms.CAP_BLOG_VIEW, .Allow)?
+    rbac.set_role_permission(ROLE_STUDENT_ID, lms.comms.CAP_BLOG_CREATE, .Allow)?
+
+    let courses = lms.courses.CourseStore.new()
+    let cat = courses.create_category(lms.courses.NewCategory.basic("Science"), .Admin, 100i64)?
+    let site = courses.create_course(lms.courses.NewCourse.basic(cat.id, admin_id, "Site", "SITE"), .Admin, 100i64)?
+    let course = courses.create_course(lms.courses.NewCourse.basic(cat.id, teacher_id, "Physics", "PHY101"), .Admin, 100i64)?
+    let hidden_nc = lms.courses.NewCourse.basic(cat.id, teacher_id, "Secret Course", "HID101")
+    let hidden_course = courses.create_course(
+        lms.courses.NewCourse { visible: false, ..hidden_nc },
+        .Admin,
+        100i64,
+    )?
+
+    let course_ctx = 10i64
+    let hidden_ctx = 11i64
+    let _ = rbac.add_context(course_ctx, .Course, course.id, .Some(lms.auth.SYSTEM_CONTEXT_ID))?
+    let _ = rbac.add_context(hidden_ctx, .Course, hidden_course.id, .Some(lms.auth.SYSTEM_CONTEXT_ID))?
+    rbac.assign_role(teacher_id, ROLE_TEACHER_ID, course_ctx)?
+    rbac.assign_role(teacher_id, ROLE_TEACHER_ID, lms.auth.SYSTEM_CONTEXT_ID)?
+    rbac.assign_role(other_teacher_id, ROLE_TEACHER_ID, course_ctx)?
+    rbac.assign_role(other_teacher_id, ROLE_TEACHER_ID, lms.auth.SYSTEM_CONTEXT_ID)?
+    rbac.assign_role(student1_id, ROLE_STUDENT_ID, course_ctx)?
+    rbac.assign_role(student1_id, ROLE_STUDENT_ID, lms.auth.SYSTEM_CONTEXT_ID)?
+    rbac.assign_role(student2_id, ROLE_STUDENT_ID, course_ctx)?
+    rbac.assign_role(student2_id, ROLE_STUDENT_ID, lms.auth.SYSTEM_CONTEXT_ID)?
+    rbac.assign_role(student3_id, ROLE_STUDENT_ID, course_ctx)?
+    rbac.assign_role(student3_id, ROLE_STUDENT_ID, lms.auth.SYSTEM_CONTEXT_ID)?
+
+    let enrol = lms.enrol.EnrolStore.new()
+    enrol.register_course_context(course.id, course_ctx)?
+    enrol.register_course_context(hidden_course.id, hidden_ctx)?
+    let inst = enrol.add_instance(courses, lms.enrol.NewEnrolInstance.basic(.Manual, course.id, ROLE_STUDENT_ID), teacher_id, .Teacher, 100i64)?
+    let spec = lms.enrol.EnrolUpdateSpec { status: .Active, timestart: 100i64, timeend: 0i64 }
+    let _ = enrol.manual_enrol_user(courses, users, mut rbac, inst.id, teacher_id, spec, admin_id, .Admin, 100i64)?
+    let _ = enrol.manual_enrol_user(courses, users, mut rbac, inst.id, student1_id, spec, admin_id, .Admin, 100i64)?
+    let _ = enrol.manual_enrol_user(courses, users, mut rbac, inst.id, student2_id, spec, admin_id, .Admin, 100i64)?
+    let _ = enrol.manual_enrol_user(courses, users, mut rbac, inst.id, student3_id, spec, admin_id, .Admin, 100i64)?
+
+    let h_inst = enrol.add_instance(courses, lms.enrol.NewEnrolInstance.basic(.Manual, hidden_course.id, ROLE_STUDENT_ID), teacher_id, .Teacher, 100i64)?
+    let _ = enrol.manual_enrol_user(courses, users, mut rbac, h_inst.id, student1_id, spec, admin_id, .Admin, 100i64)?
+
+    let g1 = courses.create_group(
+        lms.courses.NewGroup {
+            course_id: course.id,
+            name: "Group A",
+            idnumber: "GA",
+            description: "",
+            visibility: .Members,
+            participation: true,
+        },
+        teacher_id,
+        .Teacher,
+        100i64,
+    )?
+    let g2 = courses.create_group(
+        lms.courses.NewGroup {
+            course_id: course.id,
+            name: "Group B",
+            idnumber: "GB",
+            description: "",
+            visibility: .Members,
+            participation: true,
+        },
+        teacher_id,
+        .Teacher,
+        100i64,
+    )?
+    let _ = courses.add_group_member(g1.id, teacher_id, teacher_id, .Teacher, 100i64)?
+    let _ = courses.add_group_member(g1.id, student1_id, teacher_id, .Teacher, 100i64)?
+    let _ = courses.add_group_member(g1.id, student2_id, teacher_id, .Teacher, 100i64)?
+    let _ = courses.add_group_member(g2.id, student3_id, teacher_id, .Teacher, 100i64)?
+
+    let store = lms.comms.CommsStore.new()
+    store.set_site_admin(admin_id, true)
+    let bus = lms.core.EventBus.new()
+    lms.comms.register_comms_observers(mut bus)
+
+    let conv_g = store.create_conversation(
+        .Group,
+        "Lab Group A",
+        course.id,
+        g1.id,
+        [teacher_id, student1_id, student2_id],
+        100i64,
+    )?
+
+    let sub = store.add_subscription(
+        lms.comms.EventSubscription {
+            id: 0i64,
+            name: "Course iCal",
+            url: "https://example.org/cal.ics",
+            category_id: 0i64,
+            course_id: course.id,
+            group_id: 0i64,
+            user_id: teacher_id,
+            event_type: .Course,
+            pollinterval: 60i64,
+            lastupdated: 0i64,
+            prune_mode: .StrictDiff,
+            tz: .Utc,
+        },
+        teacher_id,
+        100i64,
+    )?
+
+    let gw_aws = store.register_sms_gateway("AWS Primary", "aws", 50i64, true, "1")?
+    let gw_modica = store.register_sms_gateway("Modica Backup", "modica", 50i64, true, "1")?
+    let rss_token_s1 = store.issue_rss_token(users, student1_id)?
+
+    let actor_id = match actor_kind {
+        "admin" => admin_id,
+        "owner" => teacher_id,
+        "other" => other_teacher_id,
+        "student1" => student1_id,
+        "student2" => student2_id,
+        "student3" => student3_id,
+        "guest" => guest_id,
+        _ => 0i64,
+    }
+
+    let state = CommsUiState.with_stores(
+        role,
+        actor_id,
+        move store,
+        move bus,
+        move users,
+        move rbac,
+        move courses,
+        move enrol,
+        now,
+    )
+    state.select_course(.Some(course.id), course_ctx)
+    state.selected_subscription_id = .Some(sub.id)
+    state.selected_conv_id = .Some(conv_g.id)
+    state.target_user_id = student2_id
+    state.selected_sms_gateway_id = gw_aws.id
+    state.pending_rss_token = rss_token_s1.clone()
+    state.pending_rss_context_id = course_ctx
+
+    W11UiFixture {
+        state,
+        admin_id,
+        teacher_id,
+        other_teacher_id,
+        student1_id,
+        student2_id,
+        student3_id,
+        guest_id,
+        site_id: site.id,
+        course_id: course.id,
+        hidden_course_id: hidden_course.id,
+        course_ctx,
+        hidden_ctx,
+        group1_id: g1.id,
+        group2_id: g2.id,
+        conv_group_id: conv_g.id,
+        sub_id: sub.id,
+        gw_aws_id: gw_aws.id,
+        gw_modica_id: gw_modica.id,
+        rss_token_s1,
+    }
+}
+
+priv fn step_scene(
+    mut w: ui.Scene<CommsUiMsg>,
+    s: CommsUiState,
+    mut sh: ui.FakeShell,
+) {
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+}
+
+priv fn click_control(
+    mut w: ui.Scene<CommsUiMsg>,
+    mut s: CommsUiState,
+    mut sh: ui.FakeShell,
+    action_key: str,
+) {
+    let id = control_id(action_key)
+    let .Some(rect) = w.rect_of(id) else {
+        assert false
+        return
+    }
+    let cx = rect.x + rect.w * 0.5
+    let cy = rect.y + rect.h * 0.5
+    w.input_with(mut s, .Move { x: cx, y: cy }, draw, on)
+    w.input_with(mut s, .Down { x: cx, y: cy }, draw, on)
+    w.input_with(mut s, .Up { x: cx, y: cy }, draw, on)
+    step_scene(mut w, s, mut sh)
+}
+
+priv fn activate_control(
+    mut w: ui.Scene<CommsUiMsg>,
+    mut s: CommsUiState,
+    mut sh: ui.FakeShell,
+    action_key: str,
+) {
+    w.input_with(mut s, .Activate { id: control_id(action_key) }, draw, on)
+    step_scene(mut w, s, mut sh)
+}
+
+priv fn press_key(
+    mut w: ui.Scene<CommsUiMsg>,
+    mut s: CommsUiState,
+    mut sh: ui.FakeShell,
+    key: ui.KeyIn,
+    mods: ui.Mods,
+) {
+    w.input_with(mut s, .Key { key, mods }, draw, on)
+    step_scene(mut w, s, mut sh)
+}
+
+priv fn assert_ui_actions_gate(
+    w: ui.Scene<CommsUiMsg>,
+    s: CommsUiState,
+) {
+    let req = required_actions(s)
+    let forb = forbidden_actions(s)
+    let all = all_action_keys()
+    assert req.len() + forb.len() == all.len()
+    for k in req {
+        assert !forb.contains(k)
+        assert control_visible(w, k)
+        assert control_enabled(w, k)
+        assert a11y_role_for(k) == "button"
+        assert !a11y_name_for(k).is_empty()
+    }
+    for k in forb {
+        assert !req.contains(k)
+        assert !control_visible(w, k)
+        assert !control_enabled(w, k)
+    }
+}
+
+test "w11 comms ui actions matrix across roles views and in_flight" {
+    let fx = build_fixture(.Admin, "admin", 500i64)?
+    let w = ui.Scene.open<CommsUiMsg>(512u64, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+
+    // Create a visible course event and a pending message delivery for matrix checks.
+    let evs = fx.state.store.create_event(
+        fx.state.users,
+        fx.state.rbac,
+        fx.state.courses,
+        fx.state.enrol,
+        lms.comms.NewCalendarEvent {
+            event_type: .Course,
+            course_id: fx.course_id,
+            ..lms.comms.NewCalendarEvent.basic("Lecture", .Course, fx.admin_id, 1000i64)
+        },
+        fx.admin_id,
+        500i64,
+    )?
+    fx.state.selected_event_id = .Some(evs[0].id)
+    let _ = fx.state.store.send_message_to_conversation(
+        fx.state.users,
+        fx.state.rbac,
+        fx.state.courses,
+        fx.state.enrol,
+        fx.conv_group_id,
+        fx.teacher_id,
+        "Hello Group A",
+        "m1",
+        500i64,
+    )?
+    fx.state.selected_delivery_id = "m1:email:${fx.student1_id}"
+
+    // Admin across all 3 views
+    fx.state.view = .CalendarView
+    step_scene(mut w, fx.state, mut sh)
+    assert required_actions(fx.state).contains(KEY_EVENT_CREATE_REPEAT)
+    assert required_actions(fx.state).contains(KEY_EVENT_DELETE_SINGLE)
+    assert required_actions(fx.state).contains(KEY_SUBSCRIPTION_POLL)
+    assert_ui_actions_gate(w, fx.state)
+
+    fx.state.view = .ChatView
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert required_actions(fx.state).contains(KEY_MESSAGE_RETRY_DELIVER)
+    assert required_actions(fx.state).contains(KEY_USER_BLOCK_TOGGLE)
+    assert required_actions(fx.state).contains(KEY_SOCIAL_POST)
+    assert required_actions(fx.state).contains(KEY_RSS_FETCH)
+    assert_ui_actions_gate(w, fx.state)
+
+    fx.state.view = .ChannelPrefsView
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert required_actions(fx.state).contains(KEY_PREF_TOGGLE)
+    assert required_actions(fx.state).contains(KEY_COMM_CONFIGURE)
+    assert required_actions(fx.state).contains(KEY_SMS_GATEWAY_TOGGLE)
+    assert required_actions(fx.state).contains(KEY_MESSAGE_RETRY_DELIVER)
+    assert_ui_actions_gate(w, fx.state)
+
+    // Owner Teacher: has COMM_CONFIGURE, MUST NOT have SMS_GATEWAY_TOGGLE
+    fx.state.set_actor(.Teacher, fx.teacher_id)
+    fx.state.view = .ChannelPrefsView
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert required_actions(fx.state).contains(KEY_COMM_CONFIGURE)
+    assert forbidden_actions(fx.state).contains(KEY_SMS_GATEWAY_TOGGLE)
+    assert_ui_actions_gate(w, fx.state)
+
+    // Non-owner Teacher: MUST NOT have COMM_CONFIGURE or SMS_GATEWAY_TOGGLE
+    fx.state.set_actor(.Teacher, fx.other_teacher_id)
+    fx.state.view = .ChannelPrefsView
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert forbidden_actions(fx.state).contains(KEY_COMM_CONFIGURE)
+    assert forbidden_actions(fx.state).contains(KEY_SMS_GATEWAY_TOGGLE)
+    assert_ui_actions_gate(w, fx.state)
+
+    // Student (member of group1): no COMM_CONFIGURE, no SMS_GATEWAY_TOGGLE; can send & retry own conv
+    fx.state.set_actor(.Student, fx.student1_id)
+    fx.state.view = .ChatView
+    fx.state.pending_rss_token = fx.rss_token_s1.clone()
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert required_actions(fx.state).contains(KEY_MESSAGE_SEND)
+    assert required_actions(fx.state).contains(KEY_MESSAGE_RETRY_DELIVER)
+    assert required_actions(fx.state).contains(KEY_USER_BLOCK_TOGGLE)
+    assert required_actions(fx.state).contains(KEY_RSS_FETCH)
+    assert forbidden_actions(fx.state).contains(KEY_COMM_CONFIGURE)
+    assert forbidden_actions(fx.state).contains(KEY_SMS_GATEWAY_TOGGLE)
+    assert_ui_actions_gate(w, fx.state)
+
+    fx.state.view = .ChannelPrefsView
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert required_actions(fx.state).contains(KEY_PREF_TOGGLE)
+    assert forbidden_actions(fx.state).contains(KEY_COMM_CONFIGURE)
+    assert forbidden_actions(fx.state).contains(KEY_SMS_GATEWAY_TOGGLE)
+    assert_ui_actions_gate(w, fx.state)
+
+    // Guest: ALL 14 forbidden
+    fx.state.set_actor(.Guest, fx.guest_id)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert required_actions(fx.state).is_empty()
+    assert forbidden_actions(fx.state).len() == 14u64
+    assert_ui_actions_gate(w, fx.state)
+
+    // Active actor with in_flight == true: ALL 14 forbidden
+    fx.state.set_actor(.Admin, fx.admin_id)
+    fx.state.set_in_flight(true)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert required_actions(fx.state).is_empty()
+    assert forbidden_actions(fx.state).len() == 14u64
+    assert_ui_actions_gate(w, fx.state)
+}
+
+test "w11 comms ui tabs calendar dst repeat delete promotion and subscription poll" {
+    let fx = build_fixture(.Teacher, "owner", 500i64)?
+    let w = ui.Scene.open<CommsUiMsg>(512u64, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+
+    step_scene(mut w, fx.state, mut sh)
+    assert fx.state.view == .CalendarView
+
+    // Switch through all 3 tabs and back
+    click_control(mut w, mut fx.state, mut sh, KEY_TAB_CHAT)
+    assert fx.state.view == .ChatView
+    click_control(mut w, mut fx.state, mut sh, KEY_TAB_CHANNELS)
+    assert fx.state.view == .ChannelPrefsView
+    click_control(mut w, mut fx.state, mut sh, KEY_TAB_CALENDAR)
+    assert fx.state.view == .CalendarView
+    assert fx.state.tab_switch_count == 3u64
+
+    // Spring-forward non-existent local start (2026-03-08 02:30 America/New_York) MUST reject & reset in_flight
+    fx.state.pending_event_name = "Bad DST"
+    fx.state.pending_event_type = .Course
+    fx.state.pending_event_tz = .AmericaNewYork
+    fx.state.pending_event_start_local = lms.ui_model.LocalDateTime {
+        year: 2026,
+        month: 3u8,
+        day: 8u8,
+        hour: 2u8,
+        minute: 30u8,
+        fold: 0u8,
+    }
+    fx.state.pending_event_repeats = 3u64
+    click_control(mut w, mut fx.state, mut sh, KEY_EVENT_CREATE_REPEAT)
+    assert fx.state.last_error == "dst_non_existent_local_time"
+    assert !fx.state.in_flight
+    assert fx.state.store.events.len() == 0u64
+
+    // Series starting 2026-03-01 02:30 NY (EST) with 3 weekly repeats: week 2 hits spring_forward and shifts to 03:30 EDT
+    fx.state.pending_event_name = "Weekly DST Lab"
+    fx.state.pending_event_start_local = lms.ui_model.LocalDateTime {
+        year: 2026,
+        month: 3u8,
+        day: 1u8,
+        hour: 2u8,
+        minute: 30u8,
+        fold: 0u8,
+    }
+    fx.state.pending_event_repeats = 3u64
+    click_control(mut w, mut fx.state, mut sh, KEY_EVENT_CREATE_REPEAT)
+    assert fx.state.last_error.is_empty()
+    assert fx.state.event_create_count == 1u64
+    assert fx.state.store.events.len() == 3u64
+
+    let keys = fx.state.store.events.keys_view().to_vec()
+    keys.sort()
+    let e0 = fx.state.store.events.lookup(keys[0])
+    let e1 = fx.state.store.events.lookup(keys[1])
+    let e2 = fx.state.store.events.lookup(keys[2])
+    let .Some(ev0) = e0 else { assert false; return }
+    let .Some(ev1) = e1 else { assert false; return }
+    let .Some(ev2) = e2 else { assert false; return }
+    assert ev0.repeat_id == ev0.id
+    assert ev1.repeat_id == ev0.id
+    let l1 = lms.comms.unix_ts_to_local(.AmericaNewYork, ev1.timestart)?
+    let l2 = lms.comms.unix_ts_to_local(.AmericaNewYork, ev2.timestart)?
+    assert l1.hour == 3u8 && l1.minute == 30u8
+    assert l2.hour == 2u8 && l2.minute == 30u8
+
+    // Fall-back series (2026-10-25 01:30 NY -> 2026-11-01 01:30 NY with fold == 0u8)
+    fx.state.pending_event_name = "FallBack Seminar"
+    fx.state.pending_event_start_local = lms.ui_model.LocalDateTime {
+        year: 2026,
+        month: 10u8,
+        day: 25u8,
+        hour: 1u8,
+        minute: 30u8,
+        fold: 0u8,
+    }
+    fx.state.pending_event_repeats = 2u64
+    click_control(mut w, mut fx.state, mut sh, KEY_EVENT_CREATE_REPEAT)
+    assert fx.state.last_error.is_empty()
+    let fkeys = fx.state.store.events.keys_view().to_vec()
+    fkeys.sort()
+    let .Some(fb1) = fx.state.store.events.lookup(fkeys[fkeys.len() - 1u64]) else { assert false; return }
+    assert fb1.fold == 0u8
+
+    // Delete parent of first series -> promotes ev1.id as new repeat_id
+    fx.state.selected_event_id = .Some(ev0.id)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    click_control(mut w, mut fx.state, mut sh, KEY_EVENT_DELETE_SINGLE)
+    assert fx.state.event_delete_count == 1u64
+    assert fx.state.store.events.lookup(ev0.id).is_none()
+    let .Some(promoted) = fx.state.store.events.lookup(ev1.id) else { assert false; return }
+    assert promoted.repeat_id == ev1.id
+
+    // SUBSCRIPTION_POLL with same-batch duplicate UUID dedup + all-day DAY_SECS normalization to 0
+    let midnight_ts = lms.comms.local_to_unix_ts(.Utc, lms.ui_model.LocalDateTime {
+        year: 2026,
+        month: 5u8,
+        day: 1u8,
+        hour: 0u8,
+        minute: 0u8,
+        fold: 0u8,
+    })?
+    fx.state.store.set_subscription_feed(fx.sub_id, [
+        lms.comms.IncomingCalEvent {
+            uuid: "u-all-day",
+            name: "Holiday",
+            description: "",
+            timestart: midnight_ts,
+            timeduration: lms.comms.DAY_SECS,
+            visible: true,
+        },
+        lms.comms.IncomingCalEvent {
+            uuid: "u-all-day",
+            name: "Holiday Updated",
+            description: "",
+            timestart: midnight_ts,
+            timeduration: lms.comms.DAY_SECS,
+            visible: true,
+        },
+    ])?
+    fx.state.selected_subscription_id = .Some(fx.sub_id)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    click_control(mut w, mut fx.state, mut sh, KEY_SUBSCRIPTION_POLL)
+    assert fx.state.subscription_poll_count == 1u64
+    assert fx.state.last_calendar_summary.contains("polled=1|created=1|updated=1")
+    let sub_count = 0u64
+    for eid in fx.state.store.events.keys_view().to_vec() {
+        if fx.state.store.events.lookup(eid) is .Some(e) {
+            if e.subscription_id == fx.sub_id && e.uuid == "u-all-day" {
+                sub_count += 1u64
+                assert e.timeduration == 0i64
+                assert e.name == "Holiday Updated"
+            }
+        }
+    }
+    assert sub_count == 1u64
+
+    // Sequential poll after interval updates existing event in place without duplicates
+    fx.state.now += 61i64
+    fx.state.store.set_subscription_feed(fx.sub_id, [
+        lms.comms.IncomingCalEvent {
+            uuid: "u-all-day",
+            name: "Holiday Final",
+            description: "",
+            timestart: midnight_ts,
+            timeduration: lms.comms.DAY_SECS,
+            visible: true,
+        },
+    ])?
+    click_control(mut w, mut fx.state, mut sh, KEY_SUBSCRIPTION_POLL)
+    assert fx.state.subscription_poll_count == 2u64
+    assert fx.state.last_calendar_summary.contains("polled=1|created=0|updated=1")
+    let sub_count2 = 0u64
+    for eid in fx.state.store.events.keys_view().to_vec() {
+        if fx.state.store.events.lookup(eid) is .Some(e) {
+            if e.subscription_id == fx.sub_id && e.uuid == "u-all-day" {
+                sub_count2 += 1u64
+                assert e.timeduration == 0i64
+                assert e.name == "Holiday Final"
+            }
+        }
+    }
+    assert sub_count2 == 1u64
+}
+
+test "w11 comms ui chat send block toggle and group change during delivery retry" {
+    let fx = build_fixture(.Teacher, "owner", 500i64)?
+    let w = ui.Scene.open<CommsUiMsg>(512u64, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+
+    fx.state.view = .ChatView
+    fx.state.pending_message_body = "Quiz reminder"
+    fx.state.pending_message_prefix = "msg-grp-1"
+    step_scene(mut w, fx.state, mut sh)
+
+    click_control(mut w, mut fx.state, mut sh, KEY_MESSAGE_SEND)
+    assert fx.state.message_send_count == 1u64
+    assert fx.state.last_error.is_empty()
+
+    // Remove student2 from group1 BEFORE retrying delivery!
+    let _ = fx.state.courses.remove_group_member(fx.group1_id, fx.student2_id, fx.teacher_id, .Teacher)?
+    let s2_did = "msg-grp-1:email:${fx.student2_id}"
+    let s1_did = "msg-grp-1:email:${fx.student1_id}"
+
+    // Unauthorized student3 (not sender, not recipient, not member of group1) CANNOT retry!
+    fx.state.set_actor(.Student, fx.student3_id)
+    fx.state.selected_delivery_id = s2_did.clone()
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert !compute_perms(fx.state).can_retry_selected_delivery
+    assert !control_visible(w, KEY_MESSAGE_RETRY_DELIVER)
+
+    // Teacher retries delivery for removed student2 -> SkippedRevokedPermission!
+    fx.state.set_actor(.Teacher, fx.teacher_id)
+    fx.state.selected_delivery_id = s2_did.clone()
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert control_visible(w, KEY_MESSAGE_RETRY_DELIVER)
+    click_control(mut w, mut fx.state, mut sh, KEY_MESSAGE_RETRY_DELIVER)
+    assert fx.state.message_retry_count == 1u64
+    assert fx.state.last_delivery_summary.contains("SkippedRevokedPermission")
+
+    // Teacher retries delivery for remaining student1 -> Delivered!
+    fx.state.selected_delivery_id = s1_did.clone()
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    click_control(mut w, mut fx.state, mut sh, KEY_MESSAGE_RETRY_DELIVER)
+    assert fx.state.message_retry_count == 2u64
+    assert fx.state.last_delivery_summary.contains("Delivered")
+
+    // USER_BLOCK_TOGGLE toggles block -> unblock
+    fx.state.target_user_id = fx.student2_id
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    click_control(mut w, mut fx.state, mut sh, KEY_USER_BLOCK_TOGGLE)
+    assert fx.state.block_toggle_count == 1u64
+    assert fx.state.store.is_blocked(fx.teacher_id, fx.student2_id)
+    click_control(mut w, mut fx.state, mut sh, KEY_USER_BLOCK_TOGGLE)
+    assert fx.state.block_toggle_count == 2u64
+    assert !fx.state.store.is_blocked(fx.teacher_id, fx.student2_id)
+}
+
+test "w11 comms ui channel prefs forced disallowed comm switch and sms gateway toggle" {
+    let fx = build_fixture(.Admin, "admin", 500i64)?
+    let w = ui.Scene.open<CommsUiMsg>(512u64, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+
+    fx.state.view = .ChannelPrefsView
+    // Seed a sensitive SMS message so we can verify masking in ChannelPrefsView buffers
+    let sms_res = fx.state.store.send_sms(
+        lms.comms.SendSmsRequest {
+            recipient_phone: "+1 (555) 123-4567",
+            content: "TOP_SECRET_OTP_9999",
+            country_code: "1",
+            gateway_id: 0i64,
+            is_sensitive: true,
+            is_async: false,
+        },
+        500i64,
+    )?
+    assert sms_res.content.is_empty()
+
+    // PREF_TOGGLE on Permitted works
+    fx.state.pending_pref_provider = "instantmessage"
+    fx.state.pending_pref_processor = .Email
+    step_scene(mut w, fx.state, mut sh)
+    click_control(mut w, mut fx.state, mut sh, KEY_PREF_TOGGLE)
+    assert fx.state.pref_toggle_count == 1u64
+    assert !fx.state.store.get_channel_pref(fx.admin_id, .Email, "instantmessage")
+    assert !fx.state.last_channels_summary.contains("TOP_SECRET_OTP_9999")
+    assert fx.state.last_channels_summary.contains("4567")
+
+    // PREF_TOGGLE on Forced / Disallowed refuses mutation and resets in_flight
+    fx.state.pending_pref_provider = "forced_alert"
+    click_control(mut w, mut fx.state, mut sh, KEY_PREF_TOGGLE)
+    assert fx.state.last_error == "pref_forced"
+    assert !fx.state.in_flight
+
+    fx.state.pending_pref_provider = "blocked_notice"
+    click_control(mut w, mut fx.state, mut sh, KEY_PREF_TOGGLE)
+    assert fx.state.last_error == "pref_disallowed"
+    assert !fx.state.in_flight
+
+    // COMM_CONFIGURE: CustomLink -> Matrix -> None
+    fx.state.pending_comm_provider = .CustomLink
+    fx.state.pending_comm_room_name = "Room Link"
+    fx.state.pending_comm_url = "https://chat.example.org/room"
+    click_control(mut w, mut fx.state, mut sh, KEY_COMM_CONFIGURE)
+    assert fx.state.comm_configure_count == 1u64
+    let first_id = 1i64
+    assert fx.state.store.comm_instances.lookup(first_id).is_some()
+
+    fx.state.pending_comm_provider = .Matrix
+    fx.state.pending_comm_room_name = "Matrix Room"
+    click_control(mut w, mut fx.state, mut sh, KEY_COMM_CONFIGURE)
+    assert fx.state.comm_configure_count == 2u64
+    let .Some(old_inst) = fx.state.store.comm_instances.lookup(first_id) else { assert false; return }
+    assert !old_inst.active
+
+    // SMS_GATEWAY_TOGGLE: Admin disables AWS (Modica stays enabled) -> OK
+    fx.state.selected_sms_gateway_id = fx.gw_aws_id
+    click_control(mut w, mut fx.state, mut sh, KEY_SMS_GATEWAY_TOGGLE)
+    assert fx.state.sms_gateway_toggle_count == 1u64
+    let .Some(aws_after) = fx.state.store.sms_gateways.lookup(fx.gw_aws_id) else { assert false; return }
+    assert !aws_after.enabled
+
+    // Disabling last enabled gateway (Modica) fails closed!
+    fx.state.selected_sms_gateway_id = fx.gw_modica_id
+    click_control(mut w, mut fx.state, mut sh, KEY_SMS_GATEWAY_TOGGLE)
+    assert fx.state.last_error == "no_enabled_sms_gateway_remaining"
+    assert !fx.state.in_flight
+    let .Some(mod_after) = fx.state.store.sms_gateways.lookup(fx.gw_modica_id) else { assert false; return }
+    assert mod_after.enabled
+
+    // Admin sees gateway & SMS audit rows in ChannelPrefsView
+    let ch_sec = ui.key(KEY_ROOT).child("comms_scroll").child("channels_section")
+    assert w.rect_of(ch_sec.child("gw_row_${fx.gw_aws_id}")).is_some()
+    assert w.rect_of(ch_sec.child("sms_row_0")).is_some()
+
+    // Non-admin Teacher cannot toggle SMS gateway AND MUST NOT see gateways or global SMS audit!
+    fx.state.set_actor(.Teacher, fx.teacher_id)
+    fx.state.pending_pref_provider = "instantmessage"
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert !control_visible(w, KEY_SMS_GATEWAY_TOGGLE)
+    assert !compute_perms(fx.state).can_manage_sms_gateway
+    assert w.rect_of(ch_sec.child("gw_row_${fx.gw_aws_id}")).is_none()
+    assert w.rect_of(ch_sec.child("gw_row_${fx.gw_modica_id}")).is_none()
+    assert w.rect_of(ch_sec.child("sms_row_0")).is_none()
+    click_control(mut w, mut fx.state, mut sh, KEY_PREF_TOGGLE)
+    assert !fx.state.last_channels_summary.contains("gw#")
+    assert !fx.state.last_channels_summary.contains("sms#")
+    assert !fx.state.last_channels_summary.contains("4567")
+
+    // Student MUST NOT see gateways, global SMS audit, or course comm room config!
+    fx.state.set_actor(.Student, fx.student1_id)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert !compute_perms(fx.state).can_manage_sms_gateway
+    assert !compute_perms(fx.state).can_configure_comm
+    assert w.rect_of(ch_sec.child("gw_row_${fx.gw_aws_id}")).is_none()
+    assert w.rect_of(ch_sec.child("gw_row_${fx.gw_modica_id}")).is_none()
+    assert w.rect_of(ch_sec.child("sms_row_0")).is_none()
+    click_control(mut w, mut fx.state, mut sh, KEY_PREF_TOGGLE)
+    assert !fx.state.last_channels_summary.contains("gw#")
+    assert !fx.state.last_channels_summary.contains("sms#")
+    assert !fx.state.last_channels_summary.contains("4567")
+    assert !fx.state.last_channels_summary.contains("comm#")
+}
+
+test "w11 comms ui privacy isolation personal notes draft blogs comments and rss legacy reject" {
+    let fx = build_fixture(.Teacher, "owner", 500i64)?
+    let w = ui.Scene.open<CommsUiMsg>(512u64, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+
+    // Teacher creates a Personal note ABOUT student1 (author_id = teacher_id, subject_user_id = student1_id)
+    fx.state.view = .ChatView
+    fx.state.pending_social_kind = .Note
+    fx.state.pending_note_subject_user_id = fx.student1_id
+    fx.state.pending_note_course_id = fx.course_id
+    fx.state.pending_note_content = "PRIVATE_ADVISOR_NOTE_XYZ"
+    fx.state.pending_note_state = .Personal
+    step_scene(mut w, fx.state, mut sh)
+    click_control(mut w, mut fx.state, mut sh, KEY_SOCIAL_POST)
+    assert fx.state.social_post_count == 1u64
+    assert fx.state.last_social_summary.contains("PRIVATE_ADVISOR_NOTE_XYZ")
+
+    // Author teacher creates a Draft blog entry
+    fx.state.pending_social_kind = .Blog
+    fx.state.pending_blog_subject = "SECRET_DRAFT_BLOG"
+    fx.state.pending_blog_summary = "draft body"
+    fx.state.pending_blog_state = .Draft
+    click_control(mut w, mut fx.state, mut sh, KEY_SOCIAL_POST)
+    assert fx.state.social_post_count == 2u64
+
+    let draft_id = 1i64
+    // Switch to another Teacher -> MUST NOT see Personal note or Draft blog!
+    fx.state.set_actor(.Teacher, fx.other_teacher_id)
+    assert !fx.state.last_social_summary.contains("PRIVATE_ADVISOR_NOTE_XYZ")
+    assert !fx.state.last_social_summary.contains("SECRET_DRAFT_BLOG")
+    // Other teacher trying to comment on author's Draft blog is denied by blog_comment_permissions
+    fx.state.pending_social_kind = .Comment
+    fx.state.pending_comment_context_id = fx.course_ctx
+    fx.state.pending_comment_area = .BlogEntry
+    fx.state.pending_comment_item_id = draft_id
+    fx.state.pending_comment_content = "Intrude"
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert !compute_perms(fx.state).can_post_social
+    assert !control_visible(w, KEY_SOCIAL_POST)
+
+    // Switch to subject Student1 -> MUST NOT see Personal note about themselves!
+    fx.state.set_actor(.Student, fx.student1_id)
+    assert !fx.state.last_social_summary.contains("PRIVATE_ADVISOR_NOTE_XYZ")
+    assert !fx.state.last_social_summary.contains("SECRET_DRAFT_BLOG")
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    let chat_sec = ui.key(KEY_ROOT).child("comms_scroll").child("chat_social_section")
+    assert w.rect_of(chat_sec.child("note_row_1")).is_none()
+    assert w.rect_of(chat_sec.child("blog_row_1")).is_none()
+
+    // RSS_FETCH rejects legacy Moodle 1.9 numeric token via action_allowed (action_forbidden)
+    // and direct get_rss_feed rejects it with LegacyRssTokenRejected.
+    fx.state.pending_rss_token = "123456"
+    fx.state.pending_rss_component = "blog"
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert !compute_perms(fx.state).is_rss_enabled
+    assert !control_visible(w, KEY_RSS_FETCH)
+    let _ = on(mut fx.state, .RssFetch, ui.Cmds.new<CommsUiMsg>())
+    assert fx.state.last_error == "action_forbidden"
+    assert fx.state.last_rss_summary.is_empty()
+    assert !fx.state.in_flight
+    let legacy_res: Result<Vec<lms.comms.RssFeedItem>, lms.comms.CommsError> = try {
+        lms.comms.get_rss_feed(
+            fx.state.store,
+            fx.state.users,
+            fx.state.rbac,
+            fx.state.courses,
+            fx.state.enrol,
+            fx.course_ctx,
+            "123456",
+            "blog",
+            0i64,
+            fx.state.now,
+        )?
+    }
+    assert legacy_res is .Err(lms.comms.CommsError.LegacyRssTokenRejected)
+
+    // Hidden course & foreign User calendar event isolation
+    let _ = fx.state.store.create_event(
+        fx.state.users,
+        fx.state.rbac,
+        fx.state.courses,
+        fx.state.enrol,
+        lms.comms.NewCalendarEvent {
+            event_type: .Course,
+            course_id: fx.hidden_course_id,
+            ..lms.comms.NewCalendarEvent.basic("HIDDEN_COURSE_EV", .Course, fx.teacher_id, 900i64)
+        },
+        fx.teacher_id,
+        500i64,
+    )?
+    let _ = fx.state.store.create_event(
+        fx.state.users,
+        fx.state.rbac,
+        fx.state.courses,
+        fx.state.enrol,
+        lms.comms.NewCalendarEvent.basic("BOB_PRIVATE_EV", .User, fx.student2_id, 950i64),
+        fx.student2_id,
+        500i64,
+    )?
+    fx.state.view = .CalendarView
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    let cal_sec = ui.key(KEY_ROOT).child("comms_scroll").child("calendar_events_section")
+    assert w.rect_of(cal_sec.child("event_row_1")).is_none()
+    assert w.rect_of(cal_sec.child("event_row_2")).is_none()
+}
+
+test "w11 comms ui double activate guard and unconditional in_flight reset" {
+    let fx = build_fixture(.Admin, "admin", 500i64)?
+    let w = ui.Scene.open<CommsUiMsg>(512u64, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+
+    step_scene(mut w, fx.state, mut sh)
+    let _ = on(mut fx.state, .BeginGuardedAction, ui.Cmds.new<CommsUiMsg>())
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert fx.state.in_flight
+    for k in all_action_keys() {
+        assert !control_visible(w, k)
+        assert !control_enabled(w, k)
+    }
+
+    let _ = on(mut fx.state, .TabChat, ui.Cmds.new<CommsUiMsg>())
+    assert fx.state.double_activate_blocked_count == 1u64
+    assert fx.state.view == .CalendarView
+    assert fx.state.last_error == "in_flight"
+
+    let _ = on(mut fx.state, .CompleteGuardedAction, ui.Cmds.new<CommsUiMsg>())
+    assert !fx.state.in_flight
+
+    // Trigger PreHookBlocked error -> in_flight resets to false
+    let _ = fx.state.store.sms_pre_hook_blocked_gateways.insert(fx.gw_aws_id)
+    fx.state.view = .ChannelPrefsView
+    fx.state.selected_sms_gateway_id = fx.gw_aws_id
+    let _ = on(mut fx.state, .SmsGatewayToggle, ui.Cmds.new<CommsUiMsg>())
+    assert fx.state.last_error == "pre_hook_blocked"
+    assert !fx.state.in_flight
+}
+
+test "w11 comms ui keyboard rtl arabic motion pref and a11y metadata" {
+    let fx = build_fixture(.Teacher, "owner", 500i64)?
+    let w = ui.Scene.open<CommsUiMsg>(512u64, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    sync_motion_pref(mut w, fx.state.motion)
+    step_scene(mut w, fx.state, mut sh)
+
+    let no_mods = ui.Mods {}
+    let shift_mods = ui.Mods { shift: true }
+
+    // Tab / Shift+Tab order across tabs & Enter activation
+    press_key(mut w, mut fx.state, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(KEY_TAB_CALENDAR)
+    assert w.focus_visible()
+    press_key(mut w, mut fx.state, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(KEY_TAB_CHAT)
+    press_key(mut w, mut fx.state, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(KEY_TAB_CHANNELS)
+    press_key(mut w, mut fx.state, mut sh, .Tab, shift_mods)
+    assert w.focused() == control_id(KEY_TAB_CHAT)
+    press_key(mut w, mut fx.state, mut sh, .Enter, no_mods)
+    assert fx.state.view == .ChatView
+
+    // LTR vs RTL (Locale.Ar) nav bar geometry
+    let .Some(cal_ltr) = w.rect_of(control_id(KEY_TAB_CALENDAR)) else { assert false; return }
+    let .Some(chat_ltr) = w.rect_of(control_id(KEY_TAB_CHAT)) else { assert false; return }
+    assert cal_ltr.x < chat_ltr.x
+
+    fx.state.locale = .Ar
+    assert lms.ui_model.locale_direction(fx.state.locale) == .Rtl
+    assert to_ui_direction(.Rtl) == .RightToLeft
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    let .Some(cal_rtl) = w.rect_of(control_id(KEY_TAB_CALENDAR)) else { assert false; return }
+    let .Some(chat_rtl) = w.rect_of(control_id(KEY_TAB_CHAT)) else { assert false; return }
+    assert cal_rtl.x > chat_rtl.x
+
+    // Reduced / Instant motion + Ru/Ar/En labels
+    assert !localized_label(.Ru, KEY_TAB_CALENDAR).is_empty()
+    assert !localized_label(.Ar, KEY_SMS_GATEWAY_TOGGLE).is_empty()
+    fx.state.motion = .Reduced
+    sync_motion_pref(mut w, fx.state.motion)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    click_control(mut w, mut fx.state, mut sh, KEY_TAB_CHANNELS)
+    assert fx.state.view == .ChannelPrefsView
+
+    fx.state.motion = .Instant
+    sync_motion_pref(mut w, fx.state.motion)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    activate_control(mut w, mut fx.state, mut sh, KEY_TAB_CALENDAR)
+    assert fx.state.view == .CalendarView
+
+    // Canonical IDs, key paths and a11y metadata
+    assert control_id(KEY_ROOT) != ui.Id.none()
+    assert control_key_from_id(control_id(KEY_ROOT)) == KEY_ROOT
+    assert control_key_path(KEY_ROOT) == KEY_ROOT
+    assert a11y_role_for(KEY_ROOT) == "region"
+    assert !a11y_name_for(KEY_ROOT).is_empty()
+    for k in all_action_keys() {
+        let id = control_id(k)
+        assert id != ui.Id.none()
+        assert control_key_from_id(id) == k
+        assert control_key_path(k).starts_with(KEY_ROOT)
+        assert control_key_path(k).ends_with(k)
+        assert a11y_role_for(k) == "button"
+        assert !a11y_name_for(k).is_empty()
+    }
+    assert control_id("unknown_w11_key") == ui.Id.none()
+    assert control_key_from_id(ui.Id.none()) == ""
+}
+
+test "w11 comms ui warm redraw allocation parity d2 equals d1" {
+    let fx = build_fixture(.Teacher, "owner", 500i64)?
+    let w = ui.Scene.open<CommsUiMsg>(512u64, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    sync_motion_pref(mut w, fx.state.motion)
+
+    step_scene(mut w, fx.state, mut sh)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+
+    let presented_before = sh.presented
+    let a0 = std.perf.heap_allocs()
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    let a1 = std.perf.heap_allocs()
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    let a2 = std.perf.heap_allocs()
+
+    assert sh.presented == presented_before + 2u64
+    assert (a2 - a1) == (a1 - a0)
+}

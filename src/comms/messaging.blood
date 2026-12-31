@@ -1,0 +1,1150 @@
+namespace lms.comms
+
+// ============================================================================
+// Internal helpers
+// ============================================================================
+
+priv fn has_shared_active_course(
+    courses: lms.courses.CourseStore,
+    users: lms.auth.UserStore,
+    enrol: lms.enrol.EnrolStore,
+    user_a: i64,
+    user_b: i64,
+    now: i64,
+) -> Vec<i64> {
+    let courses_a = enrol.get_users_courses(courses, users, user_a, true, now)
+    let courses_b = enrol.get_users_courses(courses, users, user_b, true, now)
+    let b_set: Set<i64> = Set.new()
+    for cb in courses_b {
+        let _ = b_set.insert(cb.id)
+    }
+    let shared: Vec<i64> = []
+    for ca in courses_a {
+        if b_set.contains(ca.id) {
+            shared.push(ca.id)
+        }
+    }
+    shared.sort()
+    shared
+}
+
+priv fn has_course_message_any_user_in_shared(
+    rbac: lms.auth.RbacStore,
+    users: lms.auth.UserStore,
+    courses: lms.courses.CourseStore,
+    enrol: lms.enrol.EnrolStore,
+    sender_id: i64,
+    shared_course_ids: [i64],
+) -> bool {
+    let _ = courses
+    for i in 0u64..shared_course_ids.len {
+        let cid = shared_course_ids[i]
+        if enrol.get_course_context(cid) is .Some(ctx) {
+            if rbac.has_capability(users, sender_id, CAP_SITE_MESSAGE_ANY_USER, ctx) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_member_of_conversation(store: CommsStore, conv_id: i64, user_id: i64) -> bool {
+    let keys = store.conv_members.keys_view().to_vec()
+    for mid in keys {
+        if store.conv_members.lookup(mid) is .Some(m) {
+            if m.conversation_id == conv_id && m.user_id == user_id {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn list_conversation_member_ids(store: CommsStore, conv_id: i64) -> Vec<i64> {
+    let seen: Set<i64> = Set.new()
+    let keys = store.conv_members.keys_view().to_vec()
+    for mid in keys {
+        if store.conv_members.lookup(mid) is .Some(m) {
+            if m.conversation_id == conv_id {
+                let _ = seen.insert(m.user_id)
+            }
+        }
+    }
+    let out = seen.items_view().to_vec()
+    out.sort()
+    out
+}
+
+priv fn add_member_internal(
+    mut store: CommsStore,
+    conv_id: i64,
+    user_id: i64,
+    now: i64,
+) -> ConversationMember {
+    let keys = store.conv_members.keys_view().to_vec()
+    for mid in keys {
+        if store.conv_members.lookup(mid) is .Some(m) {
+            if m.conversation_id == conv_id && m.user_id == user_id {
+                return m
+            }
+        }
+    }
+    let id = store.next_conv_member_id
+    store.next_conv_member_id = saturating_add_i64(store.next_conv_member_id, 1i64)
+    let m = ConversationMember {
+        id,
+        conversation_id: conv_id,
+        user_id,
+        timecreated: now,
+    }
+    store.conv_members.insert(id, m)
+    m
+}
+
+priv fn remove_member_internal(mut store: CommsStore, conv_id: i64, user_id: i64) -> bool {
+    let to_remove: Option<i64> = .None
+    let keys = store.conv_members.keys_view().to_vec()
+    for mid in keys {
+        if store.conv_members.lookup(mid) is .Some(m) {
+            if m.conversation_id == conv_id && m.user_id == user_id {
+                to_remove = .Some(mid)
+            }
+        }
+    }
+    if to_remove is .Some(mid) {
+        let _ = store.conv_members.remove(mid)
+        true
+    } else {
+        false
+    }
+}
+
+// ============================================================================
+// Contacts, Contact Requests, Blocks & Mute
+// ============================================================================
+
+pub fn CommsStore.is_contact(store: CommsStore, user_a: i64, user_b: i64) -> bool {
+    store.contacts.contains(canonical_pair(user_a, user_b))
+}
+
+pub fn CommsStore.is_blocked(store: CommsStore, blocker_id: i64, blocked_id: i64) -> bool {
+    store.blocked_users.contains(BlockedPair { blocker_id, blocked_id })
+}
+
+pub fn CommsStore.is_conversation_muted(store: CommsStore, user_id: i64, conv_id: i64) -> bool {
+    store.muted_conversations.contains(UserConvKey { user_id, conversation_id: conv_id })
+}
+
+pub fn CommsStore.mute_conversation(mut store: CommsStore, user_id: i64, conv_id: i64) {
+    let _ = store.muted_conversations.insert(UserConvKey { user_id, conversation_id: conv_id })
+}
+
+pub fn CommsStore.unmute_conversation(mut store: CommsStore, user_id: i64, conv_id: i64) {
+    let _ = store.muted_conversations.remove(UserConvKey { user_id, conversation_id: conv_id })
+}
+
+pub fn CommsStore.create_contact_request(
+    mut store: CommsStore,
+    users: lms.auth.UserStore,
+    user_id: i64,
+    requested_user_id: i64,
+    now: i64,
+) -> ContactRequest fails { CommsError } {
+    if user_id <= 0i64 || requested_user_id <= 0i64 || user_id == requested_user_id {
+        fail CommsError.InvalidInput
+    }
+    if !users.is_active(user_id) || !users.is_active(requested_user_id) {
+        fail CommsError.UserNotActive
+    }
+    if store.is_contact(user_id, requested_user_id) {
+        fail CommsError.AlreadyExists
+    }
+    let keys = store.contact_requests.keys_view().to_vec()
+    for rid in keys {
+        if store.contact_requests.lookup(rid) is .Some(req) {
+            if req.user_id == user_id && req.requested_user_id == requested_user_id {
+                return req
+            }
+        }
+    }
+    let id = store.next_contact_request_id
+    store.next_contact_request_id = saturating_add_i64(store.next_contact_request_id, 1i64)
+    let req = ContactRequest {
+        id,
+        user_id,
+        requested_user_id,
+        timecreated: now,
+    }
+    store.contact_requests.insert(id, req)
+    req
+}
+
+pub fn CommsStore.confirm_contact_request(
+    mut store: CommsStore,
+    request_id: i64,
+    actor_id: i64,
+    now: i64,
+) fails { CommsError } {
+    let .Some(req) = store.contact_requests.lookup(request_id) else {
+        fail CommsError.NotFound
+    }
+    if req.requested_user_id != actor_id {
+        fail CommsError.AccessDenied
+    }
+    let _ = store.contact_requests.remove(request_id)
+    let _ = store.contacts.insert(canonical_pair(req.user_id, req.requested_user_id))
+    let ev_id = make_event_id("message_contact_added", req.user_id, req.requested_user_id, actor_id, store.next_event_seq)
+    let _ = record_comms_event(mut store, ev_id, event_message_contact_added(), "contact:${req.user_id}:${req.requested_user_id}", now)
+}
+
+pub fn CommsStore.decline_contact_request(
+    mut store: CommsStore,
+    request_id: i64,
+    actor_id: i64,
+) fails { CommsError } {
+    let .Some(req) = store.contact_requests.lookup(request_id) else {
+        fail CommsError.NotFound
+    }
+    if req.requested_user_id != actor_id {
+        fail CommsError.AccessDenied
+    }
+    let _ = store.contact_requests.remove(request_id)
+}
+
+pub fn CommsStore.delete_contact(
+    mut store: CommsStore,
+    actor_id: i64,
+    other_user_id: i64,
+    now: i64,
+) -> bool {
+    let removed = store.contacts.remove(canonical_pair(actor_id, other_user_id))
+    if removed {
+        let ev_id = make_event_id("message_contact_removed", actor_id, other_user_id, actor_id, store.next_event_seq)
+        let _ = record_comms_event(mut store, ev_id, event_message_contact_removed(), "contact:$actor_id:$other_user_id", now)
+    }
+    removed
+}
+
+pub fn CommsStore.block_user(
+    mut store: CommsStore,
+    blocker_id: i64,
+    blocked_id: i64,
+    now: i64,
+) fails { CommsError } {
+    if blocker_id <= 0i64 || blocked_id <= 0i64 || blocker_id == blocked_id {
+        fail CommsError.InvalidInput
+    }
+    let _ = store.blocked_users.insert(BlockedPair { blocker_id, blocked_id })
+    let ev_id = make_event_id("message_user_blocked", blocker_id, blocked_id, blocker_id, store.next_event_seq)
+    let _ = record_comms_event(mut store, ev_id, event_message_user_blocked(), "block:$blocker_id:$blocked_id", now)
+}
+
+pub fn CommsStore.unblock_user(
+    mut store: CommsStore,
+    blocker_id: i64,
+    blocked_id: i64,
+    now: i64,
+) -> bool {
+    let removed = store.blocked_users.remove(BlockedPair { blocker_id, blocked_id })
+    if removed {
+        let ev_id = make_event_id("message_user_unblocked", blocker_id, blocked_id, blocker_id, store.next_event_seq)
+        let _ = record_comms_event(mut store, ev_id, event_message_user_unblocked(), "unblock:$blocker_id:$blocked_id", now)
+    }
+    removed
+}
+
+// ============================================================================
+// can_contact_user — strict Moodle message/classes/api.php:2441-2504 priority
+// ============================================================================
+
+pub fn can_contact_user(
+    store: CommsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    enrol: lms.enrol.EnrolStore,
+    sender_id: i64,
+    recipient_id: i64,
+    now: i64,
+) -> bool {
+    // 1. Active sender with moodle/site:sendmessage and active non-deleted recipient.
+    //    NOTE: readallmessages and manageallmessaging MUST NOT bypass can_contact_user.
+    if !users.is_active(sender_id) || !users.is_active(recipient_id) {
+        return false
+    }
+    if !rbac.has_capability(users, sender_id, CAP_SITE_SEND_MESSAGE, lms.auth.SYSTEM_CONTEXT_ID) {
+        return false
+    }
+
+    // 2. Self or system-level moodle/site:messageanyuser.
+    if sender_id == recipient_id {
+        return true
+    }
+    if rbac.has_capability(users, sender_id, CAP_SITE_MESSAGE_ANY_USER, lms.auth.SYSTEM_CONTEXT_ID) {
+        return true
+    }
+
+    let shared = has_shared_active_course(courses, users, enrol, sender_id, recipient_id, now)
+
+    // 3. Block check: ONLY course-level moodle/site:messageanyuser in a shared active course overrides block.
+    if store.is_blocked(recipient_id, sender_id) {
+        return has_course_message_any_user_in_shared(rbac, users, courses, enrol, sender_id, shared.view_of())
+    }
+
+    // 4. Downgrade Site -> CourseMember when !messaging_all_users (NOT to OnlyContacts!).
+    let recipient_profile = store.get_profile(recipient_id)
+    let eff_privacy = match recipient_profile.message_privacy {
+        MessagePrivacy.Site => {
+            if store.config.messaging_all_users {
+                MessagePrivacy.Site
+            } else {
+                MessagePrivacy.CourseMember
+            }
+        }
+        other => other,
+    }
+
+    // 5. Evaluate effective privacy.
+    if eff_privacy == MessagePrivacy.Site {
+        return true
+    }
+    if store.is_contact(sender_id, recipient_id) {
+        return true
+    }
+    if eff_privacy == MessagePrivacy.CourseMember && !shared.is_empty() {
+        return true
+    }
+    has_course_message_any_user_in_shared(rbac, users, courses, enrol, sender_id, shared.view_of())
+}
+
+// ============================================================================
+// Conversations
+// ============================================================================
+
+pub fn CommsStore.create_conversation(
+    mut store: CommsStore,
+    conv_type: ConversationType,
+    name: str,
+    course_id: i64,
+    group_id: i64,
+    member_ids: [i64],
+    now: i64,
+) -> Conversation fails { CommsError } {
+    if conv_type == ConversationType.Individual && member_ids.len != 2u64 {
+        fail CommsError.InvalidInput
+    }
+    if conv_type == ConversationType.r#Self && member_ids.len != 1u64 {
+        fail CommsError.InvalidInput
+    }
+    let clean_name = name.trim()
+    if has_control_char(clean_name) {
+        fail CommsError.InvalidInput
+    }
+    let (comp, itype) = if group_id > 0i64 && course_id > 0i64 {
+        ("core_course", "groups")
+    } else {
+        ("", "")
+    }
+    let id = store.next_conversation_id
+    store.next_conversation_id = saturating_add_i64(store.next_conversation_id, 1i64)
+    let conv = Conversation {
+        id,
+        conv_type,
+        name: clean_name,
+        component: comp,
+        item_type: itype,
+        course_id,
+        group_id,
+        enabled: true,
+        timecreated: now,
+        timemodified: now,
+    }
+    store.conversations.insert(id, conv.clone())
+    for i in 0u64..member_ids.len {
+        let uid = member_ids[i]
+        if uid > 0i64 {
+            let _ = add_member_internal(mut store, id, uid, now)
+        }
+    }
+    conv
+}
+
+pub fn CommsStore.add_conversation_member(
+    mut store: CommsStore,
+    conv_id: i64,
+    user_id: i64,
+    now: i64,
+) -> ConversationMember fails { CommsError } {
+    if !store.conversations.contains(conv_id) {
+        fail CommsError.NotFound
+    }
+    if user_id <= 0i64 {
+        fail CommsError.InvalidInput
+    }
+    add_member_internal(mut store, conv_id, user_id, now)
+}
+
+pub fn CommsStore.remove_conversation_member(
+    mut store: CommsStore,
+    conv_id: i64,
+    user_id: i64,
+) -> bool fails { CommsError } {
+    if !store.conversations.contains(conv_id) {
+        fail CommsError.NotFound
+    }
+    remove_member_internal(mut store, conv_id, user_id)
+}
+
+pub fn CommsStore.list_conversation_members(store: CommsStore, conv_id: i64) -> Vec<i64> {
+    list_conversation_member_ids(store, conv_id)
+}
+
+// ============================================================================
+// Dynamic delivery eligibility verification (send & retry!)
+// ============================================================================
+
+pub fn verify_delivery_eligibility(
+    store: CommsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    enrol: lms.enrol.EnrolStore,
+    item: DeliveryItem,
+    now: i64,
+) -> DeliveryStatus {
+    // 1. Recipient must exist and be Active.
+    if !users.is_active(item.recipient_id) {
+        return DeliveryStatus.SkippedInactiveUser
+    }
+
+    // 2. Conversation / group / enrolment re-verification at `now`.
+    if item.conversation_id > 0i64 {
+        let .Some(conv) = store.conversations.lookup(item.conversation_id) else {
+            return DeliveryStatus.SkippedRevokedPermission
+        }
+        if !conv.enabled {
+            return DeliveryStatus.SkippedRevokedPermission
+        }
+        match conv.conv_type {
+            ConversationType.Group => {
+                if !is_member_of_conversation(store, conv.id, item.recipient_id) {
+                    return DeliveryStatus.SkippedRevokedPermission
+                }
+                if conv.course_id > 0i64 {
+                    if !enrol.is_enrolled(courses, users, conv.course_id, item.recipient_id, true, now) {
+                        return DeliveryStatus.SkippedRevokedPermission
+                    }
+                    if conv.group_id > 0i64 && !courses.is_group_member(conv.group_id, item.recipient_id) {
+                        return DeliveryStatus.SkippedRevokedPermission
+                    }
+                }
+            }
+            ConversationType.Individual => {
+                if item.sender_id > 0i64 && item.sender_id != item.recipient_id {
+                    if store.is_blocked(item.recipient_id, item.sender_id) {
+                        let shared = has_shared_active_course(courses, users, enrol, item.sender_id, item.recipient_id, now)
+                        if !has_course_message_any_user_in_shared(rbac, users, courses, enrol, item.sender_id, shared.view_of()) {
+                            return DeliveryStatus.SkippedBlocked
+                        }
+                    }
+                    if !can_contact_user(store, users, rbac, courses, enrol, item.sender_id, item.recipient_id, now) {
+                        return DeliveryStatus.SkippedRevokedPermission
+                    }
+                }
+            }
+            ConversationType.r#Self => {
+                if item.recipient_id != item.sender_id && item.sender_id > 0i64 {
+                    return DeliveryStatus.SkippedRevokedPermission
+                }
+            }
+        }
+    } else if item.course_id > 0i64 {
+        if !enrol.is_enrolled(courses, users, item.course_id, item.recipient_id, true, now) {
+            return DeliveryStatus.SkippedRevokedPermission
+        }
+        if item.group_id > 0i64 && !courses.is_group_member(item.group_id, item.recipient_id) {
+            return DeliveryStatus.SkippedRevokedPermission
+        }
+    } else if item.sender_id > 0i64 && item.sender_id != item.recipient_id {
+        if store.is_blocked(item.recipient_id, item.sender_id) {
+            let shared = has_shared_active_course(courses, users, enrol, item.sender_id, item.recipient_id, now)
+            if !has_course_message_any_user_in_shared(rbac, users, courses, enrol, item.sender_id, shared.view_of()) {
+                return DeliveryStatus.SkippedBlocked
+            }
+        }
+    }
+
+    // 3. Muted conversation skips ALL processors, INCLUDING Forced!
+    if item.conversation_id > 0i64 && store.is_conversation_muted(item.recipient_id, item.conversation_id) {
+        return DeliveryStatus.SkippedMuted
+    }
+
+    // 4. Provider policy & user channel preference.
+    if item.permitted == MessagePermitted.Disallowed {
+        return DeliveryStatus.SkippedDisallowed
+    }
+    let profile = store.get_profile(item.recipient_id)
+    if item.permitted != MessagePermitted.Forced {
+        if item.processor == MessageProcessorKind.Email && profile.emailstop {
+            return DeliveryStatus.SkippedEmailStop
+        }
+        if !store.get_channel_pref(item.recipient_id, item.processor, item.provider_name) {
+            return DeliveryStatus.SkippedDisallowed
+        }
+    }
+
+    // 5. Processor-specific checks.
+    if item.processor == MessageProcessorKind.Sms {
+        if store.config.no_sms_ever {
+            return DeliveryStatus.SkippedSmsDisabled
+        }
+        if profile.phone2.trim().is_empty() {
+            return DeliveryStatus.SkippedNoPhone
+        }
+    }
+
+    DeliveryStatus.Delivered
+}
+
+priv fn reason_for_delivery_status(st: DeliveryStatus) -> str {
+    match st {
+        DeliveryStatus.Pending => "pending",
+        DeliveryStatus.Delivered => "delivered",
+        DeliveryStatus.SkippedRevokedPermission => "revoked_permission_or_group",
+        DeliveryStatus.SkippedMuted => "conversation_muted",
+        DeliveryStatus.SkippedBlocked => "sender_blocked",
+        DeliveryStatus.SkippedDisallowed => "channel_disallowed",
+        DeliveryStatus.SkippedEmailStop => "emailstop",
+        DeliveryStatus.SkippedInactiveUser => "inactive_user",
+        DeliveryStatus.SkippedNoPhone => "missing_phone2",
+        DeliveryStatus.SkippedSmsDisabled => "no_sms_ever",
+        DeliveryStatus.Failed => "failed",
+    }
+}
+
+/// Queue a single delivery item idempotently by `delivery_id`. Returns false if deduplicated.
+priv fn enqueue_delivery_item(mut store: CommsStore, move item: DeliveryItem) -> bool {
+    if store.delivery_ids.contains(item.delivery_id) {
+        return false
+    }
+    let _ = store.delivery_ids.insert(item.delivery_id.clone())
+    store.deliveries.push(move item)
+    true
+}
+
+priv fn find_delivery_index(store: CommsStore, delivery_id: str) -> Option<u64> {
+    let n = store.deliveries.len()
+    for i in 0u64..n {
+        if store.deliveries[i].delivery_id == delivery_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Send chat message (`force_process_messages` for popup), send notification
+// ============================================================================
+
+/// Sends a message to a conversation, queueing per-recipient deliveries at `t0`
+/// (with `delivery_id` dedup). Does NOT retroactively enqueue for future members.
+pub fn CommsStore.send_message_to_conversation(
+    mut store: CommsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    enrol: lms.enrol.EnrolStore,
+    conv_id: i64,
+    sender_id: i64,
+    body: str,
+    delivery_id_prefix: str,
+    now: i64,
+) -> ChatMessage fails { CommsError } {
+    if body.len() > MESSAGE_MAX_LENGTH {
+        fail CommsError.MessageTooLong
+    }
+    let clean_prefix = delivery_id_prefix.trim()
+    if clean_prefix.is_empty() {
+        fail CommsError.InvalidInput
+    }
+    let .Some(conv) = store.conversations.lookup(conv_id) else {
+        fail CommsError.NotFound
+    }
+    if !conv.enabled || !users.is_active(sender_id) {
+        fail CommsError.AccessDenied
+    }
+    if !is_member_of_conversation(store, conv_id, sender_id) {
+        fail CommsError.AccessDenied
+    }
+
+    let members = list_conversation_member_ids(store, conv_id)
+    // Enforce can_contact_user on Individual conversations.
+    if conv.conv_type == ConversationType.Individual {
+        for uid in members {
+            if uid != sender_id {
+                if !can_contact_user(store, users, rbac, courses, enrol, sender_id, uid, now) {
+                    fail CommsError.AccessDenied
+                }
+            }
+        }
+    }
+
+    // Group-scoped sender permission check.
+    if conv.conv_type == ConversationType.Group && conv.course_id > 0i64 {
+        let is_enrolled = enrol.is_enrolled(courses, users, conv.course_id, sender_id, true, now)
+        let in_group = conv.group_id <= 0i64 || courses.is_group_member(conv.group_id, sender_id)
+        let ctx = enrol.get_course_context(conv.course_id) ?? lms.auth.SYSTEM_CONTEXT_ID
+        let all_groups = rbac.has_capability(users, sender_id, CAP_SITE_ACCESS_ALL_GROUPS, ctx)
+        if !is_enrolled || (!in_group && !all_groups) {
+            fail CommsError.AccessDenied
+        }
+    }
+
+    // Idempotency guard: check if this delivery_id_prefix was already recorded.
+    let self_dedup_key = "$clean_prefix:msg"
+    if store.delivery_ids.contains(self_dedup_key) {
+        if store.prefix_message_ids.lookup(self_dedup_key) is .Some(orig_mid) {
+            if store.messages.lookup(orig_mid) is .Some(orig_msg) {
+                return orig_msg
+            }
+        }
+        fail CommsError.DuplicateId
+    }
+    let _ = store.delivery_ids.insert(self_dedup_key.clone())
+
+    let san_body = lms.content.sanitize_markup(body)
+    let msg_id = store.next_message_id
+    store.next_message_id = saturating_add_i64(store.next_message_id, 1i64)
+    let msg = ChatMessage {
+        id: msg_id,
+        conversation_id: conv_id,
+        user_id_from: sender_id,
+        subject: "",
+        fullmessage_sanitized: san_body,
+        timecreated: now,
+        deleted: false,
+    }
+    store.messages.insert(msg_id, msg.clone())
+    store.prefix_message_ids.insert(self_dedup_key, msg_id)
+
+    // force_process_messages(): chat messages are written directly to conversation history,
+    // NEVER to message_popup_notifications.
+    let provider_name = "instantmessage"
+    let permitted = store.get_provider_default(provider_name)
+    for uid in members {
+        if uid == sender_id && conv.conv_type != ConversationType.r#Self {
+            continue
+        }
+        // Dynamically skip stale group-conversation members who are no longer enrolled or in the group.
+        if conv.conv_type == ConversationType.Group && conv.course_id > 0i64 {
+            if !enrol.is_enrolled(courses, users, conv.course_id, uid, true, now) {
+                continue
+            }
+            if conv.group_id > 0i64 && !courses.is_group_member(conv.group_id, uid) {
+                continue
+            }
+        }
+        // Popup channel for chat is history-only (no popup_notifications row).
+        let popup_did = "$clean_prefix:popup:$uid"
+        let popup_item = DeliveryItem {
+            delivery_id: popup_did.clone(),
+            conversation_id: conv_id,
+            message_id: msg_id,
+            notification_id: 0i64,
+            sender_id,
+            recipient_id: uid,
+            course_id: conv.course_id,
+            group_id: conv.group_id,
+            processor: MessageProcessorKind.Popup,
+            provider_name: provider_name.clone(),
+            permitted,
+            status: DeliveryStatus.Pending,
+            attempts: 0u64,
+            created_at: now,
+            updated_at: now,
+        }
+        let _ = enqueue_delivery_item(mut store, move popup_item)
+
+        // Email channel: group messages are queued in message_email_messages for send_email_task;
+        // individual messages can be retried/delivered dynamically as well.
+        let email_did = "$clean_prefix:email:$uid"
+        let email_item = DeliveryItem {
+            delivery_id: email_did.clone(),
+            conversation_id: conv_id,
+            message_id: msg_id,
+            notification_id: 0i64,
+            sender_id,
+            recipient_id: uid,
+            course_id: conv.course_id,
+            group_id: conv.group_id,
+            processor: MessageProcessorKind.Email,
+            provider_name: provider_name.clone(),
+            permitted,
+            status: DeliveryStatus.Pending,
+            attempts: 0u64,
+            created_at: now,
+            updated_at: now,
+        }
+        if enqueue_delivery_item(mut store, move email_item) {
+            let eq_id = store.next_email_queue_id
+            store.next_email_queue_id = saturating_add_i64(store.next_email_queue_id, 1i64)
+            store.email_queue.push(EmailQueueItem {
+                id: eq_id,
+                user_id_to: uid,
+                conversation_id: conv_id,
+                message_id: msg_id,
+                delivery_id: email_did,
+                timecreated: now,
+            })
+        }
+    }
+
+    let ev_key = if conv.conv_type == ConversationType.Group {
+        event_group_message_sent()
+    } else {
+        event_message_sent()
+    }
+    let ev_name = if conv.conv_type == ConversationType.Group {
+        "group_message_sent"
+    } else {
+        "message_sent"
+    }
+    let ev_id = make_event_id(ev_name, conv_id, msg_id, sender_id, store.next_event_seq)
+    let _ = record_comms_event(mut store, ev_id, ev_key, "msg:$msg_id:conv:$conv_id", now)
+    msg
+}
+
+pub fn CommsStore.send_notification(
+    mut store: CommsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    enrol: lms.enrol.EnrolStore,
+    input: NewNotification,
+    now: i64,
+) -> NotificationRecord fails { CommsError } {
+    if input.fullmessage.len() > MESSAGE_MAX_LENGTH {
+        fail CommsError.MessageTooLong
+    }
+    let clean_did = input.delivery_id.trim()
+    if clean_did.is_empty() {
+        fail CommsError.InvalidInput
+    }
+    if !users.is_active(input.user_id_to) {
+        fail CommsError.UserNotActive
+    }
+    let popup_did = "$clean_did:popup:${input.user_id_to}"
+    if store.delivery_ids.contains(popup_did) {
+        if store.delivery_notification_ids.lookup(popup_did) is .Some(existing_nid) {
+            if store.notifications.lookup(existing_nid) is .Some(existing_notif) {
+                return existing_notif
+            }
+        }
+        fail CommsError.DuplicateId
+    }
+    let san_body = lms.content.sanitize_markup(input.fullmessage)
+    let nid = store.next_notification_id
+    store.next_notification_id = saturating_add_i64(store.next_notification_id, 1i64)
+    let notif = NotificationRecord {
+        id: nid,
+        user_id_from: input.user_id_from,
+        user_id_to: input.user_id_to,
+        subject: input.subject.trim(),
+        fullmessage_sanitized: san_body,
+        component: input.component.trim(),
+        eventtype: input.eventtype.trim(),
+        course_id: input.course_id,
+        group_id: input.group_id,
+        timeread: 0i64,
+        timecreated: now,
+        anonymous: input.anonymous,
+    }
+    store.notifications.insert(nid, notif.clone())
+    store.delivery_notification_ids.insert(popup_did.clone(), nid)
+
+    let permitted = store.get_provider_default(notif.eventtype)
+    let item = DeliveryItem {
+        delivery_id: popup_did.clone(),
+        conversation_id: 0i64,
+        message_id: 0i64,
+        notification_id: nid,
+        sender_id: input.user_id_from,
+        recipient_id: input.user_id_to,
+        course_id: input.course_id,
+        group_id: input.group_id,
+        processor: MessageProcessorKind.Popup,
+        provider_name: notif.eventtype.clone(),
+        permitted,
+        status: DeliveryStatus.Pending,
+        attempts: 0u64,
+        created_at: now,
+        updated_at: now,
+    }
+    if enqueue_delivery_item(mut store, move item) {
+        let _ = store.retry_delivery(users, rbac, courses, enrol, popup_did, now)?
+    }
+
+    let ev_id = make_event_id("notification_sent", input.course_id, nid, input.user_id_to, store.next_event_seq)
+    let _ = record_comms_event(mut store, ev_id, event_notification_sent(), "notif:$nid", now)
+    notif
+}
+
+/// Re-verifies recipient permissions, group membership, active enrolment, blocks,
+/// mute status, channel preferences and `emailstop` at `now` before delivering.
+pub fn CommsStore.retry_delivery(
+    mut store: CommsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    enrol: lms.enrol.EnrolStore,
+    delivery_id: str,
+    now: i64,
+) -> DeliveryStatus fails { CommsError } {
+    let .Some(idx) = find_delivery_index(store, delivery_id) else {
+        fail CommsError.NotFound
+    }
+    let item = store.deliveries[idx].clone()
+    let outcome = verify_delivery_eligibility(store, users, rbac, courses, enrol, item, now)
+    let updated = DeliveryItem {
+        delivery_id: item.delivery_id.clone(),
+        conversation_id: item.conversation_id,
+        message_id: item.message_id,
+        notification_id: item.notification_id,
+        sender_id: item.sender_id,
+        recipient_id: item.recipient_id,
+        course_id: item.course_id,
+        group_id: item.group_id,
+        processor: item.processor,
+        provider_name: item.provider_name.clone(),
+        permitted: item.permitted,
+        status: outcome,
+        attempts: item.attempts + 1u64,
+        created_at: item.created_at,
+        updated_at: now,
+    }
+    store.deliveries[idx] = move updated
+
+    // message_popup plugin contract: write message_popup_notifications ONLY for notification_id > 0
+    // and (from != to || anonymous).
+    if outcome == DeliveryStatus.Delivered &&
+        item.processor == MessageProcessorKind.Popup &&
+        item.notification_id > 0i64 {
+        let should_write_popup = if store.notifications.lookup(item.notification_id) is .Some(n) {
+            n.user_id_from != n.user_id_to || n.anonymous
+        } else {
+            false
+        }
+        if should_write_popup {
+            let pid = store.next_popup_id
+            store.next_popup_id = saturating_add_i64(store.next_popup_id, 1i64)
+            store.popup_notifications.insert(
+                pid,
+                PopupNotification {
+                    id: pid,
+                    notification_id: item.notification_id,
+                    user_id_to: item.recipient_id,
+                    timeread: 0i64,
+                    timecreated: now,
+                },
+            )
+        }
+    }
+
+    append_delivery_audit(
+        mut store,
+        delivery_id,
+        item.recipient_id,
+        item.processor,
+        outcome,
+        reason_for_delivery_status(outcome),
+        now,
+    )
+    outcome
+}
+
+pub fn CommsStore.enqueue_direct_delivery(
+    mut store: CommsStore,
+    item: DeliveryItem,
+) -> bool {
+    enqueue_delivery_item(mut store, item.clone())
+}
+
+// ============================================================================
+// message_email: send_email_task & on_message_viewed observer
+// ============================================================================
+
+pub fn CommsStore.on_message_viewed(
+    mut store: CommsStore,
+    user_id: i64,
+    message_id: i64,
+    now: i64,
+) -> u64 {
+    let kept: Vec<EmailQueueItem> = []
+    let removed: u64 = 0u64
+    let n = store.email_queue.len()
+    for i in 0u64..n {
+        let qi = store.email_queue[i].clone()
+        if qi.user_id_to == user_id && qi.message_id == message_id {
+            removed += 1u64
+        } else {
+            kept.push(move qi)
+        }
+    }
+    store.email_queue = move kept
+    let ev_id = make_event_id("message_viewed", 0i64, message_id, user_id, store.next_event_seq)
+    let _ = record_comms_event(mut store, ev_id, event_message_viewed(), "msg:$message_id:user:$user_id", now)
+    removed
+}
+
+pub fn CommsStore.run_send_email_task(
+    mut store: CommsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    courses: lms.courses.CourseStore,
+    enrol: lms.enrol.EnrolStore,
+    now: i64,
+) -> (u64, u64) {
+    let batch = std.mem.take(mut store.email_queue)
+    let delivered: u64 = 0u64
+    let skipped: u64 = 0u64
+    for qi in batch {
+        let res = store.retry_delivery(users, rbac, courses, enrol, qi.delivery_id, now) catch {
+            err => {
+                append_delivery_audit(
+                    mut store,
+                    qi.delivery_id,
+                    qi.user_id_to,
+                    MessageProcessorKind.Email,
+                    DeliveryStatus.Failed,
+                    "$err",
+                    now,
+                )
+                DeliveryStatus.Failed
+            }
+        }
+        if res == DeliveryStatus.Delivered {
+            delivered += 1u64
+        } else {
+            skipped += 1u64
+        }
+    }
+    (delivered, skipped)
+}
+
+// ============================================================================
+// message_popup: mark read
+// ============================================================================
+
+pub fn CommsStore.mark_notification_read(
+    mut store: CommsStore,
+    notification_id: i64,
+    actor_id: i64,
+    now: i64,
+) fails { CommsError } {
+    let .Some(n) = store.notifications.lookup(notification_id) else {
+        fail CommsError.NotFound
+    }
+    if n.user_id_to != actor_id {
+        fail CommsError.AccessDenied
+    }
+    store.notifications.insert(
+        notification_id,
+        NotificationRecord {
+            id: n.id,
+            user_id_from: n.user_id_from,
+            user_id_to: n.user_id_to,
+            subject: n.subject,
+            fullmessage_sanitized: n.fullmessage_sanitized,
+            component: n.component,
+            eventtype: n.eventtype,
+            course_id: n.course_id,
+            group_id: n.group_id,
+            timeread: now,
+            timecreated: n.timecreated,
+            anonymous: n.anonymous,
+        },
+    )
+    let pkeys = store.popup_notifications.keys_view().to_vec()
+    for pid in pkeys {
+        if store.popup_notifications.lookup(pid) is .Some(pn) {
+            if pn.notification_id == notification_id && pn.user_id_to == actor_id {
+                store.popup_notifications.insert(
+                    pid,
+                    PopupNotification {
+                        id: pn.id,
+                        notification_id: pn.notification_id,
+                        user_id_to: pn.user_id_to,
+                        timeread: now,
+                        timecreated: pn.timecreated,
+                    },
+                )
+            }
+        }
+    }
+    let ev_id = make_event_id("notification_viewed", n.course_id, notification_id, actor_id, store.next_event_seq)
+    let _ = record_comms_event(mut store, ev_id, event_notification_viewed(), "notif:$notification_id", now)
+}
+
+pub fn CommsStore.mark_all_notifications_read(
+    mut store: CommsStore,
+    actor_id: i64,
+    now: i64,
+) -> u64 {
+    let count: u64 = 0u64
+    let nkeys = store.notifications.keys_view().to_vec()
+    nkeys.sort()
+    for nid in nkeys {
+        if store.notifications.lookup(nid) is .Some(n) {
+            if n.user_id_to == actor_id && n.timeread == 0i64 {
+                let marked: bool = try {
+                    store.mark_notification_read(nid, actor_id, now)?
+                    true
+                } catch {
+                    CommsError.NotFound | CommsError.AccessDenied => false,
+                    other => {
+                        let _ = other
+                        false
+                    }
+                }
+                if marked {
+                    count += 1u64
+                }
+            }
+        }
+    }
+    count
+}
+
+// ============================================================================
+// message_airnotifier (MDL-87795: remove_user_device + cleanup_task)
+// ============================================================================
+
+pub fn CommsStore.register_user_device(
+    mut store: CommsStore,
+    user_id: i64,
+    appid: str,
+    pushid: str,
+    now: i64,
+) -> (UserDevice, AirnotifierDevice) fails { CommsError } {
+    if user_id <= 0i64 || appid.trim().is_empty() || pushid.trim().is_empty() {
+        fail CommsError.InvalidInput
+    }
+    let ud_id = store.next_user_device_id
+    store.next_user_device_id = saturating_add_i64(store.next_user_device_id, 1i64)
+    let ud = UserDevice {
+        id: ud_id,
+        user_id,
+        appid: appid.trim(),
+        pushid: pushid.trim(),
+        timecreated: now,
+    }
+    store.user_devices.insert(ud_id, ud.clone())
+
+    let ad_id = store.next_airnotifier_device_id
+    store.next_airnotifier_device_id = saturating_add_i64(store.next_airnotifier_device_id, 1i64)
+    let ad = AirnotifierDevice {
+        id: ad_id,
+        user_device_id: ud_id,
+        enabled: true,
+    }
+    store.airnotifier_devices.insert(ad_id, ad)
+    (ud, ad)
+}
+
+pub fn CommsStore.set_airnotifier_device_enabled(
+    mut store: CommsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    airnotifier_device_id: i64,
+    enabled: bool,
+    actor_id: i64,
+) fails { CommsError } {
+    let .Some(ad) = store.airnotifier_devices.lookup(airnotifier_device_id) else {
+        fail CommsError.NotFound
+    }
+    let .Some(ud) = store.user_devices.lookup(ad.user_device_id) else {
+        fail CommsError.NotFound
+    }
+    let can_manage = rbac.has_capability(users, actor_id, CAP_AIRNOTIFIER_MANAGE_DEVICE, lms.auth.SYSTEM_CONTEXT_ID)
+    if ud.user_id != actor_id && !can_manage {
+        fail CommsError.AccessDenied
+    }
+    store.airnotifier_devices.insert(
+        airnotifier_device_id,
+        AirnotifierDevice {
+            id: ad.id,
+            user_device_id: ad.user_device_id,
+            enabled,
+        },
+    )
+}
+
+pub fn CommsStore.remove_user_device(
+    mut store: CommsStore,
+    device_id: i64,
+    user_id: i64,
+) -> bool {
+    let .Some(ud) = store.user_devices.lookup(device_id) else {
+        return false
+    }
+    if ud.user_id != user_id {
+        return false
+    }
+    let _ = store.user_devices.remove(device_id)
+    true
+}
+
+/// MDL-87795: delete orphaned message_airnotifier_devices lacking a parent UserDevice.
+pub fn CommsStore.run_airnotifier_cleanup_task(mut store: CommsStore) -> u64 {
+    let to_remove: Vec<i64> = []
+    let keys = store.airnotifier_devices.keys_view().to_vec()
+    keys.sort()
+    for aid in keys {
+        if store.airnotifier_devices.lookup(aid) is .Some(ad) {
+            if !store.user_devices.contains(ad.user_device_id) {
+                to_remove.push(aid)
+            }
+        }
+    }
+    let removed: u64 = 0u64
+    for aid in to_remove {
+        if store.airnotifier_devices.remove(aid) is .Some(_) {
+            removed += 1u64
+        }
+    }
+    removed
+}
+
+// ============================================================================
+// message_sms wrapper (fixes Moodle missing global $CFG)
+// ============================================================================
+
+pub fn CommsStore.send_message_sms(
+    mut store: CommsStore,
+    users: lms.auth.UserStore,
+    recipient_id: i64,
+    content: str,
+    now: i64,
+) -> SmsMessage fails { CommsError } {
+    if store.config.no_sms_ever {
+        fail CommsError.GatewayNotAvailable
+    }
+    if !users.is_active(recipient_id) {
+        fail CommsError.UserNotActive
+    }
+    let profile = store.get_profile(recipient_id)
+    if profile.phone2.trim().is_empty() {
+        fail CommsError.InvalidInput
+    }
+    store.send_sms(
+        SendSmsRequest {
+            recipient_phone: profile.phone2,
+            content: content.clone(),
+            country_code: store.config.default_country_code.clone(),
+            gateway_id: 0i64,
+            is_sensitive: false,
+            is_async: false,
+        },
+        now,
+    )?
+}

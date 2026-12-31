@@ -1,0 +1,506 @@
+namespace lms
+
+priv fn comms_test_assert_keys_in_order(json_line: str, keys: [str]) fails { std.NotFound } {
+    let prev: u64 = 0u64
+    for i in 0u64..keys.len() {
+        let pos = json_line.find(keys[i])?
+        if i > 0u64 {
+            assert pos > prev
+        }
+        prev = pos
+    }
+}
+
+priv fn comms_test_assert_valid_jsonl(trace: str, seed: i64) fails { std.json.Bad, std.NotFound } {
+    let lines = trace.trim().split("\n")
+    assert lines.len() >= 12u64
+
+    let header = lines[0]
+    let hc = std.json.Cursor.new(std.bytes.of_str(header).view_of())
+    assert hc.field("record")?.as_str()? == "header"
+    assert hc.field("format_version")?.as_str()? == "w11-jsonl-1"
+    assert hc.field("blood_version")?.as_str()? == "0.0.28"
+    assert hc.field("moodle_version")?.as_str()? == "2026100502.02"
+    assert hc.field("profile")?.as_str()? == "comms-ui"
+    assert hc.field("scenario")?.as_str()? == "w11-comms-ui-dst"
+    assert hc.field("revision")?.as_str()? == DST_W11_REVISION
+    assert hc.field("seed")?.as_i64()? == seed
+    assert hc.field("actor_budget")?.as_u64()? == DST_W11_ACTOR_BUDGET
+    assert hc.field("step_budget")?.as_u64()? == DST_W11_STEP_BUDGET
+    assert hc.field("fonts")?.as_str()? == DST_W11_FONTS
+    let sc_val = hc.field("scale")?.as_f64()?
+    assert sc_val == 1.0 || sc_val == 2.0
+    assert hc.field("viewport_w")?.as_u64()? >= 800u64
+    assert hc.field("viewport_h")?.as_u64()? >= 600u64
+    assert header.contains("\"fixture_hash\":\"blake3:")
+
+    let header_keys = [
+        "\"actor_budget\":",
+        "\"blood_version\":",
+        "\"fixture_hash\":",
+        "\"fonts\":",
+        "\"format_version\":",
+        "\"locale\":",
+        "\"moodle_version\":",
+        "\"motion\":",
+        "\"profile\":",
+        "\"record\":",
+        "\"revision\":",
+        "\"scale\":",
+        "\"scenario\":",
+        "\"seed\":",
+        "\"step_budget\":",
+        "\"theme\":",
+        "\"viewport_h\":",
+        "\"viewport_w\":",
+    ]
+    comms_test_assert_keys_in_order(header, header_keys)?
+
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        assert !line.is_empty()
+        assert !line.contains("0x")
+        assert !line.contains("T00:")
+        assert !line.contains("Z\"")
+        let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+        let rec = cur.field("record")?.as_str()?
+        assert rec == "header" || rec == "step" || rec == "summary"
+    }
+
+    let step_keys = [
+        "\"a11y_name\":",
+        "\"a11y_role\":",
+        "\"action\":",
+        "\"action_enabled\":",
+        "\"action_visible\":",
+        "\"actor\":",
+        "\"delivery_order\":",
+        "\"fault\":",
+        "\"focus_after\":",
+        "\"focus_before\":",
+        "\"input\":",
+        "\"input_kind\":",
+        "\"invariants\":",
+        "\"key_path\":",
+        "\"observed\":",
+        "\"record\":",
+        "\"state\":",
+        "\"step\":",
+        "\"vtime\":",
+    ]
+    let input_keys = ["\"key\":", "\"msg\":", "\"role\":"]
+    let inv_keys = [
+        "\"calendar_recurrence_and_visibility_valid\":",
+        "\"comm_room_membership_synced\":",
+        "\"no_duplicate_delivery_or_event\":",
+        "\"preferences_and_channels_enforced\":",
+        "\"privacy_notes_blog_rss_enforced\":",
+        "\"recipients_match_verified_permissions\":",
+        "\"role_and_ui_actions_enforced\":",
+    ]
+    let state_keys = [
+        "\"comm_active_users\":",
+        "\"deliveries_count\":",
+        "\"events_count\":",
+        "\"notes_count\":",
+        "\"sms_count\":",
+        "\"view\":",
+    ]
+    for si in 1u64..(lines.len() - 1u64) {
+        let sline = lines[si]
+        comms_test_assert_keys_in_order(sline, step_keys)?
+        comms_test_assert_keys_in_order(sline, input_keys)?
+        comms_test_assert_keys_in_order(sline, inv_keys)?
+        comms_test_assert_keys_in_order(sline, state_keys)?
+        assert sline.contains("\"calendar_recurrence_and_visibility_valid\":true")
+        assert sline.contains("\"comm_room_membership_synced\":true")
+        assert sline.contains("\"no_duplicate_delivery_or_event\":true")
+        assert sline.contains("\"preferences_and_channels_enforced\":true")
+        assert sline.contains("\"privacy_notes_blog_rss_enforced\":true")
+        assert sline.contains("\"recipients_match_verified_permissions\":true")
+        assert sline.contains("\"role_and_ui_actions_enforced\":true")
+        let st_cur = std.json.Cursor.new(std.bytes.of_str(sline).view_of())
+        let st_actor = st_cur.field("actor")?.as_u64()?
+        let st_role = st_cur.field("input")?.field("role")?.as_str()?
+        if st_role == "admin" {
+            assert st_actor == 0u64
+        } else if st_role == "teacher" {
+            assert st_actor == 1u64
+        } else if st_role == "student" {
+            assert st_actor == 2u64
+        } else if st_role == "guest" {
+            assert st_actor == 3u64
+        } else {
+            assert false
+        }
+    }
+
+    let summary = lines[lines.len() - 1u64]
+    let sc = std.json.Cursor.new(std.bytes.of_str(summary).view_of())
+    assert sc.field("record")?.as_str()? == "summary"
+    assert sc.field("status")?.as_str()? == "PASS"
+    assert sc.field("first_divergence")?.as_str()? == ""
+    assert sc.field("expected")?.as_str()? == ""
+    assert sc.field("observed")?.as_str()? == "ok"
+    assert sc.field("seed")?.as_i64()? == seed
+    assert sc.field("steps")?.as_u64()? == lines.len() - 2u64
+    assert sc.field("vtime")?.as_i64()? > 0i64
+    assert sc.field("replay_cmd")?.as_str()? == "DST_MODE=w11 DST_SEED=$seed ./scripts/dst"
+    assert summary.contains("\"state_digest\":\"blake3:")
+
+    let summary_keys = [
+        "\"expected\":",
+        "\"faults_hit\":",
+        "\"first_divergence\":",
+        "\"observed\":",
+        "\"record\":",
+        "\"replay_cmd\":",
+        "\"seed\":",
+        "\"state_digest\":",
+        "\"status\":",
+        "\"steps\":",
+        "\"vtime\":",
+    ]
+    comms_test_assert_keys_in_order(summary, summary_keys)?
+
+    let required_faults = [
+        "blocked_or_muted_or_disallowed_skipped",
+        "dst_repeat_calendar_boundary",
+        "duplicate_delivery_and_event_deduped",
+        "group_change_during_delivery_retry",
+        "privacy_personal_note_or_draft_leak_blocked",
+        "sms_sensitive_and_gateway_fail_closed",
+        "unauthorized_or_cross_user_ui_blocked",
+    ]
+    comms_test_assert_keys_in_order(summary, [
+        "\"blocked_or_muted_or_disallowed_skipped\"",
+        "\"dst_repeat_calendar_boundary\"",
+        "\"duplicate_delivery_and_event_deduped\"",
+        "\"group_change_during_delivery_retry\"",
+        "\"privacy_personal_note_or_draft_leak_blocked\"",
+        "\"sms_sensitive_and_gateway_fail_closed\"",
+        "\"unauthorized_or_cross_user_ui_blocked\"",
+    ])?
+    for marker in required_faults {
+        assert summary.contains("\"$marker\"")
+        assert trace.contains("\"fault\":\"$marker\"")
+    }
+}
+
+test "w11 comms dst determinism, all 7 fault markers, all 7 invariants, sorted jsonl and protocol" {
+    let first = simulate_comms_jsonl(42i64)
+    let second = simulate_comms_jsonl(42i64)
+    assert first == second
+    assert first != simulate_comms_jsonl(43i64)
+
+    comms_test_assert_valid_jsonl(first, 42i64)?
+
+    assert first.contains("\"action\":\"group_change_retry_and_comm_switch\"")
+    assert first.contains("\"action\":\"duplicate_delivery_and_event_dedup\"")
+    assert first.contains("\"action\":\"blocked_muted_disallowed_emailstop_skipped\"")
+    assert first.contains("\"action\":\"dst_repeat_parent_promote_and_cron\"")
+    assert first.contains("\"action\":\"privacy_notes_draft_rss_and_orphan_cleanup\"")
+    assert first.contains("\"action\":\"sms_sensitive_tiebreak\"")
+    assert first.contains("\"action\":\"sms_gateway_toggle_fail_closed\"")
+    assert first.contains("\"action\":\"unauthorized_guest_other_teacher_and_guard\"")
+
+    assert dst_run_comms_mode("w11", 42i64) == first
+    assert dst_run_comms_mode("unknown-mode", 42i64).starts_with("FAIL ")
+}
+
+test "w11 comms dst seeded property holds deterministically across seeds" (seed: u64) {
+    let sim_seed = (seed % 1000u64).to_i64() + 1i64
+    let first = simulate_comms_jsonl(sim_seed)
+    let second = simulate_comms_jsonl(sim_seed)
+    assert first == second
+    comms_test_assert_valid_jsonl(first, sim_seed)?
+}
+
+test "w11 comms dst 100-seed sweep is deterministic with at least 90 unique digests" {
+    // Verify CommsSweepSummary struct contract on a small 4-seed slice.
+    let small = run_comms_sweep(1i64, 4u64)
+    assert small.deterministic
+    assert small.failed == 0u64
+    assert small.passed == 4u64
+    assert small.digests.len() == 4u64
+    assert small.unique_digests == 4u64
+    assert small.digests[0] != small.digests[1]
+
+    // Run exactly one full 100-seed sweep (100 seeds x 2 runs) via dst_run_comms_mode("w11-sweep", 1).
+    let tsv = dst_run_comms_mode("w11-sweep", 1i64)
+    let tsv_lines = tsv.trim().split("\n")
+    assert tsv_lines.len() == 102u64
+    assert tsv_lines[0] == "seed\tdigest"
+    let seen_digests: Set<str> = Set.new()
+    for i in 1u64..101u64 {
+        let cols = tsv_lines[i].split("\t")
+        assert cols.len() == 2u64
+        assert cols[0] == "$i"
+        assert cols[1].starts_with("blake3:")
+        if i <= 4u64 {
+            assert cols[1] == small.digests[i - 1u64]
+        }
+        let _ = seen_digests.insert(cols[1].clone())
+    }
+    assert seen_digests.len() >= 90u64
+    assert seen_digests.len() == 100u64
+    assert tsv_lines[101] == "PASS profile=comms-ui passed=100 unique=100 deterministic=true"
+    assert !tsv.contains("FAIL ")
+}
+
+test "w11 comms dst invariant checker detects real corruption across all 7 invariants" {
+    let (s, _) = comms_dst_init_state(42i64, DST_W11_REVISION)?
+    let ok_flags = comms_checks_all_true()
+    comms_dst_step_scene(mut s)
+
+    // Baseline clean state passes all 7 invariants.
+    let (inv0, _, div0, _, _) = comms_dst_check_invariants(mut s, lms.ui.comms.KEY_ROOT, ok_flags)
+    assert inv0.calendar_recurrence_and_visibility_valid &&
+        inv0.comm_room_membership_synced &&
+        inv0.no_duplicate_delivery_or_event &&
+        inv0.preferences_and_channels_enforced &&
+        inv0.privacy_notes_blog_rss_enforced &&
+        inv0.recipients_match_verified_permissions &&
+        inv0.role_and_ui_actions_enforced
+    assert div0 == ""
+
+    let admin_id = s.oracle.admin_id
+    let owner = s.oracle.owner_id
+    let s1 = s.oracle.student1_id
+    let s2 = s.oracle.student2_id
+    let cid = s.oracle.course_id
+    let g1 = s.oracle.group1_id
+    let conv_g = s.oracle.conv_group_id
+    let gw_aws = s.oracle.gw_aws_id
+
+    // Verify explicit is_site_admin flag drives Matrix power level 90 for admin_id.
+    assert s.ui.store.get_profile(admin_id).is_site_admin
+    assert lms.comms.matrix_power_level(
+        s.ui.users, s.ui.rbac, admin_id, s.oracle.course_ctx_id, s.ui.store.get_profile(admin_id).is_site_admin,
+    ) == lms.comms.MATRIX_POWER_SITE_ADMIN
+
+    // Configure communication room so CommUserSync exists for group g1.
+    let comm_inst = s.ui.store.configure_communication(
+        s.ui.users, s.ui.rbac, s.ui.courses, s.ui.enrol,
+        cid, g1, .Matrix, "Teeth Room", "", owner, s.vtime,
+    )?
+    // Remove s2 from group g1 WITHOUT syncing room or conversation yet for teeth checks.
+    let _ = s.ui.courses.remove_group_member(g1, s2, owner, .Teacher)?
+
+    // Tooth #1 (recipients_match_verified_permissions): real Delivered row for user removed from group.
+    s.ui.store.deliveries.push(lms.comms.DeliveryItem {
+        delivery_id: "teeth_revoked_s2",
+        conversation_id: conv_g,
+        message_id: 1i64,
+        notification_id: 0i64,
+        sender_id: owner,
+        recipient_id: s2,
+        course_id: cid,
+        group_id: g1,
+        processor: .Email,
+        provider_name: "instantmessage",
+        permitted: .Permitted,
+        status: .Delivered,
+        attempts: 1u64,
+        created_at: s.vtime,
+        updated_at: s.vtime,
+    })
+    let (inv1, _, div1, _, _) = comms_dst_check_invariants(mut s, lms.ui.comms.KEY_ROOT, ok_flags)
+    assert !inv1.recipients_match_verified_permissions
+    assert div1 == "invariant:recipients_match_verified_permissions"
+    let _ = s.ui.store.deliveries.pop()?
+
+    // Tooth #2 (no_duplicate_delivery_or_event): real duplicate DeliveryItem AND EventBus.dispatch dedup.
+    s.ui.store.deliveries.push(lms.comms.DeliveryItem {
+        delivery_id: "teeth_dup_id",
+        conversation_id: conv_g,
+        message_id: 2i64,
+        notification_id: 0i64,
+        sender_id: owner,
+        recipient_id: s1,
+        course_id: cid,
+        group_id: g1,
+        processor: .Email,
+        provider_name: "instantmessage",
+        permitted: .Permitted,
+        status: .Delivered,
+        attempts: 1u64,
+        created_at: s.vtime,
+        updated_at: s.vtime,
+    })
+    s.ui.store.deliveries.push(lms.comms.DeliveryItem {
+        delivery_id: "teeth_dup_id",
+        conversation_id: conv_g,
+        message_id: 2i64,
+        notification_id: 0i64,
+        sender_id: owner,
+        recipient_id: s1,
+        course_id: cid,
+        group_id: g1,
+        processor: .Email,
+        provider_name: "instantmessage",
+        permitted: .Permitted,
+        status: .Delivered,
+        attempts: 1u64,
+        created_at: s.vtime,
+        updated_at: s.vtime,
+    })
+    let (inv2a, _, div2a, _, _) = comms_dst_check_invariants(mut s, lms.ui.comms.KEY_ROOT, ok_flags)
+    assert !inv2a.no_duplicate_delivery_or_event
+    assert div2a == "invariant:no_duplicate_delivery_or_event"
+    let _ = s.ui.store.deliveries.pop()?
+    let _ = s.ui.store.deliveries.pop()?
+
+    // Also verify public EventBus.dispatch idempotency + duplicate dispatched_events detection.
+    let ev_key = lms.comms.event_group_message_sent()
+    let ev_id = "teeth_ev_dup_1"
+    let d1 = s.ui.bus.dispatch(ev_id, ev_key, "p")
+    let d2 = s.ui.bus.dispatch(ev_id, ev_key, "p")
+    assert !d1.deduplicated && d2.deduplicated
+    s.ui.store.dispatched_events.push(lms.comms.DispatchedEventRecord {
+        seq: 1u64, event_id: ev_id.clone(), key: ev_key.clone(), payload: "p", at: s.vtime,
+    })
+    s.ui.store.dispatched_events.push(lms.comms.DispatchedEventRecord {
+        seq: 2u64, event_id: ev_id, key: ev_key, payload: "p", at: s.vtime,
+    })
+    let (inv2b, _, div2b, _, _) = comms_dst_check_invariants(mut s, lms.ui.comms.KEY_ROOT, ok_flags)
+    assert !inv2b.no_duplicate_delivery_or_event
+    assert div2b == "invariant:no_duplicate_delivery_or_event"
+    let _ = s.ui.store.dispatched_events.pop()?
+    let _ = s.ui.store.dispatched_events.pop()?
+
+    // Tooth #3 (preferences_and_channels_enforced): Delivered item while muted AND SMS via disabled gateway.
+    s.ui.store.mute_conversation(s1, conv_g)
+    s.ui.store.deliveries.push(lms.comms.DeliveryItem {
+        delivery_id: "teeth_muted_s1",
+        conversation_id: conv_g,
+        message_id: 3i64,
+        notification_id: 0i64,
+        sender_id: owner,
+        recipient_id: s1,
+        course_id: cid,
+        group_id: g1,
+        processor: .Email,
+        provider_name: "instantmessage",
+        permitted: .Forced,
+        status: .Delivered,
+        attempts: 1u64,
+        created_at: s.vtime,
+        updated_at: s.vtime,
+    })
+    let (inv3a, _, div3a, _, _) = comms_dst_check_invariants(mut s, lms.ui.comms.KEY_ROOT, ok_flags)
+    assert !inv3a.preferences_and_channels_enforced
+    assert div3a == "invariant:preferences_and_channels_enforced"
+    let _ = s.ui.store.deliveries.pop()?
+    s.ui.store.unmute_conversation(s1, conv_g)
+
+    let _ = s.ui.store.set_gateway_status(gw_aws, false)?
+    s.ui.store.sms_messages.push(lms.comms.SmsMessage {
+        id: 900i64,
+        recipient_masked: "***1234",
+        content: "oops",
+        status: .Sent,
+        gateway_id: gw_aws,
+        is_sensitive: false,
+        is_async: false,
+        timecreated: s.vtime,
+    })
+    let (inv3b, _, div3b, _, _) = comms_dst_check_invariants(mut s, lms.ui.comms.KEY_ROOT, ok_flags)
+    assert !inv3b.preferences_and_channels_enforced
+    assert div3b == "invariant:preferences_and_channels_enforced"
+    let _ = s.ui.store.sms_messages.pop()?
+    let _ = s.ui.store.set_gateway_status(gw_aws, true)?
+
+    // Tooth #4 (calendar_recurrence_and_visibility_valid): orphaned repeat_id AND leaked foreign User event.
+    // First sync comm_users so Tooth #6 doesn't mask anything below.
+    let _ = s.ui.store.sync_room_membership(s.ui.users, s.ui.rbac, s.ui.courses, s.ui.enrol, cid, g1, s.vtime)
+    s.ui.store.events.insert(999i64, lms.comms.CalendarEvent {
+        id: 999i64,
+        name: "Orphan Repeat",
+        description_sanitized: "",
+        event_type: .Course,
+        course_id: cid,
+        category_id: 0i64,
+        group_id: 0i64,
+        user_id: owner,
+        modulename: "",
+        instance_id: 0i64,
+        component: "",
+        subscription_id: 0i64,
+        uuid: "",
+        timestart: s.vtime,
+        timeduration: 600i64,
+        repeat_id: 888i64,
+        visible: true,
+        fold: 0u8,
+        timemodified: s.vtime,
+    })
+    let (inv4a, _, div4a, _, _) = comms_dst_check_invariants(mut s, lms.ui.comms.KEY_ROOT, ok_flags)
+    assert !inv4a.calendar_recurrence_and_visibility_valid
+    assert div4a == "invariant:calendar_recurrence_and_visibility_valid"
+    let _ = s.ui.store.events.remove(999i64)
+
+    s.ui.set_actor(.Student, s1)
+    comms_dst_step_scene(mut s)
+    s.oracle.foreign_event_tokens.push(LeakToken { owner_id: owner, token: "FOREIGN_EV_SECRET" })
+    s.ui.last_calendar_summary = "Leaked FOREIGN_EV_SECRET"
+    let (inv4b, _, div4b, _, _) = comms_dst_check_invariants(mut s, lms.ui.comms.KEY_ROOT, ok_flags)
+    assert !inv4b.calendar_recurrence_and_visibility_valid
+    assert div4b == "invariant:calendar_recurrence_and_visibility_valid"
+    s.ui.last_calendar_summary = ""
+    let _ = s.oracle.foreign_event_tokens.pop()?
+
+    // Tooth #5 (privacy_notes_blog_rss_enforced): leaked Personal note to subject AND non-empty sensitive SMS.
+    s.oracle.personal_note_tokens.push(LeakToken { owner_id: owner, token: "PRIVATE_NOTE_FOR_S1" })
+    s.ui.last_social_summary = "Note: PRIVATE_NOTE_FOR_S1"
+    let (inv5a, _, div5a, _, _) = comms_dst_check_invariants(mut s, lms.ui.comms.KEY_ROOT, ok_flags)
+    assert !inv5a.privacy_notes_blog_rss_enforced
+    assert div5a == "invariant:privacy_notes_blog_rss_enforced"
+    s.ui.last_social_summary = ""
+    let _ = s.oracle.personal_note_tokens.pop()?
+
+    s.ui.store.sms_messages.push(lms.comms.SmsMessage {
+        id: 901i64,
+        recipient_masked: "***9999",
+        content: "OTP-LEAKED",
+        status: .Sent,
+        gateway_id: gw_aws,
+        is_sensitive: true,
+        is_async: false,
+        timecreated: s.vtime,
+    })
+    let (inv5b, _, div5b, _, _) = comms_dst_check_invariants(mut s, lms.ui.comms.KEY_ROOT, ok_flags)
+    assert !inv5b.privacy_notes_blog_rss_enforced
+    assert div5b == "invariant:privacy_notes_blog_rss_enforced"
+    let _ = s.ui.store.sms_messages.pop()?
+
+    // Tooth #6 (comm_room_membership_synced): active CommUserSync (deleted == false) for user removed from group.
+    s.ui.store.comm_users.insert(950i64, lms.comms.CommUserSync {
+        id: 950i64,
+        comm_id: comm_inst.id,
+        user_id: s2,
+        room_user_id: "@user_$s2:lms.local",
+        power_level: 0i64,
+        deleted: false,
+        synced: true,
+        timemodified: s.vtime,
+    })
+    let (inv6, _, div6, _, _) = comms_dst_check_invariants(mut s, lms.ui.comms.KEY_ROOT, ok_flags)
+    assert !inv6.comm_room_membership_synced
+    assert div6 == "invariant:comm_room_membership_synced"
+    let _ = s.ui.store.comm_users.remove(950i64)
+
+    // Tooth #7 (role_and_ui_actions_enforced): Guest role with stale in_flight OR leaked buffer.
+    s.ui.role = .Guest
+    s.ui.in_flight = true
+    let (inv7a, _, div7a, _, _) = comms_dst_check_invariants(mut s, lms.ui.comms.KEY_ROOT, ok_flags)
+    assert !inv7a.role_and_ui_actions_enforced
+    assert div7a == "invariant:role_and_ui_actions_enforced"
+    s.ui.in_flight = false
+    comms_dst_step_scene(mut s)
+    s.ui.last_chat_summary = "leaked chat"
+    let (inv7b, _, div7b, _, _) = comms_dst_check_invariants(mut s, lms.ui.comms.KEY_ROOT, ok_flags)
+    assert !inv7b.role_and_ui_actions_enforced
+    assert div7b == "invariant:role_and_ui_actions_enforced"
+    s.ui.last_chat_summary = ""
+}

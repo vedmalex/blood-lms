@@ -1,0 +1,1778 @@
+namespace lms.comms.tests
+
+priv struct CommsTestEnv {
+    pub users: lms.auth.UserStore,
+    pub rbac: lms.auth.RbacStore,
+    pub courses: lms.courses.CourseStore,
+    pub enrol: lms.enrol.EnrolStore,
+    pub store: lms.comms.CommsStore,
+    pub bus: lms.core.EventBus,
+    pub admin_id: i64,
+    pub teacher_id: i64,
+    pub teacher2_id: i64,
+    pub student1_id: i64,
+    pub student2_id: i64,
+    pub student3_id: i64,
+    pub guest_id: i64,
+    pub course_id: i64,
+    pub hidden_course_id: i64,
+    pub course_ctx: i64,
+    pub hidden_course_ctx: i64,
+    pub cat_id: i64,
+    pub group1_id: i64,
+    pub group2_id: i64,
+    pub enrol_manual_id: i64,
+    pub role_admin: i64,
+    pub role_teacher: i64,
+    pub role_student: i64,
+}
+
+priv fn setup_env() -> CommsTestEnv fails { lms.auth.AuthError, lms.courses.CourseError, lms.enrol.EnrolError } {
+    let users = lms.auth.UserStore.new()
+    let admin = users.create_user(lms.auth.NewUser {
+        username: "admin",
+        email: "admin@example.org",
+        firstname: "Ada",
+        lastname: "Admin",
+        password_hash: "h",
+        auth_plugin: "manual",
+    }, 100i64)?
+    let teacher = users.create_user(lms.auth.NewUser {
+        username: "teacher",
+        email: "teacher@example.org",
+        firstname: "Tessa",
+        lastname: "Teacher",
+        password_hash: "h",
+        auth_plugin: "manual",
+    }, 100i64)?
+    let teacher2 = users.create_user(lms.auth.NewUser {
+        username: "teacher2",
+        email: "teacher2@example.org",
+        firstname: "Theo",
+        lastname: "Other",
+        password_hash: "h",
+        auth_plugin: "manual",
+    }, 100i64)?
+    let student1 = users.create_user(lms.auth.NewUser {
+        username: "student1",
+        email: "s1@example.org",
+        firstname: "Sam",
+        lastname: "One",
+        password_hash: "h",
+        auth_plugin: "manual",
+    }, 100i64)?
+    let student2 = users.create_user(lms.auth.NewUser {
+        username: "student2",
+        email: "s2@example.org",
+        firstname: "Riley",
+        lastname: "Two",
+        password_hash: "h",
+        auth_plugin: "manual",
+    }, 100i64)?
+    let student3 = users.create_user(lms.auth.NewUser {
+        username: "student3",
+        email: "s3@example.org",
+        firstname: "Maya",
+        lastname: "Three",
+        password_hash: "h",
+        auth_plugin: "manual",
+    }, 100i64)?
+    let guest = users.create_user(lms.auth.NewUser {
+        username: "guest",
+        email: "guest@example.org",
+        firstname: "Gary",
+        lastname: "Guest",
+        password_hash: "h",
+        auth_plugin: "manual",
+    }, 100i64)?
+    // Mark guest suspended so users.is_active(guest_id) == false.
+    let _ = users.set_status(guest.id, lms.auth.UserStatus.Suspended, 100i64)?
+
+    let rbac = lms.auth.RbacStore.new()
+    lms.comms.register_comms_capabilities(mut rbac)?
+    let _ = rbac.create_role(1i64, "admin", "Admin")?
+    let _ = rbac.create_role(2i64, "teacher", "Teacher")?
+    let _ = rbac.create_role(3i64, "student", "Student")?
+
+    // Admin gets all W11 capabilities at system level.
+    let all_caps = lms.comms.comms_capabilities()
+    for cap in all_caps {
+        rbac.set_role_permission(1i64, cap, lms.auth.Permission.Allow)?
+    }
+    rbac.assign_role(admin.id, 1i64, lms.auth.SYSTEM_CONTEXT_ID)?
+
+    // Teacher capabilities.
+    rbac.set_role_permission(2i64, lms.comms.CAP_CALENDAR_MANAGE, lms.auth.Permission.Allow)?
+    rbac.set_role_permission(2i64, lms.comms.CAP_CALENDAR_MANAGE_GROUP, lms.auth.Permission.Allow)?
+    rbac.set_role_permission(2i64, lms.comms.CAP_CALENDAR_MANAGE_OWN, lms.auth.Permission.Allow)?
+    rbac.set_role_permission(2i64, lms.comms.CAP_SITE_SEND_MESSAGE, lms.auth.Permission.Allow)?
+    rbac.set_role_permission(2i64, lms.comms.CAP_SITE_ACCESS_ALL_GROUPS, lms.auth.Permission.Allow)?
+    rbac.set_role_permission(2i64, lms.comms.CAP_COURSE_CONFIGURE_COMM, lms.auth.Permission.Allow)?
+    rbac.set_role_permission(2i64, lms.comms.CAP_MATRIX_MODERATOR, lms.auth.Permission.Allow)?
+    rbac.set_role_permission(2i64, lms.comms.CAP_COMMENT_POST, lms.auth.Permission.Allow)?
+    rbac.set_role_permission(2i64, lms.comms.CAP_COMMENT_VIEW, lms.auth.Permission.Allow)?
+    rbac.set_role_permission(2i64, lms.comms.CAP_COMMENT_DELETE, lms.auth.Permission.Allow)?
+    rbac.set_role_permission(2i64, lms.comms.CAP_BLOG_VIEW, lms.auth.Permission.Allow)?
+    rbac.set_role_permission(2i64, lms.comms.CAP_BLOG_CREATE, lms.auth.Permission.Allow)?
+    rbac.set_role_permission(2i64, lms.comms.CAP_NOTES_VIEW, lms.auth.Permission.Allow)?
+    rbac.set_role_permission(2i64, lms.comms.CAP_NOTES_MANAGE, lms.auth.Permission.Allow)?
+
+    // Student capabilities.
+    rbac.set_role_permission(3i64, lms.comms.CAP_CALENDAR_MANAGE_OWN, lms.auth.Permission.Allow)?
+    rbac.set_role_permission(3i64, lms.comms.CAP_SITE_SEND_MESSAGE, lms.auth.Permission.Allow)?
+    rbac.set_role_permission(3i64, lms.comms.CAP_COMMENT_VIEW, lms.auth.Permission.Allow)?
+    rbac.set_role_permission(3i64, lms.comms.CAP_COMMENT_POST, lms.auth.Permission.Allow)?
+    rbac.set_role_permission(3i64, lms.comms.CAP_BLOG_VIEW, lms.auth.Permission.Allow)?
+    rbac.set_role_permission(3i64, lms.comms.CAP_BLOG_CREATE, lms.auth.Permission.Allow)?
+
+    let courses = lms.courses.CourseStore.new()
+    let cat = courses.create_category(lms.courses.NewCategory.basic("Science"), lms.ui_model.Role.Admin, 100i64)?
+    // Reserve SITEID = 1
+    let _site = courses.create_course(lms.courses.NewCourse.basic(cat.id, admin.id, "Site", "SITE"), lms.ui_model.Role.Admin, 100i64)?
+    let course = courses.create_course(lms.courses.NewCourse.basic(cat.id, teacher.id, "Physics", "PHY101"), lms.ui_model.Role.Admin, 100i64)?
+    let hidden_nc = lms.courses.NewCourse.basic(cat.id, teacher.id, "Hidden", "HID101")
+    let hidden_course = courses.create_course(
+        lms.courses.NewCourse {
+            category_id: hidden_nc.category_id,
+            owner_id: hidden_nc.owner_id,
+            fullname: hidden_nc.fullname,
+            shortname: hidden_nc.shortname,
+            idnumber: "",
+            summary: "",
+            format: hidden_nc.format,
+            num_sections: hidden_nc.num_sections,
+            startdate: 100i64,
+            enddate: 0i64,
+            visible: false,
+            showgrades: true,
+            newsitems: hidden_nc.newsitems,
+            downloadcontent: false,
+            groupmode: hidden_nc.groupmode,
+            groupmodeforce: false,
+            defaultgroupingid: 0i64,
+            lang: "",
+            theme: "",
+            enablecompletion: false,
+            originalcourseid: 0i64,
+        },
+        lms.ui_model.Role.Admin,
+        100i64,
+    )?
+
+    let course_ctx = 10i64
+    let hidden_ctx = 11i64
+    let _ = rbac.add_context(course_ctx, lms.auth.ContextLevel.Course, course.id, .Some(lms.auth.SYSTEM_CONTEXT_ID))?
+    let _ = rbac.add_context(hidden_ctx, lms.auth.ContextLevel.Course, hidden_course.id, .Some(lms.auth.SYSTEM_CONTEXT_ID))?
+    rbac.assign_role(teacher.id, 2i64, course_ctx)?
+    rbac.assign_role(teacher2.id, 2i64, course_ctx)?
+    rbac.assign_role(student1.id, 3i64, course_ctx)?
+    rbac.assign_role(student2.id, 3i64, course_ctx)?
+    rbac.assign_role(student3.id, 3i64, course_ctx)?
+    // Give students system-level sendmessage/blog/comment so system checks work.
+    rbac.assign_role(student1.id, 3i64, lms.auth.SYSTEM_CONTEXT_ID)?
+    rbac.assign_role(student2.id, 3i64, lms.auth.SYSTEM_CONTEXT_ID)?
+    rbac.assign_role(student3.id, 3i64, lms.auth.SYSTEM_CONTEXT_ID)?
+    rbac.assign_role(teacher.id, 2i64, lms.auth.SYSTEM_CONTEXT_ID)?
+    rbac.assign_role(teacher2.id, 2i64, lms.auth.SYSTEM_CONTEXT_ID)?
+
+    let enrol = lms.enrol.EnrolStore.new()
+    enrol.register_course_context(course.id, course_ctx)?
+    enrol.register_course_context(hidden_course.id, hidden_ctx)?
+    let inst = enrol.add_instance(
+        courses,
+        lms.enrol.NewEnrolInstance.basic(lms.enrol.EnrolMethod.Manual, course.id, 3i64),
+        teacher.id,
+        lms.ui_model.Role.Teacher,
+        100i64,
+    )?
+    let spec = lms.enrol.EnrolUpdateSpec {
+        status: lms.enrol.UserEnrolmentStatus.Active,
+        timestart: 100i64,
+        timeend: 0i64,
+    }
+    let _ = enrol.manual_enrol_user(courses, users, mut rbac, inst.id, teacher.id, spec, admin.id, lms.ui_model.Role.Admin, 100i64)?
+    let _ = enrol.manual_enrol_user(courses, users, mut rbac, inst.id, student1.id, spec, admin.id, lms.ui_model.Role.Admin, 100i64)?
+    let _ = enrol.manual_enrol_user(courses, users, mut rbac, inst.id, student2.id, spec, admin.id, lms.ui_model.Role.Admin, 100i64)?
+    let _ = enrol.manual_enrol_user(courses, users, mut rbac, inst.id, student3.id, spec, admin.id, lms.ui_model.Role.Admin, 100i64)?
+
+    let h_inst = enrol.add_instance(
+        courses,
+        lms.enrol.NewEnrolInstance.basic(lms.enrol.EnrolMethod.Manual, hidden_course.id, 3i64),
+        teacher.id,
+        lms.ui_model.Role.Teacher,
+        100i64,
+    )?
+    let _ = enrol.manual_enrol_user(courses, users, mut rbac, h_inst.id, student1.id, spec, admin.id, lms.ui_model.Role.Admin, 100i64)?
+
+    let g1 = courses.create_group(
+        lms.courses.NewGroup {
+            course_id: course.id,
+            name: "Group A",
+            idnumber: "GA",
+            description: "",
+            visibility: lms.courses.GroupVisibility.Members,
+            participation: true,
+        },
+        teacher.id,
+        lms.ui_model.Role.Teacher,
+        100i64,
+    )?
+    let g2 = courses.create_group(
+        lms.courses.NewGroup {
+            course_id: course.id,
+            name: "Group B",
+            idnumber: "GB",
+            description: "",
+            visibility: lms.courses.GroupVisibility.Members,
+            participation: true,
+        },
+        teacher.id,
+        lms.ui_model.Role.Teacher,
+        100i64,
+    )?
+    let _ = courses.add_group_member(g1.id, student1.id, teacher.id, lms.ui_model.Role.Teacher, 100i64)?
+    let _ = courses.add_group_member(g1.id, student2.id, teacher.id, lms.ui_model.Role.Teacher, 100i64)?
+    let _ = courses.add_group_member(g2.id, student3.id, teacher.id, lms.ui_model.Role.Teacher, 100i64)?
+
+    let store = lms.comms.CommsStore.new()
+    let bus = lms.core.EventBus.new()
+    lms.comms.register_comms_observers(mut bus)
+
+    CommsTestEnv {
+        users,
+        rbac,
+        courses,
+        enrol,
+        store,
+        bus,
+        admin_id: admin.id,
+        teacher_id: teacher.id,
+        teacher2_id: teacher2.id,
+        student1_id: student1.id,
+        student2_id: student2.id,
+        student3_id: student3.id,
+        guest_id: guest.id,
+        course_id: course.id,
+        hidden_course_id: hidden_course.id,
+        course_ctx,
+        hidden_course_ctx: hidden_ctx,
+        cat_id: cat.id,
+        group1_id: g1.id,
+        group2_id: g2.id,
+        enrol_manual_id: inst.id,
+        role_admin: 1i64,
+        role_teacher: 2i64,
+        role_student: 3i64,
+    }
+}
+
+// ============================================================================
+// 1. Capabilities & EventKeys
+// ============================================================================
+
+test "w11_capabilities_and_event_keys_exact_counts" {
+    let caps = lms.comms.comms_capabilities()
+    assert(caps.len() == 34u64)
+    let keys = lms.comms.comms_event_keys()
+    assert(keys.len() == 37u64)
+    assert(keys[0].kind == lms.comms.EVENT_KIND_CLASS)
+    let ev_id = lms.comms.make_event_id("calendar_event_created", 2i64, 10i64, 5i64, 1u64)
+    assert(ev_id == "calendar_event_created:2:10:5:1")
+    assert(lms.comms.calendar_event_moodle_type(lms.comms.CalendarEventType.Course) == 0i64)
+    assert(lms.comms.calendar_event_moodle_type(lms.comms.CalendarEventType.ModuleAction) == 1i64)
+    assert(lms.comms.calendar_event_moodle_eventtype(lms.comms.CalendarEventType.Group) == "group")
+}
+
+// ============================================================================
+// 2. Calendar: Gregorian, DST repeats, promotion, cron DAY_SECS, SyncPruneMode, MDL-74915
+// ============================================================================
+
+test "w11_calendar_gregorian_bounds_and_leap_years" {
+    assert(lms.comms.gregorian_is_valid_date(1900, 1u8, 1u8))
+    assert(lms.comms.gregorian_is_valid_date(2050, 12u8, 31u8))
+    assert(!lms.comms.gregorian_is_valid_date(1899, 12u8, 31u8))
+    assert(!lms.comms.gregorian_is_valid_date(2051, 1u8, 1u8))
+    assert(!lms.comms.gregorian_is_leap_year(1900)?)
+    assert(lms.comms.gregorian_is_leap_year(2000)?)
+    assert(lms.comms.gregorian_days_in_month(2024, 2u8)? == 29u8)
+    assert(lms.comms.gregorian_days_in_month(2023, 2u8)? == 28u8)
+}
+
+test "w11_calendar_dst_spring_forward_and_fall_back_repeats" {
+    let env = setup_env()?
+
+    // Start time in spring-forward gap (2026-03-08 02:30 America/New_York) MUST reject.
+    let gap_dt = lms.ui_model.LocalDateTime {
+        year: 2026,
+        month: 3u8,
+        day: 8u8,
+        hour: 2u8,
+        minute: 30u8,
+        fold: 0u8,
+    }
+    let bad_input = lms.comms.NewCalendarEvent {
+        name: "Gap",
+        description: "",
+        event_type: lms.comms.CalendarEventType.Course,
+        course_id: env.course_id,
+        category_id: 0i64,
+        group_id: 0i64,
+        user_id: env.teacher_id,
+        modulename: "",
+        instance_id: 0i64,
+        component: "",
+        subscription_id: 0i64,
+        uuid: "",
+        timestart: 0i64,
+        timeduration: 3600i64,
+        repeats: 1u64,
+        visible: true,
+        tz: lms.ui_model.TimeZone.AmericaNewYork,
+    }
+    let gap_rejected: bool = try {
+        let _ = env.store.create_event_local(env.users, env.rbac, env.courses, env.enrol, bad_input, gap_dt, env.teacher_id, 500i64)?
+        false
+    } catch {
+        lms.comms.CommsError.DstNonExistentLocalTime => true,
+        other => fail other,
+    }
+    assert(gap_rejected)
+
+    // Repeat starting 2026-03-01 02:30 EST -> occ 2 (2026-03-08) shifts +1h to 03:30 EDT -> occ 3 (2026-03-15) returns to 02:30 EDT.
+    let start_spring = lms.ui_model.LocalDateTime {
+        year: 2026,
+        month: 3u8,
+        day: 1u8,
+        hour: 2u8,
+        minute: 30u8,
+        fold: 0u8,
+    }
+    let spring_in = lms.comms.NewCalendarEvent {
+        name: "Weekly 02:30",
+        description: "<script>alert(1)</script><b>Safe</b>",
+        event_type: lms.comms.CalendarEventType.Course,
+        course_id: env.course_id,
+        category_id: 0i64,
+        group_id: 0i64,
+        user_id: env.teacher_id,
+        modulename: "",
+        instance_id: 0i64,
+        component: "",
+        subscription_id: 0i64,
+        uuid: "",
+        timestart: 0i64,
+        timeduration: 1800i64,
+        repeats: 3u64,
+        visible: true,
+        tz: lms.ui_model.TimeZone.AmericaNewYork,
+    }
+    let occs = env.store.create_event_local(env.users, env.rbac, env.courses, env.enrol, spring_in, start_spring, env.teacher_id, 500i64)?
+    assert(occs.len() == 3u64)
+    assert(occs[0].repeat_id == occs[0].id)
+    assert(occs[1].repeat_id == occs[0].id)
+    assert(occs[0].description_sanitized == "<b>Safe</b>")
+
+    let d0 = lms.comms.unix_ts_to_local(lms.ui_model.TimeZone.AmericaNewYork, occs[0].timestart)?
+    let d1 = lms.comms.unix_ts_to_local(lms.ui_model.TimeZone.AmericaNewYork, occs[1].timestart)?
+    let d2 = lms.comms.unix_ts_to_local(lms.ui_model.TimeZone.AmericaNewYork, occs[2].timestart)?
+    assert(d0.hour == 2u8 && d0.minute == 30u8)
+    assert(d1.hour == 3u8 && d1.minute == 30u8)
+    assert(d2.hour == 2u8 && d2.minute == 30u8)
+
+    // Fall-back repeat starting 2026-10-25 01:30 EDT -> 2026-11-01 01:30 keeps fold=0u8 (EDT).
+    let start_fall = lms.ui_model.LocalDateTime {
+        year: 2026,
+        month: 10u8,
+        day: 25u8,
+        hour: 1u8,
+        minute: 30u8,
+        fold: 0u8,
+    }
+    let fall_in = lms.comms.NewCalendarEvent {
+        name: "Fall Repeat",
+        description: "",
+        event_type: lms.comms.CalendarEventType.Course,
+        course_id: env.course_id,
+        category_id: 0i64,
+        group_id: 0i64,
+        user_id: env.teacher_id,
+        modulename: "",
+        instance_id: 0i64,
+        component: "",
+        subscription_id: 0i64,
+        uuid: "",
+        timestart: 0i64,
+        timeduration: 1800i64,
+        repeats: 3u64,
+        visible: true,
+        tz: lms.ui_model.TimeZone.AmericaNewYork,
+    }
+    let foccs = env.store.create_event_local(env.users, env.rbac, env.courses, env.enrol, fall_in, start_fall, env.teacher_id, 500i64)?
+    assert(foccs.len() == 3u64)
+    assert(foccs[1].fold == 0u8)
+    let fd1 = lms.comms.unix_ts_to_local(lms.ui_model.TimeZone.AmericaNewYork, foccs[1].timestart)?
+    let fd2 = lms.comms.unix_ts_to_local(lms.ui_model.TimeZone.AmericaNewYork, foccs[2].timestart)?
+    assert(fd1.hour == 1u8 && fd1.fold == 0u8)
+    assert(fd2.hour == 1u8 && fd2.minute == 30u8)
+
+    // edit_all_repeats with LocalTimePreserve across fall-back keeps 10:00 local time.
+    let new_first = lms.comms.local_to_unix_ts(
+        lms.ui_model.TimeZone.AmericaNewYork,
+        lms.ui_model.LocalDateTime { year: 2026, month: 10u8, day: 25u8, hour: 10u8, minute: 0u8, fold: 0u8 },
+    )?
+    let upd_list = env.store.update_event(
+        env.users,
+        env.rbac,
+        env.courses,
+        env.enrol,
+        foccs[0].id,
+        lms.comms.UpdateCalendarEvent {
+            name: "Fall Renamed",
+            description: "",
+            course_id: env.course_id,
+            group_id: 0i64,
+            timestart: new_first,
+            timeduration: 1800i64,
+            visible: true,
+            edit_all_repeats: true,
+            tz: lms.ui_model.TimeZone.AmericaNewYork,
+        },
+        env.teacher_id,
+        600i64,
+    )?
+    assert(upd_list.len() == 3u64)
+    let u2 = lms.comms.unix_ts_to_local(lms.ui_model.TimeZone.AmericaNewYork, upd_list[2].timestart)?
+    assert(u2.hour == 10u8 && u2.minute == 0u8)
+    assert(upd_list[2].name == "Fall Renamed")
+
+    // Deleting repeat parent promotes next lowest id ASC to new repeat_id.
+    let deleted_cnt = env.store.delete_event(env.users, env.rbac, env.courses, env.enrol, foccs[0].id, false, env.teacher_id, 700i64)?
+    assert(deleted_cnt == 1u64)
+    let .Some(promoted1) = env.store.events.lookup(foccs[1].id) else {
+        assert(false)
+        return
+    }
+    let .Some(promoted2) = env.store.events.lookup(foccs[2].id) else {
+        assert(false)
+        return
+    }
+    assert(promoted1.repeat_id == foccs[1].id)
+    assert(promoted2.repeat_id == foccs[1].id)
+
+    // delete_all_repeats deletes all remaining items in series.
+    let del_all = env.store.delete_event(env.users, env.rbac, env.courses, env.enrol, promoted1.id, true, env.teacher_id, 800i64)?
+    assert(del_all == 2u64)
+    assert(env.store.events.lookup(foccs[1].id).is_none())
+    assert(env.store.events.lookup(foccs[2].id).is_none())
+}
+
+test "w11_calendar_visibility_empty_filter_and_export_mdl74915" {
+    let env = setup_env()?
+
+    let ts = lms.comms.local_to_unix_ts(
+        lms.ui_model.TimeZone.Utc,
+        lms.ui_model.LocalDateTime { year: 2026, month: 5u8, day: 10u8, hour: 9u8, minute: 0u8, fold: 0u8 },
+    )?
+    // Group 1 event, Hidden course event, User private event, and component-owned event.
+    let g_ev = env.store.create_event(
+        env.users,
+        env.rbac,
+        env.courses,
+        env.enrol,
+        lms.comms.NewCalendarEvent {
+            name: "Group A Lab",
+            description: "",
+            event_type: lms.comms.CalendarEventType.Group,
+            course_id: env.course_id,
+            category_id: 0i64,
+            group_id: env.group1_id,
+            user_id: env.teacher_id,
+            modulename: "",
+            instance_id: 0i64,
+            component: "",
+            subscription_id: 0i64,
+            uuid: "",
+            timestart: ts,
+            timeduration: 3600i64,
+            repeats: 0u64,
+            visible: true,
+            tz: lms.ui_model.TimeZone.Utc,
+        },
+        env.teacher_id,
+        500i64,
+    )?
+    let h_ev = env.store.create_event(
+        env.users,
+        env.rbac,
+        env.courses,
+        env.enrol,
+        lms.comms.NewCalendarEvent {
+            name: "Hidden Course Event",
+            description: "",
+            event_type: lms.comms.CalendarEventType.Course,
+            course_id: env.hidden_course_id,
+            category_id: 0i64,
+            group_id: 0i64,
+            user_id: env.teacher_id,
+            modulename: "",
+            instance_id: 0i64,
+            component: "",
+            subscription_id: 0i64,
+            uuid: "",
+            timestart: ts,
+            timeduration: 3600i64,
+            repeats: 0u64,
+            visible: true,
+            tz: lms.ui_model.TimeZone.Utc,
+        },
+        env.admin_id,
+        500i64,
+    )?
+    let u_ev = env.store.create_event(
+        env.users,
+        env.rbac,
+        env.courses,
+        env.enrol,
+        lms.comms.NewCalendarEvent.basic("S1 Private", lms.comms.CalendarEventType.User, env.student1_id, ts),
+        env.student1_id,
+        500i64,
+    )?
+    let comp_ev = env.store.create_event(
+        env.users,
+        env.rbac,
+        env.courses,
+        env.enrol,
+        lms.comms.NewCalendarEvent {
+            name: "Component Event",
+            description: "",
+            event_type: lms.comms.CalendarEventType.Course,
+            course_id: env.course_id,
+            category_id: 0i64,
+            group_id: 0i64,
+            user_id: env.teacher_id,
+            modulename: "",
+            instance_id: 0i64,
+            component: "mod_assign",
+            subscription_id: 0i64,
+            uuid: "",
+            timestart: ts,
+            timeduration: 0i64,
+            repeats: 0u64,
+            visible: true,
+            tz: lms.ui_model.TimeZone.Utc,
+        },
+        env.teacher_id,
+        500i64,
+    )?
+
+    // Empty filter is fail-closed.
+    let empty_res = env.store.query_events(env.users, env.rbac, env.courses, env.enrol, lms.comms.CalendarQueryFilter.empty(), env.admin_id, 500i64)
+    assert(empty_res.is_empty())
+
+    // Manual edit of component-owned event denied even for teacher.
+    assert(!lms.comms.can_edit_event(env.store, env.users, env.rbac, env.courses, env.enrol, comp_ev[0].id, env.teacher_id))
+
+    // Student1 (in Group A) sees Group A event, NOT hidden course event; Student3 (in Group B) does NOT see Group A event or S1 private.
+    assert(lms.comms.can_view_event(env.store, env.users, env.rbac, env.courses, env.enrol, g_ev[0].id, env.student1_id, 500i64))
+    assert(!lms.comms.can_view_event(env.store, env.users, env.rbac, env.courses, env.enrol, g_ev[0].id, env.student3_id, 500i64))
+    assert(!lms.comms.can_view_event(env.store, env.users, env.rbac, env.courses, env.enrol, h_ev[0].id, env.student1_id, 500i64))
+    assert(!lms.comms.can_view_event(env.store, env.users, env.rbac, env.courses, env.enrol, u_ev[0].id, env.student3_id, 500i64))
+
+    // MDL-74915 export token & group intersection check.
+    let tok1 = lms.comms.get_calendar_export_token(env.store, env.users, env.student1_id)?
+    let exp1 = lms.comms.export_calendar_events(env.store, env.users, env.rbac, env.courses, env.enrol, env.student1_id, tok1, 500i64)?
+    let saw_g1 = false
+    let saw_h = false
+    for ev in exp1 {
+        if ev.id == g_ev[0].id { saw_g1 = true }
+        if ev.id == h_ev[0].id { saw_h = true }
+    }
+    assert(saw_g1 && !saw_h)
+
+    // Remove student1 from Group A -> export immediately omits Group A event!
+    let _ = env.courses.remove_group_member(env.group1_id, env.student1_id, env.teacher_id, lms.ui_model.Role.Teacher)?
+    let exp1_after = lms.comms.export_calendar_events(env.store, env.users, env.rbac, env.courses, env.enrol, env.student1_id, tok1, 501i64)?
+    for ev in exp1_after {
+        assert(ev.id != g_ev[0].id)
+    }
+
+    // Disabled calendar export fails closed.
+    env.store.config.enable_calendar_export = false
+    let exp_disabled: bool = try {
+        let _ = lms.comms.get_calendar_export_token(env.store, env.users, env.student1_id)?
+        false
+    } catch {
+        lms.comms.CommsError.CalendarExportDisabled => true,
+        other => fail other,
+    }
+    assert(exp_disabled)
+}
+
+test "w11_calendar_cron_day_secs_and_sync_prune_modes" {
+    let env = setup_env()?
+    let midnight_utc = lms.comms.local_to_unix_ts(
+        lms.ui_model.TimeZone.Utc,
+        lms.ui_model.LocalDateTime { year: 2026, month: 6u8, day: 1u8, hour: 0u8, minute: 0u8, fold: 0u8 },
+    )?
+    let sub_h = env.store.add_subscription(
+        lms.comms.EventSubscription {
+            id: 0i64,
+            name: "Heuristic Feed",
+            url: "https://example.org/h.ics",
+            category_id: 0i64,
+            course_id: env.course_id,
+            group_id: 0i64,
+            user_id: env.teacher_id,
+            event_type: lms.comms.CalendarEventType.Course,
+            pollinterval: 3600i64,
+            lastupdated: 0i64,
+            prune_mode: lms.comms.SyncPruneMode.MoodleCountHeuristic,
+            tz: lms.ui_model.TimeZone.Utc,
+        },
+        env.teacher_id,
+        100i64,
+    )?
+    let sub_s = env.store.add_subscription(
+        lms.comms.EventSubscription {
+            id: 0i64,
+            name: "Strict Feed",
+            url: "https://example.org/s.ics",
+            category_id: 0i64,
+            course_id: env.course_id,
+            group_id: 0i64,
+            user_id: env.teacher_id,
+            event_type: lms.comms.CalendarEventType.Course,
+            pollinterval: 3600i64,
+            lastupdated: 0i64,
+            prune_mode: lms.comms.SyncPruneMode.StrictDiff,
+            tz: lms.ui_model.TimeZone.Utc,
+        },
+        env.teacher_id,
+        100i64,
+    )?
+
+    let init_feed: Vec<lms.comms.IncomingCalEvent> = [
+        lms.comms.IncomingCalEvent {
+            uuid: "u1",
+            name: "All Day",
+            description: "",
+            timestart: midnight_utc,
+            timeduration: lms.comms.DAY_SECS,
+            visible: true,
+        },
+        lms.comms.IncomingCalEvent {
+            uuid: "u2",
+            name: "Keep",
+            description: "",
+            timestart: midnight_utc + 3600i64,
+            timeduration: 3600i64,
+            visible: true,
+        },
+    ]
+    env.store.set_subscription_feed(sub_h.id, init_feed)?
+    env.store.set_subscription_feed(sub_s.id, init_feed)?
+
+    let sum1 = env.store.run_calendar_cron_task(5000i64)
+    assert(sum1.subscriptions_polled == 2u64)
+    assert(sum1.events_created == 4u64)
+
+    // Verify all-day quirk: DAY_SECS at 00:00:00 -> 0.
+    let ekeys = env.store.events.keys_view().to_vec()
+    let found_allday_zero = false
+    for eid in ekeys {
+        if env.store.events.lookup(eid) is .Some(ev) {
+            if ev.uuid == "u1" {
+                assert(ev.timeduration == 0i64)
+                found_allday_zero = true
+            }
+        }
+    }
+    assert(found_allday_zero)
+
+    // Calling again before pollinterval elapses polls 0 subscriptions.
+    let sum_skip = env.store.run_calendar_cron_task(6000i64)
+    assert(sum_skip.subscriptions_polled == 0u64)
+
+    // Equal-count replacement: MoodleCountHeuristic does NOT prune u1; StrictDiff DOES prune u1.
+    let next_feed: Vec<lms.comms.IncomingCalEvent> = [
+        lms.comms.IncomingCalEvent {
+            uuid: "u2",
+            name: "Keep",
+            description: "",
+            timestart: midnight_utc + 3600i64,
+            timeduration: 3600i64,
+            visible: true,
+        },
+        lms.comms.IncomingCalEvent {
+            uuid: "u3",
+            name: "New",
+            description: "",
+            timestart: midnight_utc + 7200i64,
+            timeduration: 1800i64,
+            visible: true,
+        },
+    ]
+    env.store.set_subscription_feed(sub_h.id, next_feed)?
+    env.store.set_subscription_feed(sub_s.id, next_feed)?
+
+    let sum2 = env.store.run_calendar_cron_task(10000i64)
+    assert(sum2.subscriptions_polled == 2u64)
+    assert(sum2.events_pruned == 1u64)
+}
+
+test "w11_calendar_cron_dedups_duplicate_uuid_within_same_batch" {
+    let env = setup_env()?
+    let midnight_utc = lms.comms.local_to_unix_ts(
+        lms.ui_model.TimeZone.Utc,
+        lms.ui_model.LocalDateTime { year: 2026, month: 6u8, day: 2u8, hour: 0u8, minute: 0u8, fold: 0u8 },
+    )?
+    let sub = env.store.add_subscription(
+        lms.comms.EventSubscription {
+            id: 0i64,
+            name: "Dup Feed",
+            url: "https://example.org/dup.ics",
+            category_id: 0i64,
+            course_id: env.course_id,
+            group_id: 0i64,
+            user_id: env.teacher_id,
+            event_type: lms.comms.CalendarEventType.Course,
+            pollinterval: 3600i64,
+            lastupdated: 0i64,
+            prune_mode: lms.comms.SyncPruneMode.StrictDiff,
+            tz: lms.ui_model.TimeZone.Utc,
+        },
+        env.teacher_id,
+        100i64,
+    )?
+    let dup_feed: Vec<lms.comms.IncomingCalEvent> = [
+        lms.comms.IncomingCalEvent {
+            uuid: "dup-uuid-1",
+            name: "First Version",
+            description: "v1",
+            timestart: midnight_utc,
+            timeduration: 3600i64,
+            visible: true,
+        },
+        lms.comms.IncomingCalEvent {
+            uuid: "dup-uuid-1",
+            name: "Second Version",
+            description: "v2",
+            timestart: midnight_utc + 1800i64,
+            timeduration: 7200i64,
+            visible: true,
+        },
+    ]
+    env.store.set_subscription_feed(sub.id, dup_feed)?
+    let sum = env.store.run_calendar_cron_task(5000i64)
+    assert(sum.subscriptions_polled == 1u64)
+    assert(sum.events_created == 1u64)
+    assert(sum.events_updated == 1u64)
+    assert(env.store.events.len() == 1u64)
+    let ekeys = env.store.events.keys_view().to_vec()
+    let .Some(ev) = env.store.events.lookup(ekeys[0]) else {
+        assert(false)
+        return
+    }
+    assert(ev.uuid == "dup-uuid-1")
+    assert(ev.name == "Second Version")
+    assert(ev.description_sanitized == "v2")
+    assert(ev.timestart == midnight_utc + 1800i64)
+    assert(ev.timeduration == 7200i64)
+}
+
+// ============================================================================
+// 3. Messaging: can_contact_user, group retry, popup, email, airnotifier, sms
+// ============================================================================
+
+test "w11_messaging_can_contact_user_priority_and_no_bypass" {
+    let env = setup_env()?
+
+    // User with ONLY readallmessages + manageallmessaging (no sendmessage / messageanyuser) MUST NOT bypass can_contact_user.
+    let _ = env.rbac.create_role(4i64, "auditor", "Auditor")?
+    env.rbac.set_role_permission(4i64, lms.comms.CAP_SITE_READ_ALL_MESSAGES, lms.auth.Permission.Allow)?
+    env.rbac.set_role_permission(4i64, lms.comms.CAP_SITE_MANAGE_ALL_MESSAGING, lms.auth.Permission.Allow)?
+    let auditor = env.users.create_user(lms.auth.NewUser {
+        username: "auditor",
+        email: "aud@example.org",
+        firstname: "Aud",
+        lastname: "Itor",
+        password_hash: "h",
+        auth_plugin: "manual",
+    }, 100i64)?
+    env.rbac.assign_role(auditor.id, 4i64, lms.auth.SYSTEM_CONTEXT_ID)?
+    assert(!lms.comms.can_contact_user(env.store, env.users, env.rbac, env.courses, env.enrol, auditor.id, env.student1_id, 500i64))
+
+    // Site privacy downgrades to CourseMember (not OnlyContacts) when !messaging_all_users.
+    env.store.config.messaging_all_users = false
+    env.store.set_message_privacy(env.student2_id, lms.comms.MessagePrivacy.Site)
+    // student1 and student2 share course_id -> allowed!
+    assert(lms.comms.can_contact_user(env.store, env.users, env.rbac, env.courses, env.enrol, env.student1_id, env.student2_id, 500i64))
+
+    // Unrelated user (no shared course) cannot contact student2 when !messaging_all_users.
+    let outsider = env.users.create_user(lms.auth.NewUser {
+        username: "outsider",
+        email: "out@example.org",
+        firstname: "Out",
+        lastname: "Sider",
+        password_hash: "h",
+        auth_plugin: "manual",
+    }, 100i64)?
+    env.rbac.assign_role(outsider.id, env.role_student, lms.auth.SYSTEM_CONTEXT_ID)?
+    assert(!lms.comms.can_contact_user(env.store, env.users, env.rbac, env.courses, env.enrol, outsider.id, env.student2_id, 500i64))
+    env.store.config.messaging_all_users = true
+    assert(lms.comms.can_contact_user(env.store, env.users, env.rbac, env.courses, env.enrol, outsider.id, env.student2_id, 500i64))
+
+    // Block stops student1 -> student2, EXCEPT teacher with course-level messageanyuser overrides block!
+    env.store.block_user(env.student2_id, env.student1_id, 500i64)?
+    env.store.block_user(env.student2_id, env.teacher_id, 500i64)?
+    assert(!lms.comms.can_contact_user(env.store, env.users, env.rbac, env.courses, env.enrol, env.student1_id, env.student2_id, 500i64))
+    assert(!lms.comms.can_contact_user(env.store, env.users, env.rbac, env.courses, env.enrol, env.teacher_id, env.student2_id, 500i64))
+    env.rbac.set_context_override(env.course_ctx, env.role_teacher, lms.comms.CAP_SITE_MESSAGE_ANY_USER, lms.auth.Permission.Allow)?
+    assert(lms.comms.can_contact_user(env.store, env.users, env.rbac, env.courses, env.enrol, env.teacher_id, env.student2_id, 500i64))
+
+    // Contact request lifecycle.
+    let req = env.store.create_contact_request(env.users, env.student1_id, env.student3_id, 500i64)?
+    env.store.confirm_contact_request(req.id, env.student3_id, 505i64)?
+    assert(env.store.is_contact(env.student1_id, env.student3_id))
+}
+
+test "w11_messaging_group_retry_revocation_mute_emailstop_and_popup" {
+    let env = setup_env()?
+
+    // Group A conversation with student1 and student2.
+    let conv = env.store.create_conversation(
+        lms.comms.ConversationType.Group,
+        "Group A Chat",
+        env.course_id,
+        env.group1_id,
+        [env.student1_id, env.student2_id],
+        500i64,
+    )?
+
+    let msg1 = env.store.send_message_to_conversation(
+        env.users,
+        env.rbac,
+        env.courses,
+        env.enrol,
+        conv.id,
+        env.student1_id,
+        "Hello Group A!",
+        "deliv-1",
+        510i64,
+    )?
+    assert(msg1.fullmessage_sanitized == "Hello Group A!")
+    // Chat message MUST NOT create message_popup_notifications rows.
+    assert(env.store.popup_notifications.len() == 0u64)
+
+    // Duplicate delivery_id_prefix does not duplicate deliveries.
+    let before_deliv_count = env.store.deliveries.len()
+    let _ = env.store.send_message_to_conversation(
+        env.users,
+        env.rbac,
+        env.courses,
+        env.enrol,
+        conv.id,
+        env.student1_id,
+        "Hello Group A!",
+        "deliv-1",
+        511i64,
+    )?
+    assert(env.store.deliveries.len() == before_deliv_count)
+
+    // Remove student2 from Group A BEFORE run_send_email_task retries delivery!
+    let _ = env.courses.remove_group_member(env.group1_id, env.student2_id, env.teacher_id, lms.ui_model.Role.Teacher)?
+    let (deliv_ok, deliv_skip) = env.store.run_send_email_task(env.users, env.rbac, env.courses, env.enrol, 520i64)
+    assert(deliv_ok == 0u64)
+    assert(deliv_skip == 1u64)
+    let found_revoked = false
+    for di in env.store.deliveries {
+        if di.delivery_id == "deliv-1:email:${env.student2_id}" {
+            assert(di.status == lms.comms.DeliveryStatus.SkippedRevokedPermission)
+            found_revoked = true
+        }
+    }
+    assert(found_revoked)
+
+    // Newly added member student3 does NOT retroactively receive deliv-1.
+    let _ = env.courses.add_group_member(env.group1_id, env.student3_id, env.teacher_id, lms.ui_model.Role.Teacher, 525i64)?
+    let _ = lms.comms.handle_group_membership_changed(mut env.store, env.users, env.rbac, env.courses, env.enrol, env.course_id, env.group1_id, env.student3_id, 525i64)
+    for di in env.store.deliveries {
+        assert(di.recipient_id != env.student3_id)
+    }
+
+    // New message deliv-2 DOES queue for student3; on_message_viewed clears email_queue.
+    let msg2 = env.store.send_message_to_conversation(
+        env.users,
+        env.rbac,
+        env.courses,
+        env.enrol,
+        conv.id,
+        env.student1_id,
+        "Welcome student3",
+        "deliv-2",
+        530i64,
+    )?
+    let cleared = env.store.on_message_viewed(env.student3_id, msg2.id, 535i64)
+    assert(cleared == 1u64)
+    assert(env.store.email_queue.is_empty())
+
+    // Muted conversation skips even Forced notifications!
+    env.store.mute_conversation(env.student3_id, conv.id)
+    let forced_item = lms.comms.DeliveryItem {
+        delivery_id: "forced-muted-test",
+        conversation_id: conv.id,
+        message_id: msg2.id,
+        notification_id: 0i64,
+        sender_id: env.student1_id,
+        recipient_id: env.student3_id,
+        course_id: env.course_id,
+        group_id: env.group1_id,
+        processor: lms.comms.MessageProcessorKind.Email,
+        provider_name: "forced_alert",
+        permitted: lms.comms.MessagePermitted.Forced,
+        status: lms.comms.DeliveryStatus.Pending,
+        attempts: 0u64,
+        created_at: 540i64,
+        updated_at: 540i64,
+    }
+    assert(env.store.enqueue_direct_delivery(forced_item))
+    let muted_out = env.store.retry_delivery(env.users, env.rbac, env.courses, env.enrol, "forced-muted-test", 541i64)?
+    assert(muted_out == lms.comms.DeliveryStatus.SkippedMuted)
+
+    // Real notification writes popup_notifications row.
+    let notif = env.store.send_notification(
+        env.users,
+        env.rbac,
+        env.courses,
+        env.enrol,
+        lms.comms.NewNotification {
+            user_id_from: env.teacher_id,
+            user_id_to: env.student1_id,
+            subject: "Alert",
+            fullmessage: "Quiz soon",
+            component: "mod_quiz",
+            eventtype: "notifications",
+            course_id: env.course_id,
+            group_id: 0i64,
+            delivery_id: "notif-1",
+            anonymous: false,
+        },
+        550i64,
+    )?
+    assert(notif.id > 0i64)
+    assert(env.store.popup_notifications.len() == 1u64)
+
+    // emailstop blocks non-Forced email but NOT Forced email (unmuted).
+    env.store.set_emailstop(env.student1_id, true)
+    let non_forced = lms.comms.DeliveryItem {
+        delivery_id: "es-nonforced",
+        conversation_id: 0i64,
+        message_id: 0i64,
+        notification_id: 0i64,
+        sender_id: env.teacher_id,
+        recipient_id: env.student1_id,
+        course_id: env.course_id,
+        group_id: 0i64,
+        processor: lms.comms.MessageProcessorKind.Email,
+        provider_name: "notifications",
+        permitted: lms.comms.MessagePermitted.Permitted,
+        status: lms.comms.DeliveryStatus.Pending,
+        attempts: 0u64,
+        created_at: 560i64,
+        updated_at: 560i64,
+    }
+    let _ = env.store.enqueue_direct_delivery(non_forced)
+    assert(env.store.retry_delivery(env.users, env.rbac, env.courses, env.enrol, "es-nonforced", 561i64)? == lms.comms.DeliveryStatus.SkippedEmailStop)
+    let forced_ok = lms.comms.DeliveryItem {
+        delivery_id: "es-forced",
+        conversation_id: 0i64,
+        message_id: 0i64,
+        notification_id: 0i64,
+        sender_id: env.teacher_id,
+        recipient_id: env.student1_id,
+        course_id: env.course_id,
+        group_id: 0i64,
+        processor: lms.comms.MessageProcessorKind.Email,
+        provider_name: "forced_alert",
+        permitted: lms.comms.MessagePermitted.Forced,
+        status: lms.comms.DeliveryStatus.Pending,
+        attempts: 0u64,
+        created_at: 560i64,
+        updated_at: 560i64,
+    }
+    let _ = env.store.enqueue_direct_delivery(forced_ok)
+    assert(env.store.retry_delivery(env.users, env.rbac, env.courses, env.enrol, "es-forced", 561i64)? == lms.comms.DeliveryStatus.Delivered)
+}
+
+test "w11_airnotifier_cleanup_mdl87795_and_message_sms" {
+    let env = setup_env()?
+    let (ud, ad) = env.store.register_user_device(env.student1_id, "com.moodle.app", "push-1", 500i64)?
+    assert(env.store.remove_user_device(ud.id, env.student2_id) == false)
+    assert(env.store.remove_user_device(ud.id, env.student1_id) == true)
+    assert(env.store.airnotifier_devices.contains(ad.id))
+    let cleaned = env.store.run_airnotifier_cleanup_task()
+    assert(cleaned == 1u64)
+    assert(!env.store.airnotifier_devices.contains(ad.id))
+
+    // message_sms respects no_sms_ever and phone2.
+    let _ = env.store.register_sms_gateway("AWS Primary", "aws", 50i64, true, "1")?
+    env.store.set_phone2(env.student1_id, "05551234567")
+    let sent = env.store.send_message_sms(env.users, env.student1_id, "Hi!", 600i64)?
+    assert(sent.status == lms.comms.SmsStatus.Sent)
+    env.store.config.no_sms_ever = true
+    let blocked: bool = try {
+        let _ = env.store.send_message_sms(env.users, env.student1_id, "Hi!", 601i64)?
+        false
+    } catch {
+        lms.comms.CommsError.GatewayNotAvailable => true,
+        other => fail other,
+    }
+    assert(blocked)
+}
+
+// ============================================================================
+// 4. Communication & SMS
+// ============================================================================
+
+test "w11_communication_provider_switch_and_group_sync" {
+    let env = setup_env()?
+
+    // Student cannot configure communication.
+    let denied: bool = try {
+        let _ = env.store.configure_communication(
+            env.users, env.rbac, env.courses, env.enrol,
+            env.course_id, env.group1_id, lms.comms.CommProvider.Matrix, "Room", "", env.student1_id, 500i64,
+        )?
+        false
+    } catch {
+        lms.comms.CommsError.AccessDenied => true,
+        other => fail other,
+    }
+    assert(denied)
+
+    // Invalid CustomLink URL rejected.
+    let bad_url: bool = try {
+        let _ = env.store.configure_communication(
+            env.users, env.rbac, env.courses, env.enrol,
+            env.course_id, env.group1_id, lms.comms.CommProvider.CustomLink, "Link", "javascript:alert(1)", env.teacher_id, 500i64,
+        )?
+        false
+    } catch {
+        lms.comms.CommsError.InvalidUrl => true,
+        other => fail other,
+    }
+    assert(bad_url)
+
+    // Configure Matrix for Group A.
+    let m1 = env.store.configure_communication(
+        env.users, env.rbac, env.courses, env.enrol,
+        env.course_id, env.group1_id, lms.comms.CommProvider.Matrix, "Group A Matrix", "", env.teacher_id, 500i64,
+    )?
+    assert(m1.active)
+    assert(lms.comms.matrix_power_level(env.users, env.rbac, env.teacher_id, env.course_ctx, false) == 51i64)
+    assert(lms.comms.matrix_power_level(env.users, env.rbac, env.student1_id, env.course_ctx, false) == 0i64)
+    assert(lms.comms.matrix_power_level(env.users, env.rbac, env.admin_id, env.course_ctx, true) == 90i64)
+
+    // Remove student2 from Group A -> sync marks student2 deleted = true.
+    let _ = env.courses.remove_group_member(env.group1_id, env.student2_id, env.teacher_id, lms.ui_model.Role.Teacher)?
+    let (_, deleted) = env.store.sync_room_membership(env.users, env.rbac, env.courses, env.enrol, env.course_id, env.group1_id, 510i64)
+    assert(deleted == 1u64)
+
+    // Switch provider to CustomLink -> old Matrix room inactive and all its users deleted = true.
+    let c2 = env.store.configure_communication(
+        env.users, env.rbac, env.courses, env.enrol,
+        env.course_id, env.group1_id, lms.comms.CommProvider.CustomLink, "Group A Link", "https://chat.example.org/ga", env.teacher_id, 520i64,
+    )?
+    assert(c2.active)
+    let .Some(old_m1) = env.store.comm_instances.lookup(m1.id) else {
+        assert(false)
+        return
+    }
+    assert(!old_m1.active)
+    let ckeys = env.store.comm_users.keys_view().to_vec()
+    for cuid in ckeys {
+        if env.store.comm_users.lookup(cuid) is .Some(cu) {
+            if cu.comm_id == m1.id {
+                assert(cu.deleted)
+            }
+        }
+    }
+}
+
+test "w11_sms_sensitive_gateway_selection_and_length_limit" {
+    let env = setup_env()?
+
+    assert(lms.comms.format_sms_number("0 (555) 123-4567", "1")? == "+15551234567")
+    assert(lms.comms.mask_phone_number("+15551234567") == "***4567")
+
+    let gw_disabled = env.store.register_sms_gateway("Disabled AWS", "aws", 100i64, false, "1")?
+    let gw_aws = env.store.register_sms_gateway("AWS", "aws", 50i64, true, "1")?
+    let gw_modica = env.store.register_sms_gateway("Modica", "modica", 50i64, true, "1")?
+    assert(gw_aws.id < gw_modica.id)
+
+    // Equal priority tie-break selects ascending gateway.id (gw_aws).
+    let .Some(picked) = lms.comms.select_sms_gateway(env.store, 0i64) else {
+        assert(false)
+        return
+    }
+    assert(picked.id == gw_aws.id)
+
+    // Explicit disabled gateway MUST fail closed -> GatewayNotAvailable!
+    let dis_res = env.store.send_sms(
+        lms.comms.SendSmsRequest {
+            recipient_phone: "+15551234567",
+            content: "Hello",
+            country_code: "1",
+            gateway_id: gw_disabled.id,
+            is_sensitive: false,
+            is_async: false,
+        },
+        500i64,
+    )?
+    assert(dis_res.status == lms.comms.SmsStatus.GatewayNotAvailable)
+
+    // is_sensitive && is_async MUST reject in BOTH send_sms and send_sms_message.
+    let s1_rej: bool = try {
+        let _ = env.store.send_sms(
+            lms.comms.SendSmsRequest {
+                recipient_phone: "+15551234567",
+                content: "OTP 123456",
+                country_code: "1",
+                gateway_id: 0i64,
+                is_sensitive: true,
+                is_async: true,
+            },
+            500i64,
+        )?
+        false
+    } catch {
+        lms.comms.CommsError.InvalidInput => true,
+        other => fail other,
+    }
+    let s2_rej: bool = try {
+        let _ = env.store.send_sms_message(
+            lms.comms.SendSmsRequest {
+                recipient_phone: "+15551234567",
+                content: "OTP 123456",
+                country_code: "1",
+                gateway_id: 0i64,
+                is_sensitive: true,
+                is_async: true,
+            },
+            500i64,
+        )?
+        false
+    } catch {
+        lms.comms.CommsError.InvalidInput => true,
+        other => fail other,
+    }
+    assert(s1_rej && s2_rej)
+
+    // Sensitive sync SMS clears content and masks phone.
+    let sens_ok = env.store.send_sms(
+        lms.comms.SendSmsRequest {
+            recipient_phone: "+15551234567",
+            content: "OTP 999999",
+            country_code: "1",
+            gateway_id: 0i64,
+            is_sensitive: true,
+            is_async: false,
+        },
+        500i64,
+    )?
+    assert(sens_ok.status == lms.comms.SmsStatus.Sent)
+    assert(sens_ok.content == "")
+    assert(sens_ok.recipient_masked == "***4567")
+
+    // Over 480 chars without URLs -> MessageOverSize.
+    let long_buf = std.bytes.Bytes.new()
+    for _i in 0u64..500u64 {
+        long_buf.push_byte(97u8)
+    }
+    let long_str = long_buf.to_str() ?? ""
+    let over_res = env.store.send_sms(
+        lms.comms.SendSmsRequest {
+            recipient_phone: "+15551234567",
+            content: long_str,
+            country_code: "1",
+            gateway_id: 0i64,
+            is_sensitive: false,
+            is_async: false,
+        },
+        500i64,
+    )?
+    assert(over_res.status == lms.comms.SmsStatus.MessageOverSize)
+
+    // Pre-hook blocks set_gateway_status and delete_gateway.
+    let _ = env.store.sms_pre_hook_blocked_gateways.insert(gw_aws.id)
+    let hook_blk: bool = try {
+        let _ = env.store.set_gateway_status(gw_aws.id, false)?
+        false
+    } catch {
+        lms.comms.CommsError.PreHookBlocked => true,
+        other => fail other,
+    }
+    assert(hook_blk)
+}
+
+// ============================================================================
+// 5. Social: comment, blog cron orphan prune, personal/site notes, RSS
+// ============================================================================
+
+test "w11_social_blog_cron_comment_permissions_notes_isolation_and_rss" {
+    let env = setup_env()?
+
+    // Draft and Site blog entries.
+    let draft = env.store.create_blog_entry(env.users, env.rbac, env.course_id, "My Draft", "secret", lms.comms.BlogPublishState.Draft, env.student1_id, 500i64)?
+    let site_post = env.store.create_blog_entry(env.users, env.rbac, 0i64, "Site Post", "hello", lms.comms.BlogPublishState.Site, env.teacher_id, 500i64)?
+
+    // Guest cannot view Site blog entry; student2 cannot view student1's Draft; neither can comment on Draft.
+    assert(!lms.comms.can_view_blog_entry(env.store, env.users, env.rbac, site_post.id, env.guest_id))
+    assert(!lms.comms.can_view_blog_entry(env.store, env.users, env.rbac, draft.id, env.student2_id))
+    let comment_denied: bool = try {
+        let _ = env.store.add_comment(env.users, env.rbac, env.course_ctx, lms.comms.CommentArea.BlogEntry, draft.id, "sneak", env.student2_id, 510i64)?
+        false
+    } catch {
+        lms.comms.CommsError.AccessDenied => true,
+        other => fail other,
+    }
+    assert(comment_denied)
+
+    // External blog sync + orphan blog_association prune.
+    let _ = env.store.add_blog_association(site_post.id, 9999i64, 510i64)? // missing context_id!
+    let _ = env.store.add_blog_association(site_post.id, env.course_ctx, 510i64)? // valid context_id
+    let _ = env.store.add_blog_external(env.users, env.rbac, env.admin_id, "Ext Feed", "https://example.org/rss", ["Synced Post 1"], 510i64)?
+    let bsum = env.store.run_blog_cron_task(env.rbac, 1000i64)
+    assert(bsum.externals_fetched == 1u64)
+    assert(bsum.entries_synced == 1u64)
+    assert(bsum.associations_pruned == 1u64)
+    assert(env.store.blog_associations.len() == 1u64)
+
+    // Notes: Personal note author_id != subject_user_id + STRICT AUTHOR ISOLATION!
+    let p_note = env.store.create_note(
+        env.users, env.rbac, env.courses, env.enrol,
+        env.student1_id, // subject_user_id
+        env.course_id,
+        "<b>Private</b><script>x()</script>",
+        lms.comms.NotePublishState.Personal,
+        env.teacher_id, // author_id
+        600i64,
+    )?
+    assert(p_note.author_id == env.teacher_id)
+    assert(p_note.subject_user_id == env.student1_id)
+    assert(p_note.content_sanitized == "<b>Private</b>")
+    // Author CAN view; subject_user_id, teacher2 (even with notes:view & notes:manage!), and admin CANNOT view Personal note!
+    assert(lms.comms.can_view_note(env.store, env.users, env.rbac, env.enrol, p_note.id, env.teacher_id))
+    assert(!lms.comms.can_view_note(env.store, env.users, env.rbac, env.enrol, p_note.id, env.student1_id))
+    assert(!lms.comms.can_view_note(env.store, env.users, env.rbac, env.enrol, p_note.id, env.teacher2_id))
+    assert(!lms.comms.can_view_note(env.store, env.users, env.rbac, env.enrol, p_note.id, env.admin_id))
+
+    let other_del_denied: bool = try {
+        env.store.delete_note(env.users, env.rbac, env.enrol, p_note.id, env.teacher2_id, 610i64)?
+        false
+    } catch {
+        lms.comms.CommsError.AccessDenied => true,
+        other => fail other,
+    }
+    assert(other_del_denied)
+
+    // Site note requires SITEID = 1 and SYSTEM_CONTEXT_ID capability.
+    let s_note = env.store.create_note(
+        env.users, env.rbac, env.courses, env.enrol,
+        env.student1_id,
+        lms.comms.SITEID,
+        "Sitewide note",
+        lms.comms.NotePublishState.Site,
+        env.admin_id,
+        620i64,
+    )?
+    assert(lms.comms.can_view_note(env.store, env.users, env.rbac, env.enrol, s_note.id, env.admin_id))
+    let bad_site_note: bool = try {
+        let _ = env.store.create_note(
+            env.users, env.rbac, env.courses, env.enrol,
+            env.student1_id, env.course_id, "Bad", lms.comms.NotePublishState.Site, env.admin_id, 621i64,
+        )?
+        false
+    } catch {
+        lms.comms.CommsError.InvalidInput => true,
+        other => fail other,
+    }
+    assert(bad_site_note)
+
+    // RSS: legacy 1.9 numeric token rejected, valid token omits student1's Draft from student2.
+    let legacy_rej: bool = try {
+        let _ = lms.comms.get_rss_feed(env.store, env.users, env.rbac, env.courses, env.enrol, env.course_ctx, "12345", "blog", 0i64, 700i64)?
+        false
+    } catch {
+        lms.comms.CommsError.LegacyRssTokenRejected => true,
+        other => fail other,
+    }
+    assert(legacy_rej)
+
+    let tok2 = env.store.issue_rss_token(env.users, env.student2_id)?
+    let feed2 = lms.comms.get_rss_feed(env.store, env.users, env.rbac, env.courses, env.enrol, env.course_ctx, tok2, "blog", 0i64, 700i64)?
+    for item in feed2 {
+        assert(item.id != draft.id)
+    }
+    assert(env.store.revoke_rss_token(env.student2_id))
+    let rev_rej: bool = try {
+        let _ = lms.comms.get_rss_feed(env.store, env.users, env.rbac, env.courses, env.enrol, env.course_ctx, tok2, "blog", 0i64, 701i64)?
+        false
+    } catch {
+        lms.comms.CommsError.AccessDenied => true,
+        other => fail other,
+    }
+    assert(rev_rej)
+}
+
+test "w11_dispatch_dedup_on_event_bus" {
+    let env = setup_env()?
+    let ev_id = lms.comms.make_event_id("note_created", env.course_id, 42i64, env.teacher_id, 1u64)
+    let r1 = lms.comms.dispatch_comms_event(mut env.store, mut env.bus, ev_id, lms.comms.event_note_created(), "note:42", 800i64)
+    assert(!r1.deduplicated)
+    assert(r1.handlers_invoked.len() == 1u64)
+    assert(env.store.has_dispatched_event(ev_id))
+    let r2 = lms.comms.dispatch_comms_event(mut env.store, mut env.bus, ev_id, lms.comms.event_note_created(), "note:42", 801i64)
+    assert(r2.deduplicated)
+}
+
+test "w11_seeded_sms_tie_break_calendar_and_personal_note_isolation" (seed: u64) {
+    let env = setup_env()?
+
+    // 1. Seeded SMS gateway tie-break and disabled exclusion.
+    let p_base = (seed % 5u64).to_i64() * 10i64
+    let g_dis = env.store.register_sms_gateway("Dis", "aws", p_base + 50i64, false, "1")?
+    let g_a = env.store.register_sms_gateway("A", "aws", p_base, true, "1")?
+    let g_b = env.store.register_sms_gateway("B", "modica", p_base, true, "1")?
+    let .Some(picked) = lms.comms.select_sms_gateway(env.store, 0i64) else {
+        assert(false)
+        return
+    }
+    assert(picked.id != g_dis.id)
+    assert(picked.id == g_a.id && g_a.id < g_b.id)
+    assert(lms.comms.select_sms_gateway(env.store, g_dis.id).is_none())
+
+    // 2. Seeded calendar date round-trip in 1900..=2050.
+    let year = 1900 + (seed % 151u64).to_i32()
+    let month = 1u8 + ((seed / 7u64) % 12u64).to_u8()
+    let max_d = lms.comms.gregorian_days_in_month(year, month)?
+    let day = 1u8 + ((seed / 13u64) % max_d.to_u64()).to_u8()
+    let dt = lms.ui_model.LocalDateTime {
+        year,
+        month,
+        day,
+        hour: ((seed / 3u64) % 24u64).to_u8(),
+        minute: ((seed / 5u64) % 60u64).to_u8(),
+        fold: 0u8,
+    }
+    let ts = lms.comms.local_to_unix_ts(lms.ui_model.TimeZone.Utc, dt)?
+    let rt = lms.comms.unix_ts_to_local(lms.ui_model.TimeZone.Utc, ts)?
+    assert(rt.year == dt.year && rt.month == dt.month && rt.day == dt.day && rt.hour == dt.hour && rt.minute == dt.minute)
+
+    // 3. Seeded Personal note isolation (author_id != subject_user_id).
+    let note = env.store.create_note(
+        env.users,
+        env.rbac,
+        env.courses,
+        env.enrol,
+        env.student1_id,
+        env.course_id,
+        "Seeded private note $seed",
+        lms.comms.NotePublishState.Personal,
+        env.teacher_id,
+        900i64,
+    )?
+    let actors = [env.teacher_id, env.teacher2_id, env.student1_id, env.admin_id]
+    let chosen = actors[seed % actors.len()]
+    let visible = lms.comms.can_view_note(env.store, env.users, env.rbac, env.enrol, note.id, chosen)
+    assert(visible == (chosen == env.teacher_id))
+}
+
+// ============================================================================
+// 6. DA_GATE REVISE regression tests (#2, #3, #4, #5, #8, #9, #10, #11)
+// ============================================================================
+
+test "w11_da_update_event_validates_target_scope_and_type" {
+    let env = setup_env()?
+    let ts = lms.comms.local_to_unix_ts(
+        lms.ui_model.TimeZone.Utc,
+        lms.ui_model.LocalDateTime { year: 2026, month: 7u8, day: 1u8, hour: 10u8, minute: 0u8, fold: 0u8 },
+    )?
+    // Create a course-scoped teacher with CAP_CALENDAR_MANAGE in course_ctx ONLY (NOT system, NOT hidden_course_ctx).
+    let course_teacher = env.users.create_user(lms.auth.NewUser {
+        username: "cteach",
+        email: "cteach@example.org",
+        firstname: "Cor",
+        lastname: "Teach",
+        password_hash: "h",
+        auth_plugin: "manual",
+    }, 100i64)?
+    env.rbac.assign_role(course_teacher.id, env.role_teacher, env.course_ctx)?
+    let c_ev = env.store.create_event(
+        env.users,
+        env.rbac,
+        env.courses,
+        env.enrol,
+        lms.comms.NewCalendarEvent {
+            name: "Course Ev",
+            description: "",
+            event_type: lms.comms.CalendarEventType.Course,
+            course_id: env.course_id,
+            category_id: 0i64,
+            group_id: 0i64,
+            user_id: course_teacher.id,
+            modulename: "",
+            instance_id: 0i64,
+            component: "",
+            subscription_id: 0i64,
+            uuid: "",
+            timestart: ts,
+            timeduration: 3600i64,
+            repeats: 0u64,
+            visible: true,
+            tz: lms.ui_model.TimeZone.Utc,
+        },
+        course_teacher.id,
+        500i64,
+    )?
+    // Moving course event to hidden_course_id without manage cap MUST fail AccessDenied.
+    let cross_course_denied: bool = try {
+        let _ = env.store.update_event(
+            env.users,
+            env.rbac,
+            env.courses,
+            env.enrol,
+            c_ev[0].id,
+            lms.comms.UpdateCalendarEvent {
+                name: "Hijacked",
+                description: "",
+                course_id: env.hidden_course_id,
+                group_id: 0i64,
+                timestart: ts,
+                timeduration: 3600i64,
+                visible: true,
+                edit_all_repeats: false,
+                tz: lms.ui_model.TimeZone.Utc,
+            },
+            course_teacher.id,
+            510i64,
+        )?
+        false
+    } catch {
+        lms.comms.CommsError.AccessDenied => true,
+        other => fail other,
+    }
+    assert(cross_course_denied)
+
+    // User event cannot be reparented to a course_id or group_id.
+    let u_ev = env.store.create_event(
+        env.users,
+        env.rbac,
+        env.courses,
+        env.enrol,
+        lms.comms.NewCalendarEvent.basic("Personal", lms.comms.CalendarEventType.User, env.student1_id, ts),
+        env.student1_id,
+        500i64,
+    )?
+    let user_reparent_rejected: bool = try {
+        let _ = env.store.update_event(
+            env.users,
+            env.rbac,
+            env.courses,
+            env.enrol,
+            u_ev[0].id,
+            lms.comms.UpdateCalendarEvent {
+                name: "Personal",
+                description: "",
+                course_id: env.course_id,
+                group_id: 0i64,
+                timestart: ts,
+                timeduration: 0i64,
+                visible: true,
+                edit_all_repeats: false,
+                tz: lms.ui_model.TimeZone.Utc,
+            },
+            env.student1_id,
+            510i64,
+        )?
+        false
+    } catch {
+        lms.comms.CommsError.InvalidInput => true,
+        other => fail other,
+    }
+    assert(user_reparent_rejected)
+
+    // Cross-course group_id mismatch rejected with InvalidInput.
+    let bad_grp_rejected: bool = try {
+        let _ = env.store.update_event(
+            env.users,
+            env.rbac,
+            env.courses,
+            env.enrol,
+            c_ev[0].id,
+            lms.comms.UpdateCalendarEvent {
+                name: "Mismatch",
+                description: "",
+                course_id: env.hidden_course_id,
+                group_id: env.group1_id,
+                timestart: ts,
+                timeduration: 3600i64,
+                visible: true,
+                edit_all_repeats: false,
+                tz: lms.ui_model.TimeZone.Utc,
+            },
+            env.admin_id,
+            510i64,
+        )?
+        false
+    } catch {
+        lms.comms.CommsError.InvalidInput => true,
+        other => fail other,
+    }
+    assert(bad_grp_rejected)
+}
+
+test "w11_da_individual_delivery_retry_rechecks_can_contact_user" {
+    let env = setup_env()?
+    let conv = env.store.create_conversation(
+        lms.comms.ConversationType.Individual,
+        "DM",
+        0i64,
+        0i64,
+        [env.student1_id, env.student2_id],
+        500i64,
+    )?
+    let _ = env.store.send_message_to_conversation(
+        env.users,
+        env.rbac,
+        env.courses,
+        env.enrol,
+        conv.id,
+        env.student1_id,
+        "Hi S2",
+        "dm-1",
+        510i64,
+    )?
+    // Switch student2 privacy to OnlyContacts (not blocked, not a contact) before retry!
+    env.store.set_message_privacy(env.student2_id, lms.comms.MessagePrivacy.OnlyContacts)
+    let st = env.store.retry_delivery(env.users, env.rbac, env.courses, env.enrol, "dm-1:email:${env.student2_id}", 520i64)?
+    assert(st == lms.comms.DeliveryStatus.SkippedRevokedPermission)
+
+    // Blocking sender takes priority as SkippedBlocked.
+    env.store.block_user(env.student2_id, env.student1_id, 525i64)?
+    let st_blk = env.store.retry_delivery(env.users, env.rbac, env.courses, env.enrol, "dm-1:email:${env.student2_id}", 526i64)?
+    assert(st_blk == lms.comms.DeliveryStatus.SkippedBlocked)
+}
+
+test "w11_da_send_notification_idempotent_before_insert" {
+    let env = setup_env()?
+    let input = lms.comms.NewNotification {
+        user_id_from: env.teacher_id,
+        user_id_to: env.student1_id,
+        subject: "Due",
+        fullmessage: "Submit soon",
+        component: "mod_assign",
+        eventtype: "notifications",
+        course_id: env.course_id,
+        group_id: 0i64,
+        delivery_id: "idem-notif-1",
+        anonymous: false,
+    }
+    let n1 = env.store.send_notification(env.users, env.rbac, env.courses, env.enrol, input, 500i64)?
+    let events_after_first = env.store.dispatched_events.len()
+    let n2 = env.store.send_notification(env.users, env.rbac, env.courses, env.enrol, input, 505i64)?
+    assert(n2.id == n1.id)
+    assert(env.store.notifications.len() == 1u64)
+    assert(env.store.popup_notifications.len() == 1u64)
+    assert(env.store.dispatched_events.len() == events_after_first)
+}
+
+test "w11_da_rss_validates_context_exists_and_course_access" {
+    let env = setup_env()?
+    let tok = env.store.issue_rss_token(env.users, env.student2_id)?
+    let missing_zero: bool = try {
+        let _ = lms.comms.get_rss_feed(env.store, env.users, env.rbac, env.courses, env.enrol, 0i64, tok, "blog", 0i64, 700i64)?
+        false
+    } catch {
+        lms.comms.CommsError.NotFound => true,
+        other => fail other,
+    }
+    let missing_ctx: bool = try {
+        let _ = lms.comms.get_rss_feed(env.store, env.users, env.rbac, env.courses, env.enrol, 99999i64, tok, "blog", 0i64, 700i64)?
+        false
+    } catch {
+        lms.comms.CommsError.NotFound => true,
+        other => fail other,
+    }
+    let hidden_denied: bool = try {
+        let _ = lms.comms.get_rss_feed(env.store, env.users, env.rbac, env.courses, env.enrol, env.hidden_course_ctx, tok, "blog", 0i64, 700i64)?
+        false
+    } catch {
+        lms.comms.CommsError.AccessDenied => true,
+        other => fail other,
+    }
+    assert(missing_zero && missing_ctx && hidden_denied)
+}
+
+test "w11_da_sms_utf8_char_limit_cyrillic" {
+    let env = setup_env()?
+    let _ = env.store.register_sms_gateway("AWS", "aws", 50i64, true, "1")?
+    let b480 = std.bytes.Bytes.new()
+    for _i in 0u64..480u64 {
+        b480.push_str("а") // 2 UTF-8 bytes per char -> 960 bytes, 480 chars
+    }
+    let s480 = b480.to_str() ?? ""
+    assert(s480.len() == 960u64)
+    let ok_msg = env.store.send_sms(
+        lms.comms.SendSmsRequest {
+            recipient_phone: "+15551234567",
+            content: s480.clone(),
+            country_code: "1",
+            gateway_id: 0i64,
+            is_sensitive: false,
+            is_async: false,
+        },
+        500i64,
+    )?
+    assert(ok_msg.status == lms.comms.SmsStatus.Sent)
+
+    let s481 = "$s480б"
+    let over_msg = env.store.send_sms(
+        lms.comms.SendSmsRequest {
+            recipient_phone: "+15551234567",
+            content: s481,
+            country_code: "1",
+            gateway_id: 0i64,
+            is_sensitive: false,
+            is_async: false,
+        },
+        501i64,
+    )?
+    assert(over_msg.status == lms.comms.SmsStatus.MessageOverSize)
+}
+
+test "w11_da_matrix_site_admin_uses_explicit_profile_flag" {
+    let env = setup_env()?
+    let spec = lms.enrol.EnrolUpdateSpec {
+        status: lms.enrol.UserEnrolmentStatus.Active,
+        timestart: 100i64,
+        timeend: 0i64,
+    }
+    let _ = env.enrol.manual_enrol_user(env.courses, env.users, mut env.rbac, env.enrol_manual_id, env.admin_id, spec, env.admin_id, lms.ui_model.Role.Admin, 100i64)?
+    let inst = env.store.configure_communication(
+        env.users, env.rbac, env.courses, env.enrol,
+        env.course_id, 0i64, lms.comms.CommProvider.Matrix, "Main Matrix", "", env.admin_id, 500i64,
+    )?
+    let found_non_90 = false
+    let ckeys = env.store.comm_users.keys_view().to_vec()
+    for cuid in ckeys {
+        if env.store.comm_users.lookup(cuid) is .Some(cu) {
+            if cu.comm_id == inst.id && cu.user_id == env.admin_id {
+                assert(cu.power_level == lms.comms.MATRIX_POWER_MOODLE_MODERATOR)
+                found_non_90 = true
+            }
+        }
+    }
+    assert(found_non_90)
+
+    // Explicit is_site_admin flag promotes admin to MATRIX_POWER_SITE_ADMIN (90).
+    env.store.set_site_admin(env.admin_id, true)
+    let _ = env.store.sync_room_membership(env.users, env.rbac, env.courses, env.enrol, env.course_id, 0i64, 510i64)
+    let found_90 = false
+    let ckeys2 = env.store.comm_users.keys_view().to_vec()
+    for cuid in ckeys2 {
+        if env.store.comm_users.lookup(cuid) is .Some(cu) {
+            if cu.comm_id == inst.id && cu.user_id == env.admin_id {
+                assert(cu.power_level == lms.comms.MATRIX_POWER_SITE_ADMIN)
+                found_90 = true
+            }
+        }
+    }
+    assert(found_90)
+}
+
+test "w11_da_calendar_cron_allday_exact_00_00_00" {
+    let env = setup_env()?
+    let midnight_utc = lms.comms.local_to_unix_ts(
+        lms.ui_model.TimeZone.Utc,
+        lms.ui_model.LocalDateTime { year: 2026, month: 8u8, day: 1u8, hour: 0u8, minute: 0u8, fold: 0u8 },
+    )?
+    let sub = env.store.add_subscription(
+        lms.comms.EventSubscription {
+            id: 0i64,
+            name: "Sec Check",
+            url: "https://example.org/sec.ics",
+            category_id: 0i64,
+            course_id: env.course_id,
+            group_id: 0i64,
+            user_id: env.teacher_id,
+            event_type: lms.comms.CalendarEventType.Course,
+            pollinterval: 3600i64,
+            lastupdated: 0i64,
+            prune_mode: lms.comms.SyncPruneMode.StrictDiff,
+            tz: lms.ui_model.TimeZone.Utc,
+        },
+        env.teacher_id,
+        100i64,
+    )?
+    let feed: Vec<lms.comms.IncomingCalEvent> = [
+        lms.comms.IncomingCalEvent {
+            uuid: "exact-zero",
+            name: "Exact Midnight",
+            description: "",
+            timestart: midnight_utc,
+            timeduration: lms.comms.DAY_SECS,
+            visible: true,
+        },
+        lms.comms.IncomingCalEvent {
+            uuid: "plus-30s",
+            name: "Thirty Seconds Past",
+            description: "",
+            timestart: midnight_utc + 30i64,
+            timeduration: lms.comms.DAY_SECS,
+            visible: true,
+        },
+    ]
+    env.store.set_subscription_feed(sub.id, feed)?
+    let _ = env.store.run_calendar_cron_task(5000i64)
+    let saw_zero = false
+    let saw_30s = false
+    let ekeys = env.store.events.keys_view().to_vec()
+    for eid in ekeys {
+        if env.store.events.lookup(eid) is .Some(ev) {
+            if ev.uuid == "exact-zero" {
+                assert(ev.timeduration == 0i64)
+                saw_zero = true
+            }
+            if ev.uuid == "plus-30s" {
+                assert(ev.timeduration == lms.comms.DAY_SECS)
+                saw_30s = true
+            }
+        }
+    }
+    assert(saw_zero && saw_30s)
+}
+
+test "w11_da_send_message_duplicate_prefix_returns_original_message" {
+    let env = setup_env()?
+    let conv = env.store.create_conversation(
+        lms.comms.ConversationType.Individual,
+        "Idem DM",
+        0i64,
+        0i64,
+        [env.student1_id, env.student2_id],
+        500i64,
+    )?
+    let m1 = env.store.send_message_to_conversation(
+        env.users, env.rbac, env.courses, env.enrol, conv.id, env.student1_id, "First", "p-1", 510i64,
+    )?
+    let m2 = env.store.send_message_to_conversation(
+        env.users, env.rbac, env.courses, env.enrol, conv.id, env.student1_id, "Second", "p-2", 520i64,
+    )?
+    assert(m1.id != m2.id)
+    let replay_m1 = env.store.send_message_to_conversation(
+        env.users, env.rbac, env.courses, env.enrol, conv.id, env.student1_id, "First", "p-1", 530i64,
+    )?
+    assert(replay_m1.id == m1.id)
+    assert(replay_m1.fullmessage_sanitized == "First")
+}

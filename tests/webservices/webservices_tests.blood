@@ -1,0 +1,978 @@
+namespace lms.webservices
+
+priv fn setup_env(
+    seed: u64,
+) -> (WsStore, lms.auth.UserStore, lms.auth.RbacStore, lms.auth.AuthService, lms.core.EventBus) fails { WsError, lms.auth.AuthError } {
+    let store = WsStore.new(seed)
+    let users = lms.auth.UserStore.new()
+    let rbac = lms.auth.RbacStore.new()
+    let auth = lms.auth.AuthService.new(seed + 100u64)
+    let bus = lms.core.EventBus.new()
+
+    register_webservice_capabilities(mut rbac)?
+    register_wave_contracts(mut store)?
+
+    let admin = users.create_user(
+        lms.auth.NewUser {
+            username: "admin",
+            email: "admin@example.org",
+            firstname: "Site",
+            lastname: "Admin",
+            password_hash: "ph",
+            auth_plugin: "manual",
+        },
+        1000i64,
+    )?
+    let _ = store.site_admins.insert(admin.id)
+
+    let _ = users.create_user(
+        lms.auth.NewUser {
+            username: "alice",
+            email: "alice@example.org",
+            firstname: "Alice",
+            lastname: "Doe",
+            password_hash: "ph",
+            auth_plugin: "manual",
+        },
+        1000i64,
+    )?
+
+    let _ = users.create_user(
+        lms.auth.NewUser {
+            username: "bob",
+            email: "bob@example.org",
+            firstname: "Bob",
+            lastname: "Roe",
+            password_hash: "ph",
+            auth_plugin: "manual",
+        },
+        1000i64,
+    )?
+
+    // Roles: 1 = ws_user, 2 = legacy_only, 3 = manager, 4 = mobile_user, 5 = mnet_user
+    let _ = rbac.create_role(1i64, "ws_user", "WS User")?
+    let _ = rbac.create_role(2i64, "legacy_only", "Legacy Only")?
+    let _ = rbac.create_role(3i64, "ws_manager", "WS Manager")?
+    let _ = rbac.create_role(4i64, "mobile_user", "Mobile User")?
+    let _ = rbac.create_role(5i64, "mnet_user", "MNet User")?
+
+    rbac.set_role_permission(1i64, CAP_API_CREATE_TOKEN, lms.auth.Permission.Allow)?
+    rbac.set_role_permission(1i64, CAP_WS_REST_USE, lms.auth.Permission.Allow)?
+    rbac.set_role_permission(1i64, CAP_WS_SOAP_USE, lms.auth.Permission.Allow)?
+
+    rbac.set_role_permission(2i64, CAP_LEGACY_WS_CREATE_TOKEN, lms.auth.Permission.Allow)?
+    rbac.set_role_permission(2i64, CAP_WS_REST_USE, lms.auth.Permission.Allow)?
+
+    rbac.set_role_permission(3i64, CAP_WS_MANAGE_ALL_TOKENS, lms.auth.Permission.Allow)?
+    rbac.set_role_permission(3i64, CAP_SITE_CONFIG_VIEW, lms.auth.Permission.Allow)?
+
+    rbac.set_role_permission(4i64, CAP_WS_CREATE_MOBILE_TOKEN, lms.auth.Permission.Allow)?
+    rbac.set_role_permission(4i64, CAP_WS_REST_USE, lms.auth.Permission.Allow)?
+
+    rbac.set_role_permission(5i64, CAP_SITE_MNET_LOGIN, lms.auth.Permission.Allow)?
+
+    for k in webservice_event_keys() {
+        bus.register(k, "audit")
+    }
+
+    (store, users, rbac, auth, bus)
+}
+
+priv fn get_entry(entries: [ExternalEntry], key: str) -> Option<ExternalValue> {
+    for i in 0u64..entries.len {
+        if entries[i].key == key {
+            return .Some(entries[i].value.clone())
+        }
+    }
+    .None
+}
+
+test "webservices wave service counts sum to 760 and contracts registered" {
+    let (store, _, _, _, _) = setup_env(42u64)?
+    assert total_wave_service_count() == 760u64
+    let counts = wave_service_counts()
+    assert counts.len() == 16u64
+
+    let reps = representative_contract_names()
+    assert reps.len() == 24u64
+    assert reps.contains("gradereport_user_get_grades_table")
+    assert !reps.contains("core_grades_get_gradestable")
+
+    for name in reps {
+        assert !name.is_empty()
+        let .Some(f) = store.external_functions.get_cloned(name) else {
+            fail WsError.FunctionNotFound
+        }
+        assert f.contract_only
+    }
+    assert store.external_functions.contains("core_webservice_get_site_info")
+    assert store.external_functions.contains("blood_ws_record_note")
+
+    assert webservice_capabilities().len() == 9u64
+    let evs = webservice_event_keys()
+    assert evs.len() == 11u64
+    for ev in evs {
+        assert ev.kind == EVENT_KIND_CLASS
+    }
+}
+
+test "webservices validate_parameters and clean_returnvalue enforce schema rules" {
+    let schema: Vec<ExternalFieldDef> = [
+        ExternalFieldDef {
+            id: 1u64,
+            parent_id: .None,
+            name: "count",
+            shape: FieldShape.Scalar,
+            param_type: ParamType.Int,
+            required: ValueReq.Required,
+            allow_null: NullRule.NotAllowed,
+            default_val: .None,
+        },
+        ExternalFieldDef {
+            id: 2u64,
+            parent_id: .None,
+            name: "ratio",
+            shape: FieldShape.Scalar,
+            param_type: ParamType.Float,
+            required: ValueReq.DefaultVal,
+            allow_null: NullRule.NotAllowed,
+            default_val: .Some(ExternalValue.Float("1.5")),
+        },
+        ExternalFieldDef {
+            id: 3u64,
+            parent_id: .None,
+            name: "flag",
+            shape: FieldShape.Scalar,
+            param_type: ParamType.Bool,
+            required: ValueReq.Optional,
+            allow_null: NullRule.Allowed,
+            default_val: .None,
+        },
+        ExternalFieldDef {
+            id: 4u64,
+            parent_id: .None,
+            name: "title",
+            shape: FieldShape.Scalar,
+            param_type: ParamType.Notags,
+            required: ValueReq.Required,
+            allow_null: NullRule.NotAllowed,
+            default_val: .None,
+        },
+        ExternalFieldDef {
+            id: 5u64,
+            parent_id: .None,
+            name: "filepath",
+            shape: FieldShape.Scalar,
+            param_type: ParamType.Path,
+            required: ValueReq.Optional,
+            allow_null: NullRule.NotAllowed,
+            default_val: .None,
+        },
+        ExternalFieldDef {
+            id: 6u64,
+            parent_id: .None,
+            name: "meta",
+            shape: FieldShape.SingleObject,
+            param_type: ParamType.Raw,
+            required: ValueReq.Optional,
+            allow_null: NullRule.NotAllowed,
+            default_val: .None,
+        },
+        ExternalFieldDef {
+            id: 7u64,
+            parent_id: .Some(6u64),
+            name: "tags",
+            shape: FieldShape.ArrayOfScalars,
+            param_type: ParamType.AlphanumExt,
+            required: ValueReq.Required,
+            allow_null: NullRule.NotAllowed,
+            default_val: .None,
+        },
+    ]
+
+    let input: Vec<ExternalEntry> = [
+        ExternalEntry { key: "count", value: ExternalValue.Str("42") },
+        ExternalEntry { key: "flag", value: ExternalValue.Str("true") },
+        ExternalEntry { key: "title", value: ExternalValue.Str("<b>Hello</b> <i>World</i>") },
+        ExternalEntry { key: "filepath", value: ExternalValue.Str("/safe/path.txt") },
+        ExternalEntry {
+            key: "meta",
+            value: ExternalValue.Object([
+                ExternalEntry {
+                    key: "tags",
+                    value: ExternalValue.Array([ExternalValue.Str("alpha_1"), ExternalValue.Str("beta-2")]),
+                },
+            ]),
+        },
+    ]
+    let cleaned = validate_parameters(schema.view_of(), input.view_of())?
+    assert get_entry(cleaned.view_of(), "count") == .Some(ExternalValue.Int(42i64))
+    assert get_entry(cleaned.view_of(), "ratio") == .Some(ExternalValue.Float("1.5"))
+    assert get_entry(cleaned.view_of(), "flag") == .Some(ExternalValue.Bool(true))
+    assert get_entry(cleaned.view_of(), "title") == .Some(ExternalValue.Str("Hello World"))
+
+    // Missing required parameter -> MissingRequiredParam.
+    let missing_err: Option<WsError> = try {
+        let _ = validate_parameters(schema.view_of(), [
+            ExternalEntry { key: "title", value: ExternalValue.Str("ok") },
+        ])?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert missing_err == .Some(WsError.MissingRequiredParam)
+
+    // Unknown extra field -> fail-closed InvalidParameter.
+    let extra_err: Option<WsError> = try {
+        let _ = validate_parameters(schema.view_of(), [
+            ExternalEntry { key: "count", value: ExternalValue.Int(1i64) },
+            ExternalEntry { key: "title", value: ExternalValue.Str("ok") },
+            ExternalEntry { key: "unknown_x", value: ExternalValue.Int(9i64) },
+        ])?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert extra_err == .Some(WsError.InvalidParameter)
+
+    // Path traversal rejected.
+    let path_err: Option<WsError> = try {
+        let _ = validate_parameters(schema.view_of(), [
+            ExternalEntry { key: "count", value: ExternalValue.Int(1i64) },
+            ExternalEntry { key: "title", value: ExternalValue.Str("ok") },
+            ExternalEntry { key: "filepath", value: ExternalValue.Str("/a/../etc/passwd") },
+        ])?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert path_err == .Some(WsError.TypeMismatch)
+
+    // Non-finite Float rejected.
+    let nan_err: Option<WsError> = try {
+        let _ = validate_parameters(schema.view_of(), [
+            ExternalEntry { key: "count", value: ExternalValue.Int(1i64) },
+            ExternalEntry { key: "title", value: ExternalValue.Str("ok") },
+            ExternalEntry { key: "ratio", value: ExternalValue.Float("NaN") },
+        ])?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert nan_err == .Some(WsError.TypeMismatch)
+
+    // clean_returnvalue strips HTML tags and rejects null on NOT_ALLOWED with InvalidResponse.
+    let ret_ok = clean_returnvalue(schema.view_of(), [
+        ExternalEntry { key: "count", value: ExternalValue.Int(5i64) },
+        ExternalEntry { key: "title", value: ExternalValue.Str("<script>x</script>Clean") },
+    ])?
+    assert get_entry(ret_ok.view_of(), "title") == .Some(ExternalValue.Str("xClean"))
+
+    let ret_null_err: Option<WsError> = try {
+        let _ = clean_returnvalue(schema.view_of(), [
+            ExternalEntry { key: "count", value: ExternalValue.Null },
+            ExternalEntry { key: "title", value: ExternalValue.Str("ok") },
+        ])?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert ret_null_err == .Some(WsError.InvalidResponse)
+
+    // Duplicate field key rejected fail-closed with InvalidParameter.
+    let dup_err: Option<WsError> = try {
+        let _ = validate_parameters(schema.view_of(), [
+            ExternalEntry { key: "count", value: ExternalValue.Int(1i64) },
+            ExternalEntry { key: "count", value: ExternalValue.Int(2i64) },
+            ExternalEntry { key: "title", value: ExternalValue.Str("ok") },
+        ])?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert dup_err == .Some(WsError.InvalidParameter)
+}
+
+test "webservices ip_matches_restriction supports exact, prefix, CIDR and fails closed" {
+    assert ip_matches_restriction("203.0.113.5", "")
+    assert ip_matches_restriction("192.168.1.42", "192.168.1.42")
+    assert !ip_matches_restriction("192.168.1.43", "192.168.1.42")
+    assert ip_matches_restriction("2001:db8::1", "2001:DB8::1")
+    assert ip_matches_restriction("10.0.5.9", "10.0.")
+    assert !ip_matches_restriction("10.1.5.9", "10.0.")
+    assert ip_matches_restriction("192.168.1.250", "192.168.1.0/24")
+    assert !ip_matches_restriction("192.168.2.1", "192.168.1.0/24")
+    assert ip_matches_restriction("10.0.2.3", "192.168.1.0/24, 10.0.")
+
+    // Malformed patterns must fail closed.
+    assert !ip_matches_restriction("192.168.1.1", "999.0.0.1")
+    assert !ip_matches_restriction("192.168.1.1", "192.168.1.0/33")
+    assert !ip_matches_restriction("192.168.1.1", "10.0., ")
+    assert !ip_matches_restriction("192.168.1.1", "not-an-ip")
+}
+
+test "webservices login_token_endpoint, PAT rules, and expiry task idempotency" {
+    let (store, users, rbac, _, bus) = setup_env(100u64)?
+    rbac.assign_role(2i64, 2i64, lms.auth.SYSTEM_CONTEXT_ID)?
+    rbac.assign_role(3i64, 1i64, lms.auth.SYSTEM_CONTEXT_ID)?
+    rbac.assign_role(3i64, 3i64, lms.auth.SYSTEM_CONTEXT_ID)?
+
+    let svc = create_external_service(
+        mut store,
+        users,
+        rbac,
+        mut bus,
+        1i64,
+        "Legacy Service",
+        "legacy_svc",
+        "moodle",
+        "",
+        true,
+        false,
+        1000i64,
+    )?
+    let _ = bind_service_function(mut store, users, rbac, 1i64, svc.id, "core_webservice_get_site_info")?
+
+    // GET credentials forbidden.
+    let get_err: Option<WsError> = try {
+        let _ = login_token_endpoint(mut store, users, rbac, mut bus, LoginTokenRequest {
+            userid: 2i64,
+            service_shortname: "legacy_svc",
+            client_ip: "127.0.0.1",
+            is_get_credentials: true,
+            is_appsitecheck: false,
+            context_id: lms.auth.SYSTEM_CONTEXT_ID,
+        }, 1000i64)?
+        .None
+    } catch { e => .Some(e) }
+    assert get_err == .Some(WsError.GetCredentialsForbidden)
+
+    // appsitecheck removed (HTTP 410 on RestApiV2).
+    let app_err: Option<WsError> = try {
+        let _ = login_token_endpoint(mut store, users, rbac, mut bus, LoginTokenRequest {
+            userid: 2i64,
+            service_shortname: "legacy_svc",
+            client_ip: "127.0.0.1",
+            is_get_credentials: false,
+            is_appsitecheck: true,
+            context_id: lms.auth.SYSTEM_CONTEXT_ID,
+        }, 1000i64)?
+        .None
+    } catch { e => .Some(e) }
+    assert app_err == .Some(WsError.EndpointRemoved)
+    assert ws_error_http_status(WsError.EndpointRemoved, ApiSurface.RestApiV2) == 410u16
+
+    // HTTPS non-admin receives privatetoken.
+    let resp_https = login_token_endpoint(mut store, users, rbac, mut bus, LoginTokenRequest {
+        userid: 2i64,
+        service_shortname: "legacy_svc",
+        client_ip: "127.0.0.1",
+        is_get_credentials: false,
+        is_appsitecheck: false,
+        context_id: lms.auth.SYSTEM_CONTEXT_ID,
+    }, 1000i64)?
+    assert resp_https.token.starts_with("tok_")
+    assert resp_https.privatetoken.is_some()
+    assert mask_secret_token(resp_https.token).starts_with("tok_****")
+
+    // HTTP does NOT issue privatetoken.
+    store.config.is_https = false
+    let resp_http = login_token_endpoint(mut store, users, rbac, mut bus, LoginTokenRequest {
+        userid: 2i64,
+        service_shortname: "legacy_svc",
+        client_ip: "127.0.0.1",
+        is_get_credentials: false,
+        is_appsitecheck: false,
+        context_id: lms.auth.SYSTEM_CONTEXT_ID,
+    }, 1001i64)?
+    assert resp_http.privatetoken.is_none()
+    store.config.is_https = true
+
+    // Site admin cannot get privatetoken on mobile service either.
+    let _ = create_external_service(
+        mut store, users, rbac, mut bus, 1i64, "Mobile", OFFICIAL_MOBILE_SERVICE, "moodle", "", true, false, 1000i64,
+    )?
+    rbac.assign_role(1i64, 4i64, lms.auth.SYSTEM_CONTEXT_ID)?
+    let admin_mob = login_token_endpoint(mut store, users, rbac, mut bus, LoginTokenRequest {
+        userid: 1i64,
+        service_shortname: OFFICIAL_MOBILE_SERVICE,
+        client_ip: "127.0.0.1",
+        is_get_credentials: false,
+        is_appsitecheck: false,
+        context_id: lms.auth.SYSTEM_CONTEXT_ID,
+    }, 1002i64)?
+    assert admin_mob.privatetoken.is_none()
+
+    // PAT strictly rejects legacy moodle/webservice:createtoken!
+    let legacy_pat_err: Option<WsError> = try {
+        let _ = create_pat_token(mut store, users, rbac, mut bus, 2i64, "bad", "", ["read"], 30i64, 1000i64)?
+        .None
+    } catch { e => .Some(e) }
+    assert legacy_pat_err == .Some(WsError.CapabilityForbidden)
+
+    // PAT rejects non-preset expiry.
+    let bad_exp_err: Option<WsError> = try {
+        let _ = create_pat_token(mut store, users, rbac, mut bus, 3i64, "badexp", "", ["read"], 15i64, 1000i64)?
+        .None
+    } catch { e => .Some(e) }
+    assert bad_exp_err == .Some(WsError.InvalidExpiryPreset)
+
+    // PAT succeeds with CAP_API_CREATE_TOKEN and preset 7 days.
+    let pat = create_pat_token(mut store, users, rbac, mut bus, 3i64, "ci-token", "desc", ["read"], 7i64, 1000i64)?
+    assert pat.token.starts_with("pat_")
+    assert mask_secret_token(pat.token).starts_with("pat_****")
+    let .Some((pid, psec)) = parse_pat_token_parts(pat.token) else {
+        fail WsError.TokenInvalid
+    }
+    assert pid == pat.id
+    assert psec.len() == 64u64
+
+    // Expiry task warns at <= 3 days and notifies once at >= expirytime (idempotent).
+    let warn_time = pat.expirytime - 2i64 * DAY_SECS
+    let (w1, e1) = run_personal_access_token_expiry_task(mut store, warn_time)
+    assert w1 == 1u64
+    assert e1 == 0u64
+    let (w2, e2) = run_personal_access_token_expiry_task(mut store, warn_time + 100i64)
+    assert w2 == 0u64
+    assert e2 == 0u64
+    let .Some(rec_w) = store.rest_api_tokens.get_cloned(pat.id) else {
+        fail WsError.TokenNotFound
+    }
+    assert rec_w.timeexpirywarned == warn_time
+
+    let (w3, e3) = run_personal_access_token_expiry_task(mut store, pat.expirytime)
+    assert w3 == 0u64
+    assert e3 == 1u64
+    let (w4, e4) = run_personal_access_token_expiry_task(mut store, pat.expirytime + 500i64)
+    assert w4 == 0u64
+    assert e4 == 0u64
+    let .Some(rec_e) = store.rest_api_tokens.get_cloned(pat.id) else {
+        fail WsError.TokenNotFound
+    }
+    assert rec_e.timeexpirednotified == pat.expirytime
+
+    // Other user without managealltokens cannot revoke; owner can.
+    let unauth_rev: Option<WsError> = try {
+        let _ = revoke_pat_token(mut store, users, rbac, 2i64, pat.id)?
+        .None
+    } catch { e => .Some(e) }
+    assert unauth_rev == .Some(WsError.CapabilityForbidden)
+    assert revoke_pat_token(mut store, users, rbac, 3i64, pat.id)?
+    assert !revoke_pat_token(mut store, users, rbac, 3i64, pat.id)?
+}
+
+test "webservices CSRF 4 write methods x 3 cases plus 3 exemptions" {
+    let methods: Vec<lms.auth.HttpMethod> = [
+        lms.auth.HttpMethod.Post,
+        lms.auth.HttpMethod.Put,
+        lms.auth.HttpMethod.Patch,
+        lms.auth.HttpMethod.Delete,
+    ]
+    for m in methods {
+        // Missing -> CsrfForbidden (403)
+        let miss: Option<WsError> = try {
+            verify_rest_v2_csrf(lms.auth.AuthKind.CookieSession, m, .None, .Some("sk_abc"))?
+            .None
+        } catch { e => .Some(e) }
+        assert miss == .Some(WsError.CsrfForbidden)
+        assert ws_error_http_status(WsError.CsrfForbidden, ApiSurface.RestApiV2) == 403u16
+
+        // Mismatch -> CsrfForbidden
+        let bad: Option<WsError> = try {
+            verify_rest_v2_csrf(lms.auth.AuthKind.CookieSession, m, .Some("sk_wrong"), .Some("sk_abc"))?
+            .None
+        } catch { e => .Some(e) }
+        assert bad == .Some(WsError.CsrfForbidden)
+
+        // Match -> OK
+        verify_rest_v2_csrf(lms.auth.AuthKind.CookieSession, m, .Some("sk_abc"), .Some("sk_abc"))?
+    }
+
+    // 3 exemptions: ApiKeyAuth, OAuth2Auth, Anonymous.
+    verify_rest_v2_csrf(lms.auth.AuthKind.ApiKeyAuth, lms.auth.HttpMethod.Post, .None, .None)?
+    verify_rest_v2_csrf(lms.auth.AuthKind.OAuth2Auth, lms.auth.HttpMethod.Delete, .None, .None)?
+    verify_rest_v2_csrf(lms.auth.AuthKind.Anonymous, lms.auth.HttpMethod.Patch, .None, .None)?
+}
+
+test "webservices REST and SOAP error envelopes respect debug_developer" {
+    let json_prod = format_rest_error_envelope(WsError.TokenExpired, "Token <expired>", RestFormat.Json, false)
+    assert json_prod.contains("\"errorcode\":\"tokenexpired\"")
+    assert !json_prod.contains("debuginfo")
+    assert ws_error_http_status(WsError.TokenExpired, ApiSurface.LegacyProtocol) == 200u16
+    assert ws_error_http_status(WsError.TokenExpired, ApiSurface.RestApiV2) == 401u16
+
+    let json_dev = format_rest_error_envelope(WsError.TokenExpired, "detail", RestFormat.Json, true)
+    assert json_dev.contains("\"debuginfo\"")
+
+    let xml_prod = format_rest_error_envelope(WsError.CsrfForbidden, "a<b>&c", RestFormat.Xml, false)
+    assert xml_prod.contains("a&lt;b&gt;&amp;c")
+    assert !xml_prod.contains("<DEBUGINFO>")
+
+    let soap_prod = format_soap_error_envelope(WsError.CapabilityForbidden, "secret internal detail", "BogusCode", false)
+    assert soap_prod.contains("<faultcode>Receiver</faultcode>")
+    assert soap_prod.contains("Unknown error | ERRORCODE: nopermissions")
+    assert !soap_prod.contains("secret internal detail")
+    assert !soap_prod.contains("<faultdetails>")
+
+    let soap_dev = format_soap_error_envelope(WsError.CapabilityForbidden, "detailed err", "Sender", true)
+    assert soap_dev.contains("<faultcode>Sender</faultcode>")
+    assert soap_dev.contains("detailed err | ERRORCODE: nopermissions")
+    assert soap_dev.contains("<faultdetails>")
+}
+
+test "webservices dispatch order, validuntil fix, SESSION_TOKEN, MDL-87034, and forbidden replay 0-mutation" {
+    let (store, users, rbac, auth, bus) = setup_env(202u64)?
+    rbac.assign_role(2i64, 1i64, lms.auth.SYSTEM_CONTEXT_ID)?
+
+    let svc = create_external_service(
+        mut store, users, rbac, mut bus, 1i64, "Restricted API", "rest_api", "moodle", "", true, true, 1000i64,
+    )?
+    let _ = bind_service_function(mut store, users, rbac, 1i64, svc.id, "core_webservice_get_site_info")?
+    let _ = bind_service_function(mut store, users, rbac, 1i64, svc.id, "blood_ws_record_note")?
+    let _ = bind_service_function(mut store, users, rbac, 1i64, svc.id, "core_course_get_courses")?
+    let _ = add_service_user(mut store, users, rbac, mut bus, 1i64, svc.id, 1i64, "", 0i64, 1000i64)?
+    let _ = add_service_user(mut store, users, rbac, mut bus, 1i64, svc.id, 2i64, "192.168.1.0/24", 2000i64, 1000i64)?
+
+    let tok_alice = create_external_token(
+        mut store, mut bus, EXTERNAL_TOKEN_PERMANENT, 2i64, svc.id, "", lms.auth.SYSTEM_CONTEXT_ID, 1i64, "", 3000i64, 1000i64, "alice-tok", false,
+    )?
+    let tok_admin = create_external_token(
+        mut store, mut bus, EXTERNAL_TOKEN_PERMANENT, 1i64, svc.id, "", lms.auth.SYSTEM_CONTEXT_ID, 1i64, "", 0i64, 1000i64, "admin-tok", false,
+    )?
+
+    // XmlRpc unconditionally rejected.
+    let xmlrpc_err: Option<WsError> = try {
+        let _ = dispatch_webservice_call(mut store, users, rbac, auth, mut bus, WsCallRequest {
+            surface: ApiSurface.LegacyProtocol,
+            protocol: WsProtocol.XmlRpc,
+            rest_format: RestFormat.Json,
+            auth_method: WsAuthMethod.PermanentToken,
+            http_method: lms.auth.HttpMethod.Post,
+            token: tok_alice.token.clone(),
+            session_id: "",
+            sesskey_header: .None,
+            service_shortname: "",
+            function_name: "core_webservice_get_site_info",
+            params: [],
+            client_ip: "192.168.1.10",
+            is_cors_request: false,
+            request_id: "",
+        }, 1500i64)?
+        .None
+    } catch { e => .Some(e) }
+    assert xmlrpc_err == .Some(WsError.ProtocolUnsupported)
+
+    // MDL-87034: sitesecret hidden for non-admin, present for admin.
+    let info_alice = dispatch_webservice_call(mut store, users, rbac, auth, mut bus, WsCallRequest {
+        surface: ApiSurface.LegacyProtocol,
+        protocol: WsProtocol.Rest,
+        rest_format: RestFormat.Json,
+        auth_method: WsAuthMethod.PermanentToken,
+        http_method: lms.auth.HttpMethod.Post,
+        token: tok_alice.token.clone(),
+        session_id: "",
+        sesskey_header: .None,
+        service_shortname: "",
+        function_name: "core_webservice_get_site_info",
+        params: [],
+        client_ip: "192.168.1.10",
+        is_cors_request: false,
+        request_id: "",
+    }, 1500i64)?
+    assert get_entry(info_alice.data.view_of(), "usercanchangeconfig") == .Some(ExternalValue.Bool(false))
+    assert get_entry(info_alice.data.view_of(), "sitesecret") == .None
+
+    let info_admin = dispatch_webservice_call(mut store, users, rbac, auth, mut bus, WsCallRequest {
+        surface: ApiSurface.LegacyProtocol,
+        protocol: WsProtocol.Rest,
+        rest_format: RestFormat.Json,
+        auth_method: WsAuthMethod.PermanentToken,
+        http_method: lms.auth.HttpMethod.Post,
+        token: tok_admin.token.clone(),
+        session_id: "",
+        sesskey_header: .None,
+        service_shortname: "",
+        function_name: "core_webservice_get_site_info",
+        params: [],
+        client_ip: "10.0.0.1",
+        is_cors_request: false,
+        request_id: "",
+    }, 1500i64)?
+    assert get_entry(info_admin.data.view_of(), "usercanchangeconfig") == .Some(ExternalValue.Bool(true))
+    assert get_entry(info_admin.data.view_of(), "sitesecret") == .Some(ExternalValue.Str("sitesecret-blood-lms"))
+
+    // CORS rejected when allow_cors_requests == false.
+    let cors_err: Option<WsError> = try {
+        let _ = dispatch_webservice_call(mut store, users, rbac, auth, mut bus, WsCallRequest {
+            surface: ApiSurface.LegacyProtocol,
+            protocol: WsProtocol.Rest,
+            rest_format: RestFormat.Json,
+            auth_method: WsAuthMethod.PermanentToken,
+            http_method: lms.auth.HttpMethod.Post,
+            token: tok_alice.token.clone(),
+            session_id: "",
+            sesskey_header: .None,
+            service_shortname: "",
+            function_name: "core_webservice_get_site_info",
+            params: [],
+            client_ip: "192.168.1.10",
+            is_cors_request: true,
+            request_id: "",
+        }, 1500i64)?
+        .None
+    } catch { e => .Some(e) }
+    assert cors_err == .Some(WsError.CorsForbidden)
+
+    // contract_only function returns ContractOnlyNotImplemented.
+    let stub_err: Option<WsError> = try {
+        let _ = dispatch_webservice_call(mut store, users, rbac, auth, mut bus, WsCallRequest {
+            surface: ApiSurface.LegacyProtocol,
+            protocol: WsProtocol.Rest,
+            rest_format: RestFormat.Json,
+            auth_method: WsAuthMethod.PermanentToken,
+            http_method: lms.auth.HttpMethod.Post,
+            token: tok_alice.token.clone(),
+            session_id: "",
+            sesskey_header: .None,
+            service_shortname: "",
+            function_name: "core_course_get_courses",
+            params: [],
+            client_ip: "192.168.1.10",
+            is_cors_request: false,
+            request_id: "",
+        }, 1500i64)?
+        .None
+    } catch { e => .Some(e) }
+    assert stub_err == .Some(WsError.ContractOnlyNotImplemented)
+
+    // Mutating call + authorized idempotent replay.
+    let call_note = WsCallRequest {
+        surface: ApiSurface.LegacyProtocol,
+        protocol: WsProtocol.Rest,
+        rest_format: RestFormat.Json,
+        auth_method: WsAuthMethod.PermanentToken,
+        http_method: lms.auth.HttpMethod.Post,
+        token: tok_alice.token.clone(),
+        session_id: "",
+        sesskey_header: .None,
+        service_shortname: "",
+        function_name: "blood_ws_record_note",
+        params: [ExternalEntry { key: "text", value: ExternalValue.Str("<b>hello</b>") }],
+        client_ip: "192.168.1.10",
+        is_cors_request: false,
+        request_id: "req-1",
+    }
+    let first = dispatch_webservice_call(mut store, users, rbac, auth, mut bus, call_note, 1500i64)?
+    assert !first.deduplicated
+    assert store.recorded_notes.len() == 1u64
+    assert store.recorded_notes[0].text == "hello"
+
+    let replay_ok = dispatch_webservice_call(mut store, users, rbac, auth, mut bus, call_note, 1501i64)?
+    assert replay_ok.deduplicated
+    assert store.recorded_notes.len() == 1u64
+
+    // Regression: idempotent_responses MUST be scoped by caller_userid + function_name + request_id.
+    let admin_shared = dispatch_webservice_call(mut store, users, rbac, auth, mut bus, WsCallRequest {
+        surface: ApiSurface.LegacyProtocol,
+        protocol: WsProtocol.Rest,
+        rest_format: RestFormat.Json,
+        auth_method: WsAuthMethod.PermanentToken,
+        http_method: lms.auth.HttpMethod.Post,
+        token: tok_admin.token.clone(),
+        session_id: "",
+        sesskey_header: .None,
+        service_shortname: "",
+        function_name: "core_webservice_get_site_info",
+        params: [],
+        client_ip: "10.0.0.1",
+        is_cors_request: false,
+        request_id: "shared-req-id",
+    }, 1500i64)?
+    let alice_shared = dispatch_webservice_call(mut store, users, rbac, auth, mut bus, WsCallRequest {
+        surface: ApiSurface.LegacyProtocol,
+        protocol: WsProtocol.Rest,
+        rest_format: RestFormat.Json,
+        auth_method: WsAuthMethod.PermanentToken,
+        http_method: lms.auth.HttpMethod.Post,
+        token: tok_alice.token.clone(),
+        session_id: "",
+        sesskey_header: .None,
+        service_shortname: "",
+        function_name: "core_webservice_get_site_info",
+        params: [],
+        client_ip: "192.168.1.10",
+        is_cors_request: false,
+        request_id: "shared-req-id",
+    }, 1500i64)?
+    assert !admin_shared.deduplicated
+    assert !alice_shared.deduplicated
+    assert alice_shared.userid == 2i64
+    assert get_entry(admin_shared.data.view_of(), "sitesecret") == .Some(ExternalValue.Str("sitesecret-blood-lms"))
+    assert get_entry(alice_shared.data.view_of(), "sitesecret") == .None
+    let admin_key = get_entry(admin_shared.data.view_of(), "userprivateaccesskey")
+    let alice_key = get_entry(alice_shared.data.view_of(), "userprivateaccesskey")
+    assert admin_key.is_some()
+    assert alice_key.is_some()
+    assert alice_key != admin_key
+
+    // Different function with the same request_id must also NOT collide.
+    let alice_note_shared = dispatch_webservice_call(mut store, users, rbac, auth, mut bus, WsCallRequest {
+        surface: ApiSurface.LegacyProtocol,
+        protocol: WsProtocol.Rest,
+        rest_format: RestFormat.Json,
+        auth_method: WsAuthMethod.PermanentToken,
+        http_method: lms.auth.HttpMethod.Post,
+        token: tok_alice.token.clone(),
+        session_id: "",
+        sesskey_header: .None,
+        service_shortname: "",
+        function_name: "blood_ws_record_note",
+        params: [ExternalEntry { key: "text", value: ExternalValue.Str("isolated") }],
+        client_ip: "192.168.1.10",
+        is_cors_request: false,
+        request_id: "shared-req-id",
+    }, 1500i64)?
+    assert !alice_note_shared.deduplicated
+    assert alice_note_shared.function_name == "blood_ws_record_note"
+    assert store.recorded_notes.len() == 2u64
+
+    // validuntil == now (2000) MUST fail with ServiceUserExpired (fixes Moodle `<` bug)!
+    let su_exp_err: Option<WsError> = try {
+        let _ = dispatch_webservice_call(mut store, users, rbac, auth, mut bus, call_note, 2000i64)?
+        .None
+    } catch { e => .Some(e) }
+    assert su_exp_err == .Some(WsError.ServiceUserExpired)
+    assert store.recorded_notes.len() == 2u64
+
+    // Expired token replay (now = 3000) MUST fail before request_id dedup, 0 mutations, row preserved.
+    let tok_exp_err: Option<WsError> = try {
+        let _ = dispatch_webservice_call(mut store, users, rbac, auth, mut bus, call_note, 3000i64)?
+        .None
+    } catch { e => .Some(e) }
+    assert tok_exp_err == .Some(WsError.TokenExpired)
+    assert store.recorded_notes.len() == 2u64
+    assert store.external_tokens.contains(tok_alice.id)
+
+    // SESSION_TOKEN with valid embedded session bypasses webservice/rest:use for Bob (no roles).
+    let sess = provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let hash = lms.auth.hash_password_argon2id("secret", [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8], lms.auth.Argon2Config.dst_fast())?
+        let _ = users.set_password_hash(3i64, hash, 1000i64)?
+        auth.login(users, "bob", "secret", 1000i64, 5000i64)?
+    }
+    let _ = add_service_user(mut store, users, rbac, mut bus, 1i64, svc.id, 3i64, "", 0i64, 1000i64)?
+    let emb_tok = create_external_token(
+        mut store, mut bus, EXTERNAL_TOKEN_EMBEDDED, 3i64, svc.id, sess.session.id, lms.auth.SYSTEM_CONTEXT_ID, 3i64, "", 0i64, 1000i64, "emb", false,
+    )?
+    let sess_ok = dispatch_webservice_call(mut store, users, rbac, auth, mut bus, WsCallRequest {
+        surface: ApiSurface.LegacyProtocol,
+        protocol: WsProtocol.Rest,
+        rest_format: RestFormat.Json,
+        auth_method: WsAuthMethod.SessionToken,
+        http_method: lms.auth.HttpMethod.Post,
+        token: emb_tok.token.clone(),
+        session_id: "",
+        sesskey_header: .None,
+        service_shortname: "",
+        function_name: "core_webservice_get_site_info",
+        params: [],
+        client_ip: "127.0.0.1",
+        is_cors_request: false,
+        request_id: "",
+    }, 1500i64)?
+    assert sess_ok.userid == 3i64
+
+    // After logout, SESSION_TOKEN fails with SessionInvalid.
+    auth.logout(sess.session.id)
+    let sess_dead: Option<WsError> = try {
+        let _ = dispatch_webservice_call(mut store, users, rbac, auth, mut bus, WsCallRequest {
+            surface: ApiSurface.LegacyProtocol,
+            protocol: WsProtocol.Rest,
+            rest_format: RestFormat.Json,
+            auth_method: WsAuthMethod.SessionToken,
+            http_method: lms.auth.HttpMethod.Post,
+            token: emb_tok.token.clone(),
+            session_id: "",
+            sesskey_header: .None,
+            service_shortname: "",
+            function_name: "core_webservice_get_site_info",
+            params: [],
+            client_ip: "127.0.0.1",
+            is_cors_request: false,
+            request_id: "",
+        }, 1501i64)?
+        .None
+    } catch { e => .Some(e) }
+    assert sess_dead == .Some(WsError.SessionInvalid)
+}
+
+test "webservices mnetservice refusal, MNet host lifecycle, and Hub MDL-89464/89474/89512" {
+    let (store, users, rbac, _, bus) = setup_env(303u64)?
+    rbac.assign_role(2i64, 5i64, lms.auth.SYSTEM_CONTEXT_ID)?
+
+    // Deprecated mnetservice probe: refused enable, data preserved.
+    let reg = lms.core.PluginRegistry.new()
+    assert is_deprecated_plugintype(MNETSERVICE_PLUGINTYPE)
+    register_deprecated_mnetservice_probe(mut reg)?
+    assert !reg.is_enabled(MNETSERVICE_PROBE_COMPONENT)
+    let en_err: Option<WsError> = try {
+        enable_mnetservice_plugin(mut reg, MNETSERVICE_PROBE_COMPONENT)?
+        .None
+    } catch { e => .Some(e) }
+    assert en_err == .Some(WsError.DeprecatedPluginRefused)
+    assert !reg.is_enabled(MNETSERVICE_PROBE_COMPONENT)
+    assert reg.get_data(MNETSERVICE_PROBE_COMPONENT, "legacy_state") == .Some("preserved_v530")
+
+    // MDL-87425: removed get_public_key.
+    let pk_err: Option<WsError> = try {
+        let _ = mnet_legacy_get_public_key()?
+        .None
+    } catch { e => .Some(e) }
+    assert pk_err == .Some(WsError.MnetRpcRemoved)
+
+    // MNet host, service, SSO access control, session, disable preserves logs & ACL.
+    let host = mnet_upsert_host(mut store, users, rbac, 1i64, "https://peer.example.org", "Peer", "203.0.113.10", "PUBKEY", 5000i64, 1i64)?
+    let msvc = mnet_register_service(mut store, users, rbac, 1i64, "sso_idp", "SSO", "1", true)?
+    let _ = mnet_set_host_service(mut store, users, rbac, 1i64, host.id, msvc.id, true, false)?
+    let _ = mnet_set_host_service(mut store, users, rbac, 1i64, host.id, msvc.id, false, true)?
+    assert store.mnet_host2services.len() == 1u64
+
+    let _ = mnet_set_sso_access_control(mut store, users, rbac, mut bus, 1i64, host.id, "alice", "allow")?
+    mnet_check_sso_login(store, users, rbac, 2i64, host.id, 1000i64)?
+    let _ = mnet_set_sso_access_control(mut store, users, rbac, mut bus, 1i64, host.id, "alice", "deny")?
+    assert store.mnet_sso_access_controls.len() == 1u64
+    let deny_err: Option<WsError> = try {
+        mnet_check_sso_login(store, users, rbac, 2i64, host.id, 1000i64)?
+        .None
+    } catch { e => .Some(e) }
+    assert deny_err == .Some(WsError.MnetAccessDenied)
+
+    let _ = mnet_create_session(mut store, 2i64, "alice", host.id, "s1", 4000i64)?
+    let _ = mnet_append_log(mut store, host.id, 2i64, "203.0.113.10", "sso", "/jump", "ok", 1000i64)
+    let revoked = mnet_disable_host(mut store, users, rbac, 1i64, host.id, 2000i64)?
+    assert revoked == 1u64
+    assert store.mnet_sessions.len() == 0u64
+    assert store.mnet_logs.len() == 2u64
+    assert store.mnet_sso_access_controls.len() == 1u64
+
+    // Hub MDL-89474, MDL-89464, MDL-89512.
+    assert hub_sign_registration_update("", "sec", 100i64).is_none()
+    let .Some(sig) = hub_sign_registration_update("https://lms.example.org", "mysecret", 1700000000i64) else {
+        fail WsError.HubError
+    }
+    let expected_key = bytes16_to_hex(std.crypto.md5(std.bytes.of_str("mysecret").view_of()))
+    let expected_sig = bytes32_to_hex(std.crypto.hmac_sha256(
+        std.bytes.of_str(expected_key).view_of(),
+        std.bytes.of_str("https://lms.example.org|1700000000").view_of(),
+    ))
+    assert sig.signature == expected_sig
+    assert sig.signature.len() == 64u64
+
+    let (hub, redirect) = hub_register_site(
+        mut store, users, rbac, 1i64, "https://stats.moodle.net", "Moodle Hub", "https://lms.example.org", true, "admin@example.org", "en", 1000i64,
+    )?
+    assert redirect.token == hub.token
+    assert redirect.url == "https://lms.example.org"
+    assert redirect.policyagreed
+    assert redirect.contactemail == "admin@example.org"
+    assert redirect.language == "en"
+
+    // Confirm with full_payload_sent = false -> queues adhoc task.
+    let ok_false = hub_confirm_registration(mut store, users, rbac, 1i64, hub.id, false, 1001i64)?
+    assert !ok_false
+    assert store.adhoc_tasks.len() == 1u64
+    assert store.adhoc_tasks[0] == TASK_COMPLETE_HUB_REGISTRATION
+
+    // Confirm with full_payload_sent = true -> does NOT queue another task.
+    let ok_true = hub_confirm_registration(mut store, users, rbac, 1i64, hub.id, true, 1002i64)?
+    assert ok_true
+    assert store.adhoc_tasks.len() == 1u64
+
+    // hub_update_cron excludes specified fields.
+    let cron_info = hub_update_cron(
+        store,
+        hub.id,
+        [
+            ExternalEntry { key: "name", value: ExternalValue.Str("Blood LMS") },
+            ExternalEntry { key: "secret", value: ExternalValue.Str("hidden") },
+        ],
+        ["secret"],
+        1700000001i64,
+    )?
+    assert cron_info.fields.len() == 1u64
+    assert cron_info.signature.is_some()
+
+    // hub_publish_course works on confirmed hub.
+    let pub_ev = hub_publish_course(store, users, rbac, 1i64, hub.id, 10i64, 1700000002i64)?
+    assert pub_ev.starts_with("course_published:")
+
+    // hub_process_rest_response: non-200, empty, invalid JSON fail with HubError.
+    let h1: Option<WsError> = try {
+        let _ = hub_process_rest_response(mut store, hub.id, hub.token, 500u16, "{}")?
+        .None
+    } catch { e => .Some(e) }
+    assert h1 == .Some(WsError.HubError)
+
+    let h2: Option<WsError> = try {
+        let _ = hub_process_rest_response(mut store, hub.id, hub.token, 200u16, "   ")?
+        .None
+    } catch { e => .Some(e) }
+    assert h2 == .Some(WsError.HubError)
+
+    let h3: Option<WsError> = try {
+        let _ = hub_process_rest_response(mut store, hub.id, hub.token, 200u16, "not-json")?
+        .None
+    } catch { e => .Some(e) }
+    assert h3 == .Some(WsError.HubError)
+
+    // Wrong sent_token does NOT reset hub.token.
+    let r_wrong = hub_process_rest_response(
+        mut store, hub.id, "other_tok", 200u16, "{\"exception\":\"moodle_exception\",\"errorcode\":\"invalidtoken\"}",
+    )?
+    assert !r_wrong.token_reset
+
+    // Matching sent_token + moodle_exception/invalidtoken resets hub.token.
+    let r_reset = hub_process_rest_response(
+        mut store, hub.id, hub.token, 200u16, "{\"exception\":\"moodle_exception\",\"errorcode\":\"invalidtoken\"}",
+    )?
+    assert r_reset.token_reset
+    let .Some(hub_after) = store.registration_hubs.get_cloned(hub.id) else {
+        fail WsError.HubNotFound
+    }
+    assert hub_after.token.is_empty()
+}
+
+test "webservices seeded validuntil boundary rejects at or after expiry" (seed: u64, mut t: std.Tape) {
+    let (store, users, rbac, auth, bus) = setup_env(seed)?
+    rbac.assign_role(2i64, 1i64, lms.auth.SYSTEM_CONTEXT_ID)?
+    let svc = create_external_service(
+        mut store, users, rbac, mut bus, 1i64, "Seeded API", "seeded_api", "moodle", "", true, true, 1000i64,
+    )?
+    let _ = bind_service_function(mut store, users, rbac, 1i64, svc.id, "blood_ws_record_note")?
+    let validuntil = 2000i64 + t.pick(500u64).to_i64()
+    let _ = add_service_user(mut store, users, rbac, mut bus, 1i64, svc.id, 2i64, "", validuntil, 1000i64)?
+    let tok = create_external_token(
+        mut store, mut bus, EXTERNAL_TOKEN_PERMANENT, 2i64, svc.id, "", lms.auth.SYSTEM_CONTEXT_ID, 1i64, "", 0i64, 1000i64, "s-tok", false,
+    )?
+    // Exact boundary now == validuntil must ALWAYS fail with ServiceUserExpired and leave 0 notes.
+    let err: Option<WsError> = try {
+        let _ = dispatch_webservice_call(mut store, users, rbac, auth, mut bus, WsCallRequest {
+            surface: ApiSurface.LegacyProtocol,
+            protocol: WsProtocol.Rest,
+            rest_format: RestFormat.Json,
+            auth_method: WsAuthMethod.PermanentToken,
+            http_method: lms.auth.HttpMethod.Post,
+            token: tok.token,
+            session_id: "",
+            sesskey_header: .None,
+            service_shortname: "",
+            function_name: "blood_ws_record_note",
+            params: [ExternalEntry { key: "text", value: ExternalValue.Str("blocked") }],
+            client_ip: "127.0.0.1",
+            is_cors_request: false,
+            request_id: "seeded-req",
+        }, validuntil)?
+        .None
+    } catch { e => .Some(e) }
+    assert err == .Some(WsError.ServiceUserExpired)
+    assert store.recorded_notes.len() == 0u64
+}

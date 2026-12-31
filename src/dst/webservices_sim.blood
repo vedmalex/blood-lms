@@ -1,0 +1,2163 @@
+namespace lms
+
+pub const DST_W12_FORMAT_VERSION: str = "w12-jsonl-1"
+pub const DST_W12_BLOOD_VERSION: str = "0.0.28"
+pub const DST_W12_MOODLE_VERSION: str = "2026100502.02"
+pub const DST_W12_PROFILE: str = "webservices-ui"
+pub const DST_W12_REVISION: str = "9a5dfb8"
+pub const DST_W12_SCENARIO: str = "w12-webservices-ui-dst"
+pub const DST_W12_FONTS: str = "outline-deterministic-v1"
+pub const DST_W12_ACTOR_BUDGET: u64 = 4u64
+pub const DST_W12_STEP_BUDGET: u64 = 64u64
+pub const DST_W12_SWEEP_COUNT: u64 = 100u64
+pub const DST_W12_MIN_UNIQUE_DIGESTS: u64 = 90u64
+
+priv const W12_ROLE_ADMIN_ID: i64 = 1i64
+priv const W12_ROLE_TEACHER_ID: i64 = 2i64
+priv const W12_ROLE_STUDENT_ID: i64 = 3i64
+priv const W12_ROLE_LEGACY_ONLY_ID: i64 = 4i64
+priv const W12_ROLE_NO_PROTO_ID: i64 = 5i64
+
+pub struct WebservicesSweepSummary {
+    pub start_seed: i64,
+    pub count: u64,
+    pub passed: u64,
+    pub failed: u64,
+    pub unique_digests: u64,
+    pub deterministic: bool,
+    pub digests: Vec<str>,
+    pub first_error: str,
+}
+
+priv struct WsDstFixture {
+    base_id: i64,
+    init_now: i64,
+    viewport_w: u64,
+    viewport_h: u64,
+    viewport_wf: f32,
+    viewport_hf: f32,
+    scale: f64,
+    scale_f32: f32,
+    theme: str,
+    locale_enum: lms.ui_model.Locale,
+    locale: str,
+    motion_enum: lms.ui_model.MotionPref,
+    motion: str,
+    fixture_hash: str,
+}
+
+priv struct WsDstStepInput {
+    key: str,
+    msg: str,
+    role: str,
+}
+
+@derive(Copy)
+priv struct WsDstInvariants {
+    authority_and_service_restrictions_enforced: bool,
+    csrf_and_token_rules_enforced: bool,
+    deprecated_mnetservice_and_mnet_safe: bool,
+    forbidden_replay_never_mutates_data: bool,
+    no_duplicate_effect_or_event: bool,
+    params_cors_and_envelopes_valid: bool,
+    role_secrets_and_ui_actions_enforced: bool,
+}
+
+priv fn WsDstInvariants.all_ok(inv: WsDstInvariants) -> bool {
+    inv.authority_and_service_restrictions_enforced &&
+        inv.csrf_and_token_rules_enforced &&
+        inv.deprecated_mnetservice_and_mnet_safe &&
+        inv.forbidden_replay_never_mutates_data &&
+        inv.no_duplicate_effect_or_event &&
+        inv.params_cors_and_envelopes_valid &&
+        inv.role_secrets_and_ui_actions_enforced
+}
+
+@derive(Copy)
+priv struct WsStepCheckFlags {
+    forbidden_replay_ok: bool,
+    authority_ok: bool,
+    csrf_token_ok: bool,
+    params_cors_ok: bool,
+    dedup_ok: bool,
+    mnet_ok: bool,
+    role_ui_ok: bool,
+}
+
+priv fn ws_checks_all_true() -> WsStepCheckFlags {
+    WsStepCheckFlags {
+        forbidden_replay_ok: true,
+        authority_ok: true,
+        csrf_token_ok: true,
+        params_cors_ok: true,
+        dedup_ok: true,
+        mnet_ok: true,
+        role_ui_ok: true,
+    }
+}
+
+priv struct WsDstSnapshot {
+    adhoc_tasks_count: u64,
+    mnet_logs_count: u64,
+    pat_tokens_count: u64,
+    recorded_notes_count: u64,
+    services_count: u64,
+    view: str,
+    state_digest: str,
+}
+
+priv struct WsDstVerdict {
+    status: str,
+    first_divergence: str,
+    expected: str,
+    observed: str,
+}
+
+priv struct WsAcceptedCall {
+    userid: i64,
+    service_id: i64,
+    protocol: lms.webservices.WsProtocol,
+    client_ip: str,
+    is_embedded_session: bool,
+    at_time: i64,
+}
+
+@derive(Copy)
+priv struct WsAcceptedCsrfCall {
+    surface: lms.webservices.ApiSurface,
+    auth_method: lms.webservices.WsAuthMethod,
+    http_method: lms.auth.HttpMethod,
+    csrf_valid: bool,
+}
+
+@derive(Copy)
+priv struct WsSiteInfoCheck {
+    usercanchangeconfig: bool,
+    has_sitesecret: bool,
+    has_accesskey: bool,
+}
+
+@derive(Copy)
+priv struct WsAcceptedCorsCall {
+    is_cors_request: bool,
+    allow_cors_requests: bool,
+}
+
+priv struct WsTokenSecret {
+    token_id: i64,
+    owner_id: i64,
+    raw_value: str,
+    masked_tag: str,
+}
+
+priv struct WsDstOracle {
+    admin_id: i64,
+    teacher_id: i64,
+    student_id: i64,
+    legacy_only_id: i64,
+    no_proto_id: i64,
+    unconfirmed_id: i64,
+    guest_id: i64,
+    service_id: i64,
+    host_id: i64,
+    hub_id: i64,
+    admin_pat_id: i64,
+    teacher_pat_id: i64,
+    student_pat_id: i64,
+    student_ext_id: i64,
+    expected_notes_len: u64,
+    min_mnet_logs_len: u64,
+    site_secret_raw: str,
+    hub_secret_raw: str,
+    raw_secrets: Vec<str>,
+    token_secrets: Vec<WsTokenSecret>,
+    event_id_log: Vec<str>,
+    accepted_calls: Vec<WsAcceptedCall>,
+    accepted_csrf_calls: Vec<WsAcceptedCsrfCall>,
+    site_info_checks: Vec<WsSiteInfoCheck>,
+    accepted_cors_calls: Vec<WsAcceptedCorsCall>,
+    envelopes_ok: bool,
+    acl_checks_ok: bool,
+}
+
+priv struct WsDstState {
+    seed: i64,
+    revision: str,
+    fixture: WsDstFixture,
+    ui: lms.ui.webservices.WebservicesUiState,
+    scene: ui.Scene<lms.ui.webservices.WebservicesUiMsg>,
+    shell: ui.FakeShell,
+    oracle: WsDstOracle,
+    vtime: i64,
+    step: u64,
+    delivery_order: u64,
+    faults_hit: Vec<str>,
+    trace: str,
+}
+
+priv struct WsDstStepMeta {
+    actor: u64,
+    action: str,
+    control_key: str,
+    input_kind: str,
+    fault: str,
+    focus_before: str,
+    focus_after: str,
+    observed: str,
+}
+
+// ============================================================================
+// Hashing, fixture & scene helpers
+// ============================================================================
+
+priv fn ws_dst_blake3_tag(input: str) -> str {
+    let digest = std.hash.blake3(std.bytes.of_str(input).view_of())
+    "blake3:${std.enc.hex_32(digest)}"
+}
+
+priv fn ws_dst_build_fixture(seed: i64, mut rng: std.rand.Rng) -> WsDstFixture {
+    let base_id = rng.range_i64(1000i64, 99999i64)
+    let init_now = 1_700_000_000i64 + rng.range_i64(0i64, 86400i64)
+
+    let vp_idx = rng.below(3u64)
+    let (viewport_w, viewport_h, viewport_wf, viewport_hf): (u64, u64, f32, f32) = if vp_idx == 0u64 {
+        (800u64, 600u64, 800.0, 600.0)
+    } else if vp_idx == 1u64 {
+        (960u64, 640u64, 960.0, 640.0)
+    } else {
+        (1024u64, 768u64, 1024.0, 768.0)
+    }
+    let scale_idx = rng.below(2u64)
+    let (scale, scale_f32): (f64, f32) = if scale_idx == 0u64 {
+        (1.0, 1.0)
+    } else {
+        (2.0, 2.0)
+    }
+
+    let themes = ["light", "dark", "high_contrast"]
+    let theme = themes[rng.below(themes.len())].clone()
+
+    let loc_idx = rng.below(3u64)
+    let locale_enum = if loc_idx == 0u64 {
+        lms.ui_model.Locale.En
+    } else if loc_idx == 1u64 {
+        lms.ui_model.Locale.Ru
+    } else {
+        lms.ui_model.Locale.Ar
+    }
+    let locale = lms.ui_model.locale_code(locale_enum)
+
+    let mot_idx = rng.below(3u64)
+    let motion_enum = if mot_idx == 0u64 {
+        lms.ui_model.MotionPref.Full
+    } else if mot_idx == 1u64 {
+        lms.ui_model.MotionPref.Reduced
+    } else {
+        lms.ui_model.MotionPref.Instant
+    }
+    let motion = lms.ui_model.motion_name(motion_enum)
+
+    let canonical = "moodle=$DST_W12_MOODLE_VERSION|profile=$DST_W12_PROFILE|seed=$seed|base=$base_id|now=$init_now|vp=${viewport_w}x${viewport_h}|sc=$scale|th=$theme|loc=$locale|mot=$motion"
+    let fixture_hash = ws_dst_blake3_tag(canonical)
+
+    WsDstFixture {
+        base_id,
+        init_now,
+        viewport_w,
+        viewport_h,
+        viewport_wf,
+        viewport_hf,
+        scale,
+        scale_f32,
+        theme,
+        locale_enum,
+        locale,
+        motion_enum,
+        motion,
+        fixture_hash,
+    }
+}
+
+priv struct WsDstUserSpec {
+    username: str,
+    firstname: str,
+    lastname: str,
+    email: str,
+}
+
+priv fn ws_dst_mk_user(
+    mut users: lms.auth.UserStore,
+    spec: WsDstUserSpec,
+    now: i64,
+) -> i64 fails { lms.webservices.WsError } {
+    let u = users.create_user(
+        lms.auth.NewUser {
+            username: spec.username.clone(),
+            email: spec.email.clone(),
+            firstname: spec.firstname.clone(),
+            lastname: spec.lastname.clone(),
+            password_hash: "h_${spec.username}",
+            auth_plugin: "manual",
+        },
+        now,
+    ) catch {
+        _ => fail lms.webservices.WsError.AccessDenied,
+    }
+    u.id
+}
+
+priv fn ws_dst_step_scene(mut s: WsDstState) {
+    s.scene.invalidate()
+    let _ = s.scene.step_with(s.ui, mut s.shell, ui.OutlineText {}, lms.ui.webservices.draw)
+}
+
+priv fn ws_dst_current_focus_key(s: WsDstState) -> str {
+    let k = lms.ui.webservices.control_key_from_id(s.scene.focused())
+    if k.is_empty() {
+        s.ui.focus_key.clone()
+    } else {
+        k
+    }
+}
+
+priv fn ws_dst_activate_control(mut s: WsDstState, action_key: str) {
+    s.scene.input_with(
+        mut s.ui,
+        .Activate { id: lms.ui.webservices.control_id(action_key) },
+        lms.ui.webservices.draw,
+        lms.ui.webservices.on,
+    )
+    ws_dst_step_scene(mut s)
+}
+
+priv fn ws_dst_record_fault(mut s: WsDstState, marker: str) {
+    if !s.faults_hit.contains(marker) {
+        s.faults_hit.push(marker.clone())
+        s.faults_hit.sort()
+    }
+}
+
+priv fn ws_dst_advance(mut s: WsDstState, dt: i64) {
+    s.step += 1u64
+    s.vtime += dt
+    s.ui.now = s.vtime
+    s.delivery_order += 1u64
+}
+
+priv fn ws_dst_step_input(key: str, msg: str, role: str) -> WsDstStepInput {
+    WsDstStepInput {
+        key: key.clone(),
+        msg: msg.clone(),
+        role: role.clone(),
+    }
+}
+
+priv fn ws_dst_role_actor(role: lms.ui_model.Role) -> u64 {
+    match role {
+        .Admin => 0u64,
+        .Teacher => 1u64,
+        .Student => 2u64,
+        .Guest => 3u64,
+    }
+}
+
+priv fn ws_dst_record_event_id(mut oracle: WsDstOracle, eid: str) {
+    oracle.event_id_log.push(eid.clone())
+}
+
+priv fn ws_dst_register_secret(mut oracle: WsDstOracle, raw: str) {
+    if !raw.is_empty() && !oracle.raw_secrets.contains(raw) {
+        oracle.raw_secrets.push(raw.clone())
+    }
+}
+
+priv fn ws_dst_register_token_secret(
+    mut oracle: WsDstOracle,
+    token_id: i64,
+    owner_id: i64,
+    raw_value: str,
+) {
+    ws_dst_register_secret(mut oracle, raw_value)
+    oracle.token_secrets.push(WsTokenSecret {
+        token_id,
+        owner_id,
+        raw_value: raw_value.clone(),
+        masked_tag: lms.webservices.mask_secret_token(raw_value),
+    })
+}
+
+priv fn ws_dst_find_entry(entries: [lms.webservices.ExternalEntry], key: str) -> Option<lms.webservices.ExternalValue> {
+    for i in 0u64..entries.len {
+        if entries[i].key == key {
+            return .Some(entries[i].value.clone())
+        }
+    }
+    .None
+}
+
+priv fn ws_dst_is_write_method(method: lms.auth.HttpMethod) -> bool {
+    match method {
+        .Post | .Put | .Patch | .Delete => true,
+        .Get | .Head => false,
+    }
+}
+
+priv fn ws_dst_compute_state_digest(
+    s: WsDstState,
+    adhoc_tasks_count: u64,
+    mnet_logs_count: u64,
+    pat_tokens_count: u64,
+    recorded_notes_count: u64,
+    services_count: u64,
+) -> str {
+    let note_parts: Vec<str> = []
+    for i in 0u64..s.ui.store.recorded_notes.len() {
+        let n = s.ui.store.recorded_notes[i].clone()
+        note_parts.push("${n.note_id}:${n.userid}:${n.request_id}:${n.text};")
+    }
+    note_parts.sort()
+    let note_acc = ""
+    for p in note_parts {
+        note_acc.push(p)
+    }
+
+    let pat_parts: Vec<str> = []
+    let pats = s.ui.store.rest_api_tokens.values()
+    for p in pats {
+        let rv = if p.revoked { "R" } else { "A" }
+        pat_parts.push("${p.id}:${p.userid}:$rv:${p.expirytime}:${p.timeexpirywarned}:${p.timeexpirednotified};")
+    }
+    pat_parts.sort()
+    let pat_acc = ""
+    for p in pat_parts {
+        pat_acc.push(p)
+    }
+
+    let svc_parts: Vec<str> = []
+    let svcs = s.ui.store.external_services.values()
+    for svc in svcs {
+        let en = if svc.enabled { "1" } else { "0" }
+        let rs = if svc.restrictedusers { "1" } else { "0" }
+        svc_parts.push("${svc.id}:${svc.shortname}:$en:$rs;")
+    }
+    svc_parts.sort()
+    let svc_acc = ""
+    for p in svc_parts {
+        svc_acc.push(p)
+    }
+
+    let host_parts: Vec<str> = []
+    let hosts = s.ui.store.mnet_hosts.values()
+    for h in hosts {
+        let dl = if h.deleted { "D" } else { "A" }
+        host_parts.push("${h.id}:$dl:${h.public_key_expires};")
+    }
+    host_parts.sort()
+    let host_acc = ""
+    for p in host_parts {
+        host_acc.push(p)
+    }
+
+    let hub_parts: Vec<str> = []
+    let hubs = s.ui.store.registration_hubs.values()
+    for hub in hubs {
+        let cf = if hub.confirmed { "C" } else { "P" }
+        hub_parts.push("${hub.id}:$cf;")
+    }
+    hub_parts.sort()
+    let hub_acc = ""
+    for p in hub_parts {
+        hub_acc.push(p)
+    }
+
+    let buf = "base=${s.fixture.base_id}|vtime=${s.vtime}|step=${s.step}|deliv=${s.delivery_order}|view=${lms.ui.webservices.view_name(s.ui.view)}|role=${lms.ui_model.role_name(s.ui.role)}|loc=${s.fixture.locale}|mot=${s.fixture.motion}|th=${s.fixture.theme}|vp=${s.fixture.viewport_w}x${s.fixture.viewport_h}|sc=${s.fixture.scale}|adhoc=$adhoc_tasks_count|mlogs=$mnet_logs_count|pats=$pat_tokens_count|notes=$recorded_notes_count|svcs=$services_count|ext=${s.ui.store.external_tokens.len()}|ev=${s.ui.store.dispatched_event_ids.len()}|ts=${s.ui.tab_switch_count}|st=${s.ui.service_toggle_count}|sr=${s.ui.service_restrict_toggle_count}|sur=${s.ui.service_user_revoke_count}|pt=${s.ui.protocol_toggle_count}|tc=${s.ui.token_create_count}|tr=${s.ui.token_revoke_count}|cr=${s.ui.call_replay_count}|mht=${s.ui.mnet_host_toggle_count}|msr=${s.ui.mnetservice_probe_refused_count}|hc=${s.ui.hub_confirm_count}|da=${s.ui.double_activate_blocked_count}|rd=${s.ui.role_denied_count}|blk=${s.ui.blocked_count}|foc=${ws_dst_current_focus_key(s)}|a11y=${s.scene.a11y_count()}|$note_acc|$pat_acc|$svc_acc|$host_acc|$hub_acc"
+    ws_dst_blake3_tag(buf)
+}
+
+// ============================================================================
+// 7 Independent Step Invariants
+// ============================================================================
+
+priv fn ws_dst_any_buffer_contains(ui_s: lms.ui.webservices.WebservicesUiState, needle: str) -> bool {
+    if needle.is_empty() {
+        return false
+    }
+    ui_s.last_services_summary.contains(needle) ||
+        ui_s.last_tokens_summary.contains(needle) ||
+        ui_s.last_replay_summary.contains(needle) ||
+        ui_s.last_mnet_hub_summary.contains(needle) ||
+        ui_s.last_rendered_summary.contains(needle)
+}
+
+priv fn ws_dst_has_transient_leak(ui_s: lms.ui.webservices.WebservicesUiState) -> bool {
+    !ui_s.last_services_summary.is_empty() ||
+        !ui_s.last_tokens_summary.is_empty() ||
+        !ui_s.last_replay_summary.is_empty() ||
+        !ui_s.last_mnet_hub_summary.is_empty() ||
+        (!ui_s.last_rendered_summary.is_empty() && ui_s.last_rendered_summary != "restricted")
+}
+
+priv fn ws_dst_check_invariants(
+    mut s: WsDstState,
+    control_key: str,
+    flags: WsStepCheckFlags,
+) -> (WsDstInvariants, WsDstSnapshot, str, str, str) {
+    let forbidden_replay_ok = flags.forbidden_replay_ok
+    let authority_ok = flags.authority_ok
+    let csrf_token_ok = flags.csrf_token_ok
+    let params_cors_ok = flags.params_cors_ok
+    let dedup_ok = flags.dedup_ok
+    let mnet_ok = flags.mnet_ok
+    let role_ui_ok = flags.role_ui_ok
+
+    // 1. forbidden_replay_never_mutates_data
+    if s.ui.store.recorded_notes.len() != s.oracle.expected_notes_len {
+        forbidden_replay_ok = false
+    }
+
+    // 2. authority_and_service_restrictions_enforced
+    for i in 0u64..s.oracle.accepted_calls.len() {
+        let call = s.oracle.accepted_calls[i].clone()
+        if !s.ui.users.is_active(call.userid) || !s.ui.store.is_user_confirmed(call.userid) {
+            authority_ok = false
+        }
+        if !call.is_embedded_session {
+            let cap = match call.protocol {
+                .Rest => lms.webservices.CAP_WS_REST_USE,
+                .Soap => lms.webservices.CAP_WS_SOAP_USE,
+                .XmlRpc => "",
+            }
+            if cap.is_empty() ||
+                !lms.webservices.user_has_cap(s.ui.store, s.ui.users, s.ui.rbac, call.userid, cap) {
+                authority_ok = false
+            }
+        }
+        if call.service_id > 0i64 {
+            match s.ui.store.external_services.get_view(call.service_id) {
+                .Some(svc) => {
+                    if !svc.enabled {
+                        authority_ok = false
+                    }
+                    if svc.restrictedusers {
+                        match lms.webservices.find_service_user(s.ui.store, svc.id, call.userid) {
+                            .Some(su) => {
+                                // Enforce strict validuntil == 0 || validuntil > at_time (fixes Moodle `<` bug).
+                                if su.validuntil != 0i64 && call.at_time >= su.validuntil {
+                                    authority_ok = false
+                                }
+                                if !lms.webservices.ip_matches_restriction(call.client_ip, su.iprestriction) {
+                                    authority_ok = false
+                                }
+                            }
+                            .None => {
+                                authority_ok = false
+                            }
+                        }
+                    }
+                }
+                .None => {
+                    authority_ok = false
+                }
+            }
+        }
+    }
+
+    // 3. csrf_and_token_rules_enforced
+    for i in 0u64..s.oracle.accepted_csrf_calls.len() {
+        let c = s.oracle.accepted_csrf_calls[i]
+        if c.surface == .RestApiV2 &&
+            c.auth_method == .CookieSession &&
+            ws_dst_is_write_method(c.http_method) &&
+            !c.csrf_valid {
+            csrf_token_ok = false
+        }
+    }
+    let pats = s.ui.store.rest_api_tokens.values()
+    for pat in pats {
+        if !pat.token.starts_with("pat_") || lms.webservices.parse_pat_token_parts(pat.token).is_none() {
+            csrf_token_ok = false
+        }
+        if !s.ui.rbac.has_capability(
+            s.ui.users,
+            pat.userid,
+            lms.webservices.CAP_API_CREATE_TOKEN,
+            lms.auth.SYSTEM_CONTEXT_ID,
+        ) {
+            csrf_token_ok = false
+        }
+    }
+
+    // 4. params_cors_and_envelopes_valid
+    if !s.oracle.envelopes_ok {
+        params_cors_ok = false
+    }
+    for i in 0u64..s.oracle.site_info_checks.len() {
+        let si = s.oracle.site_info_checks[i]
+        if !si.has_accesskey {
+            params_cors_ok = false
+        }
+        if si.has_sitesecret && !si.usercanchangeconfig {
+            params_cors_ok = false
+        }
+    }
+    for i in 0u64..s.oracle.accepted_cors_calls.len() {
+        let cc = s.oracle.accepted_cors_calls[i]
+        if cc.is_cors_request && !cc.allow_cors_requests {
+            params_cors_ok = false
+        }
+    }
+
+    // 5. no_duplicate_effect_or_event
+    let seen_req_ids: Set<str> = Set.new()
+    for i in 0u64..s.ui.store.recorded_notes.len() {
+        let rid = s.ui.store.recorded_notes[i].request_id.clone()
+        if !rid.is_empty() && !seen_req_ids.insert(rid) {
+            dedup_ok = false
+        }
+    }
+    let seen_eids: Set<str> = Set.new()
+    for i in 0u64..s.oracle.event_id_log.len() {
+        let eid = s.oracle.event_id_log[i].clone()
+        if !seen_eids.insert(eid) {
+            dedup_ok = false
+        }
+    }
+
+    // 6. deprecated_mnetservice_and_mnet_safe
+    if s.ui.plugins.is_enabled(lms.webservices.MNETSERVICE_PROBE_COMPONENT) {
+        mnet_ok = false
+    }
+    if s.ui.plugins.get_data(lms.webservices.MNETSERVICE_PROBE_COMPONENT, "legacy_state") != .Some("preserved_v530") {
+        mnet_ok = false
+    }
+    if s.ui.store.mnet_logs.len() < s.oracle.min_mnet_logs_len {
+        mnet_ok = false
+    }
+    let msessions = s.ui.store.mnet_sessions.values()
+    for ms in msessions {
+        if s.ui.store.mnet_hosts.get_view(ms.mnethostid) is .Some(h) {
+            if h.deleted {
+                mnet_ok = false
+            }
+        }
+    }
+
+    // 7. role_secrets_and_ui_actions_enforced
+    if !s.oracle.acl_checks_ok || s.ui.in_flight {
+        role_ui_ok = false
+    }
+    let perms = s.ui.perms()
+    if !perms.actor_valid && ws_dst_has_transient_leak(s.ui) {
+        role_ui_ok = false
+    }
+    if !perms.actor_valid {
+        let ro_key = ui.key(lms.ui.webservices.KEY_ROOT).child("ws_scroll").child("readonly_section").child("readonly_notice")
+        if s.scene.rect_of(ro_key).is_none() {
+            role_ui_ok = false
+        }
+    }
+    // Raw secrets (PAT, external token, private token, hub secret) NEVER appear in any summary buffer.
+    for i in 0u64..s.oracle.raw_secrets.len() {
+        if ws_dst_any_buffer_contains(s.ui, s.oracle.raw_secrets[i]) {
+            role_ui_ok = false
+        }
+    }
+    // sitesecret NEVER leaks to non-admin (!can_manage_services) in summary buffers or scene widget.
+    if !perms.can_manage_services && !s.oracle.site_secret_raw.is_empty() {
+        if ws_dst_any_buffer_contains(s.ui, s.oracle.site_secret_raw) {
+            role_ui_ok = false
+        }
+        let secret_key = ui.key(lms.ui.webservices.KEY_ROOT).child("ws_scroll").child("services_section").child("site_secret_row")
+        if s.scene.rect_of(secret_key).is_some() {
+            role_ui_ok = false
+        }
+    }
+    // Foreign tokens NEVER leak to non-managers in last_tokens_summary or scene rows.
+    if !perms.can_manage_all_tokens {
+        for i in 0u64..s.oracle.token_secrets.len() {
+            let ts = s.oracle.token_secrets[i].clone()
+            if ts.owner_id != s.ui.actor_id {
+                if !ts.masked_tag.is_empty() && s.ui.last_tokens_summary.contains(ts.masked_tag) {
+                    role_ui_ok = false
+                }
+                let pat_row_key = ui.key(lms.ui.webservices.KEY_ROOT).child("ws_scroll").child("tokens_section").child("pat_row_${ts.token_id}")
+                if s.scene.rect_of(pat_row_key).is_some() {
+                    role_ui_ok = false
+                }
+            }
+        }
+    }
+    let req = lms.ui.webservices.required_actions(s.ui)
+    let forb = lms.ui.webservices.forbidden_actions(s.ui)
+    if req.len() + forb.len() != lms.ui.webservices.all_action_keys().len() {
+        role_ui_ok = false
+    }
+    for k in req {
+        if !lms.ui.webservices.control_visible(s.scene, k) ||
+            !lms.ui.webservices.control_enabled(s.scene, k) ||
+            lms.ui.webservices.a11y_role_for(k).is_empty() ||
+            lms.ui.webservices.a11y_name_for(k).is_empty() {
+            role_ui_ok = false
+        }
+    }
+    for k in forb {
+        if lms.ui.webservices.control_visible(s.scene, k) ||
+            lms.ui.webservices.control_enabled(s.scene, k) {
+            role_ui_ok = false
+        }
+    }
+    if s.scene.a11y_count() == 0u64 ||
+        lms.ui.webservices.control_key_path(control_key).is_empty() ||
+        lms.ui.webservices.a11y_role_for(control_key).is_empty() ||
+        lms.ui.webservices.a11y_name_for(control_key).is_empty() {
+        role_ui_ok = false
+    }
+
+    let inv = WsDstInvariants {
+        authority_and_service_restrictions_enforced: authority_ok,
+        csrf_and_token_rules_enforced: csrf_token_ok,
+        deprecated_mnetservice_and_mnet_safe: mnet_ok,
+        forbidden_replay_never_mutates_data: forbidden_replay_ok,
+        no_duplicate_effect_or_event: dedup_ok,
+        params_cors_and_envelopes_valid: params_cors_ok,
+        role_secrets_and_ui_actions_enforced: role_ui_ok,
+    }
+
+    let adhoc_tasks_count = s.ui.store.adhoc_tasks.len()
+    let mnet_logs_count = s.ui.store.mnet_logs.len()
+    let pat_tokens_count = s.ui.store.rest_api_tokens.len()
+    let recorded_notes_count = s.ui.store.recorded_notes.len()
+    let services_count = s.ui.store.external_services.len()
+    let snap = WsDstSnapshot {
+        adhoc_tasks_count,
+        mnet_logs_count,
+        pat_tokens_count,
+        recorded_notes_count,
+        services_count,
+        view: lms.ui.webservices.view_name(s.ui.view),
+        state_digest: ws_dst_compute_state_digest(
+            s,
+            adhoc_tasks_count,
+            mnet_logs_count,
+            pat_tokens_count,
+            recorded_notes_count,
+            services_count,
+        ),
+    }
+
+    let first_div = ""
+    let exp_msg = ""
+    let obs_msg = "ok"
+    if !forbidden_replay_ok {
+        first_div = "invariant:forbidden_replay_never_mutates_data"
+        exp_msg = "forbidden, expired, or revoked CALL_REPLAY never mutates recorded_notes"
+        obs_msg = "recorded_notes mutated unexpectedly after forbidden replay"
+    } else if !authority_ok {
+        first_div = "invariant:authority_and_service_restrictions_enforced"
+        exp_msg = "accepted calls satisfy active/confirmed user, protocol cap, validuntil > now, and IP restriction"
+        obs_msg = "accepted call violated authority, validuntil, or IP restriction"
+    } else if !csrf_token_ok {
+        first_div = "invariant:csrf_and_token_rules_enforced"
+        exp_msg = "RestApiV2 cookie writes require valid X-Moodle-Sesskey and PATs require pat_ format and CAP_API_CREATE_TOKEN"
+        obs_msg = "CSRF rule or PAT creation/format rule violated"
+    } else if !params_cors_ok {
+        first_div = "invariant:params_cors_and_envelopes_valid"
+        exp_msg = "site_info hides sitesecret when !usercanchangeconfig, CORS respected, envelopes valid"
+        obs_msg = "sitesecret leak, disallowed CORS call, or invalid envelope detected"
+    } else if !dedup_ok {
+        first_div = "invariant:no_duplicate_effect_or_event"
+        exp_msg = "unique request_id across recorded_notes and unique event_id across dispatched events"
+        obs_msg = "duplicate request_id or duplicate event_id detected"
+    } else if !mnet_ok {
+        first_div = "invariant:deprecated_mnetservice_and_mnet_safe"
+        exp_msg = "mnetservice_blood_probe stays disabled with legacy_state preserved and mnet_logs retained"
+        obs_msg = "deprecated mnetservice enabled, legacy_state lost, mnet_logs lost, or active session on disabled host"
+    } else if !role_ui_ok {
+        first_div = "invariant:role_secrets_and_ui_actions_enforced"
+        exp_msg = "all 13 wf_w12_* actions match ui.Scene with a11y, clean in_flight, Guest isolation, and zero secret leaks"
+        obs_msg = "UI_ACTIONS mismatch, stale in_flight, Guest leak, foreign token leak, or raw secret leak detected"
+    }
+
+    (inv, snap, first_div, exp_msg, obs_msg)
+}
+
+// ============================================================================
+// Canonical w12-jsonl-1 Serialization (std.json.Writer, sorted keys)
+// ============================================================================
+
+priv fn ws_dst_write_header(s: WsDstState) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("actor_budget", DST_W12_ACTOR_BUDGET)
+    w.field_str("blood_version", DST_W12_BLOOD_VERSION)
+    w.field_str("fixture_hash", s.fixture.fixture_hash)
+    w.field_str("fonts", DST_W12_FONTS)
+    w.field_str("format_version", DST_W12_FORMAT_VERSION)
+    w.field_str("locale", s.fixture.locale)
+    w.field_str("moodle_version", DST_W12_MOODLE_VERSION)
+    w.field_str("motion", s.fixture.motion)
+    w.field_str("profile", DST_W12_PROFILE)
+    w.field_str("record", "header")
+    w.field_str("revision", s.revision)
+    w.field_f64("scale", s.fixture.scale)
+    w.field_str("scenario", DST_W12_SCENARIO)
+    w.field_i64("seed", s.seed)
+    w.field_u64("step_budget", DST_W12_STEP_BUDGET)
+    w.field_str("theme", s.fixture.theme)
+    w.field_u64("viewport_h", s.fixture.viewport_h)
+    w.field_u64("viewport_w", s.fixture.viewport_w)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn ws_dst_write_step(
+    s: WsDstState,
+    meta: WsDstStepMeta,
+    inp: WsDstStepInput,
+    inv: WsDstInvariants,
+    snap: WsDstSnapshot,
+) -> str {
+    let a11y_name = lms.ui.webservices.a11y_name_for(meta.control_key)
+    let a11y_role = lms.ui.webservices.a11y_role_for(meta.control_key)
+    let action_enabled = lms.ui.webservices.control_enabled(s.scene, meta.control_key)
+    let action_visible = lms.ui.webservices.control_visible(s.scene, meta.control_key)
+    let key_path = lms.ui.webservices.control_key_path(meta.control_key)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("a11y_name", a11y_name)
+    w.field_str("a11y_role", a11y_role)
+    w.field_str("action", meta.action)
+    w.field_bool("action_enabled", action_enabled)
+    w.field_bool("action_visible", action_visible)
+    w.field_u64("actor", meta.actor)
+    w.field_u64("delivery_order", s.delivery_order)
+    w.field_str("fault", meta.fault)
+    w.field_str("focus_after", meta.focus_after)
+    w.field_str("focus_before", meta.focus_before)
+    w.field_object("input") { mut iw =>
+        iw.field_str("key", inp.key)
+        iw.field_str("msg", inp.msg)
+        iw.field_str("role", inp.role)
+    }
+    w.field_str("input_kind", meta.input_kind)
+    w.field_object("invariants") { mut ivw =>
+        ivw.field_bool("authority_and_service_restrictions_enforced", inv.authority_and_service_restrictions_enforced)
+        ivw.field_bool("csrf_and_token_rules_enforced", inv.csrf_and_token_rules_enforced)
+        ivw.field_bool("deprecated_mnetservice_and_mnet_safe", inv.deprecated_mnetservice_and_mnet_safe)
+        ivw.field_bool("forbidden_replay_never_mutates_data", inv.forbidden_replay_never_mutates_data)
+        ivw.field_bool("no_duplicate_effect_or_event", inv.no_duplicate_effect_or_event)
+        ivw.field_bool("params_cors_and_envelopes_valid", inv.params_cors_and_envelopes_valid)
+        ivw.field_bool("role_secrets_and_ui_actions_enforced", inv.role_secrets_and_ui_actions_enforced)
+    }
+    w.field_str("key_path", key_path)
+    w.field_str("observed", meta.observed)
+    w.field_str("record", "step")
+    w.field_object("state") { mut sw =>
+        sw.field_u64("adhoc_tasks_count", snap.adhoc_tasks_count)
+        sw.field_u64("mnet_logs_count", snap.mnet_logs_count)
+        sw.field_u64("pat_tokens_count", snap.pat_tokens_count)
+        sw.field_u64("recorded_notes_count", snap.recorded_notes_count)
+        sw.field_u64("services_count", snap.services_count)
+        sw.field_str("view", snap.view)
+    }
+    w.field_u64("step", s.step)
+    w.field_i64("vtime", s.vtime)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn ws_dst_write_summary(
+    s: WsDstState,
+    state_digest: str,
+    verdict: WsDstVerdict,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("expected", verdict.expected)
+    w.field_array("faults_hit") { mut fw =>
+        for i in 0u64..s.faults_hit.len() {
+            fw.str(s.faults_hit[i])
+        }
+    }
+    w.field_str("first_divergence", verdict.first_divergence)
+    w.field_str("observed", verdict.observed)
+    w.field_str("record", "summary")
+    w.field_str("replay_cmd", "DST_MODE=w12 DST_SEED=${s.seed} ./scripts/dst")
+    w.field_i64("seed", s.seed)
+    w.field_str("state_digest", state_digest)
+    w.field_str("status", verdict.status)
+    w.field_u64("steps", s.step)
+    w.field_i64("vtime", s.vtime)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn ws_dst_finish_step(
+    mut s: WsDstState,
+    actor: u64,
+    action: str,
+    control_key: str,
+    input_kind: str,
+    inp: WsDstStepInput,
+    fault: str,
+    focus_before: str,
+    observed: str,
+    flags: WsStepCheckFlags,
+) -> (bool, WsDstSnapshot, str, str, str) {
+    if fault != "none" {
+        ws_dst_record_fault(mut s, fault)
+    }
+    let focus_after = ws_dst_current_focus_key(s)
+    let (inv, snap, div, exp_m, obs_m) = ws_dst_check_invariants(mut s, control_key, flags)
+    let meta = WsDstStepMeta {
+        actor,
+        action: action.clone(),
+        control_key: control_key.clone(),
+        input_kind: input_kind.clone(),
+        fault: fault.clone(),
+        focus_before: focus_before.clone(),
+        focus_after,
+        observed: observed.clone(),
+    }
+    s.trace.push(ws_dst_write_step(s, meta, inp, inv, snap))
+    if !inv.all_ok() {
+        return (false, snap, div, exp_m, obs_m)
+    }
+    (true, snap, "", "", "ok")
+}
+
+priv fn ws_dst_fail_trace(
+    mut s: WsDstState,
+    snap: WsDstSnapshot,
+    div: str,
+    exp_m: str,
+    obs_m: str,
+) -> str {
+    let v = WsDstVerdict {
+        status: "FAIL",
+        first_divergence: div.clone(),
+        expected: exp_m.clone(),
+        observed: obs_m.clone(),
+    }
+    s.trace.push(ws_dst_write_summary(s, snap.state_digest, v))
+    s.trace.clone()
+}
+
+priv fn ws_dst_has_all_mandatory_faults(hits: [str]) -> (bool, str) {
+    let required = [
+        "csrf_sesskey_missing_or_mismatch_blocked",
+        "deprecated_mnetservice_refused_data_preserved",
+        "duplicate_request_and_event_deduped",
+        "hub_signature_and_ui_isolation_enforced",
+        "param_validation_and_cors_rejected",
+        "service_restricted_validuntil_and_ip_blocked",
+        "token_expired_or_revoked_replay_blocked",
+    ]
+    for req in required {
+        let present = false
+        for h in hits {
+            if h == req {
+                present = true
+            }
+        }
+        if !present {
+            return (false, req.clone())
+        }
+    }
+    (true, "")
+}
+
+// ============================================================================
+// State Initialization & Real Store Wiring
+// ============================================================================
+
+priv fn ws_dst_init_state(seed: i64, revision: str) -> (WsDstState, std.rand.Rng) fails { lms.webservices.WsError } {
+    let rng = std.rand.seeded(seed.to_u64())
+    let fixture = ws_dst_build_fixture(seed, mut rng)
+    let vtime = fixture.init_now
+    let bid = fixture.base_id
+
+    let users = lms.auth.UserStore.new()
+    let admin_id = ws_dst_mk_user(mut users, WsDstUserSpec { username: "admin_$bid", firstname: "Ada", lastname: "Admin", email: "admin@example.org" }, vtime)?
+    let teacher_id = ws_dst_mk_user(mut users, WsDstUserSpec { username: "teacher_$bid", firstname: "Tessa", lastname: "Teach", email: "teacher@example.org" }, vtime)?
+    let student_id = ws_dst_mk_user(mut users, WsDstUserSpec { username: "student_$bid", firstname: "Sam", lastname: "Stud", email: "student@example.org" }, vtime)?
+    let legacy_only_id = ws_dst_mk_user(mut users, WsDstUserSpec { username: "legacy_$bid", firstname: "Leo", lastname: "Legacy", email: "legacy@example.org" }, vtime)?
+    let no_proto_id = ws_dst_mk_user(mut users, WsDstUserSpec { username: "noproto_$bid", firstname: "Nora", lastname: "NoProto", email: "noproto@example.org" }, vtime)?
+    let unconfirmed_id = ws_dst_mk_user(mut users, WsDstUserSpec { username: "unconf_$bid", firstname: "Uma", lastname: "Unconf", email: "unconf@example.org" }, vtime)?
+    let guest_id = ws_dst_mk_user(mut users, WsDstUserSpec { username: "guest_$bid", firstname: "Gary", lastname: "Guest", email: "guest@example.org" }, vtime)?
+    let _ = users.set_status(guest_id, .Suspended, vtime) catch {
+        _ => fail lms.webservices.WsError.AccessDenied,
+    }
+
+    let rbac = lms.auth.RbacStore.new()
+    lms.webservices.register_webservice_capabilities(mut rbac) catch {
+        _ => fail lms.webservices.WsError.AccessDenied,
+    }
+    let _ = rbac.create_role(W12_ROLE_ADMIN_ID, "admin", "Admin") catch {
+        _ => fail lms.webservices.WsError.AccessDenied,
+    }
+    let _ = rbac.create_role(W12_ROLE_TEACHER_ID, "teacher", "Teacher") catch {
+        _ => fail lms.webservices.WsError.AccessDenied,
+    }
+    let _ = rbac.create_role(W12_ROLE_STUDENT_ID, "student", "Student") catch {
+        _ => fail lms.webservices.WsError.AccessDenied,
+    }
+    let _ = rbac.create_role(W12_ROLE_LEGACY_ONLY_ID, "legacy_only", "Legacy Only") catch {
+        _ => fail lms.webservices.WsError.AccessDenied,
+    }
+    let _ = rbac.create_role(W12_ROLE_NO_PROTO_ID, "no_proto", "No Protocol") catch {
+        _ => fail lms.webservices.WsError.AccessDenied,
+    }
+
+    for cap in lms.webservices.webservice_capabilities() {
+        rbac.set_role_permission(W12_ROLE_ADMIN_ID, cap, .Allow) catch {
+            _ => fail lms.webservices.WsError.AccessDenied,
+        }
+    }
+    let teacher_caps = [
+        lms.webservices.CAP_API_CREATE_TOKEN,
+        lms.webservices.CAP_WS_REST_USE,
+        lms.webservices.CAP_WS_SOAP_USE,
+        lms.webservices.CAP_SITE_MNET_LOGIN,
+    ]
+    for cap in teacher_caps {
+        rbac.set_role_permission(W12_ROLE_TEACHER_ID, cap, .Allow) catch {
+            _ => fail lms.webservices.WsError.AccessDenied,
+        }
+    }
+    let student_caps = [
+        lms.webservices.CAP_API_CREATE_TOKEN,
+        lms.webservices.CAP_LEGACY_WS_CREATE_TOKEN,
+        lms.webservices.CAP_WS_REST_USE,
+        lms.webservices.CAP_WS_SOAP_USE,
+        lms.webservices.CAP_SITE_MNET_LOGIN,
+    ]
+    for cap in student_caps {
+        rbac.set_role_permission(W12_ROLE_STUDENT_ID, cap, .Allow) catch {
+            _ => fail lms.webservices.WsError.AccessDenied,
+        }
+    }
+    rbac.set_role_permission(W12_ROLE_LEGACY_ONLY_ID, lms.webservices.CAP_LEGACY_WS_CREATE_TOKEN, .Allow) catch {
+        _ => fail lms.webservices.WsError.AccessDenied,
+    }
+    rbac.set_role_permission(W12_ROLE_LEGACY_ONLY_ID, lms.webservices.CAP_WS_REST_USE, .Allow) catch {
+        _ => fail lms.webservices.WsError.AccessDenied,
+    }
+    rbac.set_role_permission(W12_ROLE_NO_PROTO_ID, lms.webservices.CAP_API_CREATE_TOKEN, .Allow) catch {
+        _ => fail lms.webservices.WsError.AccessDenied,
+    }
+
+    rbac.assign_role(admin_id, W12_ROLE_ADMIN_ID, lms.auth.SYSTEM_CONTEXT_ID) catch {
+        _ => fail lms.webservices.WsError.AccessDenied,
+    }
+    rbac.assign_role(teacher_id, W12_ROLE_TEACHER_ID, lms.auth.SYSTEM_CONTEXT_ID) catch {
+        _ => fail lms.webservices.WsError.AccessDenied,
+    }
+    rbac.assign_role(student_id, W12_ROLE_STUDENT_ID, lms.auth.SYSTEM_CONTEXT_ID) catch {
+        _ => fail lms.webservices.WsError.AccessDenied,
+    }
+    rbac.assign_role(legacy_only_id, W12_ROLE_LEGACY_ONLY_ID, lms.auth.SYSTEM_CONTEXT_ID) catch {
+        _ => fail lms.webservices.WsError.AccessDenied,
+    }
+    rbac.assign_role(no_proto_id, W12_ROLE_NO_PROTO_ID, lms.auth.SYSTEM_CONTEXT_ID) catch {
+        _ => fail lms.webservices.WsError.AccessDenied,
+    }
+    rbac.assign_role(unconfirmed_id, W12_ROLE_STUDENT_ID, lms.auth.SYSTEM_CONTEXT_ID) catch {
+        _ => fail lms.webservices.WsError.AccessDenied,
+    }
+
+    let store = lms.webservices.WsStore.new(seed.to_u64() + 1200u64)
+    let _ = store.site_admins.insert(admin_id)
+    let _ = store.unconfirmed_users.insert(unconfirmed_id)
+    let site_secret_raw = "W12_SITE_SECRET_$bid"
+    store.config.site_secret = site_secret_raw.clone()
+    lms.webservices.register_wave_contracts(mut store)?
+    if lms.webservices.total_wave_service_count() != 760u64 {
+        fail lms.webservices.WsError.InvalidInput
+    }
+
+    let bus = lms.core.EventBus.new()
+    for k in lms.webservices.webservice_event_keys() {
+        bus.register(k, "audit")
+    }
+    let auth = lms.auth.AuthService.new(seed.to_u64() + 1299u64)
+    let plugins = lms.core.PluginRegistry.new()
+    lms.webservices.register_deprecated_mnetservice_probe(mut plugins)?
+
+    let svc = lms.webservices.create_external_service(
+        mut store, users, rbac, mut bus, admin_id,
+        "Blood API $bid", "blood_api", "local_blood", "", true, true, vtime,
+    )?
+    let _ = lms.webservices.bind_service_function(mut store, users, rbac, admin_id, svc.id, "core_webservice_get_site_info")?
+    let _ = lms.webservices.bind_service_function(mut store, users, rbac, admin_id, svc.id, "blood_ws_record_note")?
+    let _ = lms.webservices.add_service_user(mut store, users, rbac, mut bus, admin_id, svc.id, admin_id, "", 0i64, vtime)?
+    let _ = lms.webservices.add_service_user(mut store, users, rbac, mut bus, admin_id, svc.id, teacher_id, "10.20.", 0i64, vtime)?
+    let _ = lms.webservices.add_service_user(mut store, users, rbac, mut bus, admin_id, svc.id, student_id, "10.20.", vtime + 120i64, vtime)?
+
+    let admin_pat = lms.webservices.create_pat_token(
+        mut store, users, rbac, mut bus, admin_id, "admin-pat-$bid", "Admin PAT", ["read", "write"], 30i64, vtime,
+    )?
+    let teacher_pat = lms.webservices.create_pat_token(
+        mut store, users, rbac, mut bus, teacher_id, "teacher-pat-$bid", "Teacher PAT", ["read"], 30i64, vtime,
+    )?
+    let student_pat = lms.webservices.create_pat_token(
+        mut store, users, rbac, mut bus, student_id, "student-pat-$bid", "Student PAT", ["read", "write"], 7i64, vtime,
+    )?
+    let login_ext = lms.webservices.login_token_endpoint(
+        mut store, users, rbac, mut bus,
+        lms.webservices.LoginTokenRequest {
+            userid: student_id,
+            service_shortname: "blood_api",
+            client_ip: "10.20.1.5",
+            is_get_credentials: false,
+            is_appsitecheck: false,
+            context_id: lms.auth.SYSTEM_CONTEXT_ID,
+        },
+        vtime,
+    )?
+    let student_ext_id = store.external_token_by_value.lookup(login_ext.token) ?? 0i64
+
+    let host = lms.webservices.mnet_upsert_host(
+        mut store, users, rbac, admin_id,
+        "https://peer-$bid.example.org", "Peer Moodle $bid", "10.20.0.2", "pubkey-peer-$bid", vtime + 86400i64, 1i64,
+    )?
+    let mnet_svc = lms.webservices.mnet_register_service(
+        mut store, users, rbac, admin_id, "sso_idp", "MNet SSO IdP", "1", true,
+    )?
+    let _ = lms.webservices.mnet_set_host_service(
+        mut store, users, rbac, admin_id, host.id, mnet_svc.id, true, false,
+    )?
+    let _ = lms.webservices.mnet_create_session(mut store, student_id, "student_$bid", host.id, "msess_$bid", vtime + 3600i64)?
+    let _ = lms.webservices.mnet_set_sso_access_control(mut store, users, rbac, mut bus, admin_id, host.id, "student_$bid", "allow")?
+    let _ = lms.webservices.mnet_append_log(mut store, host.id, student_id, "10.20.1.5", "sso_land", "/land", "init_$bid", vtime)
+
+    let (hub, redir) = lms.webservices.hub_register_site(
+        mut store, users, rbac, admin_id,
+        "https://hub.example.org", "Main Hub $bid", "https://lms.example.org", true, "ops@example.org", "en", vtime,
+    )?
+    // Verify MDL-89474 redirect subset carries hub token and url.
+    if redir.token != hub.token || redir.url != "https://lms.example.org" {
+        fail lms.webservices.WsError.HubError
+    }
+
+    let ui_state = lms.ui.webservices.WebservicesUiState.with_stores(
+        .Admin, admin_id, move store, move bus, move users, move rbac, move auth, move plugins, vtime,
+    )
+    ui_state.locale = fixture.locale_enum
+    ui_state.motion = fixture.motion_enum
+    ui_state.select_service(.Some(svc.id), .Some(student_id))
+    ui_state.select_token(.Pat, .Some(admin_pat.id))
+    ui_state.select_host(.Some(host.id))
+    ui_state.select_hub(.Some(hub.id))
+    ui_state.pending_replay_ip = "10.20.1.5"
+    ui_state.pending_replay_service_shortname = "blood_api"
+
+    let scene = ui.Scene.open<lms.ui.webservices.WebservicesUiMsg>(512u64, fixture.viewport_wf, fixture.viewport_hf)
+    scene.set_pixel_scale(fixture.scale_f32)
+    lms.ui.webservices.sync_motion_pref(mut scene, ui_state.motion)
+    let shell = ui.FakeShell {}
+
+    let oracle = WsDstOracle {
+        admin_id,
+        teacher_id,
+        student_id,
+        legacy_only_id,
+        no_proto_id,
+        unconfirmed_id,
+        guest_id,
+        service_id: svc.id,
+        host_id: host.id,
+        hub_id: hub.id,
+        admin_pat_id: admin_pat.id,
+        teacher_pat_id: teacher_pat.id,
+        student_pat_id: student_pat.id,
+        student_ext_id,
+        expected_notes_len: 0u64,
+        min_mnet_logs_len: ui_state.store.mnet_logs.len(),
+        site_secret_raw,
+        hub_secret_raw: hub.secret.clone(),
+        raw_secrets: [],
+        token_secrets: [],
+        event_id_log: [],
+        accepted_calls: [],
+        accepted_csrf_calls: [],
+        site_info_checks: [],
+        accepted_cors_calls: [],
+        envelopes_ok: true,
+        acl_checks_ok: true,
+    }
+    ws_dst_register_token_secret(mut oracle, admin_pat.id, admin_id, admin_pat.token)
+    ws_dst_register_token_secret(mut oracle, teacher_pat.id, teacher_id, teacher_pat.token)
+    ws_dst_register_token_secret(mut oracle, student_pat.id, student_id, student_pat.token)
+    ws_dst_register_secret(mut oracle, login_ext.token)
+    if login_ext.privatetoken is .Some(ptok) {
+        ws_dst_register_secret(mut oracle, ptok)
+    }
+    ws_dst_register_secret(mut oracle, hub.secret)
+
+    let st = WsDstState {
+        seed,
+        revision: revision.clone(),
+        fixture,
+        ui: ui_state,
+        scene,
+        shell,
+        oracle,
+        vtime,
+        step: 0u64,
+        delivery_order: 0u64,
+        faults_hit: [],
+        trace: "",
+    }
+    (st, rng)
+}
+
+// ============================================================================
+// Main DST Scenario Runner
+// ============================================================================
+
+priv fn simulate_webservices_inner(seed: i64, revision: str) -> str {
+    let (s, rng) = ws_dst_init_state(seed, revision) catch {
+        e => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("expected", "init_ok")
+            w.field_array("faults_hit") { mut _ => {} }
+            w.field_str("first_divergence", "init:failed")
+            w.field_str("observed", "$e")
+            w.field_str("record", "summary")
+            w.field_str("replay_cmd", "DST_MODE=w12 DST_SEED=$seed ./scripts/dst")
+            w.field_i64("seed", seed)
+            w.field_str("state_digest", ws_dst_blake3_tag("init_fail:$seed"))
+            w.field_str("status", "FAIL")
+            w.field_u64("steps", 0u64)
+            w.field_i64("vtime", 0i64)
+            w.end_object()
+            w.newline()
+            return w.finish()
+        }
+    }
+
+    s.trace.push(ws_dst_write_header(s))
+    let bid = s.fixture.base_id
+    let admin_id = s.oracle.admin_id
+    let student_id = s.oracle.student_id
+    let legacy_only_id = s.oracle.legacy_only_id
+    let no_proto_id = s.oracle.no_proto_id
+    let guest_id = s.oracle.guest_id
+    let svc_id = s.oracle.service_id
+    let student_pat_id = s.oracle.student_pat_id
+    let admin_pat_id = s.oracle.admin_pat_id
+    let hub_id = s.oracle.hub_id
+
+    let last_snap = WsDstSnapshot {
+        adhoc_tasks_count: 0u64,
+        mnet_logs_count: 0u64,
+        pat_tokens_count: 0u64,
+        recorded_notes_count: 0u64,
+        services_count: 0u64,
+        view: "ServicesView",
+        state_digest: ws_dst_blake3_tag("empty:$seed"),
+    }
+
+    // ------------------------------------------------------------------------
+    // Step 1: Revoked PAT, expired token, invalid SESSION_TOKEN & PAT expiry task
+    // ------------------------------------------------------------------------
+    ws_dst_advance(mut s, 5i64)
+    let fl1 = ws_checks_all_true()
+    s.ui.set_actor(.Student, student_id)
+    s.ui.view = .TokensView
+    s.ui.select_token(.Pat, .Some(student_pat_id))
+    s.ui.pending_replay_surface = .RestApiV2
+    s.ui.pending_protocol = .Rest
+    s.ui.pending_replay_auth_mode = .FromSelectedToken
+    s.ui.pending_replay_function = "blood_ws_record_note"
+    s.ui.pending_replay_note_text = "<b>Initial</b> #$bid"
+    s.ui.pending_replay_request_id = "req_note_$bid"
+    s.ui.pending_replay_ip = "10.20.1.5"
+    s.ui.pending_replay_service_shortname = "blood_api"
+    s.ui.pending_replay_is_cors = false
+    ws_dst_step_scene(mut s)
+    let fb1 = ws_dst_current_focus_key(s)
+    ws_dst_activate_control(mut s, lms.ui.webservices.KEY_CALL_REPLAY)
+    if !s.ui.last_error.is_empty() || s.ui.store.recorded_notes.len() != 1u64 {
+        fl1.forbidden_replay_ok = false
+    } else {
+        s.oracle.expected_notes_len = 1u64
+        s.oracle.accepted_calls.push(WsAcceptedCall {
+            userid: student_id,
+            service_id: svc_id,
+            protocol: .Rest,
+            client_ip: "10.20.1.5",
+            is_embedded_session: false,
+            at_time: s.vtime,
+        })
+    }
+    // Revoke student_pat via UI and replay the SAME request_id -> MUST reject with tokenrevoked and 0 mutation.
+    ws_dst_activate_control(mut s, lms.ui.webservices.KEY_TOKEN_REVOKE)
+    ws_dst_activate_control(mut s, lms.ui.webservices.KEY_CALL_REPLAY)
+    if s.ui.last_error != "tokenrevoked" || s.ui.store.recorded_notes.len() != 1u64 {
+        fl1.forbidden_replay_ok = false
+    }
+    // Short-lived external token expiry + replay refusal.
+    let exp_tok = lms.webservices.create_external_token(
+        mut s.ui.store, mut s.ui.bus, lms.webservices.EXTERNAL_TOKEN_PERMANENT,
+        student_id, svc_id, "", lms.auth.SYSTEM_CONTEXT_ID, admin_id, "", s.vtime + 3i64, s.vtime, "short_$bid", false,
+    ) catch {
+        e => return ws_dst_fail_trace(mut s, last_snap, "step1:short_tok", "ok", "$e"),
+    }
+    ws_dst_register_secret(mut s.oracle, exp_tok.token)
+    let exp_res: Result<lms.webservices.WsCallResponse, lms.webservices.WsError> = try {
+        lms.webservices.dispatch_webservice_call(
+            mut s.ui.store, s.ui.users, s.ui.rbac, s.ui.auth, mut s.ui.bus,
+            lms.webservices.WsCallRequest {
+                surface: .RestApiV2,
+                protocol: .Rest,
+                rest_format: .Json,
+                auth_method: .PermanentToken,
+                http_method: .Post,
+                token: exp_tok.token.clone(),
+                session_id: "",
+                sesskey_header: .None,
+                service_shortname: "blood_api",
+                function_name: "blood_ws_record_note",
+                params: [lms.webservices.ExternalEntry { key: "text", value: .Str("should_fail") }],
+                client_ip: "10.20.1.5",
+                is_cors_request: false,
+                request_id: "req_note_$bid",
+            },
+            s.vtime + 5i64,
+        )?
+    }
+    let exp_blocked = match exp_res {
+        .Err(.TokenExpired) => true,
+        .Ok(_) | .Err(_) => false,
+    }
+    // Embedded SESSION_TOKEN with missing/invalid AuthService session -> SessionInvalid.
+    let emb_tok = lms.webservices.create_external_token(
+        mut s.ui.store, mut s.ui.bus, lms.webservices.EXTERNAL_TOKEN_EMBEDDED,
+        student_id, svc_id, "stale_sid_$bid", lms.auth.SYSTEM_CONTEXT_ID, admin_id, "", 0i64, s.vtime, "emb_$bid", false,
+    ) catch {
+        e => return ws_dst_fail_trace(mut s, last_snap, "step1:emb_tok", "ok", "$e"),
+    }
+    ws_dst_register_secret(mut s.oracle, emb_tok.token)
+    let emb_res: Result<lms.webservices.WsCallResponse, lms.webservices.WsError> = try {
+        lms.webservices.dispatch_webservice_call(
+            mut s.ui.store, s.ui.users, s.ui.rbac, s.ui.auth, mut s.ui.bus,
+            lms.webservices.WsCallRequest {
+                surface: .LegacyProtocol,
+                protocol: .Rest,
+                rest_format: .Json,
+                auth_method: .SessionToken,
+                http_method: .Post,
+                token: emb_tok.token.clone(),
+                session_id: "stale_sid_$bid",
+                sesskey_header: .None,
+                service_shortname: "blood_api",
+                function_name: "core_webservice_get_site_info",
+                params: [],
+                client_ip: "10.20.1.5",
+                is_cors_request: false,
+                request_id: "req_emb_$bid",
+            },
+            s.vtime,
+        )?
+    }
+    let emb_blocked = match emb_res {
+        .Err(.SessionInvalid) => true,
+        .Ok(_) | .Err(_) => false,
+    }
+    // PAT expiry task idempotency check (warned once, expired once).
+    let warn_pat = lms.webservices.create_pat_token(
+        mut s.ui.store, s.ui.users, s.ui.rbac, mut s.ui.bus, student_id, "warn-pat-$bid", "warn", ["read"], 7i64, s.vtime,
+    ) catch {
+        e => return ws_dst_fail_trace(mut s, last_snap, "step1:warn_pat", "ok", "$e"),
+    }
+    ws_dst_register_token_secret(mut s.oracle, warn_pat.id, student_id, warn_pat.token)
+    let (w1, e1) = lms.webservices.run_personal_access_token_expiry_task(mut s.ui.store, warn_pat.expirytime - lms.webservices.DAY_SECS)
+    let (w2, e2) = lms.webservices.run_personal_access_token_expiry_task(mut s.ui.store, warn_pat.expirytime - lms.webservices.DAY_SECS)
+    let (w3, e3) = lms.webservices.run_personal_access_token_expiry_task(mut s.ui.store, warn_pat.expirytime + 1i64)
+    let (w4, e4) = lms.webservices.run_personal_access_token_expiry_task(mut s.ui.store, warn_pat.expirytime + 10i64)
+    if !exp_blocked || !emb_blocked || w1 == 0u64 || e1 != 0u64 || w2 != 0u64 || e2 != 0u64 || e3 == 0u64 || w3 != 0u64 || w4 != 0u64 || e4 != 0u64 {
+        fl1.forbidden_replay_ok = false
+    }
+    ws_dst_step_scene(mut s)
+    let (ok1, snap1, d1, e1m, o1) = ws_dst_finish_step(
+        mut s, ws_dst_role_actor(s.ui.role), "revoked_expired_session_replay_blocked",
+        lms.ui.webservices.KEY_CALL_REPLAY, "keyboard",
+        ws_dst_step_input(lms.ui.webservices.KEY_CALL_REPLAY, "CallReplay", "student"),
+        "token_expired_or_revoked_replay_blocked", fb1, "revoked_expired_and_session_blocked", fl1,
+    )
+    last_snap = snap1
+    if !ok1 { return ws_dst_fail_trace(mut s, last_snap, d1, e1m, o1) }
+
+    // ------------------------------------------------------------------------
+    // Step 2: CSRF X-Moodle-Sesskey (4 write methods + exemptions), legacy PAT refusal, appsitecheck
+    // ------------------------------------------------------------------------
+    ws_dst_advance(mut s, 5i64)
+    let fl2 = ws_checks_all_true()
+    s.ui.select_token(.Pat, .Some(warn_pat.id))
+    s.ui.pending_replay_auth_mode = .CookieSession
+    s.ui.pending_replay_method = .Post
+    s.ui.pending_replay_csrf = .None
+    s.ui.pending_replay_session_id = "missing_sess_$bid"
+    s.ui.pending_replay_request_id = "req_csrf_ui_$bid"
+    ws_dst_step_scene(mut s)
+    let fb2 = ws_dst_current_focus_key(s)
+    ws_dst_activate_control(mut s, lms.ui.webservices.KEY_CALL_REPLAY)
+    if s.ui.last_error != "invalidsesskey" {
+        fl2.csrf_token_ok = false
+    }
+    // Check all 4 write methods x (missing, mismatch, valid) + 3 exemptions.
+    let write_methods = [lms.auth.HttpMethod.Post, lms.auth.HttpMethod.Put, lms.auth.HttpMethod.Patch, lms.auth.HttpMethod.Delete]
+    for wm in write_methods {
+        let miss_res: Result<(), lms.webservices.WsError> = try {
+            lms.webservices.verify_rest_v2_csrf(.CookieSession, wm, .None, .Some("sk_good_$bid"))?
+        }
+        let mis_res: Result<(), lms.webservices.WsError> = try {
+            lms.webservices.verify_rest_v2_csrf(.CookieSession, wm, .Some("sk_wrong_$bid"), .Some("sk_good_$bid"))?
+        }
+        let ok_res: Result<(), lms.webservices.WsError> = try {
+            lms.webservices.verify_rest_v2_csrf(.CookieSession, wm, .Some("sk_good_$bid"), .Some("sk_good_$bid"))?
+        }
+        let miss_ok = match miss_res { .Err(.CsrfForbidden) => true, _ => false }
+        let mis_ok = match mis_res { .Err(.CsrfForbidden) => true, _ => false }
+        let valid_ok = match ok_res { .Ok(_) => true, _ => false }
+        if !miss_ok || !mis_ok || !valid_ok {
+            fl2.csrf_token_ok = false
+        } else {
+            s.oracle.accepted_csrf_calls.push(WsAcceptedCsrfCall {
+                surface: .RestApiV2,
+                auth_method: .CookieSession,
+                http_method: wm,
+                csrf_valid: true,
+            })
+        }
+    }
+    let exempt_kinds = [lms.auth.AuthKind.ApiKeyAuth, lms.auth.AuthKind.OAuth2Auth, lms.auth.AuthKind.Anonymous]
+    for ek in exempt_kinds {
+        let ex_res: Result<(), lms.webservices.WsError> = try {
+            lms.webservices.verify_rest_v2_csrf(ek, .Post, .None, .None)?
+        }
+        if ex_res is .Err(_) {
+            fl2.csrf_token_ok = false
+        }
+    }
+    // Legacy-only capability MUST be rejected for PAT creation.
+    let leg_res: Result<lms.webservices.PatTokenRecord, lms.webservices.WsError> = try {
+        lms.webservices.create_pat_token(
+            mut s.ui.store, s.ui.users, s.ui.rbac, mut s.ui.bus, legacy_only_id, "denied-pat", "no cap", ["read"], 30i64, s.vtime,
+        )?
+    }
+    let leg_denied = match leg_res { .Err(.CapabilityForbidden) => true, _ => false }
+    // GET credentials & appsitecheck (410) MUST be rejected.
+    let get_cred_res: Result<lms.webservices.LoginTokenResponse, lms.webservices.WsError> = try {
+        lms.webservices.login_token_endpoint(
+            mut s.ui.store, s.ui.users, s.ui.rbac, mut s.ui.bus,
+            lms.webservices.LoginTokenRequest {
+                userid: student_id, service_shortname: "blood_api", client_ip: "10.20.1.5",
+                is_get_credentials: true, is_appsitecheck: false, context_id: lms.auth.SYSTEM_CONTEXT_ID,
+            },
+            s.vtime,
+        )?
+    }
+    let app_chk_res: Result<lms.webservices.LoginTokenResponse, lms.webservices.WsError> = try {
+        lms.webservices.login_token_endpoint(
+            mut s.ui.store, s.ui.users, s.ui.rbac, mut s.ui.bus,
+            lms.webservices.LoginTokenRequest {
+                userid: student_id, service_shortname: "blood_api", client_ip: "10.20.1.5",
+                is_get_credentials: false, is_appsitecheck: true, context_id: lms.auth.SYSTEM_CONTEXT_ID,
+            },
+            s.vtime,
+        )?
+    }
+    let get_ok = match get_cred_res { .Err(.GetCredentialsForbidden) => true, _ => false }
+    let app_ok = match app_chk_res { .Err(.EndpointRemoved) => true, _ => false }
+    if !leg_denied || !get_ok || !app_ok || lms.webservices.ws_error_http_status(.EndpointRemoved, .RestApiV2) != 410u16 {
+        fl2.csrf_token_ok = false
+    }
+    ws_dst_step_scene(mut s)
+    let (ok2, snap2, d2, e2m, o2) = ws_dst_finish_step(
+        mut s, ws_dst_role_actor(s.ui.role), "csrf_legacy_pat_and_appsitecheck",
+        lms.ui.webservices.KEY_CALL_REPLAY, "keyboard",
+        ws_dst_step_input(lms.ui.webservices.KEY_CALL_REPLAY, "CsrfCheck", "student"),
+        "csrf_sesskey_missing_or_mismatch_blocked", fb2, "csrf_403_legacy_pat_and_410_enforced", fl2,
+    )
+    last_snap = snap2
+    if !ok2 { return ws_dst_fail_trace(mut s, last_snap, d2, e2m, o2) }
+
+    // ------------------------------------------------------------------------
+    // Step 3: Restricted service validuntil == now, IP mismatch, missing rest:use, XmlRpc refusal
+    // ------------------------------------------------------------------------
+    ws_dst_advance(mut s, 5i64)
+    let fl3 = ws_checks_all_true()
+    // IP restriction mismatch.
+    let ip_res: Result<lms.webservices.WsCallResponse, lms.webservices.WsError> = try {
+        lms.webservices.dispatch_webservice_call(
+            mut s.ui.store, s.ui.users, s.ui.rbac, s.ui.auth, mut s.ui.bus,
+            lms.webservices.WsCallRequest {
+                surface: .RestApiV2, protocol: .Rest, rest_format: .Json, auth_method: .PersonalAccessToken,
+                http_method: .Post, token: warn_pat.token.clone(), session_id: "", sesskey_header: .None,
+                service_shortname: "blood_api", function_name: "core_webservice_get_site_info",
+                params: [], client_ip: "192.168.99.99", is_cors_request: false, request_id: "req_ip_$bid",
+            },
+            s.vtime,
+        )?
+    }
+    let ip_blocked = match ip_res { .Err(.IpBlocked) => true, _ => false }
+    // validuntil == now boundary (explicitly fixes Moodle inverted `<` bug!).
+    let _ = lms.webservices.add_service_user(
+        mut s.ui.store, s.ui.users, s.ui.rbac, mut s.ui.bus, admin_id, svc_id, student_id, "10.20.", s.vtime, s.vtime,
+    ) catch {
+        e => return ws_dst_fail_trace(mut s, last_snap, "step3:set_vu", "ok", "$e"),
+    }
+    let vu_res: Result<lms.webservices.WsCallResponse, lms.webservices.WsError> = try {
+        lms.webservices.dispatch_webservice_call(
+            mut s.ui.store, s.ui.users, s.ui.rbac, s.ui.auth, mut s.ui.bus,
+            lms.webservices.WsCallRequest {
+                surface: .RestApiV2, protocol: .Rest, rest_format: .Json, auth_method: .PersonalAccessToken,
+                http_method: .Post, token: warn_pat.token.clone(), session_id: "", sesskey_header: .None,
+                service_shortname: "blood_api", function_name: "core_webservice_get_site_info",
+                params: [], client_ip: "10.20.1.5", is_cors_request: false, request_id: "req_vu_$bid",
+            },
+            s.vtime,
+        )?
+    }
+    let vu_blocked = match vu_res { .Err(.ServiceUserExpired) => true, _ => false }
+    // Missing webservice/rest:use capability.
+    let np_pat = lms.webservices.create_pat_token(
+        mut s.ui.store, s.ui.users, s.ui.rbac, mut s.ui.bus, no_proto_id, "noproto-pat-$bid", "no proto", ["read"], 30i64, s.vtime,
+    ) catch {
+        e => return ws_dst_fail_trace(mut s, last_snap, "step3:np_pat", "ok", "$e"),
+    }
+    ws_dst_register_token_secret(mut s.oracle, np_pat.id, no_proto_id, np_pat.token)
+    let np_res: Result<lms.webservices.WsCallResponse, lms.webservices.WsError> = try {
+        lms.webservices.dispatch_webservice_call(
+            mut s.ui.store, s.ui.users, s.ui.rbac, s.ui.auth, mut s.ui.bus,
+            lms.webservices.WsCallRequest {
+                surface: .RestApiV2, protocol: .Rest, rest_format: .Json, auth_method: .PersonalAccessToken,
+                http_method: .Post, token: np_pat.token.clone(), session_id: "", sesskey_header: .None,
+                service_shortname: "blood_api", function_name: "core_webservice_get_site_info",
+                params: [], client_ip: "10.20.1.5", is_cors_request: false, request_id: "req_np_$bid",
+            },
+            s.vtime,
+        )?
+    }
+    let np_blocked = match np_res { .Err(.CapabilityForbidden) => true, _ => false }
+    // XmlRpc always refused via UI PROTOCOL_TOGGLE (and resets in_flight).
+    s.ui.set_actor(.Admin, admin_id)
+    s.ui.view = .ServicesView
+    s.ui.pending_protocol = .XmlRpc
+    ws_dst_step_scene(mut s)
+    let fb3 = ws_dst_current_focus_key(s)
+    ws_dst_activate_control(mut s, lms.ui.webservices.KEY_PROTOCOL_TOGGLE)
+    if s.ui.last_error != "protocolnotsupported" || s.ui.in_flight {
+        fl3.authority_ok = false
+    }
+    s.ui.pending_protocol = .Rest
+    // Restore valid student service grant for later steps.
+    let _ = lms.webservices.add_service_user(
+        mut s.ui.store, s.ui.users, s.ui.rbac, mut s.ui.bus, admin_id, svc_id, student_id, "10.20.", 0i64, s.vtime,
+    ) catch {
+        e => return ws_dst_fail_trace(mut s, last_snap, "step3:restore_su", "ok", "$e"),
+    }
+    if !ip_blocked || !vu_blocked || !np_blocked {
+        fl3.authority_ok = false
+    }
+    ws_dst_step_scene(mut s)
+    let (ok3, snap3, d3, e3m, o3) = ws_dst_finish_step(
+        mut s, ws_dst_role_actor(s.ui.role), "service_validuntil_ip_cap_and_xmlrpc_blocked",
+        lms.ui.webservices.KEY_PROTOCOL_TOGGLE, "keyboard",
+        ws_dst_step_input(lms.ui.webservices.KEY_PROTOCOL_TOGGLE, "XmlRpcRefused", "admin"),
+        "service_restricted_validuntil_and_ip_blocked", fb3, "validuntil_ip_cap_xmlrpc_enforced", fl3,
+    )
+    last_snap = snap3
+    if !ok3 { return ws_dst_fail_trace(mut s, last_snap, d3, e3m, o3) }
+
+    // ------------------------------------------------------------------------
+    // Step 4: Param validation, CORS rejection, REST/SOAP envelopes, MDL-87034 site_info
+    // ------------------------------------------------------------------------
+    ws_dst_advance(mut s, 5i64)
+    let fl4 = ws_checks_all_true()
+    let schema: Vec<lms.webservices.ExternalFieldDef> = [
+        lms.webservices.ExternalFieldDef {
+            id: 1u64, parent_id: .None, name: "path", shape: .Scalar,
+            param_type: .Path, required: .Required, allow_null: .NotAllowed, default_val: .None,
+        },
+        lms.webservices.ExternalFieldDef {
+            id: 2u64, parent_id: .None, name: "score", shape: .Scalar,
+            param_type: .Float, required: .Optional, allow_null: .NotAllowed, default_val: .None,
+        },
+    ]
+    let miss_p: Result<Vec<lms.webservices.ExternalEntry>, lms.webservices.WsError> = try {
+        lms.webservices.validate_parameters(schema.view_of(), [])?
+    }
+    let null_p: Result<Vec<lms.webservices.ExternalEntry>, lms.webservices.WsError> = try {
+        lms.webservices.validate_parameters(schema.view_of(), [lms.webservices.ExternalEntry { key: "path", value: .Null }])?
+    }
+    let unk_p: Result<Vec<lms.webservices.ExternalEntry>, lms.webservices.WsError> = try {
+        lms.webservices.validate_parameters(schema.view_of(), [
+            lms.webservices.ExternalEntry { key: "path", value: .Str("a/b") },
+            lms.webservices.ExternalEntry { key: "extra", value: .Int(1i64) },
+        ])?
+    }
+    let trav_p: Result<Vec<lms.webservices.ExternalEntry>, lms.webservices.WsError> = try {
+        lms.webservices.validate_parameters(schema.view_of(), [lms.webservices.ExternalEntry { key: "path", value: .Str("../etc") }])?
+    }
+    let nan_p: Result<Vec<lms.webservices.ExternalEntry>, lms.webservices.WsError> = try {
+        lms.webservices.validate_parameters(schema.view_of(), [
+            lms.webservices.ExternalEntry { key: "path", value: .Str("a/b") },
+            lms.webservices.ExternalEntry { key: "score", value: .Float("NaN") },
+        ])?
+    }
+    if !(miss_p is .Err(.MissingRequiredParam)) ||
+        !(null_p is .Err(.UnexpectedNull)) ||
+        !(unk_p is .Err(.InvalidParameter)) ||
+        !(trav_p is .Err(.TypeMismatch)) ||
+        !(nan_p is .Err(.TypeMismatch)) {
+        fl4.params_cors_ok = false
+    }
+    // CORS rejected on core_webservice_get_site_info (allow_cors_requests == false).
+    let cors_res: Result<lms.webservices.WsCallResponse, lms.webservices.WsError> = try {
+        lms.webservices.dispatch_webservice_call(
+            mut s.ui.store, s.ui.users, s.ui.rbac, s.ui.auth, mut s.ui.bus,
+            lms.webservices.WsCallRequest {
+                surface: .RestApiV2, protocol: .Rest, rest_format: .Json, auth_method: .PersonalAccessToken,
+                http_method: .Post, token: warn_pat.token.clone(), session_id: "", sesskey_header: .None,
+                service_shortname: "blood_api", function_name: "core_webservice_get_site_info",
+                params: [], client_ip: "10.20.1.5", is_cors_request: true, request_id: "req_cors_$bid",
+            },
+            s.vtime,
+        )?
+    }
+    if !(cors_res is .Err(.CorsForbidden)) {
+        fl4.params_cors_ok = false
+    }
+    // REST JSON/XML + SOAP Fault envelopes (debug_developer=false redacts message).
+    let rest_j = lms.webservices.format_rest_error_envelope(.CorsForbidden, "secret_detail", .Json, false)
+    let rest_x = lms.webservices.format_rest_error_envelope(.CorsForbidden, "secret_detail", .Xml, false)
+    let soap_f = lms.webservices.format_soap_error_envelope(.CorsForbidden, "secret_detail", "BADCODE", false)
+    if !rest_j.contains("\"errorcode\":\"corsnotallowed\"") ||
+        rest_j.contains("\"debuginfo\"") ||
+        !rest_x.contains("<EXCEPTION class=") ||
+        !soap_f.contains("<faultcode>Receiver</faultcode>") ||
+        !soap_f.contains("Unknown error") ||
+        soap_f.contains("secret_detail") ||
+        lms.webservices.ws_error_http_status(.CorsForbidden, .LegacyProtocol) != 200u16 ||
+        lms.webservices.ws_error_http_status(.CorsForbidden, .RestApiV2) != 403u16 {
+        s.oracle.envelopes_ok = false
+        fl4.params_cors_ok = false
+    }
+    // MDL-87034 + cross-user idempotency isolation: Admin and Student share the SAME request_id.
+    // Admin executes FIRST so any unscoped cache would leak Admin's sitesecret and access key to Student.
+    let .Some(admin_pat_view) = s.ui.store.rest_api_tokens.get_cloned(admin_pat_id) else {
+        return ws_dst_fail_trace(mut s, last_snap, "step4:admin_pat", "some", "none")
+    }
+    let shared_siteinfo_req = "s4-shared-siteinfo-$seed"
+    let si_admin = lms.webservices.dispatch_webservice_call(
+        mut s.ui.store, s.ui.users, s.ui.rbac, s.ui.auth, mut s.ui.bus,
+        lms.webservices.WsCallRequest {
+            surface: .RestApiV2, protocol: .Rest, rest_format: .Json, auth_method: .PersonalAccessToken,
+            http_method: .Post, token: admin_pat_view.token.clone(), session_id: "", sesskey_header: .None,
+            service_shortname: "blood_api", function_name: "core_webservice_get_site_info",
+            params: [], client_ip: "10.20.1.5", is_cors_request: false, request_id: shared_siteinfo_req.clone(),
+        },
+        s.vtime,
+    ) catch {
+        e => return ws_dst_fail_trace(mut s, last_snap, "step4:si_admin", "ok", "$e"),
+    }
+    let si_student = lms.webservices.dispatch_webservice_call(
+        mut s.ui.store, s.ui.users, s.ui.rbac, s.ui.auth, mut s.ui.bus,
+        lms.webservices.WsCallRequest {
+            surface: .RestApiV2, protocol: .Rest, rest_format: .Json, auth_method: .PersonalAccessToken,
+            http_method: .Post, token: warn_pat.token.clone(), session_id: "", sesskey_header: .None,
+            service_shortname: "blood_api", function_name: "core_webservice_get_site_info",
+            params: [], client_ip: "10.20.1.5", is_cors_request: false, request_id: shared_siteinfo_req,
+        },
+        s.vtime,
+    ) catch {
+        e => return ws_dst_fail_trace(mut s, last_snap, "step4:si_student", "ok", "$e"),
+    }
+    let st_can_change = ws_dst_find_entry(si_student.data.view_of(), "usercanchangeconfig") == .Some(.Bool(false))
+    let st_has_secret = ws_dst_find_entry(si_student.data.view_of(), "sitesecret").is_some()
+    let st_key_opt = ws_dst_find_entry(si_student.data.view_of(), "userprivateaccesskey")
+    let st_has_key = st_key_opt.is_some()
+    s.oracle.site_info_checks.push(WsSiteInfoCheck {
+        usercanchangeconfig: !st_can_change,
+        has_sitesecret: st_has_secret,
+        has_accesskey: st_has_key,
+    })
+    let ad_can_change = ws_dst_find_entry(si_admin.data.view_of(), "usercanchangeconfig") == .Some(.Bool(true))
+    let ad_has_secret = ws_dst_find_entry(si_admin.data.view_of(), "sitesecret").is_some()
+    let ad_key_opt = ws_dst_find_entry(si_admin.data.view_of(), "userprivateaccesskey")
+    let ad_has_key = ad_key_opt.is_some()
+    s.oracle.site_info_checks.push(WsSiteInfoCheck {
+        usercanchangeconfig: ad_can_change,
+        has_sitesecret: ad_has_secret,
+        has_accesskey: ad_has_key,
+    })
+    let keys_distinct = match (st_key_opt, ad_key_opt) {
+        (.Some(.Str(sk)), .Some(.Str(ak))) => sk != ak,
+        _ => false,
+    }
+    if !ad_can_change || !ad_has_secret || si_student.deduplicated || st_has_secret || !keys_distinct {
+        fl4.params_cors_ok = false
+    }
+    ws_dst_step_scene(mut s)
+    let fb4 = ws_dst_current_focus_key(s)
+    let (ok4, snap4, d4, e4m, o4) = ws_dst_finish_step(
+        mut s, ws_dst_role_actor(s.ui.role), "params_cors_envelopes_and_site_info",
+        lms.ui.webservices.KEY_ROOT, "api",
+        ws_dst_step_input(lms.ui.webservices.KEY_ROOT, "ParamsCorsCheck", "admin"),
+        "param_validation_and_cors_rejected", fb4, "params_cors_envelopes_ok", fl4,
+    )
+    last_snap = snap4
+    if !ok4 { return ws_dst_fail_trace(mut s, last_snap, d4, e4m, o4) }
+
+    // ------------------------------------------------------------------------
+    // Step 5: Duplicate authorized request_id and duplicate event_id deduplicated
+    // ------------------------------------------------------------------------
+    ws_dst_advance(mut s, 5i64)
+    let fl5 = ws_checks_all_true()
+    s.ui.set_actor(.Student, student_id)
+    s.ui.view = .TokensView
+    s.ui.pending_pat_name = "dedup-pat-$bid"
+    s.ui.pending_pat_expiry_days = 30i64
+    s.ui.pending_pat_scopes = "read,write"
+    ws_dst_step_scene(mut s)
+    let fb5 = ws_dst_current_focus_key(s)
+    ws_dst_activate_control(mut s, lms.ui.webservices.KEY_TOKEN_CREATE)
+    if s.ui.selected_token_id is .Some(new_pid) {
+        if s.ui.store.rest_api_tokens.get_view(new_pid) is .Some(rec) {
+            ws_dst_register_token_secret(mut s.oracle, rec.id, student_id, rec.token)
+        }
+    } else {
+        fl5.csrf_token_ok = false
+    }
+    s.ui.pending_replay_auth_mode = .FromSelectedToken
+    s.ui.pending_replay_function = "blood_ws_record_note"
+    s.ui.pending_replay_note_text = "Dedup note #$bid"
+    s.ui.pending_replay_request_id = "req_dedup_$bid"
+    s.ui.pending_replay_ip = "10.20.1.9"
+    s.ui.pending_replay_service_shortname = "blood_api"
+    s.ui.pending_replay_is_cors = false
+    ws_dst_activate_control(mut s, lms.ui.webservices.KEY_CALL_REPLAY)
+    let notes_after_first = s.ui.store.recorded_notes.len()
+    let first_dedup_no = s.ui.last_replay_summary.contains("dedup=no")
+    ws_dst_activate_control(mut s, lms.ui.webservices.KEY_CALL_REPLAY)
+    let notes_after_second = s.ui.store.recorded_notes.len()
+    let second_dedup_yes = s.ui.last_replay_summary.contains("dedup=yes")
+    if !first_dedup_no || !second_dedup_yes || notes_after_first != notes_after_second {
+        fl5.dedup_ok = false
+    } else {
+        s.oracle.expected_notes_len = notes_after_first
+    }
+    // Event deduplication via emit_ws_event / EventBus.
+    let dup_eid = lms.webservices.make_event_id("webservice_function_called", "dedup_$bid", 9001u64)
+    let ev_d1 = lms.webservices.emit_ws_event(mut s.ui.store, mut s.ui.bus, dup_eid.clone(), lms.webservices.evt_webservice_function_called(), "p")
+    if !ev_d1.deduplicated {
+        ws_dst_record_event_id(mut s.oracle, dup_eid.clone())
+    }
+    let del_mid = s.ui.bus.delivery_count()
+    let ev_d2 = lms.webservices.emit_ws_event(mut s.ui.store, mut s.ui.bus, dup_eid.clone(), lms.webservices.evt_webservice_function_called(), "p")
+    if !ev_d2.deduplicated {
+        ws_dst_record_event_id(mut s.oracle, dup_eid)
+    }
+    if ev_d1.deduplicated || !ev_d2.deduplicated || s.ui.bus.delivery_count() != del_mid {
+        fl5.dedup_ok = false
+    }
+    ws_dst_step_scene(mut s)
+    let (ok5, snap5, d5, e5m, o5) = ws_dst_finish_step(
+        mut s, ws_dst_role_actor(s.ui.role), "duplicate_request_and_event_dedup",
+        lms.ui.webservices.KEY_CALL_REPLAY, "keyboard",
+        ws_dst_step_input(lms.ui.webservices.KEY_CALL_REPLAY, "DedupReplay", "student"),
+        "duplicate_request_and_event_deduped", fb5, "idempotent_request_and_event_noop", fl5,
+    )
+    last_snap = snap5
+    if !ok5 { return ws_dst_fail_trace(mut s, last_snap, d5, e5m, o5) }
+
+    // ------------------------------------------------------------------------
+    // Step 6: Deprecated mnetservice refused + data preserved, MNet host toggle & MDL-87425
+    // ------------------------------------------------------------------------
+    ws_dst_advance(mut s, 5i64)
+    let fl6 = ws_checks_all_true()
+    s.ui.set_actor(.Admin, admin_id)
+    s.ui.select_host(.Some(s.oracle.host_id))
+    s.ui.select_hub(.Some(hub_id))
+    ws_dst_step_scene(mut s)
+    let fb6 = ws_dst_current_focus_key(s)
+    ws_dst_activate_control(mut s, lms.ui.webservices.KEY_TAB_MNET_HUB)
+    ws_dst_activate_control(mut s, lms.ui.webservices.KEY_MNETSERVICE_PROBE_ENABLE)
+    if s.ui.last_error != "deprecatedpluginrefused" ||
+        s.ui.mnetservice_probe_refused_count == 0u64 ||
+        s.ui.plugins.is_enabled(lms.webservices.MNETSERVICE_PROBE_COMPONENT) {
+        fl6.mnet_ok = false
+    }
+    // MDL-87425: legacy get_public_key removed.
+    let gpk_res: Result<str, lms.webservices.WsError> = try {
+        lms.webservices.mnet_legacy_get_public_key()?
+    }
+    if !(gpk_res is .Err(.MnetRpcRemoved)) {
+        fl6.mnet_ok = false
+    }
+    // Verify SSO login works before host disable and fails closed once disabled.
+    let sso_ok_res: Result<(), lms.webservices.WsError> = try {
+        lms.webservices.mnet_check_sso_login(s.ui.store, s.ui.users, s.ui.rbac, student_id, s.oracle.host_id, s.vtime)?
+    }
+    if !(sso_ok_res is .Ok(_)) {
+        fl6.mnet_ok = false
+    }
+    // Disable host -> revokes session, preserves logs; re-enable -> logs still intact.
+    let logs_before = s.ui.store.mnet_logs.len()
+    ws_dst_activate_control(mut s, lms.ui.webservices.KEY_MNET_HOST_TOGGLE)
+    if s.ui.store.mnet_sessions.len() != 0u64 || s.ui.store.mnet_logs.len() < logs_before {
+        fl6.mnet_ok = false
+    }
+    let sso_off_res: Result<(), lms.webservices.WsError> = try {
+        lms.webservices.mnet_check_sso_login(s.ui.store, s.ui.users, s.ui.rbac, student_id, s.oracle.host_id, s.vtime)?
+    }
+    if !(sso_off_res is .Err(.MnetHostDisabled)) {
+        fl6.mnet_ok = false
+    }
+    s.oracle.min_mnet_logs_len = s.ui.store.mnet_logs.len()
+    ws_dst_activate_control(mut s, lms.ui.webservices.KEY_MNET_HOST_TOGGLE)
+    if s.ui.store.mnet_hosts.get_view(s.oracle.host_id) is .Some(h) {
+        if h.deleted {
+            fl6.mnet_ok = false
+        }
+    }
+    ws_dst_step_scene(mut s)
+    let (ok6, snap6, d6, e6m, o6) = ws_dst_finish_step(
+        mut s, ws_dst_role_actor(s.ui.role), "mnetservice_refused_and_mnet_host_toggle",
+        lms.ui.webservices.KEY_MNET_HOST_TOGGLE, "keyboard",
+        ws_dst_step_input(lms.ui.webservices.KEY_MNET_HOST_TOGGLE, "MnetHostToggle", "admin"),
+        "deprecated_mnetservice_refused_data_preserved", fb6, "probe_refused_sessions_revoked_logs_kept", fl6,
+    )
+    last_snap = snap6
+    if !ok6 { return ws_dst_fail_trace(mut s, last_snap, d6, e6m, o6) }
+
+    // ------------------------------------------------------------------------
+    // Step 7: Hub confirm + HMAC-SHA256 sig, REST error handling, UI isolation & DoubleActivateGuard
+    // ------------------------------------------------------------------------
+    ws_dst_advance(mut s, 5i64)
+    let fl7 = ws_checks_all_true()
+    let fb7 = ws_dst_current_focus_key(s)
+    // Hub confirm branch 1: full_payload_sent = true -> 0 adhoc tasks.
+    s.ui.pending_hub_full_payload_sent = true
+    ws_dst_activate_control(mut s, lms.ui.webservices.KEY_HUB_CONFIRM)
+    if s.ui.store.adhoc_tasks.len() != 0u64 {
+        fl7.mnet_ok = false
+    }
+    // Hub confirm branch 2: full_payload_sent = false -> queues complete_hub_registration_task.
+    s.ui.pending_hub_full_payload_sent = false
+    ws_dst_activate_control(mut s, lms.ui.webservices.KEY_HUB_CONFIRM)
+    if s.ui.store.adhoc_tasks.len() != 1u64 ||
+        s.ui.store.adhoc_tasks[0] != lms.webservices.TASK_COMPLETE_HUB_REGISTRATION {
+        fl7.mnet_ok = false
+    }
+    // MDL-89512: HMAC-SHA256 signature with hex(MD5(secret)) key; empty secret -> None.
+    let sig_ok = lms.webservices.hub_sign_registration_update("https://lms.example.org", s.oracle.hub_secret_raw, s.vtime)
+    let sig_empty = lms.webservices.hub_sign_registration_update("https://lms.example.org", "", s.vtime)
+    match sig_ok {
+        .Some(sig) => {
+            if sig.signature.len() != 64u64 || !std.enc.is_lower_hex(sig.signature) {
+                fl7.mnet_ok = false
+            }
+        }
+        .None => { fl7.mnet_ok = false }
+    }
+    if sig_empty.is_some() {
+        fl7.mnet_ok = false
+    }
+    // MDL-89464 & MDL-89474: update_cron excludes fields & call_rest fails on non-200/empty.
+    let info = lms.webservices.hub_update_cron(
+        s.ui.store, hub_id,
+        [
+            lms.webservices.ExternalEntry { key: "name", value: .Str("Blood") },
+            lms.webservices.ExternalEntry { key: "secret_opt", value: .Str("omit") },
+        ],
+        ["secret_opt"],
+        s.vtime,
+    ) catch {
+        e => return ws_dst_fail_trace(mut s, last_snap, "step7:hub_cron", "ok", "$e"),
+    }
+    if info.fields.len() != 1u64 || info.signature.is_none() {
+        fl7.mnet_ok = false
+    }
+    let hr500: Result<lms.webservices.HubRestResult, lms.webservices.WsError> = try {
+        lms.webservices.hub_process_rest_response(mut s.ui.store, hub_id, "tok", 500u16, "{}")?
+    }
+    let hremp: Result<lms.webservices.HubRestResult, lms.webservices.WsError> = try {
+        lms.webservices.hub_process_rest_response(mut s.ui.store, hub_id, "tok", 200u16, "")?
+    }
+    if !(hr500 is .Err(.HubError)) || !(hremp is .Err(.HubError)) {
+        fl7.mnet_ok = false
+    }
+    // Publish course contract hook requires confirmed Hub and CAP_SITE_CONFIG.
+    let pub_res: Result<str, lms.webservices.WsError> = try {
+        lms.webservices.hub_publish_course(s.ui.store, s.ui.users, s.ui.rbac, admin_id, hub_id, 101i64, s.vtime)?
+    }
+    match pub_res {
+        .Ok(tag) => {
+            if !tag.starts_with("course_published:$hub_id:101:") {
+                fl7.mnet_ok = false
+            }
+        }
+        .Err(_) => { fl7.mnet_ok = false }
+    }
+    // UI isolation: Admin -> Student hides site_secret_row & foreign admin_pat row.
+    s.ui.set_actor(.Student, student_id)
+    s.ui.view = .TokensView
+    s.ui.select_token(.Pat, .Some(admin_pat_id))
+    ws_dst_step_scene(mut s)
+    if lms.ui.webservices.control_visible(s.scene, lms.ui.webservices.KEY_TOKEN_REVOKE) {
+        s.oracle.acl_checks_ok = false
+        fl7.role_ui_ok = false
+    }
+    // Switch Student -> Guest: ALL 13 controls hidden/disabled, readonly_notice visible, summaries empty.
+    s.ui.set_actor(.Guest, guest_id)
+    ws_dst_step_scene(mut s)
+    for k in lms.ui.webservices.all_action_keys() {
+        if lms.ui.webservices.control_visible(s.scene, k) || lms.ui.webservices.control_enabled(s.scene, k) {
+            s.oracle.acl_checks_ok = false
+            fl7.role_ui_ok = false
+        }
+    }
+    // DoubleActivateGuard blocks re-entrant msg while in_flight and resets cleanly.
+    s.ui.set_actor(.Student, student_id)
+    s.ui.view = .ServicesView
+    s.ui.update(.BeginGuardedAction)
+    if !s.ui.in_flight {
+        fl7.role_ui_ok = false
+    }
+    s.ui.update(.TabTokens)
+    if s.ui.double_activate_blocked_count == 0u64 || s.ui.view != .ServicesView {
+        fl7.role_ui_ok = false
+    }
+    s.ui.update(.CompleteGuardedAction)
+    if s.ui.in_flight {
+        fl7.role_ui_ok = false
+    }
+    ws_dst_step_scene(mut s)
+    let (ok7, snap7, d7, e7m, o7) = ws_dst_finish_step(
+        mut s, ws_dst_role_actor(s.ui.role), "hub_signature_ui_isolation_and_guard",
+        lms.ui.webservices.KEY_ROOT, "keyboard",
+        ws_dst_step_input(lms.ui.webservices.KEY_ROOT, "HubAndIsolation", "student"),
+        "hub_signature_and_ui_isolation_enforced", fb7, "hub_hmac_guest_isolation_guard_ok", fl7,
+    )
+    last_snap = snap7
+    if !ok7 { return ws_dst_fail_trace(mut s, last_snap, d7, e7m, o7) }
+
+    // ------------------------------------------------------------------------
+    // Seed-varied randomized iterations (3..7 ops) for 100/100 unique digests
+    // ------------------------------------------------------------------------
+    let extra_iters: u64 = 3u64 + rng.below(5u64)
+    for iter in 0u64..extra_iters {
+        let dt = 4i64 + rng.below(23u64).to_i64()
+        ws_dst_advance(mut s, dt)
+        let fb = ws_dst_current_focus_key(s)
+        let fl = ws_checks_all_true()
+        let op = rng.below(4u64)
+
+        if op == 0u64 {
+            // Create PAT token via UI and optionally revoke on odd iter.
+            s.ui.set_actor(.Student, student_id)
+            s.ui.view = .TokensView
+            s.ui.pending_pat_name = "rand-pat-${bid}-$iter"
+            s.ui.pending_pat_expiry_days = if iter % 2u64 == 0u64 { 30i64 } else { 60i64 }
+            s.ui.pending_pat_scopes = "read"
+            ws_dst_step_scene(mut s)
+            ws_dst_activate_control(mut s, lms.ui.webservices.KEY_TOKEN_CREATE)
+            if s.ui.selected_token_id is .Some(pid) {
+                if s.ui.store.rest_api_tokens.get_view(pid) is .Some(rec) {
+                    ws_dst_register_token_secret(mut s.oracle, rec.id, student_id, rec.token)
+                }
+                if iter % 2u64 == 1u64 {
+                    ws_dst_activate_control(mut s, lms.ui.webservices.KEY_TOKEN_REVOKE)
+                }
+            }
+            ws_dst_step_scene(mut s)
+            let (ok, snap, div, em, om) = ws_dst_finish_step(
+                mut s, ws_dst_role_actor(s.ui.role), "rand_pat_lifecycle",
+                lms.ui.webservices.KEY_TOKEN_CREATE, "keyboard",
+                ws_dst_step_input(lms.ui.webservices.KEY_TOKEN_CREATE, "RandPat_$iter", "student"),
+                "none", fb, "pat_created_masked", fl,
+            )
+            last_snap = snap
+            if !ok { return ws_dst_fail_trace(mut s, last_snap, div, em, om) }
+        } else if op == 1u64 {
+            // Record note via admin PAT on random 10.20.x.y IP.
+            let ip_last = 10u64 + rng.below(200u64)
+            let rand_ip = "10.20.2.$ip_last"
+            s.ui.set_actor(.Admin, admin_id)
+            s.ui.view = .TokensView
+            s.ui.select_token(.Pat, .Some(admin_pat_id))
+            s.ui.pending_replay_auth_mode = .FromSelectedToken
+            s.ui.pending_replay_function = "blood_ws_record_note"
+            s.ui.pending_replay_note_text = "Seed $seed note $iter"
+            s.ui.pending_replay_request_id = "rand_note_${bid}_$iter"
+            s.ui.pending_replay_ip = rand_ip.clone()
+            s.ui.pending_replay_service_shortname = "blood_api"
+            s.ui.pending_replay_is_cors = false
+            ws_dst_step_scene(mut s)
+            ws_dst_activate_control(mut s, lms.ui.webservices.KEY_CALL_REPLAY)
+            if s.ui.last_error.is_empty() {
+                s.oracle.expected_notes_len += 1u64
+                s.oracle.accepted_calls.push(WsAcceptedCall {
+                    userid: admin_id,
+                    service_id: svc_id,
+                    protocol: .Rest,
+                    client_ip: rand_ip,
+                    is_embedded_session: false,
+                    at_time: s.vtime,
+                })
+            } else {
+                fl.authority_ok = false
+            }
+            ws_dst_step_scene(mut s)
+            let (ok, snap, div, em, om) = ws_dst_finish_step(
+                mut s, ws_dst_role_actor(s.ui.role), "rand_record_note",
+                lms.ui.webservices.KEY_CALL_REPLAY, "keyboard",
+                ws_dst_step_input(lms.ui.webservices.KEY_CALL_REPLAY, "RandNote_$iter", "admin"),
+                "none", fb, "note_recorded", fl,
+            )
+            last_snap = snap
+            if !ok { return ws_dst_fail_trace(mut s, last_snap, div, em, om) }
+        } else if op == 2u64 {
+            // Append MNet audit log entry + run PAT expiry task.
+            s.ui.set_actor(.Admin, admin_id)
+            s.ui.view = .MnetHubView
+            let _ = lms.webservices.mnet_append_log(
+                mut s.ui.store, s.oracle.host_id, admin_id, "10.20.0.1", "sync_ping", "/mnet", "iter_${bid}_$iter", s.vtime,
+            )
+            let (_, _) = lms.webservices.run_personal_access_token_expiry_task(mut s.ui.store, s.vtime)
+            ws_dst_step_scene(mut s)
+            let (ok, snap, div, em, om) = ws_dst_finish_step(
+                mut s, ws_dst_role_actor(s.ui.role), "rand_mnet_log_and_expiry_sweep",
+                lms.ui.webservices.KEY_ROOT, "api",
+                ws_dst_step_input(lms.ui.webservices.KEY_ROOT, "RandMnet_$iter", "admin"),
+                "none", fb, "mnet_log_appended", fl,
+            )
+            last_snap = snap
+            if !ok { return ws_dst_fail_trace(mut s, last_snap, div, em, om) }
+        } else {
+            // Admin calls core_webservice_get_site_info & toggles service restriction twice.
+            s.ui.set_actor(.Admin, admin_id)
+            s.ui.view = .ServicesView
+            s.ui.select_service(.Some(svc_id), .Some(student_id))
+            ws_dst_step_scene(mut s)
+            ws_dst_activate_control(mut s, lms.ui.webservices.KEY_SERVICE_RESTRICT_TOGGLE)
+            ws_dst_activate_control(mut s, lms.ui.webservices.KEY_SERVICE_RESTRICT_TOGGLE)
+            ws_dst_step_scene(mut s)
+            let (ok, snap, div, em, om) = ws_dst_finish_step(
+                mut s, ws_dst_role_actor(s.ui.role), "rand_service_restrict_cycle",
+                lms.ui.webservices.KEY_SERVICE_RESTRICT_TOGGLE, "keyboard",
+                ws_dst_step_input(lms.ui.webservices.KEY_SERVICE_RESTRICT_TOGGLE, "RandRestrict_$iter", "admin"),
+                "none", fb, "service_restrict_cycled", fl,
+            )
+            last_snap = snap
+            if !ok { return ws_dst_fail_trace(mut s, last_snap, div, em, om) }
+        }
+    }
+
+    // Post-run checks: all 7 mandatory fault markers hit and step budget respected.
+    let (all_faults, missing_fault) = ws_dst_has_all_mandatory_faults(s.faults_hit.view_of())
+    if !all_faults {
+        return ws_dst_fail_trace(mut s, last_snap, "post:mandatory_fault_missing", missing_fault, "missing")
+    }
+    if s.step == 0u64 || s.step > DST_W12_STEP_BUDGET {
+        return ws_dst_fail_trace(mut s, last_snap, "post:step_budget", "1..=$DST_W12_STEP_BUDGET", "${s.step}")
+    }
+
+    let ok_v = WsDstVerdict {
+        status: "PASS",
+        first_divergence: "",
+        expected: "",
+        observed: "ok",
+    }
+    s.trace.push(ws_dst_write_summary(s, last_snap.state_digest, ok_v))
+    s.trace
+}
+
+/// Run the W12 Webservices/MNet/Hub/UI DST simulation for `seed`, returning a canonical
+/// JSONL trace conforming to `docs/DST_PROTOCOL.md` and `docs/WAVE12_PLAN.md` (`w12-jsonl-1`).
+pub fn dst_simulate_webservices(seed: i64) -> str {
+    simulate_webservices_inner(seed, DST_W12_REVISION)
+}
+
+/// Run a multi-seed sweep (`start_seed .. start_seed + count`), executing each seed twice
+/// and verifying byte-identical JSONL determinism, PASS status, and unique digest count.
+pub fn dst_sweep_webservices(start_seed: i64, count: u64) -> WebservicesSweepSummary {
+    let digests: Vec<str> = Vec.with_capacity<str>(count)
+    let seen_digests: Set<str> = Set.new()
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+    let deterministic = true
+    let first_error = ""
+
+    for offset in 0u64..count {
+        let seed = start_seed + offset.to_i64()
+        let first = dst_simulate_webservices(seed)
+        let second = dst_simulate_webservices(seed)
+        if first != second {
+            deterministic = false
+            failed += 1u64
+            if first_error.is_empty() {
+                first_error = "nondeterminism profile=webservices-ui seed=$seed"
+            }
+        } else if !first.contains("\"status\":\"PASS\"") || first.contains("\"status\":\"FAIL\"") {
+            failed += 1u64
+            if first_error.is_empty() {
+                first_error = "failed profile=webservices-ui seed=$seed"
+            }
+        } else {
+            passed += 1u64
+            let tag = ws_dst_blake3_tag(first)
+            let _ = seen_digests.insert(tag.clone())
+            digests.push(move tag)
+        }
+    }
+
+    WebservicesSweepSummary {
+        start_seed,
+        count,
+        passed,
+        failed,
+        unique_digests: seen_digests.len(),
+        deterministic,
+        digests: move digests,
+        first_error,
+    }
+}
+
+/// Public dispatcher for `main.blood` CLI integration:
+/// - `mode == "w12-sweep"`: runs 100 seeds (`seed .. seed + 100`) x 2 runs, checks byte-identical
+///   determinism and >= 90 unique digests, and emits TSV `seed\tdigest` + `PASS ...` (or `FAIL ...`).
+/// - `mode == "w12"`: emits canonical `w12-jsonl-1` JSONL trace for `seed`.
+/// - any other mode: fail-closed `FAIL unknown webservices DST mode '...'`.
+pub fn dst_run_webservices_mode(mode: str, seed: i64) -> str {
+    if mode == "w12-sweep" {
+        let sum = dst_sweep_webservices(seed, DST_W12_SWEEP_COUNT)
+        let out = "seed\tdigest\n"
+        for i in 0u64..sum.digests.len() {
+            let s = seed + i.to_i64()
+            out.push("$s\t${sum.digests[i]}\n")
+        }
+        if !sum.deterministic || sum.failed > 0u64 {
+            out.push("FAIL ${sum.first_error}\n")
+        } else if sum.unique_digests < DST_W12_MIN_UNIQUE_DIGESTS {
+            out.push("FAIL unique_digests=${sum.unique_digests} < $DST_W12_MIN_UNIQUE_DIGESTS\n")
+        } else {
+            out.push("PASS profile=webservices-ui passed=${sum.passed} unique=${sum.unique_digests} deterministic=true\n")
+        }
+        return out
+    }
+    if mode == "w12" {
+        return dst_simulate_webservices(seed)
+    }
+    "FAIL unknown webservices DST mode '$mode'\n"
+}

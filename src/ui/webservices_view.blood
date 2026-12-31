@@ -1,0 +1,1872 @@
+namespace lms.ui.webservices
+
+pub const KEY_ROOT: str = "wf_w12_root"
+pub const KEY_TAB_SERVICES: str = "wf_w12_tab_services"
+pub const KEY_TAB_TOKENS: str = "wf_w12_tab_tokens"
+pub const KEY_TAB_MNET_HUB: str = "wf_w12_tab_mnet_hub"
+pub const KEY_SERVICE_TOGGLE: str = "wf_w12_service_toggle"
+pub const KEY_SERVICE_RESTRICT_TOGGLE: str = "wf_w12_service_restrict_toggle"
+pub const KEY_SERVICE_USER_REVOKE: str = "wf_w12_service_user_revoke"
+pub const KEY_PROTOCOL_TOGGLE: str = "wf_w12_protocol_toggle"
+pub const KEY_TOKEN_CREATE: str = "wf_w12_token_create"
+pub const KEY_TOKEN_REVOKE: str = "wf_w12_token_revoke"
+pub const KEY_CALL_REPLAY: str = "wf_w12_call_replay"
+pub const KEY_MNET_HOST_TOGGLE: str = "wf_w12_mnet_host_toggle"
+pub const KEY_MNETSERVICE_PROBE_ENABLE: str = "wf_w12_mnetservice_probe_enable"
+pub const KEY_HUB_CONFIRM: str = "wf_w12_hub_confirm"
+
+@derive(Copy, Eq, Hash, Show)
+pub enum WebservicesUiStateKind {
+    ServicesView,
+    TokensView,
+    MnetHubView,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SelectedTokenKind {
+    Pat,
+    External,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ReplayAuthMode {
+    FromSelectedToken,
+    CookieSession,
+}
+
+@derive(Copy, Eq, Show)
+pub enum WebservicesUiMsg {
+    TabServices,
+    TabTokens,
+    TabMnetHub,
+    ServiceToggle,
+    ServiceRestrictToggle,
+    ServiceUserRevoke,
+    ProtocolToggle,
+    TokenCreate,
+    TokenRevoke,
+    CallReplay,
+    MnetHostToggle,
+    MnetserviceProbeEnable,
+    HubConfirm,
+    BeginGuardedAction,
+    CompleteGuardedAction,
+}
+
+/// 1:1 mirror of all 16 `orthogonal_flags` in `docs/domain/workflows/10-webservices-and-mnet.md`.
+@derive(Copy, Eq, Show)
+pub struct WebservicesUiPerms {
+    pub actor_valid: bool,
+    pub is_webservices_enabled: bool,
+    pub is_mnet_enabled: bool,
+    pub can_manage_services: bool,
+    pub can_create_pat: bool,
+    pub can_manage_all_tokens: bool,
+    pub can_manage_mnet: bool,
+    pub can_manage_hub: bool,
+    pub has_selected_service: bool,
+    pub has_selected_service_user: bool,
+    pub has_selected_token: bool,
+    pub is_token_owner: bool,
+    pub can_revoke_selected_token: bool,
+    pub has_selected_host: bool,
+    pub has_selected_hub: bool,
+    pub in_flight: bool,
+}
+
+pub struct WebservicesUiState {
+    // Real stores
+    pub store: lms.webservices.WsStore,
+    pub bus: lms.core.EventBus,
+    pub users: lms.auth.UserStore,
+    pub rbac: lms.auth.RbacStore,
+    pub auth: lms.auth.AuthService,
+    pub plugins: lms.core.PluginRegistry,
+    // Actor, view & selection context
+    pub role: lms.ui_model.Role,
+    pub actor_id: i64,
+    pub selected_service_id: Option<i64>,
+    pub selected_service_user_id: Option<i64>,
+    pub selected_token_id: Option<i64>,
+    pub selected_token_kind: SelectedTokenKind,
+    pub selected_host_id: Option<i64>,
+    pub selected_hub_id: Option<i64>,
+    pub view: WebservicesUiStateKind,
+    pub locale: lms.ui_model.Locale,
+    pub motion: lms.ui_model.MotionPref,
+    pub now: i64,
+    pub in_flight: bool,
+    pub guard: lms.ui_model.DoubleActivateGuard,
+    // Pending form_spec inputs (10-webservices-and-mnet.md)
+    pub pending_pat_name: str,
+    pub pending_pat_description: str,
+    pub pending_pat_expiry_days: i64,
+    pub pending_pat_scopes: str,
+    pub pending_protocol: lms.webservices.WsProtocol,
+    pub pending_replay_surface: lms.webservices.ApiSurface,
+    pub pending_replay_auth_mode: ReplayAuthMode,
+    pub pending_replay_request_id: str,
+    pub pending_replay_method: lms.auth.HttpMethod,
+    pub pending_replay_csrf: Option<str>,
+    pub pending_replay_session_id: str,
+    pub pending_replay_ip: str,
+    pub pending_replay_function: str,
+    pub pending_replay_service_shortname: str,
+    pub pending_replay_note_text: str,
+    pub pending_replay_is_cors: bool,
+    pub pending_hub_full_payload_sent: bool,
+    // Observed summary buffers (strictly masked; never leak secrets)
+    pub last_services_summary: str,
+    pub last_tokens_summary: str,
+    pub last_replay_summary: str,
+    pub last_mnet_hub_summary: str,
+    pub last_error: str,
+    pub last_rendered_summary: str,
+    pub focus_key: str,
+    // Counters
+    pub tab_switch_count: u64,
+    pub service_toggle_count: u64,
+    pub service_restrict_toggle_count: u64,
+    pub service_user_revoke_count: u64,
+    pub protocol_toggle_count: u64,
+    pub token_create_count: u64,
+    pub token_revoke_count: u64,
+    pub call_replay_count: u64,
+    pub mnet_host_toggle_count: u64,
+    pub mnetservice_probe_refused_count: u64,
+    pub hub_confirm_count: u64,
+    pub double_activate_blocked_count: u64,
+    pub role_denied_count: u64,
+    pub blocked_count: u64,
+}
+
+pub fn all_action_keys() -> Vec<str> {
+    [
+        KEY_TAB_SERVICES,
+        KEY_TAB_TOKENS,
+        KEY_TAB_MNET_HUB,
+        KEY_SERVICE_TOGGLE,
+        KEY_SERVICE_RESTRICT_TOGGLE,
+        KEY_SERVICE_USER_REVOKE,
+        KEY_PROTOCOL_TOGGLE,
+        KEY_TOKEN_CREATE,
+        KEY_TOKEN_REVOKE,
+        KEY_CALL_REPLAY,
+        KEY_MNET_HOST_TOGGLE,
+        KEY_MNETSERVICE_PROBE_ENABLE,
+        KEY_HUB_CONFIRM,
+    ]
+}
+
+pub fn view_name(view: WebservicesUiStateKind) -> str {
+    match view {
+        .ServicesView => "ServicesView",
+        .TokensView => "TokensView",
+        .MnetHubView => "MnetHubView",
+    }
+}
+
+pub fn protocol_name(proto: lms.webservices.WsProtocol) -> str {
+    match proto {
+        .Rest => "REST",
+        .Soap => "SOAP",
+        .XmlRpc => "XML-RPC (removed)",
+    }
+}
+
+priv fn to_ui_motion_pref(pref: lms.ui_model.MotionPref) -> ui.MotionPref {
+    match pref {
+        .Full => .Full,
+        .Reduced => .Reduced,
+        .Instant => .Instant,
+    }
+}
+
+pub fn to_ui_direction(dir: lms.ui_model.Direction) -> ui.Direction {
+    match dir {
+        .Ltr => .LeftToRight,
+        .Rtl => .RightToLeft,
+    }
+}
+
+pub fn sync_motion_pref(mut w: ui.Scene<WebservicesUiMsg>, pref: lms.ui_model.MotionPref) {
+    w.prefer(to_ui_motion_pref(pref))
+}
+
+priv fn is_actor_valid(
+    store: lms.webservices.WsStore,
+    users: lms.auth.UserStore,
+    role: lms.ui_model.Role,
+    actor_id: i64,
+) -> bool {
+    actor_id > 0i64 && role != .Guest && users.is_active(actor_id) && store.is_user_confirmed(actor_id)
+}
+
+priv fn empty_perms(in_flight: bool) -> WebservicesUiPerms {
+    WebservicesUiPerms {
+        actor_valid: false,
+        is_webservices_enabled: false,
+        is_mnet_enabled: false,
+        can_manage_services: false,
+        can_create_pat: false,
+        can_manage_all_tokens: false,
+        can_manage_mnet: false,
+        can_manage_hub: false,
+        has_selected_service: false,
+        has_selected_service_user: false,
+        has_selected_token: false,
+        is_token_owner: false,
+        can_revoke_selected_token: false,
+        has_selected_host: false,
+        has_selected_hub: false,
+        in_flight,
+    }
+}
+
+priv fn token_visible_to_actor(
+    owner_id: i64,
+    actor_id: i64,
+    can_manage_all_tokens: bool,
+) -> bool {
+    owner_id == actor_id || can_manage_all_tokens
+}
+
+@derive(Copy)
+priv struct TokenSelectionInfo {
+    pub visible: bool,
+    pub is_owner: bool,
+    pub revoked: bool,
+}
+
+priv fn inspect_selected_token(
+    store: lms.webservices.WsStore,
+    actor_id: i64,
+    can_manage_all_tokens: bool,
+    kind: SelectedTokenKind,
+    token_id: Option<i64>,
+) -> TokenSelectionInfo {
+    let .Some(tid) = token_id else {
+        return TokenSelectionInfo { visible: false, is_owner: false, revoked: false }
+    }
+    match kind {
+        .Pat => {
+            let .Some(rec) = store.rest_api_tokens.get_view(tid) else {
+                return TokenSelectionInfo { visible: false, is_owner: false, revoked: false }
+            }
+            if !token_visible_to_actor(rec.userid, actor_id, can_manage_all_tokens) {
+                return TokenSelectionInfo { visible: false, is_owner: false, revoked: false }
+            }
+            TokenSelectionInfo {
+                visible: true,
+                is_owner: rec.userid == actor_id,
+                revoked: rec.revoked,
+            }
+        }
+        .External => {
+            let .Some(rec) = store.external_tokens.get_view(tid) else {
+                return TokenSelectionInfo { visible: false, is_owner: false, revoked: false }
+            }
+            if !token_visible_to_actor(rec.userid, actor_id, can_manage_all_tokens) {
+                return TokenSelectionInfo { visible: false, is_owner: false, revoked: false }
+            }
+            TokenSelectionInfo {
+                visible: true,
+                is_owner: rec.userid == actor_id,
+                revoked: store.revoked_external_tokens.contains(tid),
+            }
+        }
+    }
+}
+
+pub fn compute_perms(s: WebservicesUiState) -> WebservicesUiPerms {
+    if !is_actor_valid(s.store, s.users, s.role, s.actor_id) {
+        return empty_perms(s.in_flight)
+    }
+
+    let is_webservices_enabled = s.store.config.enable_webservices && !s.store.config.maintenance_mode
+    let is_mnet_enabled = s.store.config.enable_mnet
+    let can_manage_services = lms.webservices.user_has_cap(
+        s.store,
+        s.users,
+        s.rbac,
+        s.actor_id,
+        lms.webservices.CAP_SITE_CONFIG,
+    )
+    // Strictly require moodle/api:createtoken (never legacy moodle/webservice:createtoken).
+    let can_create_pat = s.rbac.has_capability(
+        s.users,
+        s.actor_id,
+        lms.webservices.CAP_API_CREATE_TOKEN,
+        lms.auth.SYSTEM_CONTEXT_ID,
+    )
+    let can_manage_all_tokens = lms.webservices.user_has_cap(
+        s.store,
+        s.users,
+        s.rbac,
+        s.actor_id,
+        lms.webservices.CAP_WS_MANAGE_ALL_TOKENS,
+    ) || can_manage_services
+    let can_manage_mnet = can_manage_services
+    let can_manage_hub = can_manage_services
+
+    let has_selected_service = match s.selected_service_id {
+        .Some(sid) => s.store.external_services.contains(sid),
+        .None => false,
+    }
+    let has_selected_service_user = match (s.selected_service_id, s.selected_service_user_id) {
+        (.Some(sid), .Some(uid)) => {
+            s.store.external_services.contains(sid) &&
+                lms.webservices.find_service_user(s.store, sid, uid).is_some()
+        }
+        _ => false,
+    }
+
+    let tok_info = inspect_selected_token(
+        s.store,
+        s.actor_id,
+        can_manage_all_tokens,
+        s.selected_token_kind,
+        s.selected_token_id,
+    )
+    let has_selected_token = tok_info.visible
+    let is_token_owner = tok_info.visible && tok_info.is_owner
+    let can_revoke_selected_token = tok_info.visible &&
+        !tok_info.revoked &&
+        (is_token_owner || can_manage_all_tokens)
+
+    let has_selected_host = match s.selected_host_id {
+        .Some(hid) => s.store.mnet_hosts.contains(hid),
+        .None => false,
+    }
+    let has_selected_hub = match s.selected_hub_id {
+        .Some(hid) => s.store.registration_hubs.contains(hid),
+        .None => false,
+    }
+
+    WebservicesUiPerms {
+        actor_valid: true,
+        is_webservices_enabled,
+        is_mnet_enabled,
+        can_manage_services,
+        can_create_pat,
+        can_manage_all_tokens,
+        can_manage_mnet,
+        can_manage_hub,
+        has_selected_service,
+        has_selected_service_user,
+        has_selected_token,
+        is_token_owner,
+        can_revoke_selected_token,
+        has_selected_host,
+        has_selected_hub,
+        in_flight: s.in_flight,
+    }
+}
+
+/// Exact 1:1 guard check against `UI_ACTIONS` in `10-webservices-and-mnet.md`.
+pub fn action_allowed(
+    perms: WebservicesUiPerms,
+    view: WebservicesUiStateKind,
+    role: lms.ui_model.Role,
+    action_key: str,
+) -> bool {
+    if !perms.actor_valid || role == .Guest || perms.in_flight {
+        return false
+    }
+    match action_key {
+        "wf_w12_tab_services" | "wf_w12_tab_tokens" | "wf_w12_tab_mnet_hub" => true,
+        "wf_w12_service_toggle" => {
+            view == .ServicesView && role == .Admin && perms.can_manage_services && perms.has_selected_service
+        }
+        "wf_w12_service_restrict_toggle" => {
+            view == .ServicesView && role == .Admin && perms.can_manage_services && perms.has_selected_service
+        }
+        "wf_w12_service_user_revoke" => {
+            view == .ServicesView && role == .Admin && perms.can_manage_services && perms.has_selected_service_user
+        }
+        "wf_w12_protocol_toggle" => {
+            view == .ServicesView && role == .Admin && perms.can_manage_services
+        }
+        "wf_w12_token_create" => {
+            view == .TokensView && perms.can_create_pat
+        }
+        "wf_w12_token_revoke" => {
+            view == .TokensView && perms.has_selected_token && perms.can_revoke_selected_token
+        }
+        "wf_w12_call_replay" => {
+            view == .TokensView && perms.is_webservices_enabled && perms.has_selected_token
+        }
+        "wf_w12_mnet_host_toggle" => {
+            view == .MnetHubView && role == .Admin && perms.is_mnet_enabled && perms.can_manage_mnet && perms.has_selected_host
+        }
+        "wf_w12_mnetservice_probe_enable" => {
+            view == .MnetHubView && role == .Admin && perms.can_manage_mnet
+        }
+        "wf_w12_hub_confirm" => {
+            view == .MnetHubView && role == .Admin && perms.can_manage_hub && perms.has_selected_hub
+        }
+        _ => false,
+    }
+}
+
+pub fn required_actions_for(
+    perms: WebservicesUiPerms,
+    view: WebservicesUiStateKind,
+    role: lms.ui_model.Role,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in all_action_keys() {
+        if action_allowed(perms, view, role, k) {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+pub fn forbidden_actions_for(
+    perms: WebservicesUiPerms,
+    view: WebservicesUiStateKind,
+    role: lms.ui_model.Role,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in all_action_keys() {
+        if !action_allowed(perms, view, role, k) {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+pub fn required_actions(state: WebservicesUiState) -> Vec<str> {
+    let perms = compute_perms(state)
+    required_actions_for(perms, state.view, state.role)
+}
+
+pub fn forbidden_actions(state: WebservicesUiState) -> Vec<str> {
+    let perms = compute_perms(state)
+    forbidden_actions_for(perms, state.view, state.role)
+}
+
+priv fn default_focus_key(
+    perms: WebservicesUiPerms,
+    view: WebservicesUiStateKind,
+    role: lms.ui_model.Role,
+) -> str {
+    for k in all_action_keys() {
+        if action_allowed(perms, view, role, k) {
+            return k.clone()
+        }
+    }
+    KEY_ROOT
+}
+
+priv fn clear_transient_state(mut s: WebservicesUiState) {
+    s.selected_service_id = .None
+    s.selected_service_user_id = .None
+    s.selected_token_id = .None
+    s.selected_host_id = .None
+    s.selected_hub_id = .None
+    s.pending_replay_csrf = .None
+    s.pending_replay_session_id = ""
+    s.last_services_summary = ""
+    s.last_tokens_summary = ""
+    s.last_replay_summary = ""
+    s.last_mnet_hub_summary = ""
+    s.last_error = ""
+    s.last_rendered_summary = ""
+}
+
+pub fn WebservicesUiState.with_stores(
+    role: lms.ui_model.Role,
+    actor_id: i64,
+    move store: lms.webservices.WsStore,
+    move bus: lms.core.EventBus,
+    move users: lms.auth.UserStore,
+    move rbac: lms.auth.RbacStore,
+    move auth: lms.auth.AuthService,
+    move plugins: lms.core.PluginRegistry,
+    now: i64,
+) -> WebservicesUiState {
+    WebservicesUiState {
+        store,
+        bus,
+        users,
+        rbac,
+        auth,
+        plugins,
+        role,
+        actor_id,
+        selected_service_id: .None,
+        selected_service_user_id: .None,
+        selected_token_id: .None,
+        selected_token_kind: SelectedTokenKind.Pat,
+        selected_host_id: .None,
+        selected_hub_id: .None,
+        view: WebservicesUiStateKind.ServicesView,
+        locale: lms.ui_model.Locale.En,
+        motion: lms.ui_model.MotionPref.Full,
+        now,
+        in_flight: false,
+        guard: lms.ui_model.DoubleActivateGuard.new(),
+        pending_pat_name: "default-pat",
+        pending_pat_description: "Personal API token",
+        pending_pat_expiry_days: lms.webservices.PAT_DEFAULT_EXPIRY_DAYS,
+        pending_pat_scopes: "read,write",
+        pending_protocol: lms.webservices.WsProtocol.Rest,
+        pending_replay_surface: lms.webservices.ApiSurface.RestApiV2,
+        pending_replay_auth_mode: ReplayAuthMode.FromSelectedToken,
+        pending_replay_request_id: "",
+        pending_replay_method: lms.auth.HttpMethod.Post,
+        pending_replay_csrf: .None,
+        pending_replay_session_id: "",
+        pending_replay_ip: "127.0.0.1",
+        pending_replay_function: "core_webservice_get_site_info",
+        pending_replay_service_shortname: "",
+        pending_replay_note_text: "note",
+        pending_replay_is_cors: false,
+        pending_hub_full_payload_sent: true,
+        last_services_summary: "",
+        last_tokens_summary: "",
+        last_replay_summary: "",
+        last_mnet_hub_summary: "",
+        last_error: "",
+        last_rendered_summary: "",
+        focus_key: KEY_ROOT,
+        tab_switch_count: 0u64,
+        service_toggle_count: 0u64,
+        service_restrict_toggle_count: 0u64,
+        service_user_revoke_count: 0u64,
+        protocol_toggle_count: 0u64,
+        token_create_count: 0u64,
+        token_revoke_count: 0u64,
+        call_replay_count: 0u64,
+        mnet_host_toggle_count: 0u64,
+        mnetservice_probe_refused_count: 0u64,
+        hub_confirm_count: 0u64,
+        double_activate_blocked_count: 0u64,
+        role_denied_count: 0u64,
+        blocked_count: 0u64,
+    }
+}
+
+pub fn WebservicesUiState.new(role: lms.ui_model.Role, actor_id: i64, now: i64) -> WebservicesUiState {
+    WebservicesUiState.with_stores(
+        role,
+        actor_id,
+        lms.webservices.WsStore.new(1u64),
+        lms.core.EventBus.new(),
+        lms.auth.UserStore.new(),
+        lms.auth.RbacStore.new(),
+        lms.auth.AuthService.new(2u64),
+        lms.core.PluginRegistry.new(),
+        now,
+    )
+}
+
+pub fn WebservicesUiState.perms(s: WebservicesUiState) -> WebservicesUiPerms {
+    compute_perms(s)
+}
+
+pub fn WebservicesUiState.set_actor(mut s: WebservicesUiState, role: lms.ui_model.Role, actor_id: i64) {
+    s.role = role
+    s.actor_id = actor_id
+    clear_transient_state(mut s)
+    s.focus_key = default_focus_key(compute_perms(s), s.view, s.role)
+}
+
+pub fn WebservicesUiState.select_service(
+    mut s: WebservicesUiState,
+    service_id: Option<i64>,
+    service_user_id: Option<i64>,
+) {
+    s.selected_service_id = service_id
+    s.selected_service_user_id = service_user_id
+    s.focus_key = default_focus_key(compute_perms(s), s.view, s.role)
+}
+
+pub fn WebservicesUiState.select_token(
+    mut s: WebservicesUiState,
+    kind: SelectedTokenKind,
+    token_id: Option<i64>,
+) {
+    s.selected_token_kind = kind
+    s.selected_token_id = token_id
+    s.last_replay_summary = ""
+    s.focus_key = default_focus_key(compute_perms(s), s.view, s.role)
+}
+
+pub fn WebservicesUiState.select_host(mut s: WebservicesUiState, host_id: Option<i64>) {
+    s.selected_host_id = host_id
+    s.focus_key = default_focus_key(compute_perms(s), s.view, s.role)
+}
+
+pub fn WebservicesUiState.select_hub(mut s: WebservicesUiState, hub_id: Option<i64>) {
+    s.selected_hub_id = hub_id
+    s.focus_key = default_focus_key(compute_perms(s), s.view, s.role)
+}
+
+pub fn WebservicesUiState.set_in_flight(mut s: WebservicesUiState, value: bool) {
+    s.in_flight = value
+    if value {
+        let _ = s.guard.try_acquire("wf_w12_action")
+    } else {
+        s.guard.clear()
+    }
+    s.focus_key = default_focus_key(compute_perms(s), s.view, s.role)
+}
+
+pub fn control_id(action_key: str) -> ui.Id {
+    let root = ui.key(KEY_ROOT)
+    let scroll = root.child("ws_scroll")
+    match action_key {
+        "wf_w12_root" => root,
+        "wf_w12_tab_services" => scroll.child("nav_bar").child(KEY_TAB_SERVICES),
+        "wf_w12_tab_tokens" => scroll.child("nav_bar").child(KEY_TAB_TOKENS),
+        "wf_w12_tab_mnet_hub" => scroll.child("nav_bar").child(KEY_TAB_MNET_HUB),
+        "wf_w12_service_toggle" => scroll.child("services_actions").child(KEY_SERVICE_TOGGLE),
+        "wf_w12_service_restrict_toggle" => scroll.child("services_actions").child(KEY_SERVICE_RESTRICT_TOGGLE),
+        "wf_w12_service_user_revoke" => scroll.child("services_actions").child(KEY_SERVICE_USER_REVOKE),
+        "wf_w12_protocol_toggle" => scroll.child("services_actions").child(KEY_PROTOCOL_TOGGLE),
+        "wf_w12_token_create" => scroll.child("tokens_actions").child(KEY_TOKEN_CREATE),
+        "wf_w12_token_revoke" => scroll.child("tokens_actions").child(KEY_TOKEN_REVOKE),
+        "wf_w12_call_replay" => scroll.child("tokens_actions").child(KEY_CALL_REPLAY),
+        "wf_w12_mnet_host_toggle" => scroll.child("mnet_hub_actions").child(KEY_MNET_HOST_TOGGLE),
+        "wf_w12_mnetservice_probe_enable" => scroll.child("mnet_hub_actions").child(KEY_MNETSERVICE_PROBE_ENABLE),
+        "wf_w12_hub_confirm" => scroll.child("mnet_hub_actions").child(KEY_HUB_CONFIRM),
+        _ => ui.Id.none(),
+    }
+}
+
+pub fn control_key_path(action_key: str) -> str {
+    match action_key {
+        "wf_w12_root" => "wf_w12_root",
+        "wf_w12_tab_services" => "wf_w12_root/ws_scroll/nav_bar/wf_w12_tab_services",
+        "wf_w12_tab_tokens" => "wf_w12_root/ws_scroll/nav_bar/wf_w12_tab_tokens",
+        "wf_w12_tab_mnet_hub" => "wf_w12_root/ws_scroll/nav_bar/wf_w12_tab_mnet_hub",
+        "wf_w12_service_toggle" => "wf_w12_root/ws_scroll/services_actions/wf_w12_service_toggle",
+        "wf_w12_service_restrict_toggle" => "wf_w12_root/ws_scroll/services_actions/wf_w12_service_restrict_toggle",
+        "wf_w12_service_user_revoke" => "wf_w12_root/ws_scroll/services_actions/wf_w12_service_user_revoke",
+        "wf_w12_protocol_toggle" => "wf_w12_root/ws_scroll/services_actions/wf_w12_protocol_toggle",
+        "wf_w12_token_create" => "wf_w12_root/ws_scroll/tokens_actions/wf_w12_token_create",
+        "wf_w12_token_revoke" => "wf_w12_root/ws_scroll/tokens_actions/wf_w12_token_revoke",
+        "wf_w12_call_replay" => "wf_w12_root/ws_scroll/tokens_actions/wf_w12_call_replay",
+        "wf_w12_mnet_host_toggle" => "wf_w12_root/ws_scroll/mnet_hub_actions/wf_w12_mnet_host_toggle",
+        "wf_w12_mnetservice_probe_enable" => "wf_w12_root/ws_scroll/mnet_hub_actions/wf_w12_mnetservice_probe_enable",
+        "wf_w12_hub_confirm" => "wf_w12_root/ws_scroll/mnet_hub_actions/wf_w12_hub_confirm",
+        _ => "",
+    }
+}
+
+pub fn control_key_from_id(id: ui.Id) -> str {
+    if id == ui.Id.none() {
+        return ""
+    }
+    if control_id(KEY_ROOT) == id {
+        return KEY_ROOT
+    }
+    for k in all_action_keys() {
+        if control_id(k) == id {
+            return k.clone()
+        }
+    }
+    ""
+}
+
+pub fn a11y_role_for(action_key: str) -> str {
+    match action_key {
+        "wf_w12_root" => "region",
+        "wf_w12_tab_services"
+        | "wf_w12_tab_tokens"
+        | "wf_w12_tab_mnet_hub"
+        | "wf_w12_service_toggle"
+        | "wf_w12_service_restrict_toggle"
+        | "wf_w12_service_user_revoke"
+        | "wf_w12_protocol_toggle"
+        | "wf_w12_token_create"
+        | "wf_w12_token_revoke"
+        | "wf_w12_call_replay"
+        | "wf_w12_mnet_host_toggle"
+        | "wf_w12_mnetservice_probe_enable"
+        | "wf_w12_hub_confirm" => "button",
+        _ => "",
+    }
+}
+
+pub fn a11y_name_for(action_key: str) -> str {
+    match action_key {
+        "wf_w12_root" => "External services, webservice protocols, tokens, MNet and Hub",
+        "wf_w12_tab_services" => "Services and protocols tab",
+        "wf_w12_tab_tokens" => "Tokens and replay tab",
+        "wf_w12_tab_mnet_hub" => "MNet and Hub tab",
+        "wf_w12_service_toggle" => "Toggle external service enabled",
+        "wf_w12_service_restrict_toggle" => "Toggle service restricted users",
+        "wf_w12_service_user_revoke" => "Revoke service user access",
+        "wf_w12_protocol_toggle" => "Toggle selected protocol",
+        "wf_w12_token_create" => "Create personal access token",
+        "wf_w12_token_revoke" => "Revoke selected token",
+        "wf_w12_call_replay" => "Replay webservice call",
+        "wf_w12_mnet_host_toggle" => "Toggle MNet host status",
+        "wf_w12_mnetservice_probe_enable" => "Attempt to enable deprecated mnetservice probe",
+        "wf_w12_hub_confirm" => "Confirm Hub registration",
+        _ => "",
+    }
+}
+
+pub fn localized_label(locale: lms.ui_model.Locale, action_key: str) -> str {
+    match locale {
+        .En => a11y_name_for(action_key),
+        .Ru => match action_key {
+            "wf_w12_root" => "Веб-службы, протоколы, токены, MNet и Hub",
+            "wf_w12_tab_services" => "Службы и протоколы",
+            "wf_w12_tab_tokens" => "Токены и повтор запроса",
+            "wf_w12_tab_mnet_hub" => "MNet и Hub",
+            "wf_w12_service_toggle" => "Переключить службу",
+            "wf_w12_service_restrict_toggle" => "Переключить ограничение пользователей",
+            "wf_w12_service_user_revoke" => "Отозвать допуск пользователя",
+            "wf_w12_protocol_toggle" => "Переключить протокол",
+            "wf_w12_token_create" => "Создать PAT-токен",
+            "wf_w12_token_revoke" => "Отозвать токен",
+            "wf_w12_call_replay" => "Повторить вызов службы",
+            "wf_w12_mnet_host_toggle" => "Переключить узел MNet",
+            "wf_w12_mnetservice_probe_enable" => "Проверить отказ mnetservice",
+            "wf_w12_hub_confirm" => "Подтвердить регистрацию Hub",
+            _ => "",
+        },
+        .Ar => match action_key {
+            "wf_w12_root" => "خدمات الويب والبروتوكولات والرموز وMNet وHub",
+            "wf_w12_tab_services" => "الخدمات والبروتوكولات",
+            "wf_w12_tab_tokens" => "الرموز وإعادة الطلب",
+            "wf_w12_tab_mnet_hub" => "MNet وHub",
+            "wf_w12_service_toggle" => "تبديل الخدمة",
+            "wf_w12_service_restrict_toggle" => "تبديل تقييد المستخدمين",
+            "wf_w12_service_user_revoke" => "إلغاء صلاحية المستخدم",
+            "wf_w12_protocol_toggle" => "تبديل البروتوكول",
+            "wf_w12_token_create" => "إنشاء رمز وصول شخصي",
+            "wf_w12_token_revoke" => "إلغاء الرمز",
+            "wf_w12_call_replay" => "إعادة تنفيذ الطلب",
+            "wf_w12_mnet_host_toggle" => "تبديل مضيف MNet",
+            "wf_w12_mnetservice_probe_enable" => "محاولة تفعيل mnetservice المتقادم",
+            "wf_w12_hub_confirm" => "تأكيد تسجيل Hub",
+            _ => "",
+        },
+    }
+}
+
+pub fn control_visible(w: ui.Scene<WebservicesUiMsg>, action_key: str) -> bool {
+    let id = control_id(action_key)
+    if id == ui.Id.none() {
+        return false
+    }
+    w.rect_of(id).is_some()
+}
+
+pub fn control_enabled(w: ui.Scene<WebservicesUiMsg>, action_key: str) -> bool {
+    let id = control_id(action_key)
+    if id == ui.Id.none() {
+        return false
+    }
+    w.control(id).is_some()
+}
+
+priv fn record_ws_error(mut s: WebservicesUiState, err: lms.webservices.WsError) {
+    s.blocked_count += 1u64
+    s.last_error = lms.webservices.ws_error_code(err)
+    match err {
+        .CapabilityForbidden
+        | .AccessDenied
+        | .CsrfForbidden
+        | .ServiceUserDenied
+        | .ServiceUserExpired
+        | .IpBlocked
+        | .CorsForbidden
+        | .ProtocolUnsupported
+        | .DeprecatedPluginRefused
+        | .MnetAccessDenied => {
+            s.role_denied_count += 1u64
+        }
+        _ => {}
+    }
+}
+
+priv fn finish_guarded(mut s: WebservicesUiState, key: str) {
+    s.guard.release(key)
+    s.in_flight = false
+}
+
+priv fn parse_scopes(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = raw.split(",")
+    for p in parts {
+        let trimmed = p.trim()
+        if !trimmed.is_empty() {
+            out.push(trimmed)
+        }
+    }
+    out
+}
+
+priv fn count_service_users(store: lms.webservices.WsStore, service_id: i64) -> u64 {
+    let count = 0u64
+    let items = store.external_services_users.values()
+    for su in items {
+        if su.externalserviceid == service_id {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn count_mnet_logs_for_host(store: lms.webservices.WsStore, host_id: i64) -> u64 {
+    let count = 0u64
+    let n = store.mnet_logs.len()
+    for i in 0u64..n {
+        if store.mnet_logs[i].hostid == host_id {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn refresh_tokens_summary(mut s: WebservicesUiState) {
+    let perms = compute_perms(s)
+    if !perms.actor_valid {
+        s.last_tokens_summary = ""
+        return
+    }
+    let parts: Vec<str> = []
+    let pats = s.store.rest_api_tokens.values()
+    for rec in pats {
+        if token_visible_to_actor(rec.userid, s.actor_id, perms.can_manage_all_tokens) {
+            let masked = lms.webservices.mask_secret_token(rec.token)
+            let st = if rec.revoked { "revoked" } else { "active" }
+            parts.push("pat#${rec.id}:u=${rec.userid}:$masked:$st")
+        }
+    }
+    let exts = s.store.external_tokens.values()
+    for rec in exts {
+        if token_visible_to_actor(rec.userid, s.actor_id, perms.can_manage_all_tokens) {
+            let masked = lms.webservices.mask_secret_token(rec.token)
+            let st = if s.store.revoked_external_tokens.contains(rec.id) { "revoked" } else { "active" }
+            parts.push("ext#${rec.id}:u=${rec.userid}:$masked:$st")
+        }
+    }
+    s.last_tokens_summary = std.text.join(parts, "|")
+}
+
+priv fn refresh_services_summary(mut s: WebservicesUiState) {
+    let perms = compute_perms(s)
+    if !perms.actor_valid {
+        s.last_services_summary = ""
+        return
+    }
+    let rest_txt = if s.store.config.enable_rest { "on" } else { "off" }
+    let soap_txt = if s.store.config.enable_soap { "on" } else { "off" }
+    let base = "rest=$rest_txt|soap=$soap_txt|xmlrpc=unsupported|services=${s.store.external_services.len()}"
+    if perms.can_manage_services {
+        s.last_services_summary = "$base|sitesecret=${s.store.config.site_secret}"
+    } else {
+        s.last_services_summary = base
+    }
+}
+
+priv fn refresh_mnet_hub_summary(mut s: WebservicesUiState) {
+    let perms = compute_perms(s)
+    if !perms.actor_valid {
+        s.last_mnet_hub_summary = ""
+        return
+    }
+    let mnet_txt = if s.store.config.enable_mnet { "on" } else { "off" }
+    let probe_on = s.plugins.is_enabled(lms.webservices.MNETSERVICE_PROBE_COMPONENT)
+    let probe_data = s.plugins.get_data(lms.webservices.MNETSERVICE_PROBE_COMPONENT, "legacy_state") ?? ""
+    s.last_mnet_hub_summary = "mnet=$mnet_txt|hosts=${s.store.mnet_hosts.len()}|logs=${s.store.mnet_logs.len()}|probe_enabled=${if probe_on { "yes" } else { "no" }}|probe_data=$probe_data|hubs=${s.store.registration_hubs.len()}|adhoc=${s.store.adhoc_tasks.len()}"
+}
+
+priv fn refresh_summary(mut s: WebservicesUiState) {
+    let perms = compute_perms(s)
+    if !perms.actor_valid {
+        s.last_rendered_summary = "restricted"
+        return
+    }
+    s.last_rendered_summary = "view=${view_name(s.view)}|actor=${s.actor_id}|svc=${s.last_services_summary}|tok=${s.last_tokens_summary}|rep=${s.last_replay_summary}|mh=${s.last_mnet_hub_summary}"
+}
+
+priv fn format_replay_ok(
+    resp: lms.webservices.WsCallResponse,
+    can_view_site_secret: bool,
+) -> str {
+    let parts: Vec<str> = [
+        "ok:${resp.function_name}",
+        "http=${resp.http_status}",
+        "dedup=${if resp.deduplicated { "yes" } else { "no" }}",
+    ]
+    for entry in resp.data {
+        if entry.key == "sitesecret" && !can_view_site_secret {
+            continue
+        }
+        if entry.key == "userprivateaccesskey" {
+            parts.push("accesskey=****")
+        } else {
+            let val_txt = match entry.value {
+                .Str(t) => t.clone(),
+                .Int(n) => "$n",
+                .Bool(b) => if b { "true" } else { "false" },
+                .Float(f) => f.clone(),
+                .Null => "null",
+                _ => "[obj]",
+            }
+            parts.push("${entry.key}=$val_txt")
+        }
+    }
+    std.text.join(parts, "|")
+}
+
+priv fn action_button(
+    mut v: ui.View<WebservicesUiMsg>,
+    locale: lms.ui_model.Locale,
+    key: str,
+    style: ui.StyleId,
+    msg: WebservicesUiMsg,
+) {
+    v.button_styled(key, localized_label(locale, key), style, msg)
+    v.describe_label(a11y_name_for(key))
+    v.on_click(msg)
+}
+
+pub fn draw(s: WebservicesUiState, mut v: ui.View<WebservicesUiMsg>) {
+    let dir = lms.ui_model.locale_direction(s.locale)
+    let ui_dir = to_ui_direction(dir)
+    let loc_code = lms.ui_model.locale_code(s.locale)
+
+    let bg = ui.Color.srgb(248u8, 250u8, 252u8, 1.0)
+    let panel_bg = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let row_bg = ui.Color.srgb(241u8, 245u8, 249u8, 1.0)
+    let fg = ui.Color.srgb(15u8, 23u8, 42u8, 1.0)
+    let muted = ui.Color.srgb(71u8, 85u8, 105u8, 1.0)
+    let err_color = ui.Color.srgb(185u8, 28u8, 28u8, 1.0)
+    let border = ui.Color.srgb(203u8, 213u8, 225u8, 1.0)
+    let btn_bg = ui.Color.srgb(226u8, 232u8, 240u8, 1.0)
+    let btn_hover = ui.Color.srgb(203u8, 213u8, 225u8, 1.0)
+    let btn_pressed = ui.Color.srgb(148u8, 163u8, 184u8, 1.0)
+    let primary_bg = ui.Color.srgb(37u8, 99u8, 235u8, 1.0)
+    let primary_hover = ui.Color.srgb(29u8, 78u8, 216u8, 1.0)
+    let primary_pressed = ui.Color.srgb(30u8, 64u8, 175u8, 1.0)
+    let primary_fg = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let danger_bg = ui.Color.srgb(220u8, 38u8, 38u8, 1.0)
+    let danger_hover = ui.Color.srgb(185u8, 28u8, 28u8, 1.0)
+    let danger_pressed = ui.Color.srgb(153u8, 27u8, 27u8, 1.0)
+
+    let root_style = v.style(ui.Style {
+        direction: ui_dir,
+        pad: ui.Insets { left: 12.0, top: 12.0, right: 12.0, bottom: 12.0, specified: true },
+        bg: .Some(bg),
+        color: .Some(fg),
+    })
+    let section_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0, specified: true },
+        radius: 6.0,
+        border_w: 1.0,
+        bg: .Some(panel_bg),
+        border: .Some(border),
+        color: .Some(fg),
+    })
+    let row_style = v.style(ui.Style {
+        pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0, specified: true },
+        radius: 4.0,
+        bg: .Some(row_bg),
+        color: .Some(fg),
+    })
+    let nav_style = v.style(ui.Style {
+        direction: ui_dir,
+        pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0, specified: true },
+        radius: 6.0,
+        border_w: 1.0,
+        bg: .Some(panel_bg),
+        border: .Some(border),
+        color: .Some(fg),
+    })
+    let text_style = v.style(ui.Style { color: .Some(fg) })
+    let muted_style = v.style(ui.Style { color: .Some(muted) })
+    let error_style = v.style(ui.Style { color: .Some(err_color) })
+    let btn_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true },
+        radius: 4.0,
+        border_w: 1.0,
+        bg: .Some(btn_bg),
+        hover_bg: .Some(btn_hover),
+        pressed_bg: .Some(btn_pressed),
+        border: .Some(border),
+        color: .Some(fg),
+    })
+    let primary_btn_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true },
+        radius: 4.0,
+        border_w: 1.0,
+        bg: .Some(primary_bg),
+        hover_bg: .Some(primary_hover),
+        pressed_bg: .Some(primary_pressed),
+        border: .Some(border),
+        color: .Some(primary_fg),
+    })
+    let danger_btn_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true },
+        radius: 4.0,
+        border_w: 1.0,
+        bg: .Some(danger_bg),
+        hover_bg: .Some(danger_hover),
+        pressed_bg: .Some(danger_pressed),
+        border: .Some(border),
+        color: .Some(primary_fg),
+    })
+
+    let perms = compute_perms(s)
+    let can_tab_services = action_allowed(perms, s.view, s.role, KEY_TAB_SERVICES)
+    let can_tab_tokens = action_allowed(perms, s.view, s.role, KEY_TAB_TOKENS)
+    let can_tab_mnet_hub = action_allowed(perms, s.view, s.role, KEY_TAB_MNET_HUB)
+
+    let can_svc_toggle = action_allowed(perms, s.view, s.role, KEY_SERVICE_TOGGLE)
+    let can_svc_restrict = action_allowed(perms, s.view, s.role, KEY_SERVICE_RESTRICT_TOGGLE)
+    let can_svc_user_revoke = action_allowed(perms, s.view, s.role, KEY_SERVICE_USER_REVOKE)
+    let can_proto_toggle = action_allowed(perms, s.view, s.role, KEY_PROTOCOL_TOGGLE)
+
+    let can_tok_create = action_allowed(perms, s.view, s.role, KEY_TOKEN_CREATE)
+    let can_tok_revoke = action_allowed(perms, s.view, s.role, KEY_TOKEN_REVOKE)
+    let can_call_replay = action_allowed(perms, s.view, s.role, KEY_CALL_REPLAY)
+
+    let can_mnet_host_toggle = action_allowed(perms, s.view, s.role, KEY_MNET_HOST_TOGGLE)
+    let can_probe_enable = action_allowed(perms, s.view, s.role, KEY_MNETSERVICE_PROBE_ENABLE)
+    let can_hub_confirm = action_allowed(perms, s.view, s.role, KEY_HUB_CONFIRM)
+
+    v.col(KEY_ROOT, ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: root_style }) { mut v =>
+        v.describe_label(a11y_name_for(KEY_ROOT))
+        v.describe_locale(loc_code)
+
+        v.scroll("ws_scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+            v.col("header_section", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: section_style }) { mut v =>
+                let title = if perms.actor_valid {
+                    "Webservices & MNet: ${view_name(s.view)}"
+                } else {
+                    "Webservices & MNet: Read-Only"
+                }
+                v.text("ws_heading", title, text_style)
+                v.describe_heading()
+                v.describe_live_polite()
+
+                let inflight_txt = if s.in_flight { "yes" } else { "no" }
+                v.text(
+                    "ws_meta",
+                    "Role: ${lms.ui_model.role_name(s.role)} | Actor: ${s.actor_id} | InFlight: $inflight_txt | Locale: $loc_code (${lms.ui_model.direction_name(dir)}) | Motion: ${lms.ui_model.motion_name(s.motion)} | Blocked: ${s.blocked_count}",
+                    muted_style,
+                )
+                if perms.actor_valid && !s.last_error.is_empty() {
+                    v.text("ws_error", "Error: ${s.last_error}", error_style)
+                    v.describe_live_polite()
+                }
+            }
+
+            if !perms.actor_valid {
+                // Fail-closed read-only banner: 0 enabled mutating controls, 0 secret/admin buffers.
+                v.col("readonly_section", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: section_style }) { mut v =>
+                    v.text(
+                        "readonly_notice",
+                        "Sign in with an active confirmed account to access webservices, tokens, MNet and Hub.",
+                        muted_style,
+                    )
+                }
+            } else {
+                if can_tab_services || can_tab_tokens || can_tab_mnet_hub {
+                    v.row("nav_bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: nav_style }) { mut v =>
+                        if can_tab_services {
+                            let st = if s.view == .ServicesView { primary_btn_style } else { btn_style }
+                            action_button(mut v, s.locale, KEY_TAB_SERVICES, st, .TabServices)
+                        }
+                        if can_tab_tokens {
+                            let st = if s.view == .TokensView { primary_btn_style } else { btn_style }
+                            action_button(mut v, s.locale, KEY_TAB_TOKENS, st, .TabTokens)
+                        }
+                        if can_tab_mnet_hub {
+                            let st = if s.view == .MnetHubView { primary_btn_style } else { btn_style }
+                            action_button(mut v, s.locale, KEY_TAB_MNET_HUB, st, .TabMnetHub)
+                        }
+                    }
+                }
+
+                match s.view {
+                    .ServicesView => {
+                        if can_svc_toggle || can_svc_restrict || can_svc_user_revoke || can_proto_toggle {
+                            v.row("services_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: nav_style }) { mut v =>
+                                if can_svc_toggle {
+                                    action_button(mut v, s.locale, KEY_SERVICE_TOGGLE, primary_btn_style, .ServiceToggle)
+                                }
+                                if can_svc_restrict {
+                                    action_button(mut v, s.locale, KEY_SERVICE_RESTRICT_TOGGLE, btn_style, .ServiceRestrictToggle)
+                                }
+                                if can_svc_user_revoke {
+                                    action_button(mut v, s.locale, KEY_SERVICE_USER_REVOKE, danger_btn_style, .ServiceUserRevoke)
+                                }
+                                if can_proto_toggle {
+                                    action_button(mut v, s.locale, KEY_PROTOCOL_TOGGLE, btn_style, .ProtocolToggle)
+                                }
+                            }
+                        }
+
+                        v.col("services_section", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: section_style }) { mut v =>
+                            v.text("services_heading", "External Services & Protocols", text_style)
+                            v.describe_heading()
+                            let rest_txt = if s.store.config.enable_rest { "enabled" } else { "disabled" }
+                            let soap_txt = if s.store.config.enable_soap { "enabled" } else { "disabled" }
+                            v.text(
+                                "protocols_status",
+                                "REST: $rest_txt | SOAP: $soap_txt | XML-RPC: permanently removed | Pending: ${protocol_name(s.pending_protocol)}",
+                                muted_style,
+                            )
+                            // sitesecret strictly restricted to usercanchangeconfig (moodle/site:config).
+                            if perms.can_manage_services {
+                                v.text("site_secret_row", "SiteSecret: ${s.store.config.site_secret}", muted_style)
+                            }
+                            if !s.last_services_summary.is_empty() && perms.can_manage_services {
+                                v.text("services_summary", s.last_services_summary.clone(), muted_style)
+                            }
+                            let svcs = s.store.external_services.values()
+                            if svcs.is_empty() {
+                                v.text("services_empty", "No external services registered.", muted_style)
+                            } else {
+                                for svc in svcs {
+                                    let en_txt = if svc.enabled { "on" } else { "off" }
+                                    let re_txt = if svc.restrictedusers { "yes" } else { "no" }
+                                    let uc = count_service_users(s.store, svc.id)
+                                    v.row("svc_row_${svc.id}", ui.Box { w: .Fill, h: .Hug, style: row_style }) { mut v =>
+                                        v.text(
+                                            "svc_txt_${svc.id}",
+                                            "Service #${svc.id}: ${svc.name} (${svc.shortname}) | Enabled: $en_txt | Restricted: $re_txt | Users: $uc",
+                                            muted_style,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .TokensView => {
+                        if can_tok_create || can_tok_revoke || can_call_replay {
+                            v.row("tokens_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: nav_style }) { mut v =>
+                                if can_tok_create {
+                                    action_button(mut v, s.locale, KEY_TOKEN_CREATE, primary_btn_style, .TokenCreate)
+                                }
+                                if can_tok_revoke {
+                                    action_button(mut v, s.locale, KEY_TOKEN_REVOKE, danger_btn_style, .TokenRevoke)
+                                }
+                                if can_call_replay {
+                                    action_button(mut v, s.locale, KEY_CALL_REPLAY, primary_btn_style, .CallReplay)
+                                }
+                            }
+                        }
+
+                        v.col("tokens_section", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: section_style }) { mut v =>
+                            v.text("tokens_heading", "Tokens & Call Replay (Masked)", text_style)
+                            v.describe_heading()
+                            if !s.last_tokens_summary.is_empty() {
+                                v.text("tokens_summary", s.last_tokens_summary.clone(), muted_style)
+                            }
+                            if !s.last_replay_summary.is_empty() {
+                                v.text("replay_summary", s.last_replay_summary.clone(), muted_style)
+                            }
+                            let shown = 0u64
+                            let pats = s.store.rest_api_tokens.values()
+                            for rec in pats {
+                                if token_visible_to_actor(rec.userid, s.actor_id, perms.can_manage_all_tokens) {
+                                    shown += 1u64
+                                    let masked = lms.webservices.mask_secret_token(rec.token)
+                                    let st = if rec.revoked { "revoked" } else { "active" }
+                                    v.row("pat_row_${rec.id}", ui.Box { w: .Fill, h: .Hug, style: row_style }) { mut v =>
+                                        v.text(
+                                            "pat_txt_${rec.id}",
+                                            "PAT #${rec.id}: ${rec.name} | User: ${rec.userid} | Token: $masked | Status: $st | Expires: ${rec.expirytime}",
+                                            muted_style,
+                                        )
+                                    }
+                                }
+                            }
+                            let exts = s.store.external_tokens.values()
+                            for rec in exts {
+                                if token_visible_to_actor(rec.userid, s.actor_id, perms.can_manage_all_tokens) {
+                                    shown += 1u64
+                                    let masked = lms.webservices.mask_secret_token(rec.token)
+                                    let st = if s.store.revoked_external_tokens.contains(rec.id) { "revoked" } else { "active" }
+                                    v.row("ext_row_${rec.id}", ui.Box { w: .Fill, h: .Hug, style: row_style }) { mut v =>
+                                        v.text(
+                                            "ext_txt_${rec.id}",
+                                            "WS Token #${rec.id}: ${rec.name} | User: ${rec.userid} | Token: $masked | Status: $st | ValidUntil: ${rec.validuntil}",
+                                            muted_style,
+                                        )
+                                    }
+                                }
+                            }
+                            if shown == 0u64 {
+                                v.text("tokens_empty", "No visible tokens.", muted_style)
+                            }
+                        }
+                    }
+                    .MnetHubView => {
+                        if can_mnet_host_toggle || can_probe_enable || can_hub_confirm {
+                            v.row("mnet_hub_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: nav_style }) { mut v =>
+                                if can_mnet_host_toggle {
+                                    action_button(mut v, s.locale, KEY_MNET_HOST_TOGGLE, danger_btn_style, .MnetHostToggle)
+                                }
+                                if can_probe_enable {
+                                    action_button(mut v, s.locale, KEY_MNETSERVICE_PROBE_ENABLE, btn_style, .MnetserviceProbeEnable)
+                                }
+                                if can_hub_confirm {
+                                    action_button(mut v, s.locale, KEY_HUB_CONFIRM, primary_btn_style, .HubConfirm)
+                                }
+                            }
+                        }
+
+                        v.col("mnet_hub_section", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: section_style }) { mut v =>
+                            v.text("mnet_hub_heading", "MNet Compatibility, Deprecated mnetservice & Hub", text_style)
+                            v.describe_heading()
+                            if !s.last_mnet_hub_summary.is_empty() {
+                                v.text("mnet_hub_summary", s.last_mnet_hub_summary.clone(), muted_style)
+                            }
+                            let probe_on = s.plugins.is_enabled(lms.webservices.MNETSERVICE_PROBE_COMPONENT)
+                            let probe_data = s.plugins.get_data(lms.webservices.MNETSERVICE_PROBE_COMPONENT, "legacy_state") ?? ""
+                            v.text(
+                                "mnetservice_status",
+                                "Deprecated mnetservice probe: enabled=${if probe_on { "yes" } else { "no" }} | data=$probe_data",
+                                muted_style,
+                            )
+                            let hosts = s.store.mnet_hosts.values()
+                            for h in hosts {
+                                let st = if h.deleted { "disabled" } else { "active" }
+                                let log_cnt = count_mnet_logs_for_host(s.store, h.id)
+                                v.row("host_row_${h.id}", ui.Box { w: .Fill, h: .Hug, style: row_style }) { mut v =>
+                                    v.text(
+                                        "host_txt_${h.id}",
+                                        "MNet Host #${h.id}: ${h.name} | Status: $st | Logs: $log_cnt",
+                                        muted_style,
+                                    )
+                                }
+                            }
+                            let hubs = s.store.registration_hubs.values()
+                            for hub in hubs {
+                                let conf = if hub.confirmed { "confirmed" } else { "pending" }
+                                // Never expose raw registration_hubs.secret in UI.
+                                v.row("hub_row_${hub.id}", ui.Box { w: .Fill, h: .Hug, style: row_style }) { mut v =>
+                                    v.text(
+                                        "hub_txt_${hub.id}",
+                                        "Hub #${hub.id}: ${hub.hubname} | Status: $conf | Secret: ****",
+                                        muted_style,
+                                    )
+                                }
+                            }
+                            v.text(
+                                "adhoc_tasks_status",
+                                "Queued adhoc tasks: ${s.store.adhoc_tasks.len()}",
+                                muted_style,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn WebservicesUiState.update(mut s: WebservicesUiState, move msg: WebservicesUiMsg) {
+    let _ = on(mut s, move msg, ui.Cmds.new<WebservicesUiMsg>())
+}
+
+pub fn on(
+    mut s: WebservicesUiState,
+    move msg: WebservicesUiMsg,
+    move cmds: ui.Cmds<WebservicesUiMsg>,
+) -> ui.Cmds<WebservicesUiMsg> {
+    match msg {
+        .BeginGuardedAction => {
+            s.set_in_flight(true)
+            return cmds
+        }
+        .CompleteGuardedAction => {
+            s.set_in_flight(false)
+            return cmds
+        }
+        _ => {}
+    }
+
+    if s.in_flight {
+        s.blocked_count += 1u64
+        s.double_activate_blocked_count += 1u64
+        s.guard.record_blocked()
+        s.last_error = "in_flight"
+        return cmds
+    }
+
+    let perms = compute_perms(s)
+    if !perms.actor_valid {
+        s.blocked_count += 1u64
+        s.role_denied_count += 1u64
+        s.last_error = "actor_invalid"
+        return cmds
+    }
+
+    let prev_view = s.view
+    let guard_key = "wf_w12_action"
+
+    match msg {
+        .TabServices => {
+            guard_key = KEY_TAB_SERVICES
+            if !action_allowed(perms, s.view, s.role, KEY_TAB_SERVICES) {
+                s.blocked_count += 1u64
+                s.role_denied_count += 1u64
+                s.last_error = "action_forbidden"
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            s.view = .ServicesView
+            s.tab_switch_count += 1u64
+            s.last_error = ""
+            refresh_services_summary(mut s)
+            finish_guarded(mut s, guard_key)
+        }
+        .TabTokens => {
+            guard_key = KEY_TAB_TOKENS
+            if !action_allowed(perms, s.view, s.role, KEY_TAB_TOKENS) {
+                s.blocked_count += 1u64
+                s.role_denied_count += 1u64
+                s.last_error = "action_forbidden"
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            s.view = .TokensView
+            s.tab_switch_count += 1u64
+            s.last_error = ""
+            refresh_tokens_summary(mut s)
+            finish_guarded(mut s, guard_key)
+        }
+        .TabMnetHub => {
+            guard_key = KEY_TAB_MNET_HUB
+            if !action_allowed(perms, s.view, s.role, KEY_TAB_MNET_HUB) {
+                s.blocked_count += 1u64
+                s.role_denied_count += 1u64
+                s.last_error = "action_forbidden"
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            s.view = .MnetHubView
+            s.tab_switch_count += 1u64
+            s.last_error = ""
+            refresh_mnet_hub_summary(mut s)
+            finish_guarded(mut s, guard_key)
+        }
+        .ServiceToggle => {
+            guard_key = KEY_SERVICE_TOGGLE
+            if !action_allowed(perms, s.view, s.role, KEY_SERVICE_TOGGLE) {
+                s.blocked_count += 1u64
+                s.role_denied_count += 1u64
+                s.last_error = "action_forbidden"
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let .Some(sid) = s.selected_service_id else {
+                record_ws_error(mut s, .ServiceNotFound)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            let .Some(svc) = s.store.external_services.get_cloned(sid) else {
+                record_ws_error(mut s, .ServiceNotFound)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            let res: Result<lms.webservices.ExternalService, lms.webservices.WsError> = try {
+                lms.webservices.update_external_service(
+                    mut s.store,
+                    s.users,
+                    s.rbac,
+                    mut s.bus,
+                    s.actor_id,
+                    sid,
+                    !svc.enabled,
+                    svc.restrictedusers,
+                    svc.requiredcapability,
+                    s.now,
+                )?
+            }
+            match res {
+                .Ok(_) => {
+                    s.service_toggle_count += 1u64
+                    s.last_error = ""
+                    refresh_services_summary(mut s)
+                }
+                .Err(err) => record_ws_error(mut s, err),
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .ServiceRestrictToggle => {
+            guard_key = KEY_SERVICE_RESTRICT_TOGGLE
+            if !action_allowed(perms, s.view, s.role, KEY_SERVICE_RESTRICT_TOGGLE) {
+                s.blocked_count += 1u64
+                s.role_denied_count += 1u64
+                s.last_error = "action_forbidden"
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let .Some(sid) = s.selected_service_id else {
+                record_ws_error(mut s, .ServiceNotFound)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            let .Some(svc) = s.store.external_services.get_cloned(sid) else {
+                record_ws_error(mut s, .ServiceNotFound)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            let res: Result<lms.webservices.ExternalService, lms.webservices.WsError> = try {
+                lms.webservices.update_external_service(
+                    mut s.store,
+                    s.users,
+                    s.rbac,
+                    mut s.bus,
+                    s.actor_id,
+                    sid,
+                    svc.enabled,
+                    !svc.restrictedusers,
+                    svc.requiredcapability,
+                    s.now,
+                )?
+            }
+            match res {
+                .Ok(_) => {
+                    s.service_restrict_toggle_count += 1u64
+                    s.last_error = ""
+                    refresh_services_summary(mut s)
+                }
+                .Err(err) => record_ws_error(mut s, err),
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .ServiceUserRevoke => {
+            guard_key = KEY_SERVICE_USER_REVOKE
+            if !action_allowed(perms, s.view, s.role, KEY_SERVICE_USER_REVOKE) {
+                s.blocked_count += 1u64
+                s.role_denied_count += 1u64
+                s.last_error = "action_forbidden"
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let (.Some(sid), .Some(uid)) = (s.selected_service_id, s.selected_service_user_id) else {
+                record_ws_error(mut s, .ServiceUserDenied)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            let res: Result<bool, lms.webservices.WsError> = try {
+                lms.webservices.remove_service_user(
+                    mut s.store,
+                    s.users,
+                    s.rbac,
+                    mut s.bus,
+                    s.actor_id,
+                    sid,
+                    uid,
+                )?
+            }
+            match res {
+                .Ok(removed) => {
+                    if removed {
+                        s.service_user_revoke_count += 1u64
+                        s.selected_service_user_id = .None
+                        s.last_error = ""
+                        refresh_services_summary(mut s)
+                    } else {
+                        record_ws_error(mut s, .UserNotFound)
+                    }
+                }
+                .Err(err) => record_ws_error(mut s, err),
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .ProtocolToggle => {
+            guard_key = KEY_PROTOCOL_TOGGLE
+            if !action_allowed(perms, s.view, s.role, KEY_PROTOCOL_TOGGLE) {
+                s.blocked_count += 1u64
+                s.role_denied_count += 1u64
+                s.last_error = "action_forbidden"
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            match s.pending_protocol {
+                .Rest => {
+                    s.store.config.enable_rest = !s.store.config.enable_rest
+                    s.protocol_toggle_count += 1u64
+                    s.last_error = ""
+                    refresh_services_summary(mut s)
+                }
+                .Soap => {
+                    s.store.config.enable_soap = !s.store.config.enable_soap
+                    s.protocol_toggle_count += 1u64
+                    s.last_error = ""
+                    refresh_services_summary(mut s)
+                }
+                .XmlRpc => {
+                    record_ws_error(mut s, .ProtocolUnsupported)
+                }
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .TokenCreate => {
+            guard_key = KEY_TOKEN_CREATE
+            if !action_allowed(perms, s.view, s.role, KEY_TOKEN_CREATE) {
+                s.blocked_count += 1u64
+                s.role_denied_count += 1u64
+                s.last_error = "action_forbidden"
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let scopes = parse_scopes(s.pending_pat_scopes)
+            let res: Result<lms.webservices.PatTokenRecord, lms.webservices.WsError> = try {
+                lms.webservices.create_pat_token(
+                    mut s.store,
+                    s.users,
+                    s.rbac,
+                    mut s.bus,
+                    s.actor_id,
+                    s.pending_pat_name.clone(),
+                    s.pending_pat_description.clone(),
+                    scopes,
+                    s.pending_pat_expiry_days,
+                    s.now,
+                )?
+            }
+            match res {
+                .Ok(rec) => {
+                    s.selected_token_kind = .Pat
+                    s.selected_token_id = .Some(rec.id)
+                    s.token_create_count += 1u64
+                    s.last_error = ""
+                    refresh_tokens_summary(mut s)
+                }
+                .Err(err) => record_ws_error(mut s, err),
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .TokenRevoke => {
+            guard_key = KEY_TOKEN_REVOKE
+            if !action_allowed(perms, s.view, s.role, KEY_TOKEN_REVOKE) {
+                s.blocked_count += 1u64
+                s.role_denied_count += 1u64
+                s.last_error = "action_forbidden"
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let .Some(tid) = s.selected_token_id else {
+                record_ws_error(mut s, .TokenNotFound)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            match s.selected_token_kind {
+                .Pat => {
+                    let res: Result<bool, lms.webservices.WsError> = try {
+                        lms.webservices.revoke_pat_token(
+                            mut s.store,
+                            s.users,
+                            s.rbac,
+                            s.actor_id,
+                            tid,
+                        )?
+                    }
+                    match res {
+                        .Ok(revoked) => {
+                            if revoked {
+                                s.token_revoke_count += 1u64
+                                s.last_error = ""
+                                refresh_tokens_summary(mut s)
+                            } else {
+                                record_ws_error(mut s, .TokenRevoked)
+                            }
+                        }
+                        .Err(err) => record_ws_error(mut s, err),
+                    }
+                }
+                .External => {
+                    let .Some(rec) = s.store.external_tokens.get_view(tid) else {
+                        record_ws_error(mut s, .TokenNotFound)
+                        finish_guarded(mut s, guard_key)
+                        return cmds
+                    }
+                    let is_owner = rec.userid == s.actor_id
+                    if !is_owner && !perms.can_manage_all_tokens {
+                        record_ws_error(mut s, .CapabilityForbidden)
+                        finish_guarded(mut s, guard_key)
+                        return cmds
+                    }
+                    let revoked = lms.webservices.revoke_external_token(mut s.store, tid)
+                    if revoked {
+                        s.token_revoke_count += 1u64
+                        s.last_error = ""
+                        refresh_tokens_summary(mut s)
+                    } else {
+                        record_ws_error(mut s, .TokenRevoked)
+                    }
+                }
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .CallReplay => {
+            guard_key = KEY_CALL_REPLAY
+            if !action_allowed(perms, s.view, s.role, KEY_CALL_REPLAY) {
+                s.blocked_count += 1u64
+                s.role_denied_count += 1u64
+                s.last_error = "action_forbidden"
+                s.last_replay_summary = "denied:action_forbidden"
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let .Some(tid) = s.selected_token_id else {
+                record_ws_error(mut s, .TokenNotFound)
+                s.last_replay_summary = "denied:${lms.webservices.ws_error_code(.TokenNotFound)}"
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            let tok_str = ""
+            let resolved_auth = lms.webservices.WsAuthMethod.PersonalAccessToken
+            match s.selected_token_kind {
+                .Pat => {
+                    let .Some(pat) = s.store.rest_api_tokens.get_view(tid) else {
+                        record_ws_error(mut s, .TokenNotFound)
+                        s.last_replay_summary = "denied:${lms.webservices.ws_error_code(.TokenNotFound)}"
+                        finish_guarded(mut s, guard_key)
+                        return cmds
+                    }
+                    if !token_visible_to_actor(pat.userid, s.actor_id, perms.can_manage_all_tokens) {
+                        record_ws_error(mut s, .CapabilityForbidden)
+                        s.last_replay_summary = "denied:${lms.webservices.ws_error_code(.CapabilityForbidden)}"
+                        finish_guarded(mut s, guard_key)
+                        return cmds
+                    }
+                    tok_str = pat.token.clone()
+                    resolved_auth = .PersonalAccessToken
+                }
+                .External => {
+                    let .Some(ext) = s.store.external_tokens.get_view(tid) else {
+                        record_ws_error(mut s, .TokenNotFound)
+                        s.last_replay_summary = "denied:${lms.webservices.ws_error_code(.TokenNotFound)}"
+                        finish_guarded(mut s, guard_key)
+                        return cmds
+                    }
+                    if !token_visible_to_actor(ext.userid, s.actor_id, perms.can_manage_all_tokens) {
+                        record_ws_error(mut s, .CapabilityForbidden)
+                        s.last_replay_summary = "denied:${lms.webservices.ws_error_code(.CapabilityForbidden)}"
+                        finish_guarded(mut s, guard_key)
+                        return cmds
+                    }
+                    tok_str = ext.token.clone()
+                    resolved_auth = if ext.tokentype == lms.webservices.EXTERNAL_TOKEN_EMBEDDED {
+                        lms.webservices.WsAuthMethod.SessionToken
+                    } else {
+                        lms.webservices.WsAuthMethod.PermanentToken
+                    }
+                }
+            }
+            if s.pending_replay_auth_mode == .CookieSession {
+                resolved_auth = .CookieSession
+            }
+            let params: Vec<lms.webservices.ExternalEntry> = if s.pending_replay_function == "blood_ws_record_note" {
+                [lms.webservices.ExternalEntry {
+                    key: "text",
+                    value: .Str(s.pending_replay_note_text.clone()),
+                }]
+            } else {
+                []
+            }
+            let req = lms.webservices.WsCallRequest {
+                surface: s.pending_replay_surface,
+                protocol: s.pending_protocol,
+                rest_format: lms.webservices.RestFormat.Json,
+                auth_method: resolved_auth,
+                http_method: s.pending_replay_method,
+                token: tok_str,
+                session_id: s.pending_replay_session_id.clone(),
+                sesskey_header: s.pending_replay_csrf.clone(),
+                service_shortname: s.pending_replay_service_shortname.clone(),
+                function_name: s.pending_replay_function.clone(),
+                params,
+                client_ip: s.pending_replay_ip.clone(),
+                is_cors_request: s.pending_replay_is_cors,
+                request_id: s.pending_replay_request_id.clone(),
+            }
+            let res: Result<lms.webservices.WsCallResponse, lms.webservices.WsError> = try {
+                lms.webservices.dispatch_webservice_call(
+                    mut s.store,
+                    s.users,
+                    s.rbac,
+                    s.auth,
+                    mut s.bus,
+                    req,
+                    s.now,
+                )?
+            }
+            match res {
+                .Ok(resp) => {
+                    s.call_replay_count += 1u64
+                    s.last_error = ""
+                    s.last_replay_summary = format_replay_ok(resp, perms.can_manage_services)
+                    refresh_tokens_summary(mut s)
+                }
+                .Err(err) => {
+                    let code = lms.webservices.ws_error_code(err)
+                    record_ws_error(mut s, err)
+                    s.last_replay_summary = "denied:$code"
+                }
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .MnetHostToggle => {
+            guard_key = KEY_MNET_HOST_TOGGLE
+            if !action_allowed(perms, s.view, s.role, KEY_MNET_HOST_TOGGLE) {
+                s.blocked_count += 1u64
+                s.role_denied_count += 1u64
+                s.last_error = "action_forbidden"
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let .Some(hid) = s.selected_host_id else {
+                record_ws_error(mut s, .MnetHostNotFound)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            let .Some(host) = s.store.mnet_hosts.get_cloned(hid) else {
+                record_ws_error(mut s, .MnetHostNotFound)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            if !host.deleted {
+                let res: Result<u64, lms.webservices.WsError> = try {
+                    lms.webservices.mnet_disable_host(
+                        mut s.store,
+                        s.users,
+                        s.rbac,
+                        s.actor_id,
+                        hid,
+                        s.now,
+                    )?
+                }
+                match res {
+                    .Ok(revoked) => {
+                        s.mnet_host_toggle_count += 1u64
+                        s.last_error = ""
+                        s.last_mnet_hub_summary = "host#$hid|status=disabled|sessions_revoked=$revoked|logs=${s.store.mnet_logs.len()}"
+                    }
+                    .Err(err) => record_ws_error(mut s, err),
+                }
+            } else {
+                let res: Result<lms.webservices.MnetHost, lms.webservices.WsError> = try {
+                    lms.webservices.mnet_upsert_host(
+                        mut s.store,
+                        s.users,
+                        s.rbac,
+                        s.actor_id,
+                        host.wwwroot,
+                        host.name,
+                        host.ip_address,
+                        host.public_key,
+                        host.public_key_expires,
+                        host.applicationid,
+                    )?
+                }
+                match res {
+                    .Ok(_) => {
+                        s.mnet_host_toggle_count += 1u64
+                        s.last_error = ""
+                        s.last_mnet_hub_summary = "host#$hid|status=active|logs=${s.store.mnet_logs.len()}"
+                    }
+                    .Err(err) => record_ws_error(mut s, err),
+                }
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .MnetserviceProbeEnable => {
+            guard_key = KEY_MNETSERVICE_PROBE_ENABLE
+            if !action_allowed(perms, s.view, s.role, KEY_MNETSERVICE_PROBE_ENABLE) {
+                s.blocked_count += 1u64
+                s.role_denied_count += 1u64
+                s.last_error = "action_forbidden"
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let res: Result<(), lms.webservices.WsError> = try {
+                lms.webservices.enable_mnetservice_plugin(
+                    mut s.plugins,
+                    lms.webservices.MNETSERVICE_PROBE_COMPONENT,
+                )?
+            }
+            match res {
+                .Ok(_) => {
+                    s.last_error = ""
+                }
+                .Err(err) => {
+                    s.mnetservice_probe_refused_count += 1u64
+                    record_ws_error(mut s, err)
+                    let probe_data = s.plugins.get_data(lms.webservices.MNETSERVICE_PROBE_COMPONENT, "legacy_state") ?? ""
+                    s.last_mnet_hub_summary = "mnetservice_refused:${lms.webservices.MNETSERVICE_PROBE_COMPONENT}|preserved=$probe_data"
+                }
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .HubConfirm => {
+            guard_key = KEY_HUB_CONFIRM
+            if !action_allowed(perms, s.view, s.role, KEY_HUB_CONFIRM) {
+                s.blocked_count += 1u64
+                s.role_denied_count += 1u64
+                s.last_error = "action_forbidden"
+                return cmds
+            }
+            s.in_flight = true
+            let _ = s.guard.try_acquire(guard_key)
+            let .Some(hid) = s.selected_hub_id else {
+                record_ws_error(mut s, .HubNotFound)
+                finish_guarded(mut s, guard_key)
+                return cmds
+            }
+            let res: Result<bool, lms.webservices.WsError> = try {
+                lms.webservices.hub_confirm_registration(
+                    mut s.store,
+                    s.users,
+                    s.rbac,
+                    s.actor_id,
+                    hid,
+                    s.pending_hub_full_payload_sent,
+                    s.now,
+                )?
+            }
+            match res {
+                .Ok(sent_now) => {
+                    s.hub_confirm_count += 1u64
+                    s.last_error = ""
+                    s.last_mnet_hub_summary = "hub#$hid|confirmed=yes|full_payload=${if sent_now { "yes" } else { "no" }}|adhoc=${s.store.adhoc_tasks.len()}"
+                }
+                .Err(err) => record_ws_error(mut s, err),
+            }
+            finish_guarded(mut s, guard_key)
+        }
+        .BeginGuardedAction | .CompleteGuardedAction => {}
+    }
+
+    refresh_summary(mut s)
+    if s.view != prev_view {
+        s.focus_key = default_focus_key(compute_perms(s), s.view, s.role)
+        let target = control_id(s.focus_key)
+        if target != ui.Id.none() {
+            cmds.focus(target)
+        }
+    }
+    cmds
+}

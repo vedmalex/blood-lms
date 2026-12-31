@@ -1,0 +1,1046 @@
+namespace lms.webservices
+
+// ============================================================================
+// Constants (WAVE12_PLAN.md)
+// ============================================================================
+
+pub const W12_PLUGIN_VERSION: str = "2026100500"
+pub const W12_PLUGIN_REQUIRES: str = "2026100200"
+
+pub const YEARSECS: i64 = 31536000i64
+pub const DAY_SECS: i64 = 86400i64
+pub const PAT_EXPIRY_WARNING_DAYS: i64 = 3i64
+pub const PAT_DEFAULT_EXPIRY_DAYS: i64 = 30i64
+pub const PAT_SECRET_BYTE_LEN: u64 = 32u64
+pub const MAX_SCHEMA_DEPTH: u64 = 16u64
+
+pub const EXTERNAL_TOKEN_PERMANENT: i64 = 0i64
+pub const EXTERNAL_TOKEN_EMBEDDED: i64 = 1i64
+
+pub const MNETSERVICE_PROBE_COMPONENT: str = "mnetservice_blood_probe"
+pub const MNETSERVICE_PLUGINTYPE: str = "mnetservice"
+
+pub const EVENT_KIND_CLASS: str = "event-class"
+pub const EVENT_SOURCE_WEBSERVICE: str = "core_webservice"
+pub const EVENT_SOURCE_MNET: str = "core_mnet"
+
+pub const TASK_PAT_EXPIRY: str = r"\core\task\personal_access_token_expiry_task"
+pub const TASK_COMPLETE_HUB_REGISTRATION: str = r"\core\task\complete_hub_registration_task"
+
+pub const OFFICIAL_MOBILE_SERVICE: str = "moodle_mobile_app"
+
+// ============================================================================
+// 9 W12 Capabilities
+// ============================================================================
+
+pub const CAP_API_CREATE_TOKEN: str = "moodle/api:createtoken"
+pub const CAP_LEGACY_WS_CREATE_TOKEN: str = "moodle/webservice:createtoken"
+pub const CAP_WS_CREATE_MOBILE_TOKEN: str = "moodle/webservice:createmobiletoken"
+pub const CAP_WS_MANAGE_ALL_TOKENS: str = "moodle/webservice:managealltokens"
+pub const CAP_WS_REST_USE: str = "webservice/rest:use"
+pub const CAP_WS_SOAP_USE: str = "webservice/soap:use"
+pub const CAP_SITE_CONFIG: str = "moodle/site:config"
+pub const CAP_SITE_CONFIG_VIEW: str = "moodle/site:configview"
+pub const CAP_SITE_MNET_LOGIN: str = "moodle/site:mnetlogintoremote"
+
+pub fn webservice_capabilities() -> Vec<str> {
+    [
+        CAP_API_CREATE_TOKEN,
+        CAP_LEGACY_WS_CREATE_TOKEN,
+        CAP_WS_CREATE_MOBILE_TOKEN,
+        CAP_WS_MANAGE_ALL_TOKENS,
+        CAP_WS_REST_USE,
+        CAP_WS_SOAP_USE,
+        CAP_SITE_CONFIG,
+        CAP_SITE_CONFIG_VIEW,
+        CAP_SITE_MNET_LOGIN,
+    ]
+}
+
+pub fn register_webservice_capabilities(mut rbac: lms.auth.RbacStore) fails { lms.auth.AuthError } {
+    let caps = webservice_capabilities()
+    for cap in caps {
+        rbac.register_capability(cap)?
+    }
+}
+
+// ============================================================================
+// 11 W12 Event Classes
+// ============================================================================
+
+pub fn make_event_id(name: str, entity_id: str, seq: u64) -> str {
+    "$name:$entity_id:$seq"
+}
+
+pub fn evt_webservice_function_called() -> lms.core.EventKey {
+    lms.core.EventKey {
+        kind: EVENT_KIND_CLASS,
+        name: "webservice_function_called",
+        source: EVENT_SOURCE_WEBSERVICE,
+    }
+}
+
+pub fn evt_webservice_login_failed() -> lms.core.EventKey {
+    lms.core.EventKey {
+        kind: EVENT_KIND_CLASS,
+        name: "webservice_login_failed",
+        source: EVENT_SOURCE_WEBSERVICE,
+    }
+}
+
+pub fn evt_webservice_service_created() -> lms.core.EventKey {
+    lms.core.EventKey {
+        kind: EVENT_KIND_CLASS,
+        name: "webservice_service_created",
+        source: EVENT_SOURCE_WEBSERVICE,
+    }
+}
+
+pub fn evt_webservice_service_deleted() -> lms.core.EventKey {
+    lms.core.EventKey {
+        kind: EVENT_KIND_CLASS,
+        name: "webservice_service_deleted",
+        source: EVENT_SOURCE_WEBSERVICE,
+    }
+}
+
+pub fn evt_webservice_service_updated() -> lms.core.EventKey {
+    lms.core.EventKey {
+        kind: EVENT_KIND_CLASS,
+        name: "webservice_service_updated",
+        source: EVENT_SOURCE_WEBSERVICE,
+    }
+}
+
+pub fn evt_webservice_service_user_added() -> lms.core.EventKey {
+    lms.core.EventKey {
+        kind: EVENT_KIND_CLASS,
+        name: "webservice_service_user_added",
+        source: EVENT_SOURCE_WEBSERVICE,
+    }
+}
+
+pub fn evt_webservice_service_user_removed() -> lms.core.EventKey {
+    lms.core.EventKey {
+        kind: EVENT_KIND_CLASS,
+        name: "webservice_service_user_removed",
+        source: EVENT_SOURCE_WEBSERVICE,
+    }
+}
+
+pub fn evt_webservice_token_created() -> lms.core.EventKey {
+    lms.core.EventKey {
+        kind: EVENT_KIND_CLASS,
+        name: "webservice_token_created",
+        source: EVENT_SOURCE_WEBSERVICE,
+    }
+}
+
+pub fn evt_webservice_token_sent() -> lms.core.EventKey {
+    lms.core.EventKey {
+        kind: EVENT_KIND_CLASS,
+        name: "webservice_token_sent",
+        source: EVENT_SOURCE_WEBSERVICE,
+    }
+}
+
+pub fn evt_mnet_access_control_created() -> lms.core.EventKey {
+    lms.core.EventKey {
+        kind: EVENT_KIND_CLASS,
+        name: "mnet_access_control_created",
+        source: EVENT_SOURCE_MNET,
+    }
+}
+
+pub fn evt_mnet_access_control_updated() -> lms.core.EventKey {
+    lms.core.EventKey {
+        kind: EVENT_KIND_CLASS,
+        name: "mnet_access_control_updated",
+        source: EVENT_SOURCE_MNET,
+    }
+}
+
+pub fn webservice_event_keys() -> Vec<lms.core.EventKey> {
+    [
+        evt_webservice_function_called(),
+        evt_webservice_login_failed(),
+        evt_webservice_service_created(),
+        evt_webservice_service_deleted(),
+        evt_webservice_service_updated(),
+        evt_webservice_service_user_added(),
+        evt_webservice_service_user_removed(),
+        evt_webservice_token_created(),
+        evt_webservice_token_sent(),
+        evt_mnet_access_control_created(),
+        evt_mnet_access_control_updated(),
+    ]
+}
+
+// ============================================================================
+// Surfaces, Protocols, Formats, Auth Methods
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum ApiSurface {
+    LegacyProtocol,
+    RestApiV2,
+}
+
+@derive(Copy, Eq, Show)
+pub enum WsProtocol {
+    Rest,
+    Soap,
+    XmlRpc,
+}
+
+@derive(Copy, Eq, Show)
+pub enum RestFormat {
+    Xml,
+    Json,
+}
+
+@derive(Copy, Eq, Show)
+pub enum WsAuthMethod {
+    PermanentToken,
+    PersonalAccessToken,
+    SessionToken,
+    CookieSession,
+}
+
+// ============================================================================
+// Errors
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum WsError {
+    WebservicesDisabled,
+    MaintenanceMode,
+    ProtocolDisabled,
+    ProtocolUnsupported,
+    CsrfForbidden,
+    EndpointRemoved,
+    GetCredentialsForbidden,
+    InvalidGetParam,
+    TokenInvalid,
+    TokenExpired,
+    TokenRevoked,
+    TokenNotFound,
+    SessionInvalid,
+    UserNotFound,
+    UserInactive,
+    UserUnconfirmed,
+    IpBlocked,
+    CapabilityForbidden,
+    AccessDenied,
+    ServiceNotFound,
+    ServiceDisabled,
+    ServiceAlreadyExists,
+    ServiceUserDenied,
+    ServiceUserExpired,
+    ServiceFunctionNotBound,
+    FunctionNotFound,
+    FunctionAlreadyExists,
+    ContractOnlyNotImplemented,
+    CorsForbidden,
+    MissingRequiredParam,
+    UnexpectedNull,
+    InvalidParameter,
+    TypeMismatch,
+    SchemaDepthExceeded,
+    InvalidResponse,
+    InvalidFormat,
+    InvalidExpiryPreset,
+    InvalidInput,
+    DeprecatedPluginRefused,
+    MnetDisabled,
+    MnetRpcRemoved,
+    MnetHostNotFound,
+    MnetHostDisabled,
+    MnetKeyExpired,
+    MnetAccessDenied,
+    MnetServiceNotFound,
+    HubNotFound,
+    HubNotConfirmed,
+    HubInvalidUrl,
+    HubError,
+    CoreError,
+}
+
+pub fn ws_error_code(err: WsError) -> str {
+    match err {
+        WsError.WebservicesDisabled => "enablewsdescription",
+        WsError.MaintenanceMode => "sitemaintenance",
+        WsError.ProtocolDisabled => "wsprotocolnotenabled",
+        WsError.ProtocolUnsupported => "protocolnotsupported",
+        WsError.CsrfForbidden => "invalidsesskey",
+        WsError.EndpointRemoved => "endpointremoved",
+        WsError.GetCredentialsForbidden => "getcredentialsforbidden",
+        WsError.InvalidGetParam => "invalidgetparam",
+        WsError.TokenInvalid => "invalidtoken",
+        WsError.TokenExpired => "tokenexpired",
+        WsError.TokenRevoked => "tokenrevoked",
+        WsError.TokenNotFound => "tokennotfound",
+        WsError.SessionInvalid => "invalidsession",
+        WsError.UserNotFound => "invaliduser",
+        WsError.UserInactive => "userinactive",
+        WsError.UserUnconfirmed => "usernotconfirmed",
+        WsError.IpBlocked => "iprestriction",
+        WsError.CapabilityForbidden => "nopermissions",
+        WsError.AccessDenied => "accessexception",
+        WsError.ServiceNotFound => "servicenotavailable",
+        WsError.ServiceDisabled => "servicedisabled",
+        WsError.ServiceAlreadyExists => "servicealreadyexists",
+        WsError.ServiceUserDenied => "notauthorised",
+        WsError.ServiceUserExpired => "serviceuserexpired",
+        WsError.ServiceFunctionNotBound => "functionnotavailable",
+        WsError.FunctionNotFound => "invalidrecordunknown",
+        WsError.FunctionAlreadyExists => "functionalreadyexists",
+        WsError.ContractOnlyNotImplemented => "contractonlynotimplemented",
+        WsError.CorsForbidden => "corsnotallowed",
+        WsError.MissingRequiredParam => "missingparam",
+        WsError.UnexpectedNull => "invalidparameter",
+        WsError.InvalidParameter => "invalidparameter",
+        WsError.TypeMismatch => "invalidparameter",
+        WsError.SchemaDepthExceeded => "schemadepth",
+        WsError.InvalidResponse => "invalidresponse",
+        WsError.InvalidFormat => "invalidformat",
+        WsError.InvalidExpiryPreset => "invalidexpirypreset",
+        WsError.InvalidInput => "invalidinput",
+        WsError.DeprecatedPluginRefused => "deprecatedpluginrefused",
+        WsError.MnetDisabled => "mnetdisabled",
+        WsError.MnetRpcRemoved => "mnetrpcremoved",
+        WsError.MnetHostNotFound => "mnethostnotfound",
+        WsError.MnetHostDisabled => "mnethostdisabled",
+        WsError.MnetKeyExpired => "mnetkeyexpired",
+        WsError.MnetAccessDenied => "mnetaccessdenied",
+        WsError.MnetServiceNotFound => "mnetservicenotfound",
+        WsError.HubNotFound => "hubnotfound",
+        WsError.HubNotConfirmed => "hubnotconfirmed",
+        WsError.HubInvalidUrl => "hubinvalidurl",
+        WsError.HubError => "huberror",
+        WsError.CoreError => "coreerror",
+    }
+}
+
+pub fn ws_error_exception_class(err: WsError) -> str {
+    match err {
+        WsError.MissingRequiredParam
+        | WsError.UnexpectedNull
+        | WsError.InvalidParameter
+        | WsError.TypeMismatch
+        | WsError.SchemaDepthExceeded => "invalid_parameter_exception",
+        WsError.InvalidResponse => "invalid_response_exception",
+        WsError.CapabilityForbidden => "required_capability_exception",
+        WsError.TokenInvalid
+        | WsError.TokenExpired
+        | WsError.TokenRevoked
+        | WsError.SessionInvalid
+        | WsError.AccessDenied
+        | WsError.CsrfForbidden
+        | WsError.IpBlocked
+        | WsError.ServiceUserDenied
+        | WsError.ServiceUserExpired
+        | WsError.CorsForbidden
+        | WsError.MnetAccessDenied => "webservice_access_exception",
+        WsError.HubError | WsError.HubInvalidUrl | WsError.HubNotConfirmed | WsError.HubNotFound => "registration_exception",
+        WsError.ServiceNotFound | WsError.FunctionNotFound | WsError.TokenNotFound | WsError.UserNotFound => "dml_missing_record_exception",
+        _ => "moodle_exception",
+    }
+}
+
+pub fn ws_error_http_status(err: WsError, surface: ApiSurface) -> u16 {
+    if surface == ApiSurface.LegacyProtocol {
+        return 200u16
+    }
+    match err {
+        WsError.CsrfForbidden
+        | WsError.CapabilityForbidden
+        | WsError.AccessDenied
+        | WsError.CorsForbidden
+        | WsError.ServiceUserDenied
+        | WsError.ServiceUserExpired
+        | WsError.IpBlocked
+        | WsError.DeprecatedPluginRefused
+        | WsError.MnetAccessDenied => 403u16,
+        WsError.EndpointRemoved | WsError.MnetRpcRemoved => 410u16,
+        WsError.TokenInvalid
+        | WsError.TokenExpired
+        | WsError.TokenRevoked
+        | WsError.SessionInvalid
+        | WsError.UserInactive
+        | WsError.UserUnconfirmed
+        | WsError.GetCredentialsForbidden => 401u16,
+        WsError.ServiceNotFound
+        | WsError.FunctionNotFound
+        | WsError.TokenNotFound
+        | WsError.UserNotFound
+        | WsError.MnetHostNotFound
+        | WsError.MnetServiceNotFound
+        | WsError.HubNotFound => 404u16,
+        WsError.ServiceAlreadyExists | WsError.FunctionAlreadyExists => 409u16,
+        WsError.WebservicesDisabled
+        | WsError.MaintenanceMode
+        | WsError.ProtocolDisabled
+        | WsError.ProtocolUnsupported
+        | WsError.MnetDisabled
+        | WsError.ContractOnlyNotImplemented => 503u16,
+        WsError.HubError => 502u16,
+        _ => 400u16,
+    }
+}
+
+// ============================================================================
+// External Parameter & Return Schema Types
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum ParamType {
+    Int,
+    Float,
+    Bool,
+    Text,
+    Raw,
+    AlphanumExt,
+    Component,
+    Notags,
+    Username,
+    Email,
+    Url,
+    Plugin,
+    CleanHtml,
+    Path,
+    Area,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ValueReq {
+    DefaultVal,
+    Required,
+    Optional,
+}
+
+@derive(Copy, Eq, Show)
+pub enum NullRule {
+    NotAllowed,
+    Allowed,
+}
+
+@derive(Copy, Eq, Show)
+pub enum FieldShape {
+    Scalar,
+    SingleObject,
+    ArrayOfScalars,
+    ArrayOfObjects,
+}
+
+@derive(Eq, Show)
+pub struct ExternalEntry {
+    pub key: str,
+    pub value: ExternalValue,
+}
+
+@derive(Eq, Show)
+pub enum ExternalValue {
+    Null,
+    Int(i64),
+    Float(str),
+    Bool(bool),
+    Str(str),
+    Object(Vec<ExternalEntry>),
+    Array(Vec<ExternalValue>),
+}
+
+@derive(Eq, Show)
+pub struct ExternalFieldDef {
+    pub id: u64,
+    pub parent_id: Option<u64>,
+    pub name: str,
+    pub shape: FieldShape,
+    pub param_type: ParamType,
+    pub required: ValueReq,
+    pub allow_null: NullRule,
+    pub default_val: Option<ExternalValue>,
+}
+
+// ============================================================================
+// 18 Logical Tables (XMLDB public/lib/db/install.xml)
+// ============================================================================
+
+// 1. external_services (11 fields)
+@derive(Eq, Show)
+pub struct ExternalService {
+    pub id: i64,
+    pub name: str,
+    pub enabled: bool,
+    pub requiredcapability: str,
+    pub restrictedusers: bool,
+    pub component: str,
+    pub timecreated: i64,
+    pub timemodified: i64,
+    pub shortname: str,
+    pub downloadfiles: bool,
+    pub uploadfiles: bool,
+}
+
+// 2. external_functions (8 XMLDB fields + contract metadata)
+@derive(Eq, Show)
+pub struct ExternalFunction {
+    pub id: i64,
+    pub name: str,
+    pub classname: str,
+    pub methodname: str,
+    pub classpath: str,
+    pub component: str,
+    pub capabilities: Vec<str>,
+    pub services: str,
+    pub allow_cors_requests: bool,
+    pub contract_only: bool,
+    pub param_schema: Vec<ExternalFieldDef>,
+    pub return_schema: Vec<ExternalFieldDef>,
+}
+
+// 3. external_services_functions (3 fields)
+@derive(Eq, Show)
+pub struct ExternalServiceFunction {
+    pub id: i64,
+    pub externalserviceid: i64,
+    pub functionname: str,
+}
+
+// 4. external_services_users (6 fields)
+@derive(Eq, Show)
+pub struct ExternalServiceUser {
+    pub id: i64,
+    pub externalserviceid: i64,
+    pub userid: i64,
+    pub iprestriction: str,
+    pub validuntil: i64,
+    pub timecreated: i64,
+}
+
+// 5. external_tokens (14 fields)
+@derive(Eq, Show)
+pub struct ExternalToken {
+    pub id: i64,
+    pub token: str,
+    pub privatetoken: str,
+    pub tokentype: i64,
+    pub userid: i64,
+    pub externalserviceid: i64,
+    pub sid: str,
+    pub contextid: i64,
+    pub creatorid: i64,
+    pub iprestriction: str,
+    pub validuntil: i64,
+    pub timecreated: i64,
+    pub lastaccess: i64,
+    pub name: str,
+}
+
+// 6. rest_api_tokens (11 fields v5.3.0 + 2 fields 5.3.2+)
+@derive(Eq, Show)
+pub struct PatTokenRecord {
+    pub id: i64,
+    pub name: str,
+    pub description: str,
+    pub token: str,
+    pub userid: i64,
+    pub scopes: Vec<str>,
+    pub expirytime: i64,
+    pub revoked: bool,
+    pub timecreated: i64,
+    pub lastaccessed: i64,
+    pub lastaccessip: str,
+    pub timeexpirednotified: i64,
+    pub timeexpirywarned: i64,
+}
+
+// 7. mnet_application
+@derive(Eq, Show)
+pub struct MnetApplication {
+    pub id: i64,
+    pub name: str,
+    pub display_name: str,
+    pub xmlrpc_server_url: str,
+    pub sso_land_url: str,
+    pub sso_jump_url: str,
+}
+
+// 8. mnet_host
+@derive(Eq, Show)
+pub struct MnetHost {
+    pub id: i64,
+    pub deleted: bool,
+    pub wwwroot: str,
+    pub ip_address: str,
+    pub name: str,
+    pub public_key: str,
+    pub public_key_expires: i64,
+    pub transport: i64,
+    pub portno: i64,
+    pub last_connect_time: i64,
+    pub last_log_id: i64,
+    pub force_theme: bool,
+    pub theme: str,
+    pub applicationid: i64,
+    pub sslverification: i64,
+}
+
+// 9. mnet_service
+@derive(Eq, Show)
+pub struct MnetService {
+    pub id: i64,
+    pub name: str,
+    pub description: str,
+    pub apiversion: str,
+    pub offer: bool,
+}
+
+// 10. mnet_rpc
+@derive(Eq, Show)
+pub struct MnetRpc {
+    pub id: i64,
+    pub functionname: str,
+    pub xmlrpcpath: str,
+    pub plugintype: str,
+    pub pluginname: str,
+    pub enabled: bool,
+    pub help: str,
+    pub profile: str,
+    pub filename: str,
+    pub classname: str,
+    pub is_static: bool,
+}
+
+// 11. mnet_remote_rpc
+@derive(Eq, Show)
+pub struct MnetRemoteRpc {
+    pub id: i64,
+    pub functionname: str,
+    pub xmlrpcpath: str,
+    pub plugintype: str,
+    pub pluginname: str,
+    pub enabled: bool,
+}
+
+// 12. mnet_service2rpc
+@derive(Copy, Eq, Show)
+pub struct MnetService2Rpc {
+    pub id: i64,
+    pub serviceid: i64,
+    pub rpcid: i64,
+}
+
+// 13. mnet_remote_service2rpc
+@derive(Copy, Eq, Show)
+pub struct MnetRemoteService2Rpc {
+    pub id: i64,
+    pub serviceid: i64,
+    pub rpcid: i64,
+}
+
+// 14. mnet_host2service
+@derive(Copy, Eq, Show)
+pub struct MnetHost2Service {
+    pub id: i64,
+    pub hostid: i64,
+    pub serviceid: i64,
+    pub publish: bool,
+    pub subscribe: bool,
+}
+
+// 15. mnet_session
+@derive(Eq, Show)
+pub struct MnetSession {
+    pub id: i64,
+    pub userid: i64,
+    pub username: str,
+    pub token: str,
+    pub mnethostid: i64,
+    pub useragent: str,
+    pub confirm_timeout: i64,
+    pub session_id: str,
+    pub expires: i64,
+}
+
+// 16. mnet_sso_access_control
+@derive(Eq, Show)
+pub struct MnetSsoAccessControl {
+    pub id: i64,
+    pub username: str,
+    pub mnet_host_id: i64,
+    pub accessctrl: str,
+}
+
+// 17. mnet_log
+@derive(Eq, Show)
+pub struct MnetLog {
+    pub id: i64,
+    pub hostid: i64,
+    pub remoteid: i64,
+    pub time: i64,
+    pub userid: i64,
+    pub ip: str,
+    pub course: i64,
+    pub coursename: str,
+    pub module: str,
+    pub cmid: i64,
+    pub action: str,
+    pub url: str,
+    pub info: str,
+}
+
+// 18. registration_hubs (7 fields)
+@derive(Eq, Show)
+pub struct RegistrationHub {
+    pub id: i64,
+    pub token: str,
+    pub hubname: str,
+    pub huburl: str,
+    pub confirmed: bool,
+    pub secret: str,
+    pub timemodified: i64,
+}
+
+// ============================================================================
+// Runtime Config, Requests, Responses, Auxiliary Records
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct WsConfig {
+    pub enable_webservices: bool,
+    pub enable_rest: bool,
+    pub enable_soap: bool,
+    pub enable_mnet: bool,
+    pub maintenance_mode: bool,
+    pub is_https: bool,
+    pub debug_developer: bool,
+    pub site_name: str,
+    pub site_url: str,
+    pub site_secret: str,
+}
+
+pub fn WsConfig.default() -> WsConfig {
+    WsConfig {
+        enable_webservices: true,
+        enable_rest: true,
+        enable_soap: true,
+        enable_mnet: true,
+        maintenance_mode: false,
+        is_https: true,
+        debug_developer: false,
+        site_name: "Blood LMS",
+        site_url: "https://lms.example.org",
+        site_secret: "sitesecret-blood-lms",
+    }
+}
+
+@derive(Eq, Show)
+pub struct WsNoteRecord {
+    pub note_id: i64,
+    pub userid: i64,
+    pub request_id: str,
+    pub text: str,
+    pub timecreated: i64,
+}
+
+@derive(Eq, Show)
+pub struct WsCallRequest {
+    pub surface: ApiSurface,
+    pub protocol: WsProtocol,
+    pub rest_format: RestFormat,
+    pub auth_method: WsAuthMethod,
+    pub http_method: lms.auth.HttpMethod,
+    pub token: str,
+    pub session_id: str,
+    pub sesskey_header: Option<str>,
+    pub service_shortname: str,
+    pub function_name: str,
+    pub params: Vec<ExternalEntry>,
+    pub client_ip: str,
+    pub is_cors_request: bool,
+    pub request_id: str,
+}
+
+@derive(Eq, Show)
+pub struct WsCallResponse {
+    pub http_status: u16,
+    pub function_name: str,
+    pub userid: i64,
+    pub data: Vec<ExternalEntry>,
+    pub deduplicated: bool,
+}
+
+@derive(Eq, Show)
+pub struct LoginTokenRequest {
+    pub userid: i64,
+    pub service_shortname: str,
+    pub client_ip: str,
+    pub is_get_credentials: bool,
+    pub is_appsitecheck: bool,
+    pub context_id: i64,
+}
+
+@derive(Eq, Show)
+pub struct LoginTokenResponse {
+    pub token: str,
+    pub privatetoken: Option<str>,
+    pub service_id: i64,
+}
+
+@derive(Eq, Show)
+pub struct HubSignature {
+    pub site_url: str,
+    pub timestamp: i64,
+    pub signature: str,
+}
+
+@derive(Eq, Show)
+pub struct HubRedirectPayload {
+    pub token: str,
+    pub url: str,
+    pub policyagreed: bool,
+    pub contactemail: str,
+    pub language: str,
+}
+
+@derive(Eq, Show)
+pub struct HubSiteInfo {
+    pub fields: Vec<ExternalEntry>,
+    pub signature: Option<HubSignature>,
+}
+
+@derive(Eq, Show)
+pub struct HubRestResult {
+    pub ok: bool,
+    pub token_reset: bool,
+    pub exception: str,
+    pub errorcode: str,
+}
+
+// ============================================================================
+// WsStore (Unified In-Memory Contract Store for W12)
+// ============================================================================
+
+pub struct WsStore {
+    pub config: WsConfig,
+    pub external_services: std.OrderedMap<i64, ExternalService>,
+    pub service_by_shortname: Map<str, i64>,
+    pub external_functions: std.OrderedMap<str, ExternalFunction>,
+    pub external_services_functions: std.OrderedMap<i64, ExternalServiceFunction>,
+    pub external_services_users: std.OrderedMap<i64, ExternalServiceUser>,
+    pub external_tokens: std.OrderedMap<i64, ExternalToken>,
+    pub external_token_by_value: Map<str, i64>,
+    pub revoked_external_tokens: Set<i64>,
+    pub rest_api_tokens: std.OrderedMap<i64, PatTokenRecord>,
+    pub mnet_applications: std.OrderedMap<i64, MnetApplication>,
+    pub mnet_hosts: std.OrderedMap<i64, MnetHost>,
+    pub mnet_services: std.OrderedMap<i64, MnetService>,
+    pub mnet_rpcs: std.OrderedMap<i64, MnetRpc>,
+    pub mnet_remote_rpcs: std.OrderedMap<i64, MnetRemoteRpc>,
+    pub mnet_service2rpcs: std.OrderedMap<i64, MnetService2Rpc>,
+    pub mnet_remote_service2rpcs: std.OrderedMap<i64, MnetRemoteService2Rpc>,
+    pub mnet_host2services: std.OrderedMap<i64, MnetHost2Service>,
+    pub mnet_sessions: std.OrderedMap<i64, MnetSession>,
+    pub mnet_sso_access_controls: std.OrderedMap<i64, MnetSsoAccessControl>,
+    pub mnet_logs: Vec<MnetLog>,
+    pub registration_hubs: std.OrderedMap<i64, RegistrationHub>,
+    pub unconfirmed_users: Set<i64>,
+    pub site_admins: Set<i64>,
+    pub token_gen: lms.auth.TokenGen,
+    pub dispatched_event_ids: Set<str>,
+    pub adhoc_tasks: Vec<str>,
+    pub recorded_notes: Vec<WsNoteRecord>,
+    pub idempotent_responses: Map<str, WsCallResponse>,
+    pub next_service_id: i64,
+    pub next_function_id: i64,
+    pub next_service_function_id: i64,
+    pub next_service_user_id: i64,
+    pub next_external_token_id: i64,
+    pub next_pat_token_id: i64,
+    pub next_mnet_host_id: i64,
+    pub next_mnet_service_id: i64,
+    pub next_mnet_rpc_id: i64,
+    pub next_mnet_remote_rpc_id: i64,
+    pub next_mnet_service2rpc_id: i64,
+    pub next_mnet_remote_service2rpc_id: i64,
+    pub next_mnet_host2service_id: i64,
+    pub next_mnet_session_id: i64,
+    pub next_mnet_sso_id: i64,
+    pub next_mnet_log_id: i64,
+    pub next_hub_id: i64,
+    pub next_note_id: i64,
+    pub event_seq: u64,
+}
+
+pub fn WsStore.new(seed: u64) -> WsStore {
+    let apps: std.OrderedMap<i64, MnetApplication> = std.OrderedMap.new()
+    apps.insert(1i64, MnetApplication {
+        id: 1i64,
+        name: "moodle",
+        display_name: "Moodle",
+        xmlrpc_server_url: "/mnet/xmlrpc/server.php",
+        sso_land_url: "/auth/mnet/land.php",
+        sso_jump_url: "/auth/mnet/jump.php",
+    })
+    apps.insert(2i64, MnetApplication {
+        id: 2i64,
+        name: "mahara",
+        display_name: "Mahara",
+        xmlrpc_server_url: "/api/xmlrpc/server.php",
+        sso_land_url: "/auth/xmlrpc/land.php",
+        sso_jump_url: "/auth/xmlrpc/jump.php",
+    })
+    WsStore {
+        config: WsConfig.default(),
+        external_services: std.OrderedMap.new(),
+        service_by_shortname: Map.new(),
+        external_functions: std.OrderedMap.new(),
+        external_services_functions: std.OrderedMap.new(),
+        external_services_users: std.OrderedMap.new(),
+        external_tokens: std.OrderedMap.new(),
+        external_token_by_value: Map.new(),
+        revoked_external_tokens: Set.new(),
+        rest_api_tokens: std.OrderedMap.new(),
+        mnet_applications: apps,
+        mnet_hosts: std.OrderedMap.new(),
+        mnet_services: std.OrderedMap.new(),
+        mnet_rpcs: std.OrderedMap.new(),
+        mnet_remote_rpcs: std.OrderedMap.new(),
+        mnet_service2rpcs: std.OrderedMap.new(),
+        mnet_remote_service2rpcs: std.OrderedMap.new(),
+        mnet_host2services: std.OrderedMap.new(),
+        mnet_sessions: std.OrderedMap.new(),
+        mnet_sso_access_controls: std.OrderedMap.new(),
+        mnet_logs: [],
+        registration_hubs: std.OrderedMap.new(),
+        unconfirmed_users: Set.new(),
+        site_admins: Set.new(),
+        token_gen: lms.auth.TokenGen.new(seed),
+        dispatched_event_ids: Set.new(),
+        adhoc_tasks: [],
+        recorded_notes: [],
+        idempotent_responses: Map.new(),
+        next_service_id: 1i64,
+        next_function_id: 1i64,
+        next_service_function_id: 1i64,
+        next_service_user_id: 1i64,
+        next_external_token_id: 1i64,
+        next_pat_token_id: 1i64,
+        next_mnet_host_id: 1i64,
+        next_mnet_service_id: 1i64,
+        next_mnet_rpc_id: 1i64,
+        next_mnet_remote_rpc_id: 1i64,
+        next_mnet_service2rpc_id: 1i64,
+        next_mnet_remote_service2rpc_id: 1i64,
+        next_mnet_host2service_id: 1i64,
+        next_mnet_session_id: 1i64,
+        next_mnet_sso_id: 1i64,
+        next_mnet_log_id: 1i64,
+        next_hub_id: 1i64,
+        next_note_id: 1i64,
+        event_seq: 1u64,
+    }
+}
+
+pub fn WsStore.is_site_admin(store: WsStore, userid: i64) -> bool {
+    store.site_admins.contains(userid)
+}
+
+pub fn WsStore.is_user_confirmed(store: WsStore, userid: i64) -> bool {
+    !store.unconfirmed_users.contains(userid)
+}
+
+// ============================================================================
+// Shared Low-Level Helpers
+// ============================================================================
+
+pub fn has_control_char(s: str) -> bool {
+    let n = s.len()
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn saturating_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a > std.i64.MAX - b {
+        std.i64.MAX
+    } else if b < 0i64 && a < std.i64.MIN - b {
+        std.i64.MIN
+    } else {
+        a + b
+    }
+}
+
+pub fn bytes16_to_hex(digest: [u8; 16]) -> str {
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0u64..16u64 {
+        b.push_byte(digest[i])
+    }
+    std.enc.hex_str(b.view_of())
+}
+
+pub fn bytes32_to_hex(digest: [u8; 32]) -> str {
+    std.enc.hex_32(digest)
+}
+
+pub fn user_has_cap(
+    store: WsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    userid: i64,
+    cap: str,
+) -> bool {
+    if !users.is_active(userid) {
+        return false
+    }
+    if store.is_site_admin(userid) {
+        return true
+    }
+    rbac.has_capability(users, userid, cap, lms.auth.SYSTEM_CONTEXT_ID)
+}
+
+pub fn require_site_config(
+    store: WsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    actor_id: i64,
+) fails { WsError } {
+    if !users.is_active(actor_id) {
+        fail WsError.UserInactive
+    }
+    if !store.is_user_confirmed(actor_id) {
+        fail WsError.UserUnconfirmed
+    }
+    if !user_has_cap(store, users, rbac, actor_id, CAP_SITE_CONFIG) {
+        fail WsError.CapabilityForbidden
+    }
+}
+
+pub fn emit_ws_event(
+    mut store: WsStore,
+    mut bus: lms.core.EventBus,
+    event_id: str,
+    key: lms.core.EventKey,
+    payload: str,
+) -> lms.core.DispatchResult {
+    if store.dispatched_event_ids.contains(event_id) {
+        return lms.core.DispatchResult {
+            event_id: event_id.clone(),
+            deduplicated: true,
+            handlers_invoked: [],
+        }
+    }
+    let _ = store.dispatched_event_ids.insert(event_id.clone())
+    bus.dispatch(event_id, key, payload)
+}
+
+pub fn next_event_id(mut store: WsStore, name: str, entity_id: str) -> str {
+    let seq = store.event_seq
+    store.event_seq += 1u64
+    make_event_id(name, entity_id, seq)
+}

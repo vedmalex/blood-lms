@@ -1,0 +1,719 @@
+namespace lms.webservices
+
+// ============================================================================
+// Parameter & Return Value Validation / Cleaning
+// ============================================================================
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_lower(b: u8) -> bool {
+    b >= 97u8 && b <= 122u8
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_alphanum_ext_byte(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 95u8 || b == 45u8
+}
+
+priv fn is_component_byte(b: u8) -> bool {
+    is_ascii_lower(b) || is_ascii_digit(b) || b == 95u8
+}
+
+priv fn is_valid_email_str(s: str) -> bool {
+    let em = s.trim()
+    if em.is_empty() || has_control_char(em) || em.contains(" ") || em.contains("..") {
+        return false
+    }
+    let at_pos: u64 = em.find("@") catch {
+        NotFound => return false
+    }
+    if at_pos == 0u64 {
+        return false
+    }
+    let dom_start = at_pos + 1u64
+    if dom_start >= em.len() {
+        return false
+    }
+    let has_second_at: bool = try {
+        let _ = em.find_from("@", dom_start)?
+        true
+    } catch {
+        NotFound => false
+    }
+    if has_second_at {
+        return false
+    }
+    let dot_pos: u64 = em.find_from(".", dom_start) catch {
+        NotFound => return false
+    }
+    if dot_pos <= dom_start {
+        return false
+    }
+    em.byte(em.len() - 1u64) != 46u8
+}
+
+priv fn is_valid_url_str(s: str) -> bool {
+    if s.is_empty() || has_control_char(s) || s.contains(" ") {
+        return false
+    }
+    (s.starts_with("http://") && s.len() > 7u64) ||
+        (s.starts_with("https://") && s.len() > 8u64)
+}
+
+priv fn is_valid_path_str(s: str) -> bool {
+    if has_control_char(s) || s.contains("\\") {
+        return false
+    }
+    let parts = s.split("/")
+    for part in parts {
+        if part == ".." {
+            return false
+        }
+    }
+    true
+}
+
+priv fn strip_html_tags(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let in_tag = false
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 60u8 {
+            in_tag = true
+        } else if b == 62u8 {
+            in_tag = false
+        } else if !in_tag {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch {
+        Malformed => "[invalid-utf8]"
+    }
+}
+
+priv fn clean_scalar(
+    val: ExternalValue,
+    param_type: ParamType,
+    allow_null: NullRule,
+    bad_err: WsError,
+) -> ExternalValue fails { WsError } {
+    if val is ExternalValue.Null {
+        if allow_null == NullRule.Allowed {
+            return ExternalValue.Null
+        }
+        fail WsError.UnexpectedNull
+    }
+    match param_type {
+        ParamType.Int => {
+            match val {
+                ExternalValue.Int(n) => ExternalValue.Int(n),
+                ExternalValue.Str(s) => {
+                    let parsed = std.num.parse_i64(s.trim()) catch {
+                        _ => fail bad_err
+                    }
+                    ExternalValue.Int(parsed)
+                }
+                _ => fail bad_err,
+            }
+        }
+        ParamType.Float => {
+            let raw = match val {
+                ExternalValue.Float(s) => s.trim(),
+                ExternalValue.Str(s) => s.trim(),
+                ExternalValue.Int(n) => "$n",
+                _ => fail bad_err,
+            }
+            if raw.is_empty() {
+                fail bad_err
+            }
+            let lower = std.text.ascii_lower_str(raw)
+            if lower.contains("nan") || lower.contains("inf") {
+                fail bad_err
+            }
+            let parsed = std.num.parse_f64(raw) catch {
+                _ => fail bad_err
+            }
+            if std.f64.is_nan(parsed) || std.f64.is_infinite(parsed) {
+                fail bad_err
+            }
+            ExternalValue.Float(raw)
+        }
+        ParamType.Bool => {
+            match val {
+                ExternalValue.Bool(b) => ExternalValue.Bool(b),
+                ExternalValue.Int(n) => {
+                    if n == 0i64 {
+                        ExternalValue.Bool(false)
+                    } else if n == 1i64 {
+                        ExternalValue.Bool(true)
+                    } else {
+                        fail bad_err
+                    }
+                }
+                ExternalValue.Str(s) => {
+                    let lower = std.text.ascii_lower_str(s.trim())
+                    match lower {
+                        "true" | "1" => ExternalValue.Bool(true),
+                        "false" | "0" => ExternalValue.Bool(false),
+                        _ => fail bad_err,
+                    }
+                }
+                _ => fail bad_err,
+            }
+        }
+        ParamType.Text => {
+            let ExternalValue.Str(s) = val else {
+                fail bad_err
+            }
+            for i in 0u64..s.len() {
+                if s.byte(i) == 0u8 {
+                    fail bad_err
+                }
+            }
+            ExternalValue.Str(s.clone())
+        }
+        ParamType.Raw | ParamType.CleanHtml | ParamType.Area => {
+            let ExternalValue.Str(s) = val else {
+                fail bad_err
+            }
+            ExternalValue.Str(s.clone())
+        }
+        ParamType.Notags => {
+            let ExternalValue.Str(s) = val else {
+                fail bad_err
+            }
+            ExternalValue.Str(strip_html_tags(s))
+        }
+        ParamType.AlphanumExt => {
+            let ExternalValue.Str(s) = val else {
+                fail bad_err
+            }
+            for i in 0u64..s.len() {
+                if !is_alphanum_ext_byte(s.byte(i)) {
+                    fail bad_err
+                }
+            }
+            ExternalValue.Str(s.clone())
+        }
+        ParamType.Component | ParamType.Plugin => {
+            let ExternalValue.Str(s) = val else {
+                fail bad_err
+            }
+            if s.is_empty() || !is_ascii_lower(s.byte(0u64)) {
+                fail bad_err
+            }
+            for i in 0u64..s.len() {
+                if !is_component_byte(s.byte(i)) {
+                    fail bad_err
+                }
+            }
+            ExternalValue.Str(s.clone())
+        }
+        ParamType.Username => {
+            let ExternalValue.Str(s) = val else {
+                fail bad_err
+            }
+            let u = std.text.ascii_lower_str(s.trim())
+            if u.is_empty() || has_control_char(u) || u.contains(" ") {
+                fail bad_err
+            }
+            ExternalValue.Str(u)
+        }
+        ParamType.Email => {
+            let ExternalValue.Str(s) = val else {
+                fail bad_err
+            }
+            if !is_valid_email_str(s) {
+                fail bad_err
+            }
+            ExternalValue.Str(s.trim())
+        }
+        ParamType.Url => {
+            let ExternalValue.Str(s) = val else {
+                fail bad_err
+            }
+            if !is_valid_url_str(s) {
+                fail bad_err
+            }
+            ExternalValue.Str(s.clone())
+        }
+        ParamType.Path => {
+            let ExternalValue.Str(s) = val else {
+                fail bad_err
+            }
+            if !is_valid_path_str(s) {
+                fail bad_err
+            }
+            ExternalValue.Str(s.clone())
+        }
+    }
+}
+
+priv fn find_entry(entries: [ExternalEntry], key: str) -> Option<ExternalValue> {
+    for i in 0u64..entries.len {
+        if entries[i].key == key {
+            return .Some(entries[i].value.clone())
+        }
+    }
+    .None
+}
+
+priv fn child_fields(schema: [ExternalFieldDef], parent_id: Option<u64>) -> Vec<ExternalFieldDef> {
+    let out: Vec<ExternalFieldDef> = []
+    for i in 0u64..schema.len {
+        if schema[i].parent_id == parent_id {
+            out.push(schema[i].clone())
+        }
+    }
+    out
+}
+
+priv fn has_field_named(fields: [ExternalFieldDef], name: str) -> bool {
+    for i in 0u64..fields.len {
+        if fields[i].name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_object_level(
+    schema: [ExternalFieldDef],
+    parent_id: Option<u64>,
+    input: [ExternalEntry],
+    depth: u64,
+    is_return: bool,
+) -> Vec<ExternalEntry> fails { WsError } {
+    if depth > MAX_SCHEMA_DEPTH {
+        fail WsError.SchemaDepthExceeded
+    }
+    let bad_err = if is_return { WsError.InvalidResponse } else { WsError.TypeMismatch }
+    let unknown_err = if is_return { WsError.InvalidResponse } else { WsError.InvalidParameter }
+    let missing_err = if is_return { WsError.InvalidResponse } else { WsError.MissingRequiredParam }
+    let fields = child_fields(schema, parent_id)
+
+    // Reject unknown and duplicate fields (fail-closed).
+    let seen_keys: Set<str> = Set.new()
+    for i in 0u64..input.len {
+        if !has_field_named(fields.view_of(), input[i].key) {
+            fail unknown_err
+        }
+        if !seen_keys.insert(input[i].key.clone()) {
+            fail unknown_err
+        }
+    }
+
+    let out: Vec<ExternalEntry> = []
+    for f in fields {
+        match find_entry(input, f.name) {
+            .None => {
+                match f.required {
+                    ValueReq.Required => fail missing_err,
+                    ValueReq.Optional => {}
+                    ValueReq.DefaultVal => {
+                        if f.default_val is .Some(dv) {
+                            out.push(ExternalEntry {
+                                key: f.name.clone(),
+                                value: dv.clone(),
+                            })
+                        } else if f.allow_null == NullRule.Allowed {
+                            out.push(ExternalEntry {
+                                key: f.name.clone(),
+                                value: ExternalValue.Null,
+                            })
+                        } else {
+                            fail missing_err
+                        }
+                    }
+                }
+            }
+            .Some(raw_val) => {
+                let cleaned = validate_field_value(schema, f, raw_val, depth, is_return, bad_err)?
+                out.push(ExternalEntry {
+                    key: f.name.clone(),
+                    value: cleaned,
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn validate_field_value(
+    schema: [ExternalFieldDef],
+    field: ExternalFieldDef,
+    val: ExternalValue,
+    depth: u64,
+    is_return: bool,
+    bad_err: WsError,
+) -> ExternalValue fails { WsError } {
+    if val is ExternalValue.Null {
+        if field.allow_null == NullRule.Allowed {
+            return ExternalValue.Null
+        }
+        fail if is_return { WsError.InvalidResponse } else { WsError.UnexpectedNull }
+    }
+    match field.shape {
+        FieldShape.Scalar => clean_scalar(val, field.param_type, field.allow_null, bad_err)?,
+        FieldShape.SingleObject => {
+            let ExternalValue.Object(entries) = val else {
+                fail bad_err
+            }
+            let cleaned = validate_object_level(
+                schema,
+                .Some(field.id),
+                entries.view_of(),
+                depth + 1u64,
+                is_return,
+            )?
+            ExternalValue.Object(cleaned)
+        }
+        FieldShape.ArrayOfScalars => {
+            let ExternalValue.Array(items) = val else {
+                fail bad_err
+            }
+            let out: Vec<ExternalValue> = []
+            for item in items {
+                out.push(clean_scalar(item, field.param_type, field.allow_null, bad_err)?)
+            }
+            ExternalValue.Array(out)
+        }
+        FieldShape.ArrayOfObjects => {
+            if depth + 1u64 > MAX_SCHEMA_DEPTH {
+                fail WsError.SchemaDepthExceeded
+            }
+            let ExternalValue.Array(items) = val else {
+                fail bad_err
+            }
+            let out: Vec<ExternalValue> = []
+            for item in items {
+                let ExternalValue.Object(entries) = item else {
+                    fail bad_err
+                }
+                let cleaned = validate_object_level(
+                    schema,
+                    .Some(field.id),
+                    entries.view_of(),
+                    depth + 1u64,
+                    is_return,
+                )?
+                out.push(ExternalValue.Object(cleaned))
+            }
+            ExternalValue.Array(out)
+        }
+    }
+}
+
+pub fn validate_parameters(
+    schema: [ExternalFieldDef],
+    input: [ExternalEntry],
+) -> Vec<ExternalEntry> fails { WsError } {
+    validate_object_level(schema, .None, input, 0u64, false)?
+}
+
+pub fn clean_returnvalue(
+    schema: [ExternalFieldDef],
+    output: [ExternalEntry],
+) -> Vec<ExternalEntry> fails { WsError } {
+    validate_object_level(schema, .None, output, 0u64, true)?
+}
+
+// ============================================================================
+// CRUD: external_services, external_functions, bindings, service users
+// ============================================================================
+
+pub fn create_external_service(
+    mut store: WsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    mut bus: lms.core.EventBus,
+    actor_id: i64,
+    name: str,
+    shortname: str,
+    component: str,
+    requiredcapability: str,
+    enabled: bool,
+    restrictedusers: bool,
+    now: i64,
+) -> ExternalService fails { WsError } {
+    require_site_config(store, users, rbac, actor_id)?
+    let nm = name.trim()
+    let sn = shortname.trim()
+    if nm.is_empty() || has_control_char(nm) || has_control_char(sn) {
+        fail WsError.InvalidInput
+    }
+    if !sn.is_empty() && store.service_by_shortname.contains(sn) {
+        fail WsError.ServiceAlreadyExists
+    }
+    let existing = store.external_services.values()
+    for svc in existing {
+        if svc.name == nm {
+            fail WsError.ServiceAlreadyExists
+        }
+    }
+    let id = store.next_service_id
+    store.next_service_id = saturating_add_i64(store.next_service_id, 1i64)
+    let rec = ExternalService {
+        id,
+        name: nm,
+        enabled,
+        requiredcapability: requiredcapability.trim(),
+        restrictedusers,
+        component: component.trim(),
+        timecreated: now,
+        timemodified: now,
+        shortname: sn.clone(),
+        downloadfiles: false,
+        uploadfiles: false,
+    }
+    store.external_services.insert(id, rec.clone())
+    if !sn.is_empty() {
+        store.service_by_shortname.insert(sn, id)
+    }
+    let eid = next_event_id(mut store, "webservice_service_created", "$id")
+    let _ = emit_ws_event(mut store, mut bus, eid, evt_webservice_service_created(), "$id")
+    rec
+}
+
+pub fn update_external_service(
+    mut store: WsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    mut bus: lms.core.EventBus,
+    actor_id: i64,
+    service_id: i64,
+    enabled: bool,
+    restrictedusers: bool,
+    requiredcapability: str,
+    now: i64,
+) -> ExternalService fails { WsError } {
+    require_site_config(store, users, rbac, actor_id)?
+    let .Some(existing) = store.external_services.get_cloned(service_id) else {
+        fail WsError.ServiceNotFound
+    }
+    let updated = ExternalService {
+        id: existing.id,
+        name: existing.name,
+        enabled,
+        requiredcapability: requiredcapability.trim(),
+        restrictedusers,
+        component: existing.component,
+        timecreated: existing.timecreated,
+        timemodified: now,
+        shortname: existing.shortname,
+        downloadfiles: existing.downloadfiles,
+        uploadfiles: existing.uploadfiles,
+    }
+    store.external_services.insert(service_id, updated.clone())
+    let eid = next_event_id(mut store, "webservice_service_updated", "$service_id")
+    let _ = emit_ws_event(mut store, mut bus, eid, evt_webservice_service_updated(), "$service_id")
+    updated
+}
+
+pub fn delete_external_service(
+    mut store: WsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    mut bus: lms.core.EventBus,
+    actor_id: i64,
+    service_id: i64,
+) fails { WsError } {
+    require_site_config(store, users, rbac, actor_id)?
+    let .Some(existing) = store.external_services.remove(service_id) else {
+        fail WsError.ServiceNotFound
+    }
+    if !existing.shortname.is_empty() {
+        let _ = store.service_by_shortname.remove(existing.shortname)
+    }
+    let bind_ids_to_remove: Vec<i64> = []
+    let binds = store.external_services_functions.values()
+    for b in binds {
+        if b.externalserviceid == service_id {
+            bind_ids_to_remove.push(b.id)
+        }
+    }
+    for bid in bind_ids_to_remove {
+        let _ = store.external_services_functions.remove(bid)
+    }
+    let su_ids_to_remove: Vec<i64> = []
+    let sus = store.external_services_users.values()
+    for su in sus {
+        if su.externalserviceid == service_id {
+            su_ids_to_remove.push(su.id)
+        }
+    }
+    for suid in su_ids_to_remove {
+        let _ = store.external_services_users.remove(suid)
+    }
+    let eid = next_event_id(mut store, "webservice_service_deleted", "$service_id")
+    let _ = emit_ws_event(mut store, mut bus, eid, evt_webservice_service_deleted(), "$service_id")
+}
+
+pub fn register_external_function(
+    mut store: WsStore,
+    func: ExternalFunction,
+) -> ExternalFunction fails { WsError } {
+    let nm = func.name.trim()
+    if nm.is_empty() || has_control_char(nm) {
+        fail WsError.InvalidInput
+    }
+    if store.external_functions.contains(nm) {
+        fail WsError.FunctionAlreadyExists
+    }
+    let id = store.next_function_id
+    store.next_function_id = saturating_add_i64(store.next_function_id, 1i64)
+    let stored = ExternalFunction {
+        id,
+        name: nm.clone(),
+        classname: func.classname.clone(),
+        methodname: func.methodname.clone(),
+        classpath: func.classpath.clone(),
+        component: func.component.clone(),
+        capabilities: func.capabilities.clone(),
+        services: func.services.clone(),
+        allow_cors_requests: func.allow_cors_requests,
+        contract_only: func.contract_only,
+        param_schema: func.param_schema.clone(),
+        return_schema: func.return_schema.clone(),
+    }
+    store.external_functions.insert(nm, stored.clone())
+    stored
+}
+
+pub fn bind_service_function(
+    mut store: WsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    actor_id: i64,
+    service_id: i64,
+    function_name: str,
+) -> ExternalServiceFunction fails { WsError } {
+    require_site_config(store, users, rbac, actor_id)?
+    if !store.external_services.contains(service_id) {
+        fail WsError.ServiceNotFound
+    }
+    let fn_name = function_name.trim()
+    if !store.external_functions.contains(fn_name) {
+        fail WsError.FunctionNotFound
+    }
+    let binds = store.external_services_functions.values()
+    for b in binds {
+        if b.externalserviceid == service_id && b.functionname == fn_name {
+            return b.clone()
+        }
+    }
+    let id = store.next_service_function_id
+    store.next_service_function_id = saturating_add_i64(store.next_service_function_id, 1i64)
+    let rec = ExternalServiceFunction {
+        id,
+        externalserviceid: service_id,
+        functionname: fn_name,
+    }
+    store.external_services_functions.insert(id, rec.clone())
+    rec
+}
+
+pub fn is_function_bound_to_service(
+    store: WsStore,
+    service_id: i64,
+    function_name: str,
+) -> bool {
+    let binds = store.external_services_functions.values()
+    for b in binds {
+        if b.externalserviceid == service_id && b.functionname == function_name {
+            return true
+        }
+    }
+    false
+}
+
+pub fn add_service_user(
+    mut store: WsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    mut bus: lms.core.EventBus,
+    actor_id: i64,
+    service_id: i64,
+    userid: i64,
+    iprestriction: str,
+    validuntil: i64,
+    now: i64,
+) -> ExternalServiceUser fails { WsError } {
+    require_site_config(store, users, rbac, actor_id)?
+    if !store.external_services.contains(service_id) {
+        fail WsError.ServiceNotFound
+    }
+    if users.get(userid) is .None {
+        fail WsError.UserNotFound
+    }
+    let existing = store.external_services_users.values()
+    for su in existing {
+        if su.externalserviceid == service_id && su.userid == userid {
+            let updated = ExternalServiceUser {
+                id: su.id,
+                externalserviceid: service_id,
+                userid,
+                iprestriction: iprestriction.trim(),
+                validuntil,
+                timecreated: su.timecreated,
+            }
+            store.external_services_users.insert(su.id, updated.clone())
+            return updated
+        }
+    }
+    let id = store.next_service_user_id
+    store.next_service_user_id = saturating_add_i64(store.next_service_user_id, 1i64)
+    let rec = ExternalServiceUser {
+        id,
+        externalserviceid: service_id,
+        userid,
+        iprestriction: iprestriction.trim(),
+        validuntil,
+        timecreated: now,
+    }
+    store.external_services_users.insert(id, rec.clone())
+    let eid = next_event_id(mut store, "webservice_service_user_added", "$service_id:$userid")
+    let _ = emit_ws_event(mut store, mut bus, eid, evt_webservice_service_user_added(), "$service_id:$userid")
+    rec
+}
+
+pub fn remove_service_user(
+    mut store: WsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    mut bus: lms.core.EventBus,
+    actor_id: i64,
+    service_id: i64,
+    userid: i64,
+) -> bool fails { WsError } {
+    require_site_config(store, users, rbac, actor_id)?
+    let existing = store.external_services_users.values()
+    for su in existing {
+        if su.externalserviceid == service_id && su.userid == userid {
+            let _ = store.external_services_users.remove(su.id)
+            let eid = next_event_id(mut store, "webservice_service_user_removed", "$service_id:$userid")
+            let _ = emit_ws_event(mut store, mut bus, eid, evt_webservice_service_user_removed(), "$service_id:$userid")
+            return true
+        }
+    }
+    false
+}
+
+pub fn find_service_user(
+    store: WsStore,
+    service_id: i64,
+    userid: i64,
+) -> Option<ExternalServiceUser> {
+    let existing = store.external_services_users.values()
+    for su in existing {
+        if su.externalserviceid == service_id && su.userid == userid {
+            return .Some(su.clone())
+        }
+    }
+    .None
+}

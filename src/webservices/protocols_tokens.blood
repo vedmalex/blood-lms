@@ -1,0 +1,990 @@
+namespace lms.webservices
+
+// ============================================================================
+// IP Restriction Matching
+// ============================================================================
+
+priv fn parse_ipv4(s: str) -> Option<[u8; 4]> {
+    let parts = s.split(".")
+    if parts.len() != 4u64 {
+        return .None
+    }
+    let out: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    for i in 0u64..4u64 {
+        let p = parts[i]
+        if p.is_empty() || p.len() > 3u64 {
+            return .None
+        }
+        let v = std.num.parse_u64(p) catch {
+            std.Malformed | std.Overflow => return .None
+        }
+        if v > 255u64 {
+            return .None
+        }
+        out[i] = v.to_u8()
+    }
+    .Some(out)
+}
+
+priv fn ipv4_to_u32(octs: [u8; 4]) -> u32 {
+    (octs[0].to_u32() << 24u32) |
+        (octs[1].to_u32() << 16u32) |
+        (octs[2].to_u32() << 8u32) |
+        octs[3].to_u32()
+}
+
+priv fn is_valid_ipv6_chars(s: str) -> bool {
+    if s.is_empty() || !s.contains(":") {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) ||
+            (b >= 65u8 && b <= 70u8) ||
+            (b >= 97u8 && b <= 102u8) ||
+            b == 58u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_ipv4_prefix(s: str) -> bool {
+    if !s.ends_with(".") {
+        return false
+    }
+    let trimmed = s[0u64..s.len() - 1u64].clone()
+    if trimmed.is_empty() {
+        return false
+    }
+    let parts = trimmed.split(".")
+    if parts.len() == 0u64 || parts.len() > 3u64 {
+        return false
+    }
+    for p in parts {
+        if p.is_empty() || p.len() > 3u64 {
+            return false
+        }
+        let v = std.num.parse_u64(p) catch {
+            std.Malformed | std.Overflow => return false
+        }
+        if v > 255u64 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn ip_matches_restriction(ip: str, restriction: str) -> bool {
+    let trimmed_rest = restriction.trim()
+    if trimmed_rest.is_empty() {
+        return true
+    }
+    let client = ip.trim()
+    if client.is_empty() {
+        return false
+    }
+    let entries = trimmed_rest.split(",")
+    let matched = false
+    for raw_entry in entries {
+        let entry = raw_entry.trim()
+        if entry.is_empty() {
+            // Malformed entry in restriction list: fail-closed.
+            return false
+        }
+        if entry.contains("/") {
+            let parts = entry.split("/")
+            if parts.len() != 2u64 {
+                return false
+            }
+            let .Some(net_octs) = parse_ipv4(parts[0u64]) else {
+                return false
+            }
+            let prefix = std.num.parse_u64(parts[1u64]) catch {
+                std.Malformed | std.Overflow => return false
+            }
+            if prefix > 32u64 {
+                return false
+            }
+            if parse_ipv4(client) is .Some(cli_octs) {
+                if prefix == 0u64 {
+                    matched = true
+                } else {
+                    let shift = (32u64 - prefix).to_u32()
+                    let mask: u32 = if shift >= 32u32 { 0u32 } else { 0xFFFF_FFFFu32 << shift }
+                    if (ipv4_to_u32(cli_octs) & mask) == (ipv4_to_u32(net_octs) & mask) {
+                        matched = true
+                    }
+                }
+            }
+        } else if entry.ends_with(".") {
+            if !is_valid_ipv4_prefix(entry) {
+                return false
+            }
+            if parse_ipv4(client) is .Some(_) {
+                if client.starts_with(entry) {
+                    matched = true
+                }
+            }
+        } else if parse_ipv4(entry) is .Some(_) {
+            if client == entry {
+                matched = true
+            }
+        } else if is_valid_ipv6_chars(entry) {
+            if std.text.ascii_lower_str(client) == std.text.ascii_lower_str(entry) {
+                matched = true
+            }
+        } else {
+            // Malformed restriction pattern: fail-closed.
+            return false
+        }
+    }
+    matched
+}
+
+// ============================================================================
+// Token Helpers, Formatting, Masking
+// ============================================================================
+
+pub fn is_valid_expiry_preset_days(days: i64) -> bool {
+    days == 7i64 || days == 30i64 || days == 60i64 || days == 90i64 || days == 365i64
+}
+
+pub fn format_pat_token(id: i64, secret_hex: str) -> str {
+    let raw = "$id/$secret_hex"
+    let raw_bytes = std.bytes.of_str(raw)
+    let encoded = std.enc.base64_str(raw_bytes.view_of(), std.enc.Base64.StandardNoPad)
+    "pat_$encoded"
+}
+
+pub fn parse_pat_token_parts(token: str) -> Option<(i64, str)> {
+    if !token.starts_with("pat_") || token.len() <= 4u64 {
+        return .None
+    }
+    let b64_part = token[4u64..token.len()]
+    let b64_bytes = std.bytes.of_str(b64_part)
+    let decoded_bytes = std.enc.base64_decode_vec_with(
+        b64_bytes.view_of(),
+        std.enc.Base64.StandardNoPad,
+        std.enc.Base64Mode.Strict,
+    ) catch {
+        std.Malformed => return .None
+    }
+    let decoded = std.text.from_utf8(decoded_bytes) catch {
+        std.Malformed => return .None
+    }
+    let parts = decoded.split("/")
+    if parts.len() != 2u64 {
+        return .None
+    }
+    let id = std.num.parse_i64(parts[0u64]) catch {
+        std.Malformed | std.Overflow => return .None
+    }
+    if id <= 0i64 {
+        return .None
+    }
+    let secret = parts[1u64].clone()
+    if secret.len() != 64u64 || !std.enc.is_lower_hex(secret) {
+        return .None
+    }
+    .Some((id, secret))
+}
+
+pub fn mask_secret_token(token: str) -> str {
+    if token.starts_with("pat_") {
+        if token.len() > 8u64 {
+            let tail = token[token.len() - 4u64..token.len()]
+            "pat_****$tail"
+        } else {
+            "pat_****"
+        }
+    } else if token.starts_with("tok_") {
+        if token.len() > 8u64 {
+            let tail = token[token.len() - 4u64..token.len()]
+            "tok_****$tail"
+        } else {
+            "tok_****"
+        }
+    } else if token.len() > 4u64 {
+        let tail = token[token.len() - 4u64..token.len()]
+        "****$tail"
+    } else {
+        "****"
+    }
+}
+
+priv fn check_service_access(
+    store: WsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    service: ExternalService,
+    userid: i64,
+    client_ip: str,
+    now: i64,
+) fails { WsError } {
+    if !service.enabled {
+        fail WsError.ServiceDisabled
+    }
+    if service.restrictedusers {
+        let .Some(su) = find_service_user(store, service.id, userid) else {
+            fail WsError.ServiceUserDenied
+        }
+        // Explicitly fixes Moodle v5.3.0 inverted `<` bug: valid iff validuntil == 0 || validuntil > now.
+        if su.validuntil != 0i64 && now >= su.validuntil {
+            fail WsError.ServiceUserExpired
+        }
+        if !ip_matches_restriction(client_ip, su.iprestriction) {
+            fail WsError.IpBlocked
+        }
+    }
+    if !service.requiredcapability.is_empty() {
+        if !user_has_cap(store, users, rbac, userid, service.requiredcapability) {
+            fail WsError.CapabilityForbidden
+        }
+    }
+}
+
+// ============================================================================
+// External Tokens & login/token.php
+// ============================================================================
+
+pub fn create_external_token(
+    mut store: WsStore,
+    mut bus: lms.core.EventBus,
+    tokentype: i64,
+    userid: i64,
+    service_id: i64,
+    sid: str,
+    context_id: i64,
+    creator_id: i64,
+    iprestriction: str,
+    validuntil: i64,
+    now: i64,
+    name: str,
+    with_private_token: bool,
+) -> ExternalToken fails { WsError } {
+    if !store.external_services.contains(service_id) {
+        fail WsError.ServiceNotFound
+    }
+    let id = store.next_external_token_id
+    store.next_external_token_id = saturating_add_i64(store.next_external_token_id, 1i64)
+    let token_val = store.token_gen.next_hex("tok_", 16u64)
+    let priv_val = if with_private_token {
+        store.token_gen.next_hex("priv_", 16u64)
+    } else {
+        ""
+    }
+    let rec = ExternalToken {
+        id,
+        token: token_val.clone(),
+        privatetoken: priv_val,
+        tokentype,
+        userid,
+        externalserviceid: service_id,
+        sid: sid.clone(),
+        contextid: context_id,
+        creatorid: creator_id,
+        iprestriction: iprestriction.trim(),
+        validuntil,
+        timecreated: now,
+        lastaccess: 0i64,
+        name: name.trim(),
+    }
+    store.external_tokens.insert(id, rec.clone())
+    store.external_token_by_value.insert(token_val, id)
+    let eid = next_event_id(mut store, "webservice_token_created", "$id")
+    let _ = emit_ws_event(mut store, mut bus, eid, evt_webservice_token_created(), "$id")
+    rec
+}
+
+pub fn revoke_external_token(mut store: WsStore, token_id: i64) -> bool {
+    if !store.external_tokens.contains(token_id) {
+        return false
+    }
+    store.revoked_external_tokens.insert(token_id)
+}
+
+pub fn login_token_endpoint(
+    mut store: WsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    mut bus: lms.core.EventBus,
+    req: LoginTokenRequest,
+    now: i64,
+) -> LoginTokenResponse fails { WsError } {
+    if req.is_get_credentials {
+        fail WsError.GetCredentialsForbidden
+    }
+    if req.is_appsitecheck {
+        lms.auth.check_appsitecheck_endpoint() catch {
+            _ => fail WsError.EndpointRemoved
+        }
+        fail WsError.EndpointRemoved
+    }
+    let clean_service = lms.auth.sanitize_get_param(req.service_shortname) catch {
+        _ => fail WsError.InvalidGetParam
+    }
+    if store.config.maintenance_mode {
+        fail WsError.MaintenanceMode
+    }
+    if !store.config.enable_webservices {
+        fail WsError.WebservicesDisabled
+    }
+    let .Some(service_id) = store.service_by_shortname.lookup(clean_service) else {
+        fail WsError.ServiceNotFound
+    }
+    let .Some(service) = store.external_services.get_cloned(service_id) else {
+        fail WsError.ServiceNotFound
+    }
+    if !service.enabled {
+        fail WsError.ServiceDisabled
+    }
+    if !users.is_active(req.userid) {
+        fail WsError.UserInactive
+    }
+    if !store.is_user_confirmed(req.userid) {
+        fail WsError.UserUnconfirmed
+    }
+    let is_admin = store.is_site_admin(req.userid)
+    let is_mobile = clean_service == OFFICIAL_MOBILE_SERVICE
+    if is_mobile {
+        if !rbac.has_capability(users, req.userid, CAP_WS_CREATE_MOBILE_TOKEN, req.context_id) {
+            fail WsError.CapabilityForbidden
+        }
+    } else {
+        if is_admin {
+            fail WsError.CapabilityForbidden
+        }
+        if !rbac.has_capability(users, req.userid, CAP_LEGACY_WS_CREATE_TOKEN, req.context_id) {
+            fail WsError.CapabilityForbidden
+        }
+    }
+    check_service_access(store, users, rbac, service, req.userid, req.client_ip, now)?
+    let issue_private = store.config.is_https && !is_admin
+    let tok = create_external_token(
+        mut store,
+        mut bus,
+        EXTERNAL_TOKEN_PERMANENT,
+        req.userid,
+        service_id,
+        "",
+        req.context_id,
+        req.userid,
+        "",
+        0i64,
+        now,
+        clean_service,
+        issue_private,
+    )?
+    let sent_eid = next_event_id(mut store, "webservice_token_sent", "${tok.id}")
+    let _ = emit_ws_event(mut store, mut bus, sent_eid, evt_webservice_token_sent(), "${tok.id}")
+    let priv_opt: Option<str> = if issue_private {
+        .Some(tok.privatetoken)
+    } else {
+        .None
+    }
+    LoginTokenResponse {
+        token: tok.token,
+        privatetoken: priv_opt,
+        service_id,
+    }
+}
+
+// ============================================================================
+// Personal Access Tokens (rest_api_tokens in WsStore)
+// ============================================================================
+
+pub fn create_pat_token(
+    mut store: WsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    mut bus: lms.core.EventBus,
+    actor_id: i64,
+    name: str,
+    description: str,
+    scopes: Vec<str>,
+    expiry_days: i64,
+    now: i64,
+) -> PatTokenRecord fails { WsError } {
+    if !users.is_active(actor_id) {
+        fail WsError.UserInactive
+    }
+    if !store.is_user_confirmed(actor_id) {
+        fail WsError.UserUnconfirmed
+    }
+    // Strictly require moodle/api:createtoken (never legacy moodle/webservice:createtoken).
+    if !rbac.has_capability(users, actor_id, CAP_API_CREATE_TOKEN, lms.auth.SYSTEM_CONTEXT_ID) {
+        fail WsError.CapabilityForbidden
+    }
+    if !is_valid_expiry_preset_days(expiry_days) {
+        fail WsError.InvalidExpiryPreset
+    }
+    let ttl = expiry_days * DAY_SECS
+    if ttl <= 0i64 || ttl > YEARSECS {
+        fail WsError.InvalidExpiryPreset
+    }
+    let nm = name.trim()
+    if nm.is_empty() || has_control_char(nm) || has_control_char(description) {
+        fail WsError.InvalidInput
+    }
+    let id = store.next_pat_token_id
+    store.next_pat_token_id = saturating_add_i64(store.next_pat_token_id, 1i64)
+    let secret_hex = store.token_gen.next_hex("", PAT_SECRET_BYTE_LEN)
+    let formatted = format_pat_token(id, secret_hex)
+    let rec = PatTokenRecord {
+        id,
+        name: nm,
+        description: description.trim(),
+        token: formatted,
+        userid: actor_id,
+        scopes: scopes.clone(),
+        expirytime: saturating_add_i64(now, ttl),
+        revoked: false,
+        timecreated: now,
+        lastaccessed: 0i64,
+        lastaccessip: "",
+        timeexpirednotified: 0i64,
+        timeexpirywarned: 0i64,
+    }
+    store.rest_api_tokens.insert(id, rec.clone())
+    let eid = next_event_id(mut store, "webservice_token_created", "pat:$id")
+    let _ = emit_ws_event(mut store, mut bus, eid, evt_webservice_token_created(), "pat:$id")
+    rec
+}
+
+pub fn revoke_pat_token(
+    mut store: WsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    actor_id: i64,
+    token_id: i64,
+) -> bool fails { WsError } {
+    if !users.is_active(actor_id) {
+        fail WsError.UserInactive
+    }
+    let .Some(rec) = store.rest_api_tokens.get_cloned(token_id) else {
+        fail WsError.TokenNotFound
+    }
+    let is_owner = rec.userid == actor_id
+    let can_manage_all = user_has_cap(store, users, rbac, actor_id, CAP_WS_MANAGE_ALL_TOKENS)
+    if !is_owner && !can_manage_all {
+        fail WsError.CapabilityForbidden
+    }
+    if rec.revoked {
+        return false
+    }
+    let updated = PatTokenRecord {
+        id: rec.id,
+        name: rec.name,
+        description: rec.description,
+        token: rec.token,
+        userid: rec.userid,
+        scopes: rec.scopes,
+        expirytime: rec.expirytime,
+        revoked: true,
+        timecreated: rec.timecreated,
+        lastaccessed: rec.lastaccessed,
+        lastaccessip: rec.lastaccessip,
+        timeexpirednotified: rec.timeexpirednotified,
+        timeexpirywarned: rec.timeexpirywarned,
+    }
+    store.rest_api_tokens.insert(token_id, updated)
+    true
+}
+
+pub fn validate_pat_token(
+    store: WsStore,
+    users: lms.auth.UserStore,
+    token_str: str,
+    now: i64,
+) -> PatTokenRecord fails { WsError } {
+    let .Some((id, _)) = parse_pat_token_parts(token_str) else {
+        fail WsError.TokenInvalid
+    }
+    let .Some(rec) = store.rest_api_tokens.get_cloned(id) else {
+        fail WsError.TokenInvalid
+    }
+    let provided_bytes = std.bytes.of_str(token_str)
+    let stored_bytes = std.bytes.of_str(rec.token)
+    if !std.crypto.ct_eq(provided_bytes.view_of(), stored_bytes.view_of()) {
+        fail WsError.TokenInvalid
+    }
+    if rec.revoked {
+        fail WsError.TokenRevoked
+    }
+    if rec.expirytime != 0i64 && now >= rec.expirytime {
+        fail WsError.TokenExpired
+    }
+    if !users.is_active(rec.userid) {
+        fail WsError.UserInactive
+    }
+    if !store.is_user_confirmed(rec.userid) {
+        fail WsError.UserUnconfirmed
+    }
+    rec
+}
+
+pub fn run_personal_access_token_expiry_task(mut store: WsStore, now: i64) -> (u64, u64) {
+    let warned_count: u64 = 0u64
+    let expired_count: u64 = 0u64
+    let warn_window = PAT_EXPIRY_WARNING_DAYS * DAY_SECS
+    let items = store.rest_api_tokens.values()
+    for rec in items {
+        if !rec.revoked && rec.expirytime != 0i64 {
+            let new_warned = rec.timeexpirywarned
+            let new_expired = rec.timeexpirednotified
+            let changed = false
+            if now >= rec.expirytime {
+                if rec.timeexpirednotified == 0i64 {
+                    new_expired = now
+                    expired_count += 1u64
+                    changed = true
+                }
+            } else {
+                let remaining = rec.expirytime - now
+                if remaining > 0i64 && remaining <= warn_window && rec.timeexpirywarned == 0i64 {
+                    new_warned = now
+                    warned_count += 1u64
+                    changed = true
+                }
+            }
+            if changed {
+                store.rest_api_tokens.insert(rec.id, PatTokenRecord {
+                    id: rec.id,
+                    name: rec.name.clone(),
+                    description: rec.description.clone(),
+                    token: rec.token.clone(),
+                    userid: rec.userid,
+                    scopes: rec.scopes.clone(),
+                    expirytime: rec.expirytime,
+                    revoked: rec.revoked,
+                    timecreated: rec.timecreated,
+                    lastaccessed: rec.lastaccessed,
+                    lastaccessip: rec.lastaccessip.clone(),
+                    timeexpirednotified: new_expired,
+                    timeexpirywarned: new_warned,
+                })
+            }
+        }
+    }
+    (warned_count, expired_count)
+}
+
+// ============================================================================
+// CSRF (REST API v2, MDL-90728)
+// ============================================================================
+
+pub fn verify_rest_v2_csrf(
+    auth_kind: lms.auth.AuthKind,
+    method: lms.auth.HttpMethod,
+    sesskey_header: Option<str>,
+    session_sesskey: Option<str>,
+) fails { WsError } {
+    lms.auth.verify_csrf(auth_kind, method, sesskey_header, session_sesskey) catch {
+        _ => fail WsError.CsrfForbidden
+    }
+}
+
+// ============================================================================
+// Error Envelopes (REST JSON / XML, SOAP Fault)
+// ============================================================================
+
+priv fn push_xml_escaped(mut out: std.bytes.Bytes, s: str) {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        match b {
+            38u8 => out.push_str("&amp;"),
+            60u8 => out.push_str("&lt;"),
+            62u8 => out.push_str("&gt;"),
+            34u8 => out.push_str("&quot;"),
+            39u8 => out.push_str("&apos;"),
+            _ => out.push_byte(b),
+        }
+    }
+}
+
+pub fn format_rest_error_envelope(
+    err: WsError,
+    message: str,
+    format: RestFormat,
+    debug_developer: bool,
+) -> str {
+    let exc = ws_error_exception_class(err)
+    let code = ws_error_code(err)
+    let out = std.bytes.Bytes.new()
+    match format {
+        RestFormat.Json => {
+            out.push_str("{\"exception\":")
+            std.json.push_str(mut out, exc)
+            out.push_str(",\"errorcode\":")
+            std.json.push_str(mut out, code)
+            out.push_str(",\"message\":")
+            std.json.push_str(mut out, message)
+            if debug_developer {
+                out.push_str(",\"debuginfo\":")
+                std.json.push_str(mut out, "debug:$code")
+            }
+            out.push_str("}")
+        }
+        RestFormat.Xml => {
+            out.push_str("<EXCEPTION class=\"")
+            push_xml_escaped(mut out, exc)
+            out.push_str("\"><ERRORCODE>")
+            push_xml_escaped(mut out, code)
+            out.push_str("</ERRORCODE><MESSAGE>")
+            push_xml_escaped(mut out, message)
+            out.push_str("</MESSAGE>")
+            if debug_developer {
+                out.push_str("<DEBUGINFO>")
+                push_xml_escaped(mut out, "debug:$code")
+                out.push_str("</DEBUGINFO>")
+            }
+            out.push_str("</EXCEPTION>")
+        }
+    }
+    out.to_str() catch {
+        std.Malformed => "{\"exception\":\"moodle_exception\",\"errorcode\":\"invalidresponse\",\"message\":\"utf8 error\"}"
+    }
+}
+
+priv fn validate_soap_faultcode(raw: str) -> str {
+    match raw {
+        "VersionMismatch" | "MustUnderstand" | "DataEncodingUnknown" | "Sender" | "Receiver" | "Server" => raw.clone(),
+        _ => "Receiver",
+    }
+}
+
+pub fn format_soap_error_envelope(
+    err: WsError,
+    message: str,
+    faultcode: str,
+    debug_developer: bool,
+) -> str {
+    let code = ws_error_code(err)
+    let valid_fc = validate_soap_faultcode(faultcode)
+    let display_msg = if debug_developer { message } else { "Unknown error" }
+    let faultstring = "$display_msg | ERRORCODE: $code"
+    let out = std.bytes.Bytes.new()
+    out.push_str("<SOAP-ENV:Envelope><SOAP-ENV:Body><SOAP-ENV:Fault><faultcode>")
+    push_xml_escaped(mut out, valid_fc)
+    out.push_str("</faultcode><faultstring>")
+    push_xml_escaped(mut out, faultstring)
+    out.push_str("</faultstring><faultactor>")
+    push_xml_escaped(mut out, code)
+    out.push_str("</faultactor>")
+    if debug_developer {
+        out.push_str("<faultdetails>")
+        push_xml_escaped(mut out, "debug:$code")
+        out.push_str("</faultdetails>")
+    }
+    out.push_str("</SOAP-ENV:Fault></SOAP-ENV:Body></SOAP-ENV:Envelope>")
+    out.to_str() catch {
+        std.Malformed => "<SOAP-ENV:Envelope><SOAP-ENV:Body><SOAP-ENV:Fault><faultcode>Receiver</faultcode><faultstring>Unknown error</faultstring></SOAP-ENV:Fault></SOAP-ENV:Body></SOAP-ENV:Envelope>"
+    }
+}
+
+// ============================================================================
+// Core Dispatch (Strict 9-Step Order from WAVE12_PLAN.md)
+// ============================================================================
+
+priv fn fail_login_event(
+    mut store: WsStore,
+    mut bus: lms.core.EventBus,
+    reason: str,
+    err: WsError,
+) -> WsError {
+    let eid = next_event_id(mut store, "webservice_login_failed", reason)
+    let _ = emit_ws_event(mut store, mut bus, eid, evt_webservice_login_failed(), reason)
+    err
+}
+
+priv fn build_site_info_output(
+    store: WsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    userid: i64,
+) -> Vec<ExternalEntry> {
+    let uname = match users.get(userid) {
+        .Some(u) => u.username,
+        .None => "",
+    }
+    let fullname = match users.get(userid) {
+        .Some(u) => "${u.firstname} ${u.lastname}".trim(),
+        .None => "",
+    }
+    let can_view = user_has_cap(store, users, rbac, userid, CAP_SITE_CONFIG_VIEW)
+    let can_change = user_has_cap(store, users, rbac, userid, CAP_SITE_CONFIG)
+    let key_material = "blood-lms-access-key:$userid:${store.config.site_secret}"
+    let key_bytes = std.bytes.of_str(key_material)
+    let access_key = bytes32_to_hex(std.hash.blake3(key_bytes.view_of()))
+
+    let out: Vec<ExternalEntry> = [
+        ExternalEntry { key: "userid", value: ExternalValue.Int(userid) },
+        ExternalEntry { key: "username", value: ExternalValue.Str(uname) },
+        ExternalEntry { key: "fullname", value: ExternalValue.Str(fullname) },
+        ExternalEntry { key: "sitename", value: ExternalValue.Str(store.config.site_name.clone()) },
+        ExternalEntry { key: "siteurl", value: ExternalValue.Str(store.config.site_url.clone()) },
+        ExternalEntry { key: "usercanviewconfig", value: ExternalValue.Bool(can_view) },
+        ExternalEntry { key: "usercanchangeconfig", value: ExternalValue.Bool(can_change) },
+        ExternalEntry { key: "userprivateaccesskey", value: ExternalValue.Str(access_key) },
+    ]
+    if can_change {
+        out.push(ExternalEntry {
+            key: "sitesecret",
+            value: ExternalValue.Str(store.config.site_secret.clone()),
+        })
+    }
+    out
+}
+
+priv fn get_str_entry(entries: [ExternalEntry], key: str) -> str {
+    for i in 0u64..entries.len {
+        if entries[i].key == key {
+            if entries[i].value is ExternalValue.Str(s) {
+                return s.clone()
+            }
+        }
+    }
+    ""
+}
+
+pub fn dispatch_webservice_call(
+    mut store: WsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    auth: lms.auth.AuthService,
+    mut bus: lms.core.EventBus,
+    req: WsCallRequest,
+    now: i64,
+) -> WsCallResponse fails { WsError } {
+    // Step 1: Global enable, maintenance mode, protocol enabled (XmlRpc always unsupported).
+    if !store.config.enable_webservices {
+        fail WsError.WebservicesDisabled
+    }
+    if store.config.maintenance_mode {
+        fail WsError.MaintenanceMode
+    }
+    match req.protocol {
+        WsProtocol.XmlRpc => fail WsError.ProtocolUnsupported,
+        WsProtocol.Rest => {
+            if !store.config.enable_rest {
+                fail WsError.ProtocolDisabled
+            }
+        }
+        WsProtocol.Soap => {
+            if !store.config.enable_soap {
+                fail WsError.ProtocolDisabled
+            }
+        }
+    }
+
+    // Step 2: RestApiV2 cookie writes require CSRF X-Moodle-Sesskey.
+    if req.surface == ApiSurface.RestApiV2 && req.auth_method == WsAuthMethod.CookieSession {
+        let session_sk: Option<str> = if req.session_id.is_empty() {
+            .None
+        } else {
+            auth.get_sesskey(req.session_id, now)
+        }
+        verify_rest_v2_csrf(
+            lms.auth.AuthKind.CookieSession,
+            req.http_method,
+            req.sesskey_header,
+            session_sk,
+        )?
+    }
+
+    // Step 3: Authenticate caller on `now` (0 mutations on failure, emits webservice_login_failed).
+    let caller_userid: i64 = 0i64
+    let token_service_id: Option<i64> = .None
+    let is_verified_embedded_session = false
+    let used_pat_id: Option<i64> = .None
+
+    match req.auth_method {
+        WsAuthMethod.PermanentToken | WsAuthMethod.SessionToken => {
+            let .Some(tok_id) = store.external_token_by_value.lookup(req.token) else {
+                fail fail_login_event(mut store, mut bus, "token_not_found", WsError.TokenInvalid)
+            }
+            let .Some(tok) = store.external_tokens.get_cloned(tok_id) else {
+                fail fail_login_event(mut store, mut bus, "token_missing", WsError.TokenInvalid)
+            }
+            if store.revoked_external_tokens.contains(tok.id) {
+                fail fail_login_event(mut store, mut bus, "token_revoked", WsError.TokenRevoked)
+            }
+            if tok.validuntil != 0i64 && now >= tok.validuntil {
+                fail fail_login_event(mut store, mut bus, "token_expired", WsError.TokenExpired)
+            }
+            if !ip_matches_restriction(req.client_ip, tok.iprestriction) {
+                fail fail_login_event(mut store, mut bus, "ip_blocked", WsError.IpBlocked)
+            }
+            if !users.is_active(tok.userid) {
+                fail fail_login_event(mut store, mut bus, "user_inactive", WsError.UserInactive)
+            }
+            if !store.is_user_confirmed(tok.userid) {
+                fail fail_login_event(mut store, mut bus, "user_unconfirmed", WsError.UserUnconfirmed)
+            }
+            if req.auth_method == WsAuthMethod.SessionToken {
+                if tok.tokentype != EXTERNAL_TOKEN_EMBEDDED {
+                    fail fail_login_event(mut store, mut bus, "session_token_wrong_type", WsError.SessionInvalid)
+                }
+                if tok.sid.is_empty() || !auth.is_session_valid(tok.sid, now) {
+                    fail fail_login_event(mut store, mut bus, "session_invalid", WsError.SessionInvalid)
+                }
+                is_verified_embedded_session = true
+            }
+            caller_userid = tok.userid
+            token_service_id = .Some(tok.externalserviceid)
+        }
+        WsAuthMethod.PersonalAccessToken => {
+            let pat = validate_pat_token(store, users, req.token, now) catch {
+                e => fail fail_login_event(mut store, mut bus, ws_error_code(e), e)
+            }
+            caller_userid = pat.userid
+            used_pat_id = .Some(pat.id)
+        }
+        WsAuthMethod.CookieSession => {
+            if req.session_id.is_empty() || !auth.is_session_valid(req.session_id, now) {
+                fail fail_login_event(mut store, mut bus, "cookie_session_invalid", WsError.SessionInvalid)
+            }
+            let sess = auth.require_session(req.session_id, now) catch {
+                _ => fail fail_login_event(mut store, mut bus, "cookie_session_invalid", WsError.SessionInvalid)
+            }
+            if !users.is_active(sess.session.userid) {
+                fail fail_login_event(mut store, mut bus, "user_inactive", WsError.UserInactive)
+            }
+            if !store.is_user_confirmed(sess.session.userid) {
+                fail fail_login_event(mut store, mut bus, "user_unconfirmed", WsError.UserUnconfirmed)
+            }
+            caller_userid = sess.session.userid
+        }
+    }
+
+    // Step 4: Protocol capability (bypassed ONLY for verified SESSION_TOKEN).
+    if !is_verified_embedded_session {
+        let proto_cap = match req.protocol {
+            WsProtocol.Rest => CAP_WS_REST_USE,
+            WsProtocol.Soap => CAP_WS_SOAP_USE,
+            WsProtocol.XmlRpc => fail WsError.ProtocolUnsupported,
+        }
+        if !user_has_cap(store, users, rbac, caller_userid, proto_cap) {
+            fail WsError.CapabilityForbidden
+        }
+    }
+
+    // Step 5: Function lookup + CORS (MDL-87150).
+    let .Some(func) = store.external_functions.get_cloned(req.function_name) else {
+        fail WsError.FunctionNotFound
+    }
+    if req.is_cors_request && !func.allow_cors_requests {
+        fail WsError.CorsForbidden
+    }
+
+    // Step 6: Service restrictions (enabled, bound, restrictedusers validuntil > now + ip, requiredcap, func caps).
+    let resolved_service_id: Option<i64> = match token_service_id {
+        .Some(sid) => .Some(sid),
+        .None => {
+            if !req.service_shortname.is_empty() {
+                store.service_by_shortname.lookup(req.service_shortname)
+            } else {
+                .None
+            }
+        }
+    }
+    if resolved_service_id is .Some(sid) {
+        let .Some(service) = store.external_services.get_view(sid) else {
+            fail WsError.ServiceNotFound
+        }
+        if !is_function_bound_to_service(store, sid, func.name) {
+            fail WsError.ServiceFunctionNotBound
+        }
+        check_service_access(store, users, rbac, service, caller_userid, req.client_ip, now)?
+    } else if !req.service_shortname.is_empty() {
+        fail WsError.ServiceNotFound
+    }
+    for cap in func.capabilities {
+        if !user_has_cap(store, users, rbac, caller_userid, cap) {
+            fail WsError.CapabilityForbidden
+        }
+    }
+
+    // Step 7: Validate input parameters.
+    let cleaned_params = validate_parameters(func.param_schema.view_of(), req.params.view_of())?
+
+    // Step 8: ONLY AFTER steps 1-7 pass: caller- & function-scoped idempotent request_id deduplication.
+    let idemp_key = if req.request_id.is_empty() {
+        ""
+    } else {
+        "$caller_userid:${func.name}:${req.request_id}"
+    }
+    if !idemp_key.is_empty() {
+        if store.idempotent_responses.lookup(idemp_key) is .Some(cached) {
+            return WsCallResponse {
+                http_status: cached.http_status,
+                function_name: cached.function_name,
+                userid: cached.userid,
+                data: cached.data,
+                deduplicated: true,
+            }
+        }
+    }
+
+    // Step 9: Execute, clean return value, update PAT metadata, record idempotent response, emit event.
+    let raw_output: Vec<ExternalEntry> = if func.contract_only {
+        fail WsError.ContractOnlyNotImplemented
+    } else if func.name == "core_webservice_get_site_info" {
+        build_site_info_output(store, users, rbac, caller_userid)
+    } else if func.name == "blood_ws_record_note" {
+        let text = get_str_entry(cleaned_params.view_of(), "text")
+        let note_id = store.next_note_id
+        store.next_note_id = saturating_add_i64(store.next_note_id, 1i64)
+        store.recorded_notes.push(WsNoteRecord {
+            note_id,
+            userid: caller_userid,
+            request_id: req.request_id.clone(),
+            text: text.clone(),
+            timecreated: now,
+        })
+        [
+            ExternalEntry { key: "note_id", value: ExternalValue.Int(note_id) },
+            ExternalEntry { key: "text", value: ExternalValue.Str(text) },
+        ]
+    } else {
+        fail WsError.ContractOnlyNotImplemented
+    }
+
+    let cleaned_output = clean_returnvalue(func.return_schema.view_of(), raw_output.view_of())?
+
+    if used_pat_id is .Some(pat_id) {
+        if store.rest_api_tokens.get_cloned(pat_id) is .Some(pat) {
+            store.rest_api_tokens.insert(pat_id, PatTokenRecord {
+                id: pat.id,
+                name: pat.name,
+                description: pat.description,
+                token: pat.token,
+                userid: pat.userid,
+                scopes: pat.scopes,
+                expirytime: pat.expirytime,
+                revoked: pat.revoked,
+                timecreated: pat.timecreated,
+                lastaccessed: now,
+                lastaccessip: req.client_ip.trim(),
+                timeexpirednotified: pat.timeexpirednotified,
+                timeexpirywarned: pat.timeexpirywarned,
+            })
+        }
+    }
+
+    let resp = WsCallResponse {
+        http_status: 200u16,
+        function_name: func.name.clone(),
+        userid: caller_userid,
+        data: cleaned_output,
+        deduplicated: false,
+    }
+    if !idemp_key.is_empty() {
+        store.idempotent_responses.insert(idemp_key, resp.clone())
+    }
+    let eid = next_event_id(mut store, "webservice_function_called", func.name)
+    let _ = emit_ws_event(mut store, mut bus, eid, evt_webservice_function_called(), "${func.name}:$caller_userid")
+    resp
+}

@@ -1,0 +1,593 @@
+namespace lms.webservices
+
+// ============================================================================
+// Deprecated plugintype: mnetservice
+// ============================================================================
+
+pub fn is_deprecated_plugintype(plugintype: str) -> bool {
+    plugintype == MNETSERVICE_PLUGINTYPE
+}
+
+pub fn register_deprecated_mnetservice_probe(
+    mut reg: lms.core.PluginRegistry,
+) fails { WsError } {
+    reg.register(MNETSERVICE_PROBE_COMPONENT, MNETSERVICE_PLUGINTYPE) catch {
+        _ => fail WsError.CoreError
+    }
+    reg.put_data(MNETSERVICE_PROBE_COMPONENT, "legacy_state", "preserved_v530") catch {
+        _ => fail WsError.CoreError
+    }
+}
+
+pub fn enable_mnetservice_plugin(
+    mut reg: lms.core.PluginRegistry,
+    component: str,
+) fails { WsError } {
+    let plugins = reg.discover()
+    for p in plugins {
+        if p.component == component && is_deprecated_plugintype(p.plugin_type) {
+            fail WsError.DeprecatedPluginRefused
+        }
+    }
+    if component == MNETSERVICE_PROBE_COMPONENT || component.starts_with("mnetservice_") {
+        fail WsError.DeprecatedPluginRefused
+    }
+    reg.enable(component) catch {
+        _ => fail WsError.CoreError
+    }
+}
+
+// ============================================================================
+// MNet (11 logical tables)
+// ============================================================================
+
+pub fn mnet_legacy_get_public_key() -> str fails { WsError } {
+    // Removed in Moodle 5.2 (MDL-87425).
+    fail WsError.MnetRpcRemoved
+}
+
+pub fn mnet_upsert_host(
+    mut store: WsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    actor_id: i64,
+    wwwroot: str,
+    name: str,
+    ip_address: str,
+    public_key: str,
+    public_key_expires: i64,
+    applicationid: i64,
+) -> MnetHost fails { WsError } {
+    require_site_config(store, users, rbac, actor_id)?
+    let wr = wwwroot.trim()
+    if wr.is_empty() || has_control_char(wr) {
+        fail WsError.InvalidInput
+    }
+    let existing = store.mnet_hosts.values()
+    for h in existing {
+        if h.wwwroot == wr {
+            let updated = MnetHost {
+                id: h.id,
+                deleted: false,
+                wwwroot: wr,
+                ip_address: ip_address.trim(),
+                name: name.trim(),
+                public_key: public_key.clone(),
+                public_key_expires,
+                transport: h.transport,
+                portno: h.portno,
+                last_connect_time: h.last_connect_time,
+                last_log_id: h.last_log_id,
+                force_theme: h.force_theme,
+                theme: h.theme.clone(),
+                applicationid,
+                sslverification: h.sslverification,
+            }
+            store.mnet_hosts.insert(h.id, updated.clone())
+            return updated
+        }
+    }
+    let id = store.next_mnet_host_id
+    store.next_mnet_host_id = saturating_add_i64(store.next_mnet_host_id, 1i64)
+    let rec = MnetHost {
+        id,
+        deleted: false,
+        wwwroot: wr,
+        ip_address: ip_address.trim(),
+        name: name.trim(),
+        public_key: public_key.clone(),
+        public_key_expires,
+        transport: 1i64,
+        portno: 443i64,
+        last_connect_time: 0i64,
+        last_log_id: 0i64,
+        force_theme: false,
+        theme: "",
+        applicationid,
+        sslverification: 2i64,
+    }
+    store.mnet_hosts.insert(id, rec.clone())
+    rec
+}
+
+pub fn mnet_register_service(
+    mut store: WsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    actor_id: i64,
+    name: str,
+    description: str,
+    apiversion: str,
+    offer: bool,
+) -> MnetService fails { WsError } {
+    require_site_config(store, users, rbac, actor_id)?
+    let id = store.next_mnet_service_id
+    store.next_mnet_service_id = saturating_add_i64(store.next_mnet_service_id, 1i64)
+    let rec = MnetService {
+        id,
+        name: name.trim(),
+        description: description.trim(),
+        apiversion: apiversion.trim(),
+        offer,
+    }
+    store.mnet_services.insert(id, rec.clone())
+    rec
+}
+
+pub fn mnet_set_host_service(
+    mut store: WsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    actor_id: i64,
+    host_id: i64,
+    service_id: i64,
+    publish: bool,
+    subscribe: bool,
+) -> MnetHost2Service fails { WsError } {
+    require_site_config(store, users, rbac, actor_id)?
+    if !store.mnet_hosts.contains(host_id) {
+        fail WsError.MnetHostNotFound
+    }
+    if !store.mnet_services.contains(service_id) {
+        fail WsError.MnetServiceNotFound
+    }
+    let existing = store.mnet_host2services.values()
+    for row in existing {
+        if row.hostid == host_id && row.serviceid == service_id {
+            let updated = MnetHost2Service {
+                id: row.id,
+                hostid: host_id,
+                serviceid: service_id,
+                publish,
+                subscribe,
+            }
+            store.mnet_host2services.insert(row.id, updated)
+            return updated
+        }
+    }
+    let id = store.next_mnet_host2service_id
+    store.next_mnet_host2service_id = saturating_add_i64(store.next_mnet_host2service_id, 1i64)
+    let rec = MnetHost2Service {
+        id,
+        hostid: host_id,
+        serviceid: service_id,
+        publish,
+        subscribe,
+    }
+    store.mnet_host2services.insert(id, rec)
+    rec
+}
+
+pub fn mnet_set_sso_access_control(
+    mut store: WsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    mut bus: lms.core.EventBus,
+    actor_id: i64,
+    host_id: i64,
+    username: str,
+    accessctrl: str,
+) -> MnetSsoAccessControl fails { WsError } {
+    require_site_config(store, users, rbac, actor_id)?
+    if !store.mnet_hosts.contains(host_id) {
+        fail WsError.MnetHostNotFound
+    }
+    let uname = std.text.ascii_lower_str(username.trim())
+    let ctrl = std.text.ascii_lower_str(accessctrl.trim())
+    if uname.is_empty() || (ctrl != "allow" && ctrl != "deny") {
+        fail WsError.InvalidInput
+    }
+    let existing = store.mnet_sso_access_controls.values()
+    for row in existing {
+        if row.mnet_host_id == host_id && row.username == uname {
+            let updated = MnetSsoAccessControl {
+                id: row.id,
+                username: uname,
+                mnet_host_id: host_id,
+                accessctrl: ctrl,
+            }
+            store.mnet_sso_access_controls.insert(row.id, updated.clone())
+            let eid = next_event_id(mut store, "mnet_access_control_updated", "${row.id}")
+            let _ = emit_ws_event(mut store, mut bus, eid, evt_mnet_access_control_updated(), "${row.id}")
+            return updated
+        }
+    }
+    let id = store.next_mnet_sso_id
+    store.next_mnet_sso_id = saturating_add_i64(store.next_mnet_sso_id, 1i64)
+    let rec = MnetSsoAccessControl {
+        id,
+        username: uname,
+        mnet_host_id: host_id,
+        accessctrl: ctrl,
+    }
+    store.mnet_sso_access_controls.insert(id, rec.clone())
+    let eid = next_event_id(mut store, "mnet_access_control_created", "$id")
+    let _ = emit_ws_event(mut store, mut bus, eid, evt_mnet_access_control_created(), "$id")
+    rec
+}
+
+pub fn mnet_create_session(
+    mut store: WsStore,
+    userid: i64,
+    username: str,
+    host_id: i64,
+    session_id: str,
+    expires: i64,
+) -> MnetSession fails { WsError } {
+    if !store.mnet_hosts.contains(host_id) {
+        fail WsError.MnetHostNotFound
+    }
+    let id = store.next_mnet_session_id
+    store.next_mnet_session_id = saturating_add_i64(store.next_mnet_session_id, 1i64)
+    let tok = store.token_gen.next_hex("mnet_", 16u64)
+    let rec = MnetSession {
+        id,
+        userid,
+        username: std.text.ascii_lower_str(username.trim()),
+        token: tok,
+        mnethostid: host_id,
+        useragent: "blood-lms",
+        confirm_timeout: expires,
+        session_id: session_id.clone(),
+        expires,
+    }
+    store.mnet_sessions.insert(id, rec.clone())
+    rec
+}
+
+pub fn mnet_append_log(
+    mut store: WsStore,
+    host_id: i64,
+    userid: i64,
+    ip: str,
+    action: str,
+    url: str,
+    info: str,
+    now: i64,
+) -> MnetLog {
+    let id = store.next_mnet_log_id
+    store.next_mnet_log_id = saturating_add_i64(store.next_mnet_log_id, 1i64)
+    let entry = MnetLog {
+        id,
+        hostid: host_id,
+        remoteid: 0i64,
+        time: now,
+        userid,
+        ip: ip.trim(),
+        course: 1i64,
+        coursename: "site",
+        module: "mnet",
+        cmid: 0i64,
+        action: action.clone(),
+        url: url.clone(),
+        info: info.clone(),
+    }
+    store.mnet_logs.push(entry.clone())
+    entry
+}
+
+pub fn mnet_check_sso_login(
+    store: WsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    userid: i64,
+    host_id: i64,
+    now: i64,
+) fails { WsError } {
+    if !store.config.enable_mnet {
+        fail WsError.MnetDisabled
+    }
+    let .Some(host) = store.mnet_hosts.get_view(host_id) else {
+        fail WsError.MnetHostNotFound
+    }
+    if host.deleted {
+        fail WsError.MnetHostDisabled
+    }
+    if host.public_key_expires <= now {
+        fail WsError.MnetKeyExpired
+    }
+    let .Some(user) = users.get(userid) else {
+        fail WsError.UserNotFound
+    }
+    if !users.is_active(userid) {
+        fail WsError.UserInactive
+    }
+    if !store.is_user_confirmed(userid) {
+        fail WsError.UserUnconfirmed
+    }
+    if !user_has_cap(store, users, rbac, userid, CAP_SITE_MNET_LOGIN) {
+        fail WsError.CapabilityForbidden
+    }
+    let uname = std.text.ascii_lower_str(user.username)
+    let controls = store.mnet_sso_access_controls.values()
+    for c in controls {
+        if c.mnet_host_id == host_id && c.username == uname && c.accessctrl == "deny" {
+            fail WsError.MnetAccessDenied
+        }
+    }
+}
+
+pub fn mnet_disable_host(
+    mut store: WsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    actor_id: i64,
+    host_id: i64,
+    now: i64,
+) -> u64 fails { WsError } {
+    require_site_config(store, users, rbac, actor_id)?
+    let .Some(host) = store.mnet_hosts.get_cloned(host_id) else {
+        fail WsError.MnetHostNotFound
+    }
+    store.mnet_hosts.insert(host_id, MnetHost {
+        id: host.id,
+        deleted: true,
+        wwwroot: host.wwwroot,
+        ip_address: host.ip_address,
+        name: host.name,
+        public_key: host.public_key,
+        public_key_expires: host.public_key_expires,
+        transport: host.transport,
+        portno: host.portno,
+        last_connect_time: host.last_connect_time,
+        last_log_id: host.last_log_id,
+        force_theme: host.force_theme,
+        theme: host.theme,
+        applicationid: host.applicationid,
+        sslverification: host.sslverification,
+    })
+    let to_remove: Vec<i64> = []
+    let sessions = store.mnet_sessions.values()
+    for s in sessions {
+        if s.mnethostid == host_id {
+            to_remove.push(s.id)
+        }
+    }
+    for sid in to_remove {
+        let _ = store.mnet_sessions.remove(sid)
+    }
+    let _ = mnet_append_log(mut store, host_id, actor_id, "127.0.0.1", "host_disabled", "", "sessions_revoked=${to_remove.len()}", now)
+    to_remove.len()
+}
+
+// ============================================================================
+// Hub (registration_hubs, MDL-89464, MDL-89474, MDL-89512)
+// ============================================================================
+
+priv fn is_valid_hub_url(url: str) -> bool {
+    let u = url.trim()
+    if u.is_empty() || has_control_char(u) || u.contains(" ") {
+        return false
+    }
+    (u.starts_with("http://") && u.len() > 7u64) ||
+        (u.starts_with("https://") && u.len() > 8u64)
+}
+
+pub fn hub_sign_registration_update(
+    site_url: str,
+    secret: str,
+    timestamp: i64,
+) -> Option<HubSignature> {
+    if site_url.is_empty() || secret.is_empty() {
+        return .None
+    }
+    // MDL-89512: HMAC-SHA256("$site_url|$timestamp", lowercase_hex(MD5(secret))).
+    // Wire compatibility with Moodle Hub API only (not for passwords/integrity).
+    let secret_bytes = std.bytes.of_str(secret)
+    let md5_key_hex = bytes16_to_hex(std.crypto.md5(secret_bytes.view_of()))
+    let md5_key_bytes = std.bytes.of_str(md5_key_hex)
+    let msg = "$site_url|$timestamp"
+    let msg_bytes = std.bytes.of_str(msg)
+    let sig_hex = bytes32_to_hex(std.crypto.hmac_sha256(md5_key_bytes.view_of(), msg_bytes.view_of()))
+    .Some(HubSignature {
+        site_url: site_url.clone(),
+        timestamp,
+        signature: sig_hex,
+    })
+}
+
+pub fn hub_register_site(
+    mut store: WsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    actor_id: i64,
+    hub_url: str,
+    hub_name: str,
+    site_url: str,
+    policy_agreed: bool,
+    contact_email: str,
+    language: str,
+    now: i64,
+) -> (RegistrationHub, HubRedirectPayload) fails { WsError } {
+    require_site_config(store, users, rbac, actor_id)?
+    if !is_valid_hub_url(hub_url) {
+        fail WsError.HubInvalidUrl
+    }
+    let id = store.next_hub_id
+    store.next_hub_id = saturating_add_i64(store.next_hub_id, 1i64)
+    let token = store.token_gen.next_hex("hubtok_", 16u64)
+    let secret = store.token_gen.next_hex("hubsec_", 16u64)
+    let rec = RegistrationHub {
+        id,
+        token: token.clone(),
+        hubname: hub_name.trim(),
+        huburl: hub_url.trim(),
+        confirmed: false,
+        secret,
+        timemodified: now,
+    }
+    store.registration_hubs.insert(id, rec.clone())
+    // MDL-89474: fixed 5-field redirect subset only.
+    let payload = HubRedirectPayload {
+        token,
+        url: site_url.trim(),
+        policyagreed: policy_agreed,
+        contactemail: contact_email.trim(),
+        language: language.trim(),
+    }
+    (rec, payload)
+}
+
+pub fn hub_confirm_registration(
+    mut store: WsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    actor_id: i64,
+    hub_id: i64,
+    full_payload_sent: bool,
+    now: i64,
+) -> bool fails { WsError } {
+    require_site_config(store, users, rbac, actor_id)?
+    let .Some(hub) = store.registration_hubs.get_cloned(hub_id) else {
+        fail WsError.HubNotFound
+    }
+    let is_registered = !hub.token.is_empty()
+    store.registration_hubs.insert(hub_id, RegistrationHub {
+        id: hub.id,
+        token: hub.token,
+        hubname: hub.hubname,
+        huburl: hub.huburl,
+        confirmed: true,
+        secret: hub.secret,
+        timemodified: now,
+    })
+    if full_payload_sent {
+        return true
+    }
+    if is_registered {
+        store.adhoc_tasks.push(TASK_COMPLETE_HUB_REGISTRATION.clone())
+    }
+    false
+}
+
+pub fn hub_update_cron(
+    store: WsStore,
+    hub_id: i64,
+    defaults: [ExternalEntry],
+    exclude_fields: [str],
+    now: i64,
+) -> HubSiteInfo fails { WsError } {
+    let .Some(hub) = store.registration_hubs.get_view(hub_id) else {
+        fail WsError.HubNotFound
+    }
+    if !hub.confirmed {
+        fail WsError.HubNotConfirmed
+    }
+    // MDL-89464: send confirmed fields minus exclude_fields.
+    let fields: Vec<ExternalEntry> = []
+    for i in 0u64..defaults.len {
+        let excluded = false
+        for j in 0u64..exclude_fields.len {
+            if exclude_fields[j] == defaults[i].key {
+                excluded = true
+            }
+        }
+        if !excluded {
+            fields.push(defaults[i].clone())
+        }
+    }
+    let sig = hub_sign_registration_update(store.config.site_url, hub.secret, now)
+    HubSiteInfo {
+        fields,
+        signature: sig,
+    }
+}
+
+pub fn hub_process_rest_response(
+    mut store: WsStore,
+    hub_id: i64,
+    sent_token: str,
+    http_status: u16,
+    body: str,
+) -> HubRestResult fails { WsError } {
+    let .Some(hub) = store.registration_hubs.get_cloned(hub_id) else {
+        fail WsError.HubNotFound
+    }
+    // MDL-89474: fail on non-200, empty body, or invalid JSON.
+    if http_status != 200u16 || body.trim().is_empty() {
+        fail WsError.HubError
+    }
+    let body_bytes = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(body_bytes.view_of())
+    let kind = cur.kind() catch {
+        _ => fail WsError.HubError
+    }
+    if kind != std.json.Kind.Object {
+        fail WsError.HubError
+    }
+    let exc = cur.str_or("exception", "") catch {
+        _ => fail WsError.HubError
+    }
+    let code = cur.str_or("errorcode", "") catch {
+        _ => fail WsError.HubError
+    }
+    if exc.is_empty() {
+        return HubRestResult {
+            ok: true,
+            token_reset: false,
+            exception: "",
+            errorcode: "",
+        }
+    }
+    let should_reset = sent_token == hub.token &&
+        ((exc == "moodle_exception" && code == "invalidtoken") || exc == "registration_exception")
+    if should_reset {
+        store.registration_hubs.insert(hub_id, RegistrationHub {
+            id: hub.id,
+            token: "",
+            hubname: hub.hubname,
+            huburl: hub.huburl,
+            confirmed: hub.confirmed,
+            secret: hub.secret,
+            timemodified: hub.timemodified,
+        })
+    }
+    HubRestResult {
+        ok: false,
+        token_reset: should_reset,
+        exception: exc,
+        errorcode: code,
+    }
+}
+
+pub fn hub_publish_course(
+    store: WsStore,
+    users: lms.auth.UserStore,
+    rbac: lms.auth.RbacStore,
+    actor_id: i64,
+    hub_id: i64,
+    course_id: i64,
+    now: i64,
+) -> str fails { WsError } {
+    require_site_config(store, users, rbac, actor_id)?
+    let .Some(hub) = store.registration_hubs.get_view(hub_id) else {
+        fail WsError.HubNotFound
+    }
+    if !hub.confirmed {
+        fail WsError.HubNotConfirmed
+    }
+    if course_id <= 0i64 {
+        fail WsError.InvalidInput
+    }
+    "course_published:$hub_id:$course_id:$now"
+}

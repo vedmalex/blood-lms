@@ -1,0 +1,478 @@
+namespace lms
+
+priv fn ws_test_assert_keys_in_order(json_line: str, keys: [str]) fails { std.NotFound } {
+    let prev: u64 = 0u64
+    for i in 0u64..keys.len() {
+        let pos = json_line.find(keys[i])?
+        if i > 0u64 {
+            assert pos > prev
+        }
+        prev = pos
+    }
+}
+
+priv fn ws_test_assert_valid_jsonl(trace: str, seed: i64) fails { std.json.Bad, std.NotFound } {
+    let lines = trace.trim().split("\n")
+    assert lines.len() >= 12u64
+
+    let header = lines[0]
+    let hc = std.json.Cursor.new(std.bytes.of_str(header).view_of())
+    assert hc.field("record")?.as_str()? == "header"
+    assert hc.field("format_version")?.as_str()? == "w12-jsonl-1"
+    assert hc.field("blood_version")?.as_str()? == "0.0.28"
+    assert hc.field("moodle_version")?.as_str()? == "2026100502.02"
+    assert hc.field("profile")?.as_str()? == "webservices-ui"
+    assert hc.field("scenario")?.as_str()? == "w12-webservices-ui-dst"
+    assert hc.field("revision")?.as_str()? == DST_W12_REVISION
+    assert hc.field("seed")?.as_i64()? == seed
+    assert hc.field("actor_budget")?.as_u64()? == DST_W12_ACTOR_BUDGET
+    assert hc.field("step_budget")?.as_u64()? == DST_W12_STEP_BUDGET
+    assert hc.field("fonts")?.as_str()? == DST_W12_FONTS
+    let sc_val = hc.field("scale")?.as_f64()?
+    assert sc_val == 1.0 || sc_val == 2.0
+    assert hc.field("viewport_w")?.as_u64()? >= 800u64
+    assert hc.field("viewport_h")?.as_u64()? >= 600u64
+    assert header.contains("\"fixture_hash\":\"blake3:")
+
+    let header_keys = [
+        "\"actor_budget\":",
+        "\"blood_version\":",
+        "\"fixture_hash\":",
+        "\"fonts\":",
+        "\"format_version\":",
+        "\"locale\":",
+        "\"moodle_version\":",
+        "\"motion\":",
+        "\"profile\":",
+        "\"record\":",
+        "\"revision\":",
+        "\"scale\":",
+        "\"scenario\":",
+        "\"seed\":",
+        "\"step_budget\":",
+        "\"theme\":",
+        "\"viewport_h\":",
+        "\"viewport_w\":",
+    ]
+    ws_test_assert_keys_in_order(header, header_keys)?
+
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        assert !line.is_empty()
+        assert !line.contains("0x")
+        assert !line.contains("T00:")
+        assert !line.contains("Z\"")
+        let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+        let rec = cur.field("record")?.as_str()?
+        assert rec == "header" || rec == "step" || rec == "summary"
+    }
+
+    let step_keys = [
+        "\"a11y_name\":",
+        "\"a11y_role\":",
+        "\"action\":",
+        "\"action_enabled\":",
+        "\"action_visible\":",
+        "\"actor\":",
+        "\"delivery_order\":",
+        "\"fault\":",
+        "\"focus_after\":",
+        "\"focus_before\":",
+        "\"input\":",
+        "\"input_kind\":",
+        "\"invariants\":",
+        "\"key_path\":",
+        "\"observed\":",
+        "\"record\":",
+        "\"state\":",
+        "\"step\":",
+        "\"vtime\":",
+    ]
+    let input_keys = ["\"key\":", "\"msg\":", "\"role\":"]
+    let inv_keys = [
+        "\"authority_and_service_restrictions_enforced\":",
+        "\"csrf_and_token_rules_enforced\":",
+        "\"deprecated_mnetservice_and_mnet_safe\":",
+        "\"forbidden_replay_never_mutates_data\":",
+        "\"no_duplicate_effect_or_event\":",
+        "\"params_cors_and_envelopes_valid\":",
+        "\"role_secrets_and_ui_actions_enforced\":",
+    ]
+    let state_keys = [
+        "\"adhoc_tasks_count\":",
+        "\"mnet_logs_count\":",
+        "\"pat_tokens_count\":",
+        "\"recorded_notes_count\":",
+        "\"services_count\":",
+        "\"view\":",
+    ]
+    for si in 1u64..(lines.len() - 1u64) {
+        let sline = lines[si]
+        ws_test_assert_keys_in_order(sline, step_keys)?
+        ws_test_assert_keys_in_order(sline, input_keys)?
+        ws_test_assert_keys_in_order(sline, inv_keys)?
+        ws_test_assert_keys_in_order(sline, state_keys)?
+        assert sline.contains("\"authority_and_service_restrictions_enforced\":true")
+        assert sline.contains("\"csrf_and_token_rules_enforced\":true")
+        assert sline.contains("\"deprecated_mnetservice_and_mnet_safe\":true")
+        assert sline.contains("\"forbidden_replay_never_mutates_data\":true")
+        assert sline.contains("\"no_duplicate_effect_or_event\":true")
+        assert sline.contains("\"params_cors_and_envelopes_valid\":true")
+        assert sline.contains("\"role_secrets_and_ui_actions_enforced\":true")
+        let st_cur = std.json.Cursor.new(std.bytes.of_str(sline).view_of())
+        let st_actor = st_cur.field("actor")?.as_u64()?
+        let st_role = st_cur.field("input")?.field("role")?.as_str()?
+        if st_role == "admin" {
+            assert st_actor == 0u64
+        } else if st_role == "teacher" {
+            assert st_actor == 1u64
+        } else if st_role == "student" {
+            assert st_actor == 2u64
+        } else if st_role == "guest" {
+            assert st_actor == 3u64
+        } else {
+            assert false
+        }
+    }
+
+    let summary = lines[lines.len() - 1u64]
+    let sc = std.json.Cursor.new(std.bytes.of_str(summary).view_of())
+    assert sc.field("record")?.as_str()? == "summary"
+    assert sc.field("status")?.as_str()? == "PASS"
+    assert sc.field("first_divergence")?.as_str()? == ""
+    assert sc.field("expected")?.as_str()? == ""
+    assert sc.field("observed")?.as_str()? == "ok"
+    assert sc.field("seed")?.as_i64()? == seed
+    assert sc.field("steps")?.as_u64()? == lines.len() - 2u64
+    assert sc.field("vtime")?.as_i64()? > 0i64
+    assert sc.field("replay_cmd")?.as_str()? == "DST_MODE=w12 DST_SEED=$seed ./scripts/dst"
+    assert summary.contains("\"state_digest\":\"blake3:")
+
+    let summary_keys = [
+        "\"expected\":",
+        "\"faults_hit\":",
+        "\"first_divergence\":",
+        "\"observed\":",
+        "\"record\":",
+        "\"replay_cmd\":",
+        "\"seed\":",
+        "\"state_digest\":",
+        "\"status\":",
+        "\"steps\":",
+        "\"vtime\":",
+    ]
+    ws_test_assert_keys_in_order(summary, summary_keys)?
+
+    let required_faults = [
+        "csrf_sesskey_missing_or_mismatch_blocked",
+        "deprecated_mnetservice_refused_data_preserved",
+        "duplicate_request_and_event_deduped",
+        "hub_signature_and_ui_isolation_enforced",
+        "param_validation_and_cors_rejected",
+        "service_restricted_validuntil_and_ip_blocked",
+        "token_expired_or_revoked_replay_blocked",
+    ]
+    ws_test_assert_keys_in_order(summary, [
+        "\"csrf_sesskey_missing_or_mismatch_blocked\"",
+        "\"deprecated_mnetservice_refused_data_preserved\"",
+        "\"duplicate_request_and_event_deduped\"",
+        "\"hub_signature_and_ui_isolation_enforced\"",
+        "\"param_validation_and_cors_rejected\"",
+        "\"service_restricted_validuntil_and_ip_blocked\"",
+        "\"token_expired_or_revoked_replay_blocked\"",
+    ])?
+    for marker in required_faults {
+        assert summary.contains("\"$marker\"")
+        assert trace.contains("\"fault\":\"$marker\"")
+    }
+}
+
+test "w12 webservices_dst determinism, all 7 fault markers, all 7 invariants, sorted jsonl and protocol" {
+    let first = dst_simulate_webservices(42i64)
+    let second = dst_simulate_webservices(42i64)
+    assert first == second
+    assert first != dst_simulate_webservices(43i64)
+
+    ws_test_assert_valid_jsonl(first, 42i64)?
+
+    assert first.contains("\"action\":\"revoked_expired_session_replay_blocked\"")
+    assert first.contains("\"action\":\"csrf_legacy_pat_and_appsitecheck\"")
+    assert first.contains("\"action\":\"service_validuntil_ip_cap_and_xmlrpc_blocked\"")
+    assert first.contains("\"action\":\"params_cors_envelopes_and_site_info\"")
+    assert first.contains("\"action\":\"duplicate_request_and_event_dedup\"")
+    assert first.contains("\"action\":\"mnetservice_refused_and_mnet_host_toggle\"")
+    assert first.contains("\"action\":\"hub_signature_ui_isolation_and_guard\"")
+
+    assert dst_run_webservices_mode("w12", 42i64) == first
+    assert dst_run_webservices_mode("unknown-mode", 42i64).starts_with("FAIL ")
+}
+
+test "w12 webservices_dst seeded property holds deterministically across seeds" (seed: u64) {
+    let sim_seed = (seed % 1000u64).to_i64() + 1i64
+    let first = dst_simulate_webservices(sim_seed)
+    let second = dst_simulate_webservices(sim_seed)
+    assert first == second
+    ws_test_assert_valid_jsonl(first, sim_seed)?
+}
+
+test "w12 webservices_dst 100-seed sweep is deterministic with at least 90 unique digests" {
+    let small = dst_sweep_webservices(1i64, 4u64)
+    assert small.deterministic
+    assert small.failed == 0u64
+    assert small.passed == 4u64
+    assert small.digests.len() == 4u64
+    assert small.unique_digests == 4u64
+    assert small.digests[0] != small.digests[1]
+
+    let tsv = dst_run_webservices_mode("w12-sweep", 1i64)
+    let tsv_lines = tsv.trim().split("\n")
+    assert tsv_lines.len() == 102u64
+    assert tsv_lines[0] == "seed\tdigest"
+    let seen_digests: Set<str> = Set.new()
+    for i in 1u64..101u64 {
+        let cols = tsv_lines[i].split("\t")
+        assert cols.len() == 2u64
+        assert cols[0] == "$i"
+        assert cols[1].starts_with("blake3:")
+        if i <= 4u64 {
+            assert cols[1] == small.digests[i - 1u64]
+        }
+        let _ = seen_digests.insert(cols[1].clone())
+    }
+    assert seen_digests.len() >= 90u64
+    assert seen_digests.len() == 100u64
+    assert tsv_lines[101] == "PASS profile=webservices-ui passed=100 unique=100 deterministic=true"
+    assert !tsv.contains("FAIL ")
+}
+
+test "w12 webservices_dst tooth 1 forbidden_replay_never_mutates_data" {
+    let (s, _) = ws_dst_init_state(42i64, DST_W12_REVISION)?
+    ws_dst_step_scene(mut s)
+    let ok_flags = ws_checks_all_true()
+
+    // Baseline passes.
+    let (inv0, _, div0, _, _) = ws_dst_check_invariants(mut s, lms.ui.webservices.KEY_ROOT, ok_flags)
+    assert inv0.authority_and_service_restrictions_enforced &&
+        inv0.csrf_and_token_rules_enforced &&
+        inv0.deprecated_mnetservice_and_mnet_safe &&
+        inv0.forbidden_replay_never_mutates_data &&
+        inv0.no_duplicate_effect_or_event &&
+        inv0.params_cors_and_envelopes_valid &&
+        inv0.role_secrets_and_ui_actions_enforced &&
+        div0 == ""
+
+    // Real mutation of recorded_notes in s.ui.store after forbidden/expired/revoked CALL_REPLAY.
+    s.ui.store.recorded_notes.push(lms.webservices.WsNoteRecord {
+        note_id: 999i64,
+        userid: s.oracle.student_id,
+        request_id: "teeth_forbidden_replay",
+        text: "illegal mutation",
+        timecreated: s.vtime,
+    })
+    let (inv1, _, div1, _, _) = ws_dst_check_invariants(mut s, lms.ui.webservices.KEY_ROOT, ok_flags)
+    assert !inv1.forbidden_replay_never_mutates_data
+    assert div1 == "invariant:forbidden_replay_never_mutates_data"
+    let _ = s.ui.store.recorded_notes.pop()?
+    let (inv_ok, _, _, _, _) = ws_dst_check_invariants(mut s, lms.ui.webservices.KEY_ROOT, ok_flags)
+    assert inv_ok.forbidden_replay_never_mutates_data
+}
+
+test "w12 webservices_dst tooth 2 authority_and_service_restrictions_enforced" {
+    let (s, _) = ws_dst_init_state(42i64, DST_W12_REVISION)?
+    ws_dst_step_scene(mut s)
+    let ok_flags = ws_checks_all_true()
+
+    // Subcase A: accepted call for user with expired external_services_users.validuntil <= now.
+    let _ = lms.webservices.add_service_user(
+        mut s.ui.store, s.ui.users, s.ui.rbac, mut s.ui.bus,
+        s.oracle.admin_id, s.oracle.service_id, s.oracle.student_id, "10.20.", s.vtime, s.vtime,
+    )?
+    s.oracle.accepted_calls.push(WsAcceptedCall {
+        userid: s.oracle.student_id,
+        service_id: s.oracle.service_id,
+        protocol: .Rest,
+        client_ip: "10.20.1.5",
+        is_embedded_session: false,
+        at_time: s.vtime,
+    })
+    let (inv_a, _, div_a, _, _) = ws_dst_check_invariants(mut s, lms.ui.webservices.KEY_ROOT, ok_flags)
+    assert !inv_a.authority_and_service_restrictions_enforced
+    assert div_a == "invariant:authority_and_service_restrictions_enforced"
+    let _ = s.oracle.accepted_calls.pop()?
+
+    // Subcase B: accepted call for user missing webservice/rest:use capability.
+    s.oracle.accepted_calls.push(WsAcceptedCall {
+        userid: s.oracle.no_proto_id,
+        service_id: 0i64,
+        protocol: .Rest,
+        client_ip: "10.20.1.5",
+        is_embedded_session: false,
+        at_time: s.vtime,
+    })
+    let (inv_b, _, div_b, _, _) = ws_dst_check_invariants(mut s, lms.ui.webservices.KEY_ROOT, ok_flags)
+    assert !inv_b.authority_and_service_restrictions_enforced
+    assert div_b == "invariant:authority_and_service_restrictions_enforced"
+}
+
+test "w12 webservices_dst tooth 3 csrf_and_token_rules_enforced" {
+    let (s, _) = ws_dst_init_state(42i64, DST_W12_REVISION)?
+    ws_dst_step_scene(mut s)
+    let ok_flags = ws_checks_all_true()
+
+    // Subcase A: accepted RestApiV2 cookie-write without valid X-Moodle-Sesskey.
+    s.oracle.accepted_csrf_calls.push(WsAcceptedCsrfCall {
+        surface: .RestApiV2,
+        auth_method: .CookieSession,
+        http_method: .Post,
+        csrf_valid: false,
+    })
+    let (inv_a, _, div_a, _, _) = ws_dst_check_invariants(mut s, lms.ui.webservices.KEY_ROOT, ok_flags)
+    assert !inv_a.csrf_and_token_rules_enforced
+    assert div_a == "invariant:csrf_and_token_rules_enforced"
+    let _ = s.oracle.accepted_csrf_calls.pop()?
+
+    // Subcase B: real PAT in store with wrong prefix.
+    s.ui.store.rest_api_tokens.insert(901i64, lms.webservices.PatTokenRecord {
+        id: 901i64, name: "bad-prefix", description: "", token: "tok_wrong_prefix",
+        userid: s.oracle.student_id, scopes: ["read"], expirytime: s.vtime + 3600i64,
+        revoked: false, timecreated: s.vtime, lastaccessed: 0i64, lastaccessip: "",
+        timeexpirednotified: 0i64, timeexpirywarned: 0i64,
+    })
+    let (inv_b, _, div_b, _, _) = ws_dst_check_invariants(mut s, lms.ui.webservices.KEY_ROOT, ok_flags)
+    assert !inv_b.csrf_and_token_rules_enforced
+    assert div_b == "invariant:csrf_and_token_rules_enforced"
+    let _ = s.ui.store.rest_api_tokens.remove(901i64)
+
+    // Subcase C: real PAT in store owned by legacy_only user without CAP_API_CREATE_TOKEN.
+    let valid_pat = lms.webservices.format_pat_token(902i64, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    s.ui.store.rest_api_tokens.insert(902i64, lms.webservices.PatTokenRecord {
+        id: 902i64, name: "no-cap", description: "", token: valid_pat,
+        userid: s.oracle.legacy_only_id, scopes: ["read"], expirytime: s.vtime + 3600i64,
+        revoked: false, timecreated: s.vtime, lastaccessed: 0i64, lastaccessip: "",
+        timeexpirednotified: 0i64, timeexpirywarned: 0i64,
+    })
+    let (inv_c, _, div_c, _, _) = ws_dst_check_invariants(mut s, lms.ui.webservices.KEY_ROOT, ok_flags)
+    assert !inv_c.csrf_and_token_rules_enforced
+    assert div_c == "invariant:csrf_and_token_rules_enforced"
+}
+
+test "w12 webservices_dst tooth 4 params_cors_and_envelopes_valid" {
+    let (s, _) = ws_dst_init_state(42i64, DST_W12_REVISION)?
+    ws_dst_step_scene(mut s)
+    let ok_flags = ws_checks_all_true()
+
+    // Subcase A: core_webservice_get_site_info response leaking sitesecret when !usercanchangeconfig.
+    s.oracle.site_info_checks.push(WsSiteInfoCheck {
+        usercanchangeconfig: false,
+        has_sitesecret: true,
+        has_accesskey: true,
+    })
+    let (inv_a, _, div_a, _, _) = ws_dst_check_invariants(mut s, lms.ui.webservices.KEY_ROOT, ok_flags)
+    assert !inv_a.params_cors_and_envelopes_valid
+    assert div_a == "invariant:params_cors_and_envelopes_valid"
+    let _ = s.oracle.site_info_checks.pop()?
+
+    // Subcase B: accepted call when is_cors_request && !allow_cors_requests.
+    s.oracle.accepted_cors_calls.push(WsAcceptedCorsCall {
+        is_cors_request: true,
+        allow_cors_requests: false,
+    })
+    let (inv_b, _, div_b, _, _) = ws_dst_check_invariants(mut s, lms.ui.webservices.KEY_ROOT, ok_flags)
+    assert !inv_b.params_cors_and_envelopes_valid
+    assert div_b == "invariant:params_cors_and_envelopes_valid"
+}
+
+test "w12 webservices_dst tooth 5 no_duplicate_effect_or_event" {
+    let (s, _) = ws_dst_init_state(42i64, DST_W12_REVISION)?
+    ws_dst_step_scene(mut s)
+    let ok_flags = ws_checks_all_true()
+
+    // Subcase A: duplicate request_id in real s.ui.store.recorded_notes.
+    s.ui.store.recorded_notes.push(lms.webservices.WsNoteRecord {
+        note_id: 1i64, userid: s.oracle.student_id, request_id: "dup_req_1", text: "a", timecreated: s.vtime,
+    })
+    s.ui.store.recorded_notes.push(lms.webservices.WsNoteRecord {
+        note_id: 2i64, userid: s.oracle.student_id, request_id: "dup_req_1", text: "b", timecreated: s.vtime,
+    })
+    s.oracle.expected_notes_len = 2u64
+    let (inv_a, _, div_a, _, _) = ws_dst_check_invariants(mut s, lms.ui.webservices.KEY_ROOT, ok_flags)
+    assert !inv_a.no_duplicate_effect_or_event
+    assert div_a == "invariant:no_duplicate_effect_or_event"
+    let _ = s.ui.store.recorded_notes.pop()?
+    let _ = s.ui.store.recorded_notes.pop()?
+    s.oracle.expected_notes_len = 0u64
+
+    // Subcase B: real EventBus.dispatch dedup + duplicate event_id detection in event_id_log.
+    let ev_key = lms.webservices.evt_webservice_function_called()
+    let d1 = s.ui.bus.dispatch("teeth_ev_w12", ev_key, "p")
+    let d2 = s.ui.bus.dispatch("teeth_ev_w12", ev_key, "p")
+    assert !d1.deduplicated && d2.deduplicated
+    s.oracle.event_id_log.push("teeth_ev_w12")
+    s.oracle.event_id_log.push("teeth_ev_w12")
+    let (inv_b, _, div_b, _, _) = ws_dst_check_invariants(mut s, lms.ui.webservices.KEY_ROOT, ok_flags)
+    assert !inv_b.no_duplicate_effect_or_event
+    assert div_b == "invariant:no_duplicate_effect_or_event"
+}
+
+test "w12 webservices_dst tooth 6 deprecated_mnetservice_and_mnet_safe" {
+    let (s, _) = ws_dst_init_state(42i64, DST_W12_REVISION)?
+    ws_dst_step_scene(mut s)
+    let ok_flags = ws_checks_all_true()
+
+    // Subcase A: force mnetservice_blood_probe enabled = true directly in real PluginRegistry.
+    s.ui.plugins.enable(lms.webservices.MNETSERVICE_PROBE_COMPONENT) catch {
+        _ => assert false,
+    }
+    let (inv_a, _, div_a, _, _) = ws_dst_check_invariants(mut s, lms.ui.webservices.KEY_ROOT, ok_flags)
+    assert !inv_a.deprecated_mnetservice_and_mnet_safe
+    assert div_a == "invariant:deprecated_mnetservice_and_mnet_safe"
+    s.ui.plugins.disable(lms.webservices.MNETSERVICE_PROBE_COMPONENT) catch {
+        _ => assert false,
+    }
+
+    // Subcase B: lose real mnet_log entry on host disable.
+    let _ = s.ui.store.mnet_logs.pop()?
+    let (inv_b, _, div_b, _, _) = ws_dst_check_invariants(mut s, lms.ui.webservices.KEY_ROOT, ok_flags)
+    assert !inv_b.deprecated_mnetservice_and_mnet_safe
+    assert div_b == "invariant:deprecated_mnetservice_and_mnet_safe"
+}
+
+test "w12 webservices_dst tooth 7 role_secrets_and_ui_actions_enforced" {
+    let (s, _) = ws_dst_init_state(42i64, DST_W12_REVISION)?
+    ws_dst_step_scene(mut s)
+    let ok_flags = ws_checks_all_true()
+
+    // Subcase A: role = Guest with stale in_flight = true.
+    s.ui.role = .Guest
+    s.ui.in_flight = true
+    let (inv_a, _, div_a, _, _) = ws_dst_check_invariants(mut s, lms.ui.webservices.KEY_ROOT, ok_flags)
+    assert !inv_a.role_secrets_and_ui_actions_enforced
+    assert div_a == "invariant:role_secrets_and_ui_actions_enforced"
+    s.ui.in_flight = false
+
+    // Subcase B: raw pat_ token leaked into last_tokens_summary.
+    s.ui.set_actor(.Student, s.oracle.student_id)
+    s.ui.view = .TokensView
+    ws_dst_step_scene(mut s)
+    let .Some(spat) = s.ui.store.rest_api_tokens.get_view(s.oracle.student_pat_id) else {
+        assert false
+        return
+    }
+    s.ui.last_tokens_summary = "leak=${spat.token}"
+    let (inv_b, _, div_b, _, _) = ws_dst_check_invariants(mut s, lms.ui.webservices.KEY_ROOT, ok_flags)
+    assert !inv_b.role_secrets_and_ui_actions_enforced
+    assert div_b == "invariant:role_secrets_and_ui_actions_enforced"
+
+    // Subcase C: foreign masked token leaked into Student's last_tokens_summary.
+    s.ui.last_tokens_summary = "foreign=${lms.webservices.mask_secret_token(s.oracle.token_secrets[0].raw_value)}"
+    let (inv_c, _, div_c, _, _) = ws_dst_check_invariants(mut s, lms.ui.webservices.KEY_ROOT, ok_flags)
+    assert !inv_c.role_secrets_and_ui_actions_enforced
+    assert div_c == "invariant:role_secrets_and_ui_actions_enforced"
+
+    // Subcase D: sitesecret leaked into Student's last_services_summary.
+    s.ui.last_tokens_summary = ""
+    s.ui.last_services_summary = "sitesecret=${s.oracle.site_secret_raw}"
+    let (inv_d, _, div_d, _, _) = ws_dst_check_invariants(mut s, lms.ui.webservices.KEY_ROOT, ok_flags)
+    assert !inv_d.role_secrets_and_ui_actions_enforced
+    assert div_d == "invariant:role_secrets_and_ui_actions_enforced"
+}

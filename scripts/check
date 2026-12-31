@@ -89,3 +89,9 @@ if [[ -f docs/evidence/w11-replay.tsv ]]; then
     cmp docs/evidence/w11-replay.tsv build/w11-replay.tsv
     echo "PASS: W11 100 seeds Calendar/Messages/Comms/UI DST baseline match"
 fi
+if [[ -f docs/evidence/w12-replay.tsv ]]; then
+    DST_MODE=w12-sweep DST_SEED=1 ./build/dst > build/w12-raw.tsv
+    { printf "seed\tdigest\n"; awk -F'\t' 'NR>1 && NF==2 {print $1"\t"$2}' build/w12-raw.tsv; } > build/w12-replay.tsv
+    cmp docs/evidence/w12-replay.tsv build/w12-replay.tsv
+    echo "PASS: W12 100 seeds Webservices/MNet/UI DST baseline match"
+fi

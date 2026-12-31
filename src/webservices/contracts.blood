@@ -1,0 +1,271 @@
+namespace lms.webservices
+
+// ============================================================================
+// Inventory Service Counts Across Waves W2..W17 (docs/moodle-inventory.tsv)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct WaveServiceCount {
+    pub wave: str,
+    pub count: u64,
+}
+
+pub fn wave_service_counts() -> Vec<WaveServiceCount> {
+    [
+        WaveServiceCount { wave: "W2", count: 17u64 },
+        WaveServiceCount { wave: "W3", count: 3u64 },
+        WaveServiceCount { wave: "W4", count: 30u64 },
+        WaveServiceCount { wave: "W5", count: 4u64 },
+        WaveServiceCount { wave: "W6", count: 21u64 },
+        WaveServiceCount { wave: "W7", count: 86u64 },
+        WaveServiceCount { wave: "W8", count: 19u64 },
+        WaveServiceCount { wave: "W9", count: 29u64 },
+        WaveServiceCount { wave: "W10", count: 93u64 },
+        WaveServiceCount { wave: "W11", count: 85u64 },
+        WaveServiceCount { wave: "W12", count: 1u64 },
+        WaveServiceCount { wave: "W13", count: 11u64 },
+        WaveServiceCount { wave: "W14", count: 238u64 },
+        WaveServiceCount { wave: "W15", count: 41u64 },
+        WaveServiceCount { wave: "W16", count: 10u64 },
+        WaveServiceCount { wave: "W17", count: 72u64 },
+    ]
+}
+
+pub fn total_wave_service_count() -> u64 {
+    let counts = wave_service_counts()
+    let total: u64 = 0u64
+    for item in counts {
+        total += item.count
+    }
+    total
+}
+
+// 24 verified representative W5..W17 contracts from WAVE12_PLAN.md.
+pub fn representative_contract_names() -> Vec<str> {
+    [
+        // W5 (1)
+        "core_files_get_files",
+        // W6 (3)
+        "core_contentbank_rename_content",
+        "core_h5p_get_trusted_h5p_file",
+        "core_xapi_statement_post",
+        // W7 (3)
+        "core_course_get_courses",
+        "core_group_get_course_groups",
+        "core_cohort_create_cohorts",
+        // W8 (2)
+        "core_enrol_get_enrolled_users",
+        "core_payment_get_available_gateways",
+        // W9 (2)
+        "gradereport_user_get_grades_table",
+        "gradereport_singleview_get_grade_items_for_search_widget",
+        // W10 (3)
+        "core_completion_get_activities_completion_status",
+        "core_badges_get_badge",
+        "core_competency_create_plan",
+        // W11 (4)
+        "core_calendar_get_calendar_events",
+        "core_message_send_instant_messages",
+        "core_notes_get_notes",
+        "core_sms_set_gateway_status",
+        // W13 (1)
+        "core_question_move_questions",
+        // W14 (1)
+        "mod_assign_get_assignments",
+        // W15 (1)
+        "block_recentlyaccesseditems_get_recent_items",
+        // W16 (1)
+        "aiplacement_courseassist_summarise_text",
+        // W17 (2)
+        "core_admin_set_plugin_state",
+        "tool_mobile_call_external_functions",
+    ]
+}
+
+priv fn site_info_return_schema() -> Vec<ExternalFieldDef> {
+    [
+        ExternalFieldDef {
+            id: 1u64,
+            parent_id: .None,
+            name: "userid",
+            shape: FieldShape.Scalar,
+            param_type: ParamType.Int,
+            required: ValueReq.Required,
+            allow_null: NullRule.NotAllowed,
+            default_val: .None,
+        },
+        ExternalFieldDef {
+            id: 2u64,
+            parent_id: .None,
+            name: "username",
+            shape: FieldShape.Scalar,
+            param_type: ParamType.Text,
+            required: ValueReq.Required,
+            allow_null: NullRule.NotAllowed,
+            default_val: .None,
+        },
+        ExternalFieldDef {
+            id: 3u64,
+            parent_id: .None,
+            name: "fullname",
+            shape: FieldShape.Scalar,
+            param_type: ParamType.Text,
+            required: ValueReq.Required,
+            allow_null: NullRule.NotAllowed,
+            default_val: .None,
+        },
+        ExternalFieldDef {
+            id: 4u64,
+            parent_id: .None,
+            name: "sitename",
+            shape: FieldShape.Scalar,
+            param_type: ParamType.Text,
+            required: ValueReq.Required,
+            allow_null: NullRule.NotAllowed,
+            default_val: .None,
+        },
+        ExternalFieldDef {
+            id: 5u64,
+            parent_id: .None,
+            name: "siteurl",
+            shape: FieldShape.Scalar,
+            param_type: ParamType.Url,
+            required: ValueReq.Required,
+            allow_null: NullRule.NotAllowed,
+            default_val: .None,
+        },
+        ExternalFieldDef {
+            id: 6u64,
+            parent_id: .None,
+            name: "usercanviewconfig",
+            shape: FieldShape.Scalar,
+            param_type: ParamType.Bool,
+            required: ValueReq.Required,
+            allow_null: NullRule.NotAllowed,
+            default_val: .None,
+        },
+        ExternalFieldDef {
+            id: 7u64,
+            parent_id: .None,
+            name: "usercanchangeconfig",
+            shape: FieldShape.Scalar,
+            param_type: ParamType.Bool,
+            required: ValueReq.Required,
+            allow_null: NullRule.NotAllowed,
+            default_val: .None,
+        },
+        ExternalFieldDef {
+            id: 8u64,
+            parent_id: .None,
+            name: "userprivateaccesskey",
+            shape: FieldShape.Scalar,
+            param_type: ParamType.AlphanumExt,
+            required: ValueReq.Required,
+            allow_null: NullRule.NotAllowed,
+            default_val: .None,
+        },
+        ExternalFieldDef {
+            id: 9u64,
+            parent_id: .None,
+            name: "sitesecret",
+            shape: FieldShape.Scalar,
+            param_type: ParamType.Raw,
+            required: ValueReq.Optional,
+            allow_null: NullRule.NotAllowed,
+            default_val: .None,
+        },
+    ]
+}
+
+priv fn record_note_param_schema() -> Vec<ExternalFieldDef> {
+    [
+        ExternalFieldDef {
+            id: 1u64,
+            parent_id: .None,
+            name: "text",
+            shape: FieldShape.Scalar,
+            param_type: ParamType.Notags,
+            required: ValueReq.Required,
+            allow_null: NullRule.NotAllowed,
+            default_val: .None,
+        },
+    ]
+}
+
+priv fn record_note_return_schema() -> Vec<ExternalFieldDef> {
+    [
+        ExternalFieldDef {
+            id: 1u64,
+            parent_id: .None,
+            name: "note_id",
+            shape: FieldShape.Scalar,
+            param_type: ParamType.Int,
+            required: ValueReq.Required,
+            allow_null: NullRule.NotAllowed,
+            default_val: .None,
+        },
+        ExternalFieldDef {
+            id: 2u64,
+            parent_id: .None,
+            name: "text",
+            shape: FieldShape.Scalar,
+            param_type: ParamType.Notags,
+            required: ValueReq.Required,
+            allow_null: NullRule.NotAllowed,
+            default_val: .None,
+        },
+    ]
+}
+
+pub fn register_wave_contracts(mut store: WsStore) fails { WsError } {
+    // 1. Executable W12 function: core_webservice_get_site_info (MDL-87034).
+    let _ = register_external_function(mut store, ExternalFunction {
+        id: 0i64,
+        name: "core_webservice_get_site_info",
+        classname: "core_webservice_external",
+        methodname: "get_site_info",
+        classpath: "webservice/externallib.php",
+        component: "moodle",
+        capabilities: [],
+        services: OFFICIAL_MOBILE_SERVICE,
+        allow_cors_requests: false,
+        contract_only: false,
+        param_schema: [],
+        return_schema: site_info_return_schema(),
+    })?
+
+    // 2. Executable mutating W12 test function: blood_ws_record_note.
+    let _ = register_external_function(mut store, ExternalFunction {
+        id: 0i64,
+        name: "blood_ws_record_note",
+        classname: "blood_webservice_external",
+        methodname: "record_note",
+        classpath: "",
+        component: "moodle",
+        capabilities: [],
+        services: OFFICIAL_MOBILE_SERVICE,
+        allow_cors_requests: false,
+        contract_only: false,
+        param_schema: record_note_param_schema(),
+        return_schema: record_note_return_schema(),
+    })?
+
+    // 3. 24 representative contract-only records for W5..W17.
+    let names = representative_contract_names()
+    for name in names {
+        let _ = register_external_function(mut store, ExternalFunction {
+            id: 0i64,
+            name: name.clone(),
+            classname: "contract_stub",
+            methodname: "execute",
+            classpath: "",
+            component: "moodle",
+            capabilities: [],
+            services: "",
+            allow_cors_requests: false,
+            contract_only: true,
+            param_schema: [],
+            return_schema: [],
+        })?
+    }
+}

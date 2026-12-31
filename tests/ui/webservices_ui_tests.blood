@@ -1,0 +1,828 @@
+namespace lms.ui.webservices
+
+priv const ROLE_ADMIN_ID: i64 = 1i64
+priv const ROLE_TEACHER_ID: i64 = 2i64
+priv const ROLE_STUDENT_ID: i64 = 3i64
+priv const ROLE_LEGACY_ONLY_ID: i64 = 4i64
+
+priv fn mk_user(
+    mut users: lms.auth.UserStore,
+    username: str,
+    firstname: str,
+    lastname: str,
+    email: str,
+    now: i64,
+) -> i64 fails { lms.auth.AuthError } {
+    let u = users.create_user(
+        lms.auth.NewUser {
+            username: username.clone(),
+            email: email.clone(),
+            firstname: firstname.clone(),
+            lastname: lastname.clone(),
+            password_hash: "h",
+            auth_plugin: "manual",
+        },
+        now,
+    )?
+    u.id
+}
+
+priv struct W12UiFixture {
+    pub state: WebservicesUiState,
+    pub admin_id: i64,
+    pub teacher_id: i64,
+    pub student_id: i64,
+    pub legacy_user_id: i64,
+    pub unconfirmed_id: i64,
+    pub guest_id: i64,
+    pub service_id: i64,
+    pub host_id: i64,
+    pub hub_id: i64,
+    pub admin_pat_id: i64,
+    pub admin_pat_raw: str,
+    pub admin_ext_id: i64,
+    pub admin_ext_raw: str,
+    pub admin_priv_raw: str,
+    pub teacher_pat_id: i64,
+    pub teacher_pat_raw: str,
+    pub student_pat_id: i64,
+    pub student_pat_raw: str,
+    pub hub_secret_raw: str,
+}
+
+priv fn build_fixture(
+    role: lms.ui_model.Role,
+    actor_kind: str,
+    now: i64,
+) -> W12UiFixture fails { lms.auth.AuthError, lms.webservices.WsError } {
+    let users = lms.auth.UserStore.new()
+    let admin_id = mk_user(mut users, "admin", "Ada", "Admin", "admin@example.org", 100i64)?
+    let teacher_id = mk_user(mut users, "teacher", "Tessa", "Teach", "teacher@example.org", 100i64)?
+    let student_id = mk_user(mut users, "student", "Sam", "Stud", "student@example.org", 100i64)?
+    let legacy_user_id = mk_user(mut users, "legacy", "Leo", "Legacy", "legacy@example.org", 100i64)?
+    let unconfirmed_id = mk_user(mut users, "unconf", "Uma", "Unconf", "unconf@example.org", 100i64)?
+    let guest_id = mk_user(mut users, "guest", "Gary", "Guest", "guest@example.org", 100i64)?
+    let _ = users.set_status(guest_id, lms.auth.UserStatus.Suspended, 100i64)?
+
+    let rbac = lms.auth.RbacStore.new()
+    lms.webservices.register_webservice_capabilities(mut rbac)?
+    let _ = rbac.create_role(ROLE_ADMIN_ID, "admin", "Admin")?
+    let _ = rbac.create_role(ROLE_TEACHER_ID, "teacher", "Teacher")?
+    let _ = rbac.create_role(ROLE_STUDENT_ID, "student", "Student")?
+    let _ = rbac.create_role(ROLE_LEGACY_ONLY_ID, "legacy_only", "Legacy Only")?
+
+    for cap in lms.webservices.webservice_capabilities() {
+        rbac.set_role_permission(ROLE_ADMIN_ID, cap, .Allow)?
+    }
+    rbac.set_role_permission(ROLE_TEACHER_ID, lms.webservices.CAP_API_CREATE_TOKEN, .Allow)?
+    rbac.set_role_permission(ROLE_TEACHER_ID, lms.webservices.CAP_WS_REST_USE, .Allow)?
+    rbac.set_role_permission(ROLE_STUDENT_ID, lms.webservices.CAP_API_CREATE_TOKEN, .Allow)?
+    rbac.set_role_permission(ROLE_STUDENT_ID, lms.webservices.CAP_WS_REST_USE, .Allow)?
+    rbac.set_role_permission(ROLE_LEGACY_ONLY_ID, lms.webservices.CAP_LEGACY_WS_CREATE_TOKEN, .Allow)?
+    rbac.set_role_permission(ROLE_LEGACY_ONLY_ID, lms.webservices.CAP_WS_REST_USE, .Allow)?
+
+    rbac.assign_role(admin_id, ROLE_ADMIN_ID, lms.auth.SYSTEM_CONTEXT_ID)?
+    rbac.assign_role(teacher_id, ROLE_TEACHER_ID, lms.auth.SYSTEM_CONTEXT_ID)?
+    rbac.assign_role(student_id, ROLE_STUDENT_ID, lms.auth.SYSTEM_CONTEXT_ID)?
+    rbac.assign_role(legacy_user_id, ROLE_LEGACY_ONLY_ID, lms.auth.SYSTEM_CONTEXT_ID)?
+    rbac.assign_role(unconfirmed_id, ROLE_STUDENT_ID, lms.auth.SYSTEM_CONTEXT_ID)?
+
+    let store = lms.webservices.WsStore.new(1200u64)
+    let _ = store.site_admins.insert(admin_id)
+    let _ = store.unconfirmed_users.insert(unconfirmed_id)
+    store.config.site_secret = "ULTRA_SITE_SECRET_W12"
+    lms.webservices.register_wave_contracts(mut store)?
+
+    let bus = lms.core.EventBus.new()
+    for k in lms.webservices.webservice_event_keys() {
+        bus.register(k, "audit")
+    }
+    let auth = lms.auth.AuthService.new(1299u64)
+    let plugins = lms.core.PluginRegistry.new()
+    lms.webservices.register_deprecated_mnetservice_probe(mut plugins)?
+
+    let svc = lms.webservices.create_external_service(
+        mut store,
+        users,
+        rbac,
+        mut bus,
+        admin_id,
+        "Blood API",
+        "blood_api",
+        "local_blood",
+        "",
+        true,
+        false,
+        100i64,
+    )?
+    let _ = lms.webservices.bind_service_function(mut store, users, rbac, admin_id, svc.id, "core_webservice_get_site_info")?
+    let _ = lms.webservices.bind_service_function(mut store, users, rbac, admin_id, svc.id, "blood_ws_record_note")?
+    let _ = lms.webservices.add_service_user(mut store, users, rbac, mut bus, admin_id, svc.id, teacher_id, "", 0i64, 100i64)?
+    let _ = lms.webservices.add_service_user(mut store, users, rbac, mut bus, admin_id, svc.id, student_id, "", 0i64, 100i64)?
+
+    let admin_pat = lms.webservices.create_pat_token(
+        mut store,
+        users,
+        rbac,
+        mut bus,
+        admin_id,
+        "admin-pat",
+        "Admin token",
+        ["read", "write"],
+        30i64,
+        100i64,
+    )?
+    let admin_ext = lms.webservices.create_external_token(
+        mut store,
+        mut bus,
+        lms.webservices.EXTERNAL_TOKEN_PERMANENT,
+        admin_id,
+        svc.id,
+        "",
+        lms.auth.SYSTEM_CONTEXT_ID,
+        admin_id,
+        "",
+        0i64,
+        100i64,
+        "admin-ws",
+        true,
+    )?
+    let teacher_pat = lms.webservices.create_pat_token(
+        mut store,
+        users,
+        rbac,
+        mut bus,
+        teacher_id,
+        "teacher-pat",
+        "Teacher token",
+        ["read"],
+        30i64,
+        100i64,
+    )?
+    let student_pat = lms.webservices.create_pat_token(
+        mut store,
+        users,
+        rbac,
+        mut bus,
+        student_id,
+        "student-pat",
+        "Student token",
+        ["read", "write"],
+        30i64,
+        100i64,
+    )?
+
+    let host = lms.webservices.mnet_upsert_host(
+        mut store,
+        users,
+        rbac,
+        admin_id,
+        "https://peer.example.org",
+        "Peer Moodle",
+        "10.0.0.2",
+        "pubkey-peer",
+        now + 86400i64,
+        1i64,
+    )?
+    let _ = lms.webservices.mnet_create_session(mut store, student_id, "student", host.id, "msess_1", now + 3600i64)?
+    let _ = lms.webservices.mnet_set_sso_access_control(mut store, users, rbac, mut bus, admin_id, host.id, "student", "allow")?
+    let _ = lms.webservices.mnet_append_log(mut store, host.id, student_id, "10.0.0.2", "sso_land", "/land", "initial_log", 100i64)
+
+    let (hub, _) = lms.webservices.hub_register_site(
+        mut store,
+        users,
+        rbac,
+        admin_id,
+        "https://hub.example.org",
+        "Main Hub",
+        "https://lms.example.org",
+        true,
+        "ops@example.org",
+        "en",
+        100i64,
+    )?
+
+    let actor_id = match actor_kind {
+        "admin" => admin_id,
+        "teacher" => teacher_id,
+        "student" => student_id,
+        "legacy" => legacy_user_id,
+        "unconfirmed" => unconfirmed_id,
+        "guest" => guest_id,
+        _ => 0i64,
+    }
+
+    let state = WebservicesUiState.with_stores(
+        role,
+        actor_id,
+        move store,
+        move bus,
+        move users,
+        move rbac,
+        move auth,
+        move plugins,
+        now,
+    )
+    state.select_service(.Some(svc.id), .Some(student_id))
+    state.select_token(.Pat, .Some(admin_pat.id))
+    state.select_host(.Some(host.id))
+    state.select_hub(.Some(hub.id))
+
+    W12UiFixture {
+        state,
+        admin_id,
+        teacher_id,
+        student_id,
+        legacy_user_id,
+        unconfirmed_id,
+        guest_id,
+        service_id: svc.id,
+        host_id: host.id,
+        hub_id: hub.id,
+        admin_pat_id: admin_pat.id,
+        admin_pat_raw: admin_pat.token,
+        admin_ext_id: admin_ext.id,
+        admin_ext_raw: admin_ext.token,
+        admin_priv_raw: admin_ext.privatetoken,
+        teacher_pat_id: teacher_pat.id,
+        teacher_pat_raw: teacher_pat.token,
+        student_pat_id: student_pat.id,
+        student_pat_raw: student_pat.token,
+        hub_secret_raw: hub.secret,
+    }
+}
+
+priv fn step_scene(
+    mut w: ui.Scene<WebservicesUiMsg>,
+    s: WebservicesUiState,
+    mut sh: ui.FakeShell,
+) {
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+}
+
+priv fn click_control(
+    mut w: ui.Scene<WebservicesUiMsg>,
+    mut s: WebservicesUiState,
+    mut sh: ui.FakeShell,
+    action_key: str,
+) {
+    let id = control_id(action_key)
+    let .Some(rect) = w.rect_of(id) else {
+        assert false
+        return
+    }
+    let cx = rect.x + rect.w * 0.5
+    let cy = rect.y + rect.h * 0.5
+    w.input_with(mut s, .Move { x: cx, y: cy }, draw, on)
+    w.input_with(mut s, .Down { x: cx, y: cy }, draw, on)
+    w.input_with(mut s, .Up { x: cx, y: cy }, draw, on)
+    step_scene(mut w, s, mut sh)
+}
+
+priv fn activate_control(
+    mut w: ui.Scene<WebservicesUiMsg>,
+    mut s: WebservicesUiState,
+    mut sh: ui.FakeShell,
+    action_key: str,
+) {
+    w.input_with(mut s, .Activate { id: control_id(action_key) }, draw, on)
+    step_scene(mut w, s, mut sh)
+}
+
+priv fn press_key(
+    mut w: ui.Scene<WebservicesUiMsg>,
+    mut s: WebservicesUiState,
+    mut sh: ui.FakeShell,
+    key: ui.KeyIn,
+    mods: ui.Mods,
+) {
+    w.input_with(mut s, .Key { key, mods }, draw, on)
+    step_scene(mut w, s, mut sh)
+}
+
+priv fn assert_ui_actions_gate(
+    w: ui.Scene<WebservicesUiMsg>,
+    s: WebservicesUiState,
+) {
+    let req = required_actions(s)
+    let forb = forbidden_actions(s)
+    let all = all_action_keys()
+    assert req.len() + forb.len() == all.len()
+    for k in req {
+        assert !forb.contains(k)
+        assert control_visible(w, k)
+        assert control_enabled(w, k)
+        assert a11y_role_for(k) == "button"
+        assert !a11y_name_for(k).is_empty()
+    }
+    for k in forb {
+        assert !req.contains(k)
+        assert !control_visible(w, k)
+        assert !control_enabled(w, k)
+    }
+}
+
+test "w12 ui actions matrix across roles views and in_flight" {
+    let fx = build_fixture(.Admin, "admin", 500i64)?
+    let w = ui.Scene.open<WebservicesUiMsg>(512u64, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+
+    // Admin across all 3 views
+    fx.state.view = .ServicesView
+    step_scene(mut w, fx.state, mut sh)
+    assert required_actions(fx.state).contains(KEY_SERVICE_TOGGLE)
+    assert required_actions(fx.state).contains(KEY_SERVICE_RESTRICT_TOGGLE)
+    assert required_actions(fx.state).contains(KEY_SERVICE_USER_REVOKE)
+    assert required_actions(fx.state).contains(KEY_PROTOCOL_TOGGLE)
+    assert_ui_actions_gate(w, fx.state)
+
+    fx.state.view = .TokensView
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert required_actions(fx.state).contains(KEY_TOKEN_CREATE)
+    assert required_actions(fx.state).contains(KEY_TOKEN_REVOKE)
+    assert required_actions(fx.state).contains(KEY_CALL_REPLAY)
+    assert_ui_actions_gate(w, fx.state)
+
+    fx.state.view = .MnetHubView
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert required_actions(fx.state).contains(KEY_MNET_HOST_TOGGLE)
+    assert required_actions(fx.state).contains(KEY_MNETSERVICE_PROBE_ENABLE)
+    assert required_actions(fx.state).contains(KEY_HUB_CONFIRM)
+    assert_ui_actions_gate(w, fx.state)
+
+    // When MNet disabled, MNET_HOST_TOGGLE is hidden/disabled
+    fx.state.store.config.enable_mnet = false
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert forbidden_actions(fx.state).contains(KEY_MNET_HOST_TOGGLE)
+    assert required_actions(fx.state).contains(KEY_MNETSERVICE_PROBE_ENABLE)
+    assert_ui_actions_gate(w, fx.state)
+    fx.state.store.config.enable_mnet = true
+
+    // Teacher: zero admin actions; can manage own token only
+    fx.state.set_actor(.Teacher, fx.teacher_id)
+    fx.state.view = .ServicesView
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert forbidden_actions(fx.state).contains(KEY_SERVICE_TOGGLE)
+    assert forbidden_actions(fx.state).contains(KEY_SERVICE_RESTRICT_TOGGLE)
+    assert forbidden_actions(fx.state).contains(KEY_SERVICE_USER_REVOKE)
+    assert forbidden_actions(fx.state).contains(KEY_PROTOCOL_TOGGLE)
+    assert_ui_actions_gate(w, fx.state)
+
+    fx.state.view = .TokensView
+    fx.state.select_token(.Pat, .Some(fx.teacher_pat_id))
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert required_actions(fx.state).contains(KEY_TOKEN_CREATE)
+    assert required_actions(fx.state).contains(KEY_TOKEN_REVOKE)
+    assert required_actions(fx.state).contains(KEY_CALL_REPLAY)
+    assert_ui_actions_gate(w, fx.state)
+
+    // Student with own token vs MnetHubView forbidden
+    fx.state.set_actor(.Student, fx.student_id)
+    fx.state.view = .MnetHubView
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert forbidden_actions(fx.state).contains(KEY_MNET_HOST_TOGGLE)
+    assert forbidden_actions(fx.state).contains(KEY_MNETSERVICE_PROBE_ENABLE)
+    assert forbidden_actions(fx.state).contains(KEY_HUB_CONFIRM)
+    assert_ui_actions_gate(w, fx.state)
+
+    // Guest: ALL 13 forbidden, 0 mutations
+    fx.state.set_actor(.Guest, fx.guest_id)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert required_actions(fx.state).is_empty()
+    assert forbidden_actions(fx.state).len() == 13u64
+    assert_ui_actions_gate(w, fx.state)
+    let _ = on(mut fx.state, .ServiceToggle, ui.Cmds.new<WebservicesUiMsg>())
+    assert fx.state.service_toggle_count == 0u64
+    assert fx.state.last_error == "actor_invalid"
+
+    // Unconfirmed user: !actor_valid, ALL 13 forbidden
+    fx.state.set_actor(.Student, fx.unconfirmed_id)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert !compute_perms(fx.state).actor_valid
+    assert required_actions(fx.state).is_empty()
+    assert forbidden_actions(fx.state).len() == 13u64
+    assert_ui_actions_gate(w, fx.state)
+
+    // Active actor with in_flight == true: ALL 13 forbidden
+    fx.state.set_actor(.Admin, fx.admin_id)
+    fx.state.set_in_flight(true)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert required_actions(fx.state).is_empty()
+    assert forbidden_actions(fx.state).len() == 13u64
+    assert_ui_actions_gate(w, fx.state)
+}
+
+test "w12 ui services protocols and xmlrpc refusal" {
+    let fx = build_fixture(.Admin, "admin", 500i64)?
+    let w = ui.Scene.open<WebservicesUiMsg>(512u64, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+
+    step_scene(mut w, fx.state, mut sh)
+    let .Some(svc0) = fx.state.store.external_services.get_view(fx.service_id) else { assert false; return }
+    assert svc0.enabled
+    assert !svc0.restrictedusers
+
+    // Toggle service enabled off -> on
+    click_control(mut w, mut fx.state, mut sh, KEY_SERVICE_TOGGLE)
+    let .Some(svc1) = fx.state.store.external_services.get_view(fx.service_id) else { assert false; return }
+    assert !svc1.enabled
+    assert fx.state.service_toggle_count == 1u64
+    click_control(mut w, mut fx.state, mut sh, KEY_SERVICE_TOGGLE)
+    let .Some(svc2) = fx.state.store.external_services.get_view(fx.service_id) else { assert false; return }
+    assert svc2.enabled
+
+    // Toggle restrictedusers on
+    click_control(mut w, mut fx.state, mut sh, KEY_SERVICE_RESTRICT_TOGGLE)
+    let .Some(svc3) = fx.state.store.external_services.get_view(fx.service_id) else { assert false; return }
+    assert svc3.restrictedusers
+    assert fx.state.service_restrict_toggle_count == 1u64
+
+    // Revoke service user (student)
+    assert lms.webservices.find_service_user(fx.state.store, fx.service_id, fx.student_id).is_some()
+    click_control(mut w, mut fx.state, mut sh, KEY_SERVICE_USER_REVOKE)
+    assert lms.webservices.find_service_user(fx.state.store, fx.service_id, fx.student_id).is_none()
+    assert fx.state.service_user_revoke_count == 1u64
+    assert !control_visible(w, KEY_SERVICE_USER_REVOKE)
+
+    // Toggle REST off -> on
+    fx.state.pending_protocol = .Rest
+    click_control(mut w, mut fx.state, mut sh, KEY_PROTOCOL_TOGGLE)
+    assert !fx.state.store.config.enable_rest
+    click_control(mut w, mut fx.state, mut sh, KEY_PROTOCOL_TOGGLE)
+    assert fx.state.store.config.enable_rest
+
+    // Toggle SOAP off -> on
+    fx.state.pending_protocol = .Soap
+    click_control(mut w, mut fx.state, mut sh, KEY_PROTOCOL_TOGGLE)
+    assert !fx.state.store.config.enable_soap
+    click_control(mut w, mut fx.state, mut sh, KEY_PROTOCOL_TOGGLE)
+    assert fx.state.store.config.enable_soap
+
+    // XmlRpc ALWAYS refused, config untouched, in_flight reset
+    let before_rest = fx.state.store.config.enable_rest
+    let before_soap = fx.state.store.config.enable_soap
+    fx.state.pending_protocol = .XmlRpc
+    click_control(mut w, mut fx.state, mut sh, KEY_PROTOCOL_TOGGLE)
+    assert fx.state.last_error == "protocolnotsupported"
+    assert fx.state.store.config.enable_rest == before_rest
+    assert fx.state.store.config.enable_soap == before_soap
+    assert !fx.state.in_flight
+}
+
+test "w12 ui pat creation masking foreign isolation revoke and call replay" {
+    let fx = build_fixture(.Student, "legacy", 500i64)?
+    let w = ui.Scene.open<WebservicesUiMsg>(512u64, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+
+    // Legacy-only user (moodle/webservice:createtoken WITHOUT moodle/api:createtoken) CANNOT create PAT
+    fx.state.view = .TokensView
+    step_scene(mut w, fx.state, mut sh)
+    assert !compute_perms(fx.state).can_create_pat
+    assert !control_visible(w, KEY_TOKEN_CREATE)
+    let _ = on(mut fx.state, .TokenCreate, ui.Cmds.new<WebservicesUiMsg>())
+    assert fx.state.token_create_count == 0u64
+    assert fx.state.last_error == "action_forbidden"
+
+    // Switch to Student (has moodle/api:createtoken)
+    fx.state.set_actor(.Student, fx.student_id)
+    fx.state.view = .TokensView
+    // Selecting foreign Teacher token yields has_selected_token == false
+    fx.state.select_token(.Pat, .Some(fx.teacher_pat_id))
+    let p_foreign = compute_perms(fx.state)
+    assert !p_foreign.has_selected_token
+    assert !p_foreign.is_token_owner
+    assert !p_foreign.can_revoke_selected_token
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert !control_visible(w, KEY_TOKEN_REVOKE)
+    assert !control_visible(w, KEY_CALL_REPLAY)
+
+    // Create own PAT via UI button
+    fx.state.pending_pat_name = "student-ui-pat"
+    fx.state.pending_pat_expiry_days = 7i64
+    click_control(mut w, mut fx.state, mut sh, KEY_TOKEN_CREATE)
+    assert fx.state.token_create_count == 1u64
+    let .Some(new_pat_id) = fx.state.selected_token_id else {
+        assert false
+        return
+    }
+    let .Some(new_pat_rec) = fx.state.store.rest_api_tokens.get_view(new_pat_id) else { assert false; return }
+    let new_pat_raw = new_pat_rec.token.clone()
+    assert new_pat_raw.starts_with("pat_")
+    // Summary contains masked token, NEVER raw secret
+    assert fx.state.last_tokens_summary.contains("pat_****")
+    assert !fx.state.last_tokens_summary.contains(new_pat_raw)
+    assert !fx.state.last_tokens_summary.contains(fx.teacher_pat_raw)
+
+    // Call blood_ws_record_note with idempotent request_id
+    fx.state.pending_replay_function = "blood_ws_record_note"
+    fx.state.pending_replay_note_text = "<b>Hello</b> W12"
+    fx.state.pending_replay_request_id = "req_w12_ui_1"
+    fx.state.pending_replay_surface = .RestApiV2
+    fx.state.pending_protocol = .Rest
+    fx.state.pending_replay_auth_mode = .FromSelectedToken
+    click_control(mut w, mut fx.state, mut sh, KEY_CALL_REPLAY)
+    assert fx.state.last_error.is_empty()
+    assert fx.state.store.recorded_notes.len() == 1u64
+    assert fx.state.last_replay_summary.contains("dedup=no")
+
+    // Authorized replay deduplicates
+    click_control(mut w, mut fx.state, mut sh, KEY_CALL_REPLAY)
+    assert fx.state.store.recorded_notes.len() == 1u64
+    assert fx.state.last_replay_summary.contains("dedup=yes")
+
+    // Revoke token -> subsequent CALL_REPLAY MUST fail with tokenrevoked and 0 mutations
+    click_control(mut w, mut fx.state, mut sh, KEY_TOKEN_REVOKE)
+    assert fx.state.token_revoke_count == 1u64
+    let .Some(rev_pat) = fx.state.store.rest_api_tokens.get_view(new_pat_id) else { assert false; return }
+    assert rev_pat.revoked
+    fx.state.pending_replay_request_id = "req_w12_ui_1"
+    click_control(mut w, mut fx.state, mut sh, KEY_CALL_REPLAY)
+    assert fx.state.last_error == "tokenrevoked"
+    assert fx.state.store.recorded_notes.len() == 1u64
+    assert !fx.state.in_flight
+
+    // Expired PAT replay -> MUST fail with tokenexpired and 0 mutations
+    fx.state.select_token(.Pat, .Some(fx.student_pat_id))
+    let .Some(exp_pat) = fx.state.store.rest_api_tokens.get_view(fx.student_pat_id) else { assert false; return }
+    fx.state.now = exp_pat.expirytime + 10i64
+    fx.state.pending_replay_request_id = "req_w12_ui_expired"
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    click_control(mut w, mut fx.state, mut sh, KEY_CALL_REPLAY)
+    assert fx.state.last_error == "tokenexpired"
+    assert fx.state.store.recorded_notes.len() == 1u64
+    assert !fx.state.in_flight
+
+    // CookieSession write without CSRF sesskey -> MUST fail with invalidsesskey and 0 mutations
+    fx.state.pending_replay_auth_mode = .CookieSession
+    fx.state.pending_replay_method = .Post
+    fx.state.pending_replay_csrf = .None
+    fx.state.pending_replay_session_id = "missing_sess"
+    fx.state.pending_replay_request_id = "req_w12_ui_csrf"
+    click_control(mut w, mut fx.state, mut sh, KEY_CALL_REPLAY)
+    assert fx.state.last_error == "invalidsesskey"
+    assert fx.state.store.recorded_notes.len() == 1u64
+    assert !fx.state.in_flight
+}
+
+test "w12 ui mnet host toggle probe refusal and hub confirm branches" {
+    let fx = build_fixture(.Admin, "admin", 500i64)?
+    let w = ui.Scene.open<WebservicesUiMsg>(512u64, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+
+    fx.state.view = .MnetHubView
+    step_scene(mut w, fx.state, mut sh)
+
+    let logs_before = fx.state.store.mnet_logs.len()
+    let sso_before = fx.state.store.mnet_sso_access_controls.len()
+    assert fx.state.store.mnet_sessions.len() == 1u64
+
+    // Disable host -> revokes session, preserves logs and SSO controls
+    click_control(mut w, mut fx.state, mut sh, KEY_MNET_HOST_TOGGLE)
+    let .Some(h_off) = fx.state.store.mnet_hosts.get_view(fx.host_id) else { assert false; return }
+    assert h_off.deleted
+    assert fx.state.store.mnet_sessions.len() == 0u64
+    assert fx.state.store.mnet_logs.len() >= logs_before
+    assert fx.state.store.mnet_sso_access_controls.len() == sso_before
+    assert fx.state.mnet_host_toggle_count == 1u64
+
+    // Re-enable host -> logs still preserved
+    let logs_mid = fx.state.store.mnet_logs.len()
+    click_control(mut w, mut fx.state, mut sh, KEY_MNET_HOST_TOGGLE)
+    let .Some(h_on) = fx.state.store.mnet_hosts.get_view(fx.host_id) else { assert false; return }
+    assert !h_on.deleted
+    assert fx.state.store.mnet_logs.len() == logs_mid
+
+    // MNETSERVICE_PROBE_ENABLE always refused with data preserved
+    click_control(mut w, mut fx.state, mut sh, KEY_MNETSERVICE_PROBE_ENABLE)
+    assert fx.state.last_error == "deprecatedpluginrefused"
+    assert fx.state.mnetservice_probe_refused_count == 1u64
+    assert !fx.state.plugins.is_enabled(lms.webservices.MNETSERVICE_PROBE_COMPONENT)
+    assert fx.state.plugins.get_data(lms.webservices.MNETSERVICE_PROBE_COMPONENT, "legacy_state") == .Some("preserved_v530")
+    assert !fx.state.in_flight
+
+    // HUB_CONFIRM branch 1: full_payload_sent = true -> 0 adhoc tasks
+    fx.state.pending_hub_full_payload_sent = true
+    click_control(mut w, mut fx.state, mut sh, KEY_HUB_CONFIRM)
+    let .Some(hub_c) = fx.state.store.registration_hubs.get_view(fx.hub_id) else { assert false; return }
+    assert hub_c.confirmed
+    assert fx.state.store.adhoc_tasks.len() == 0u64
+    assert fx.state.last_mnet_hub_summary.contains("full_payload=yes")
+    assert !fx.state.last_mnet_hub_summary.contains(fx.hub_secret_raw)
+
+    // HUB_CONFIRM branch 2: full_payload_sent = false -> queues complete_hub_registration_task
+    fx.state.pending_hub_full_payload_sent = false
+    click_control(mut w, mut fx.state, mut sh, KEY_HUB_CONFIRM)
+    assert fx.state.store.adhoc_tasks.len() == 1u64
+    assert fx.state.store.adhoc_tasks[0] == lms.webservices.TASK_COMPLETE_HUB_REGISTRATION
+    assert fx.state.last_mnet_hub_summary.contains("full_payload=no")
+    assert !fx.state.last_mnet_hub_summary.contains(fx.hub_secret_raw)
+    assert !fx.state.last_rendered_summary.contains(fx.hub_secret_raw)
+}
+
+test "w12 ui secret isolation on set_actor admin to student to guest" {
+    let fx = build_fixture(.Admin, "admin", 500i64)?
+    let w = ui.Scene.open<WebservicesUiMsg>(512u64, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+
+    let secret_key = ui.key(KEY_ROOT).child("ws_scroll").child("services_section").child("site_secret_row")
+    let foreign_pat_row = ui.key(KEY_ROOT).child("ws_scroll").child("tokens_section").child("pat_row_${fx.admin_pat_id}")
+
+    // Admin sees site_secret_row in ServicesView (usercanchangeconfig == true)
+    step_scene(mut w, fx.state, mut sh)
+    assert w.rect_of(secret_key).is_some()
+    click_control(mut w, mut fx.state, mut sh, KEY_TAB_TOKENS)
+    // Raw secrets MUST NOT leak even in admin summary buffers
+    assert !fx.state.last_tokens_summary.contains(fx.admin_pat_raw)
+    assert !fx.state.last_tokens_summary.contains(fx.admin_ext_raw)
+    assert !fx.state.last_tokens_summary.contains(fx.admin_priv_raw)
+    assert !fx.state.last_rendered_summary.contains(fx.hub_secret_raw)
+
+    // Switch Admin -> Student: all transient state cleared, no site_secret, no foreign tokens
+    fx.state.set_actor(.Student, fx.student_id)
+    assert fx.state.last_services_summary.is_empty()
+    assert fx.state.last_tokens_summary.is_empty()
+    assert fx.state.last_replay_summary.is_empty()
+    assert fx.state.last_mnet_hub_summary.is_empty()
+    assert fx.state.selected_service_id.is_none()
+    assert fx.state.selected_token_id.is_none()
+
+    fx.state.view = .ServicesView
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert w.rect_of(secret_key).is_none()
+
+    fx.state.view = .TokensView
+    fx.state.select_token(.Pat, .Some(fx.student_pat_id))
+    fx.state.pending_replay_function = "core_webservice_get_site_info"
+    fx.state.pending_replay_request_id = ""
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert w.rect_of(foreign_pat_row).is_none()
+    click_control(mut w, mut fx.state, mut sh, KEY_CALL_REPLAY)
+    assert fx.state.last_error.is_empty()
+    assert !fx.state.last_replay_summary.contains("ULTRA_SITE_SECRET_W12")
+    assert !fx.state.last_tokens_summary.contains(fx.student_pat_raw)
+    assert !fx.state.last_tokens_summary.contains(fx.admin_pat_raw)
+    assert !fx.state.last_rendered_summary.contains("ULTRA_SITE_SECRET_W12")
+
+    // Switch Student -> Guest: all controls hidden, readonly banner shown, summaries empty
+    fx.state.set_actor(.Guest, fx.guest_id)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    let ro_notice = ui.key(KEY_ROOT).child("ws_scroll").child("readonly_section").child("readonly_notice")
+    assert w.rect_of(ro_notice).is_some()
+    for k in all_action_keys() {
+        assert !control_visible(w, k)
+        assert !control_enabled(w, k)
+    }
+    assert fx.state.last_services_summary.is_empty()
+    assert fx.state.last_tokens_summary.is_empty()
+    assert fx.state.last_replay_summary.is_empty()
+}
+
+test "w12 ui double activate guard and unconditional in_flight reset" {
+    let fx = build_fixture(.Admin, "admin", 500i64)?
+    let w = ui.Scene.open<WebservicesUiMsg>(512u64, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+
+    step_scene(mut w, fx.state, mut sh)
+    let _ = on(mut fx.state, .BeginGuardedAction, ui.Cmds.new<WebservicesUiMsg>())
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    assert fx.state.in_flight
+    for k in all_action_keys() {
+        assert !control_visible(w, k)
+        assert !control_enabled(w, k)
+    }
+
+    let _ = on(mut fx.state, .TabTokens, ui.Cmds.new<WebservicesUiMsg>())
+    assert fx.state.double_activate_blocked_count == 1u64
+    assert fx.state.view == .ServicesView
+    assert fx.state.last_error == "in_flight"
+
+    let _ = on(mut fx.state, .CompleteGuardedAction, ui.Cmds.new<WebservicesUiMsg>())
+    assert !fx.state.in_flight
+
+    // Error path 1: XmlRpc protocol refusal resets in_flight
+    fx.state.pending_protocol = .XmlRpc
+    let _ = on(mut fx.state, .ProtocolToggle, ui.Cmds.new<WebservicesUiMsg>())
+    assert fx.state.last_error == "protocolnotsupported"
+    assert !fx.state.in_flight
+
+    // Error path 2: Deprecated mnetservice refusal resets in_flight
+    fx.state.view = .MnetHubView
+    let _ = on(mut fx.state, .MnetserviceProbeEnable, ui.Cmds.new<WebservicesUiMsg>())
+    assert fx.state.last_error == "deprecatedpluginrefused"
+    assert !fx.state.in_flight
+
+    // Error path 3: Invalid PAT expiry preset resets in_flight
+    fx.state.view = .TokensView
+    fx.state.pending_pat_expiry_days = 13i64
+    let _ = on(mut fx.state, .TokenCreate, ui.Cmds.new<WebservicesUiMsg>())
+    assert fx.state.last_error == "invalidexpirypreset"
+    assert !fx.state.in_flight
+}
+
+test "w12 ui keyboard rtl arabic motion pref a11y and warm redraw d2 equals d1" {
+    let fx = build_fixture(.Admin, "admin", 500i64)?
+    let w = ui.Scene.open<WebservicesUiMsg>(512u64, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    sync_motion_pref(mut w, fx.state.motion)
+    step_scene(mut w, fx.state, mut sh)
+
+    let no_mods = ui.Mods {}
+    let shift_mods = ui.Mods { shift: true }
+
+    // Tab / Shift+Tab order across tabs & Enter activation
+    press_key(mut w, mut fx.state, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(KEY_TAB_SERVICES)
+    assert w.focus_visible()
+    press_key(mut w, mut fx.state, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(KEY_TAB_TOKENS)
+    press_key(mut w, mut fx.state, mut sh, .Tab, no_mods)
+    assert w.focused() == control_id(KEY_TAB_MNET_HUB)
+    press_key(mut w, mut fx.state, mut sh, .Tab, shift_mods)
+    assert w.focused() == control_id(KEY_TAB_TOKENS)
+    press_key(mut w, mut fx.state, mut sh, .Enter, no_mods)
+    assert fx.state.view == .TokensView
+
+    // LTR vs RTL (Locale.Ar) nav bar geometry
+    let .Some(svc_ltr) = w.rect_of(control_id(KEY_TAB_SERVICES)) else { assert false; return }
+    let .Some(tok_ltr) = w.rect_of(control_id(KEY_TAB_TOKENS)) else { assert false; return }
+    assert svc_ltr.x < tok_ltr.x
+
+    fx.state.locale = .Ar
+    assert lms.ui_model.locale_direction(fx.state.locale) == .Rtl
+    assert to_ui_direction(.Rtl) == .RightToLeft
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    let .Some(svc_rtl) = w.rect_of(control_id(KEY_TAB_SERVICES)) else { assert false; return }
+    let .Some(tok_rtl) = w.rect_of(control_id(KEY_TAB_TOKENS)) else { assert false; return }
+    assert svc_rtl.x > tok_rtl.x
+
+    // Reduced / Instant motion + En/Ru/Ar labels
+    assert !localized_label(.En, KEY_TAB_SERVICES).is_empty()
+    assert !localized_label(.Ru, KEY_TAB_TOKENS).is_empty()
+    assert !localized_label(.Ar, KEY_HUB_CONFIRM).is_empty()
+
+    fx.state.motion = .Reduced
+    sync_motion_pref(mut w, fx.state.motion)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    click_control(mut w, mut fx.state, mut sh, KEY_TAB_MNET_HUB)
+    assert fx.state.view == .MnetHubView
+
+    fx.state.motion = .Instant
+    sync_motion_pref(mut w, fx.state.motion)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    activate_control(mut w, mut fx.state, mut sh, KEY_TAB_SERVICES)
+    assert fx.state.view == .ServicesView
+
+    // Canonical IDs, key paths and a11y metadata
+    assert control_id(KEY_ROOT) != ui.Id.none()
+    assert control_key_from_id(control_id(KEY_ROOT)) == KEY_ROOT
+    assert control_key_path(KEY_ROOT) == KEY_ROOT
+    assert a11y_role_for(KEY_ROOT) == "region"
+    assert !a11y_name_for(KEY_ROOT).is_empty()
+    for k in all_action_keys() {
+        let id = control_id(k)
+        assert id != ui.Id.none()
+        assert control_key_from_id(id) == k
+        assert control_key_path(k).starts_with(KEY_ROOT)
+        assert control_key_path(k).ends_with(k)
+        assert a11y_role_for(k) == "button"
+        assert !a11y_name_for(k).is_empty()
+    }
+    assert control_id("unknown_w12_key") == ui.Id.none()
+    assert control_key_from_id(ui.Id.none()) == ""
+
+    // Warmed redraw allocation parity: d2 == d1
+    fx.state.locale = .En
+    step_scene(mut w, fx.state, mut sh)
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+
+    let presented_before = sh.presented
+    let a0 = std.perf.heap_allocs()
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    let a1 = std.perf.heap_allocs()
+    w.invalidate()
+    step_scene(mut w, fx.state, mut sh)
+    let a2 = std.perf.heap_allocs()
+
+    assert sh.presented == presented_before + 2u64
+    assert (a2 - a1) == (a1 - a0)
+}

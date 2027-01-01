@@ -20,7 +20,7 @@ priv fn files_test_assert_valid_jsonl(trace: str, seed: i64) fails { std.json.Ba
     let hc = std.json.Cursor.new(std.bytes.of_str(header).view_of())
     assert hc.field("record")?.as_str()? == "header"
     assert hc.field("format_version")?.as_str()? == "w5-jsonl-1"
-    assert hc.field("blood_version")?.as_str()? == "0.0.28"
+    assert hc.field("blood_version")?.as_str()? == "0.0.30"
     assert hc.field("moodle_version")?.as_str()? == "2026100502.02"
     assert hc.field("profile")?.as_str()? == "files-ui"
     assert hc.field("scenario")?.as_str()? == "w5-files-ui-dst"

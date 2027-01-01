@@ -1,5 +1,5 @@
 # blood-lms
-Публичная Moodle-подобная LMS на Blood 0.0.28, задуманная как основа внешней платформы после миграции.
+Публичная Moodle-подобная LMS на Blood 0.0.30, задуманная как основа внешней платформы после миграции.
 
 ## Статус
 W1 «Запись на курс» завершена. [Результаты и ограничения](docs/WAVE1_REPORT.md). Частные данные не публикуются.
@@ -18,9 +18,9 @@ W1 «Запись на курс» завершена. [Результаты и �
 DST означает **Deterministic Simulation Testing**: нативный harness на Blood с реальными переходами, seed, виртуальными часами, акторами, сбоями, инвариантами и точным replay. См. [skill](skills/dst-sim/SKILL.md).
 
 ## Blood и структура
-Цель — Blood 0.0.28. Основные команды CLI — `blood --version`, `blood check`, `blood test`, `blood lint`; руководство — [skills/blood/SKILL.md](skills/blood/SKILL.md), CLI — `blood --help`.
+Цель — Blood 0.0.30. Основные команды CLI — `blood --version`, `blood check`, `blood test`, `blood lint`; руководство — [skills/blood/SKILL.md](skills/blood/SKILL.md), CLI — `blood --help`.
 
-Ядро находится в `src/enrollment/`, симулятор в `src/dst/`, тесты в `tests/`. Для запуска нужны Linux x86_64, Bash, Blood 0.0.28 и clang. [CI](.github/workflows/w1.yml) показывает установку с проверкой SHA-256.
+Ядро находится в `src/enrollment/`, симулятор в `src/dst/`, тесты в `tests/`. Для запуска нужны Linux x86_64, Bash, Blood 0.0.30 и clang. [CI](.github/workflows/w1.yml) показывает установку с проверкой SHA-256.
 
 ```bash
 ./scripts/check

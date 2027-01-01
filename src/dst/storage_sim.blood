@@ -1,7 +1,7 @@
 namespace lms
 
 pub const DST_W21_FORMAT_VERSION: str = "w2.1-jsonl-1"
-pub const DST_W21_BLOOD_VERSION: str = "0.0.28"
+pub const DST_W21_BLOOD_VERSION: str = "0.0.30"
 pub const DST_W21_MOODLE_VERSION: str = "2026100502.02"
 pub const DST_W21_REVISION: str = "b8f3dd3"
 pub const DST_W21_SCENARIO: str = "w2.1-storage-enrollment"

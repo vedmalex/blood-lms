@@ -11,9 +11,9 @@ jobs:
       - name: Install pinned Blood
         run: |
           cd "$RUNNER_TEMP"
-          archive=blood-0.0.28-linux-x86_64.tar.gz
-          curl --retry 3 -fsSLO "https://github.com/anomalyco/blood/releases/download/v0.0.28/$archive"
-          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $archive" | sha256sum -c -
+          archive=blood-0.0.30-linux-x86_64.tar.gz
+          curl --retry 3 -fsSLO "https://github.com/anomalyco/blood/releases/download/v0.0.30/$archive"
+          echo "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab  $archive" | sha256sum -c -
           mkdir blood-cli
           tar xzf "$archive" -C blood-cli
           echo "$RUNNER_TEMP/blood-cli" >> "$GITHUB_PATH"

@@ -1,7 +1,7 @@
 namespace lms
 
 pub const DST_W5_FORMAT_VERSION: str = "w5-jsonl-1"
-pub const DST_W5_BLOOD_VERSION: str = "0.0.28"
+pub const DST_W5_BLOOD_VERSION: str = "0.0.30"
 pub const DST_W5_MOODLE_VERSION: str = "2026100502.02"
 pub const DST_W5_PROFILE: str = "files-ui"
 pub const DST_W5_REVISION: str = "7c58ba5"

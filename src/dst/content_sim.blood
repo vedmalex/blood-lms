@@ -1,7 +1,7 @@
 namespace lms
 
 pub const DST_W6_FORMAT_VERSION: str = "w6-jsonl-1"
-pub const DST_W6_BLOOD_VERSION: str = "0.0.28"
+pub const DST_W6_BLOOD_VERSION: str = "0.0.30"
 pub const DST_W6_MOODLE_VERSION: str = "2026100502.02"
 pub const DST_W6_PROFILE: str = "content-ui"
 pub const DST_W6_REVISION: str = "3774447"

@@ -10,7 +10,7 @@ priv fn assert_valid_jsonl_trace(trace: str, expected_profile: str, seed: i64) f
     let h_rec = hc.field("record")?.as_str()?
     assert h_rec == "header"
     assert header.contains("\"format_version\":\"w2.1-jsonl-1\"")
-    assert header.contains("\"blood_version\":\"0.0.28\"")
+    assert header.contains("\"blood_version\":\"0.0.30\"")
     assert header.contains("\"moodle_version\":\"2026100502.02\"")
     assert header.contains("\"profile\":\"$expected_profile\"")
     assert header.contains("\"scenario\":\"w2.1-storage-enrollment\"")

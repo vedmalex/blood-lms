@@ -2,7 +2,7 @@ namespace lms.storage
 
 pub const MOODLE_VERSION: str = "2026100502.02"
 pub const MOODLE_COMMIT: str = "e1db652ad257c0343e3fbb2c16c70629f91a551c"
-pub const BLOOD_VERSION: str = "0.0.28"
+pub const BLOOD_VERSION: str = "0.0.30"
 pub const MOODLE_SCHEMA_CHECKSUM: str = "2b5888f4d1f26631cca9a730402c1751df5998c998ad3710b536b5074c89d1c8"
 pub const MAX_PREFIX_LEN: u64 = 16u64
 pub const DEFAULT_TIMEEND: i64 = 2147483647i64

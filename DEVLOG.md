@@ -211,3 +211,10 @@ DA/LV Luna первоначально отметил неполный охват
 - Независимый `DA_GATE` (`Gemini Helium (High)`, отдельная сессия): первый прогон выявил `1 HIGH` (кросс-акторная коллизия `idempotent_responses` по голому `req.request_id`) и 2 кодовых `LOW` (`validate_object_level` дубликаты ключей, общий `request_id` в Step 4 DST); после их полного закрытия (`FIX_PLAN`, `revise_count: 2`) выдал **`PASS`** (`DST: PASS`, 0 CRITICAL/HIGH/MEDIUM).
 - **Advisory follow-up (Rule 2):** (1) `PatTokenRecord.scopes` enforcement в `dispatch_webservice_call` (W18); (2) живая сверка 3 пунктов `5.3.2+` (`MDL-90728`, `rest_api_tokens.{timeexpirednotified,timeexpirywarned}`, `\core\task\personal_access_token_expiry_task`) на Moodle `5.3.2+` в W18 (`R14`); (3) 6 неблокирующих `advice` (`bool_param_flag`/`swappable_str_params`) в W12-A; (4) length-prefix для `func.name` в `idemp_key` при произвольных кастомных именах; (5) трекинг всех `event_id` в `oracle.event_id_log`.
 - Расширен `R12` на headless W12; обновлены `R14`, `docs/CORE_PLAN.md`, `docs/MIGRATION.md`. Финальная регрессия: `./scripts/check` (`290/290` тестов passed, `failed=0 skipped=0 refused=0`, 0 lint warnings, 13 эталонов DST W1–W12 baseline match), `git diff --check` OK. Волна **W12** переведена в `ARCHIVED`.
+
+## 2027-01-01 · Переход на Blood 0.0.30, workflow 1.3.1 и обновление скиллов
+
+- Toolchain: `blood 0.0.30 (#76630ce8, store vintage #0a10e4f8)`. Lockfiles корня, `infra/ui` и `infra/db/smoke` переведены на `c28f09053cb2`. Для `crypto.awslc` добавлен `caps: [.Random]`.
+- Обновлены пины CI/скриптов (`scripts/check`, `infra/db/run.sh`, `.github/workflows/w1.yml`, SHA-256 `634709a5…`), `BLOOD_VERSION` и DST-заголовки `blood_version`. Эталоны `docs/evidence/w*-replay.tsv` пересчитаны на 0.0.30.
+- Скиллы: официальный `skills/blood` из тулчейна 0.0.30 (без `examples/`, LICENSE сохранён), `blood-ui`/`blood-ui-testing` на 0.0.30, workflow `1.3.0 → 1.3.1` (`WORKFLOW_TEMPLATE.md`, `optional-skills/`).
+- Проверки: `./scripts/check` — `290/290` тестов, 13 эталонов DST W1–W12 совпали.
